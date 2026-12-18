@@ -1,12 +1,13 @@
 #!/bin/sh
 # Rust no_std -> LLVM IR (msp430 target) -> t51 -> 8051 asm -> sdas/sdld -> ucsim
-# Needs: Rust 1.97 + rust-src (LLVM 22), llvm-22-dev, sdcc 4.2 + sdcc-ucsim
+# Needs: Rust 1.97 + rust-src, LLVM 22 or 23 dev install ($LLVM), sdcc + ucsim
 set -e
+LLVM=${LLVM:-/usr/lib/llvm-22}
 cd "$(dirname "$0")"
 ROOT=$(pwd)
 (cd rs && touch src/lib.rs && RUSTC_BOOTSTRAP=1 cargo rustc --release -q -- --emit=llvm-ir="$ROOT/build.ll")
-LC=/usr/lib/llvm-22/bin/llvm-config
-clang++-22 -O1 -std=c++17 $($LC --cxxflags) t51/t51.cpp -o t51/t51 $($LC --ldflags --libs)
+LC=$LLVM/bin/llvm-config
+$LLVM/bin/clang++ -O1 -std=c++17 $($LC --cxxflags) t51/t51.cpp -o t51/t51 $($LC --ldflags --libs --system-libs)
 mkdir -p out && cd out
 ../t51/t51 ../build.ll > rs51.asm
 sdas8051 -plosgff rs51.asm
