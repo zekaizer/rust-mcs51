@@ -6,10 +6,9 @@ LLVM=${LLVM:-/usr/lib/llvm-22}
 cd "$(dirname "$0")"
 ROOT=$(pwd)
 (cd rs && touch src/lib.rs && RUSTC_BOOTSTRAP=1 cargo rustc --release -q -- --emit=llvm-ir="$ROOT/build.ll")
-LC=$LLVM/bin/llvm-config
-$LLVM/bin/clang++ -O1 -std=c++17 $($LC --cxxflags) t51/t51.cpp -o t51/t51 $($LC --ldflags --libs --system-libs)
+LLVM=$LLVM cargo build -q -p t51
 mkdir -p out && cd out
-../t51/t51 ../build.ll > rs51.asm
+../target/debug/t51 ../build.ll > rs51.asm
 sdas8051 -plosgff rs51.asm
 CF="-mmcs51 --model-large --std-c11"
 sdcc $CF -c ../harness/main.c -o main.rel

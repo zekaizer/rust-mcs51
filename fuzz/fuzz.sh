@@ -13,7 +13,7 @@ for s in $(seq $1 $2); do
     $LLVM/bin/clang --target=msp430-none-elf -Oz -ffreestanding -S -emit-llvm f.c -o t.ll 2>clang.log || st="CLANG"
   fi
   if [ -z "$st" ]; then
-    $D/../t51/t51 $EXTRA t.ll > t.asm 2>t51.log || st="T51: $(head -c 120 t51.log | tr '\n' ' ')"
+    $D/../target/debug/t51 $EXTRA t.ll > t.asm 2>t51.log || st="T51: $(head -c 120 t51.log | tr '\n' ' ')"
   fi
   if [ -z "$st" ]; then
     sdas8051 -plosgff t.asm >as.log 2>&1 || st="ASM: $(head -c 120 as.log | tr '\n' ' ')"

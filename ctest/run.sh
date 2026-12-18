@@ -9,7 +9,7 @@ sdcc $CF -DTEST=$N -c ../../tests.c -o ref_t.rel >ref.log 2>&1 && sdcc $CF -c ..
 R=$(sim ref)
 # A: clang -> IR -> t51
 $LLVM/bin/clang --target=msp430-none-elf -Oz -ffreestanding -DTEST=$N -S -emit-llvm ../../tests.c -o t.ll 2>clang.log || { echo "T$N CLANG-FAIL"; exit; }
-../../../t51/t51 t.ll > t.asm 2>t51.log || { echo "T$N T51-REJECT: $(head -c 150 t51.log)"; exit; }
+../../../target/debug/t51 t.ll > t.asm 2>t51.log || { echo "T$N T51-REJECT: $(head -c 150 t51.log)"; exit; }
 sdas8051 -plosgff t.asm >as.log 2>&1 || { echo "T$N ASM-FAIL: $(head -3 as.log)"; exit; }
 sdcc $CF -DT51 -c ../../main.c -o m.rel >/dev/null 2>&1; sdcc $CF m.rel t.rel -o t.ihx >ld.log 2>&1 || { echo "T$N LINK-FAIL: $(head -3 ld.log)"; exit; }
 T=$(sim t)

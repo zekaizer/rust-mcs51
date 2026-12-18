@@ -1,0 +1,4 @@
+[workspace]
+members = ["t51"]
+exclude = ["rs", "xt"]
+resolver = "2"

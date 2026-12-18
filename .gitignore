@@ -1,7 +1,6 @@
 # run.sh
 /build.ll
 /out/
-/t51/t51
 
 # cargo
 target/

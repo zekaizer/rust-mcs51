@@ -3,7 +3,7 @@
 # t51 DATA placed at 0x30 (must not overlap the caller's bank or vendor DATA).
 set -e
 cd "$(dirname "$0")"
-../t51/t51 -hook=rs_hook ../build.ll > rs51.asm   # build.ll from ../run.sh
+../target/debug/t51 -hook=rs_hook ../build.ll > rs51.asm   # build.ll from ../run.sh
 head -2 rs51.asm
 sdas8051 -plosgff rs51.asm
 CF="-mmcs51 --model-large --std-c11"

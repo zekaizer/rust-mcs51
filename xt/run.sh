@@ -5,7 +5,7 @@ CF="-mmcs51 --model-large --std-c11"
 (cd $D/xt51 && touch src/lib.rs && XT_CASE=$C RUSTC_BOOTSTRAP=1 cargo rustc --release -q -- --emit=llvm-ir=$W/t.ll) || { echo "case $C RUST-FAIL"; exit; }
 cd $W
 X=$($D/xthost/target/release/xthost $C); n=${#X}
-$D/../t51/t51 $EXTRA t.ll > t.asm 2>t51.log || { echo "case $C T51-REJECT: $(head -c 200 t51.log)"; exit; }
+$D/../target/debug/t51 $EXTRA t.ll > t.asm 2>t51.log || { echo "case $C T51-REJECT: $(head -c 200 t51.log)"; exit; }
 sdas8051 -plosgff t.asm > as.log 2>&1 || { echo "case $C ASM: $(head -3 as.log)"; exit; }
 sdcc $CF -DT51 -c $D/../ctest/main.c -o m.rel >/dev/null 2>&1
 sdcc $CF $LDX m.rel t.rel -o t.ihx > ld.log 2>&1 || { echo "case $C LINK: $(head -3 ld.log)"; exit; }

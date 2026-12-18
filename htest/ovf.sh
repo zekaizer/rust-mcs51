@@ -4,7 +4,7 @@ LLVM=${LLVM:-/usr/lib/llvm-22}
 cd "$(dirname "$0")"; W=w/ovf; mkdir -p $W; cd $W
 CF="-mmcs51 --model-large --std-c11"
 $LLVM/bin/clang --target=msp430-none-elf -Oz -ffreestanding -S -emit-llvm ../../ovf.c -o t.ll
-../../../t51/t51 t.ll > t.asm && sdas8051 -plosgff t.asm
+../../../target/debug/t51 t.ll > t.asm && sdas8051 -plosgff t.asm
 cat > m.c <<EOC
 #include <stdint.h>
 void rs_init(void); void run_tests(void);

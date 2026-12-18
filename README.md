@@ -4,10 +4,12 @@
 pointers) into sdas8051 assembly. No LLVM fork; links against LLVM 22 or 23.
 
 ## Toolchain
-- `LLVM` selects the LLVM install for every script (absolute path, default
-  `/usr/lib/llvm-22`), e.g. `LLVM=/opt/LLVM-23.1.8-Linux-X64 ./run.sh`.
-  `run.sh` builds `t51/t51` against it; the other scripts use that binary with
-  `$LLVM/bin/clang`, so build t51 with the same `LLVM` first.
+- `LLVM` selects the LLVM install (absolute path, default `/usr/lib/llvm-22`)
+  for `cargo build` and every script, e.g.
+  `LLVM=/opt/LLVM-23.1.8-Linux-X64 cargo build`. The `t51` package's build
+  script compiles `t51/t51.cpp` against it; `target/debug/t51` runs the result.
+  The scripts use that binary with `$LLVM/bin/clang`, so run `cargo build`
+  with the same `LLVM` first.
 - Rust is pinned to 1.97 (LLVM 22 IR) in `rs/` and `xt/xt51/`. A t51 built
   against LLVM 23 also reads that IR; a t51 built against LLVM 22 cannot read
   IR from LLVM 23 (Rust >= 1.100 or clang 23).
