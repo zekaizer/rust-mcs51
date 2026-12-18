@@ -3,8 +3,8 @@
 # Needs: Rust 1.97 + rust-src (LLVM 22), llvm-22-dev, sdcc 4.2 + sdcc-ucsim
 set -e
 cd "$(dirname "$0")"
-(cd rs && RUSTC_BOOTSTRAP=1 cargo rustc --release -q -- --emit=llvm-ir)
-cp rs/target/msp430-none-elf/release/deps/hook-*.ll build.ll
+ROOT=$(pwd)
+(cd rs && touch src/lib.rs && RUSTC_BOOTSTRAP=1 cargo rustc --release -q -- --emit=llvm-ir="$ROOT/build.ll")
 LC=/usr/lib/llvm-22/bin/llvm-config
 clang++-22 -O1 -std=c++17 $($LC --cxxflags) t51/t51.cpp -o t51/t51 $($LC --ldflags --libs)
 mkdir -p out && cd out
