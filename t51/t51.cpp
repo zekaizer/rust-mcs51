@@ -9,6 +9,7 @@
 //  - Anything outside the supported subset aborts with a message.
 
 #include "llvm/Analysis/ValueTracking.h"
+#include "llvm/Config/llvm-config.h"
 #include "llvm/IR/CFG.h"
 #include "llvm/IR/Constants.h"
 #include "llvm/IR/DataLayout.h"
@@ -1674,12 +1675,20 @@ struct Gen {
             E("ret");
             return;
         }
+#if LLVM_VERSION_MAJOR >= 23
+        case Instruction::UncondBr:
+            jumpEdge(BB, cast<UncondBrInst>(I).getSuccessor());
+            return;
+        case Instruction::CondBr: {
+            auto &Br = cast<CondBrInst>(I);
+#else
         case Instruction::Br: {
             auto &Br = cast<BranchInst>(I);
             if (Br.isUnconditional()) {
                 jumpEdge(BB, Br.getSuccessor(0));
                 return;
             }
+#endif
             std::string t = nl(), f = nl();
             E("mov a," + B(Br.getCondition(), 0));
             E("jnz " + t);
