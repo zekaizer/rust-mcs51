@@ -2,8 +2,7 @@
 # usage: xt/run.sh CASE  -> Rust case built for 8051 via t51 vs host oracle
 C=$1; D=$(cd "$(dirname "$0")" && pwd); W=$D/w/$C; rm -rf $W; mkdir -p $W
 CF="-mmcs51 --model-large --std-c11"
-(cd $D/xt51 && touch src/lib.rs && rm -f target/msp430-none-elf/release/deps/xt51-*.ll && XT_CASE=$C RUSTC_BOOTSTRAP=1 cargo rustc --release -q -- --emit=llvm-ir) || { echo "case $C RUST-FAIL"; exit; }
-cp $D/xt51/target/msp430-none-elf/release/deps/xt51-*.ll $W/t.ll
+(cd $D/xt51 && touch src/lib.rs && XT_CASE=$C RUSTC_BOOTSTRAP=1 cargo rustc --release -q -- --emit=llvm-ir=$W/t.ll) || { echo "case $C RUST-FAIL"; exit; }
 cd $W
 X=$($D/xthost/target/release/xthost $C); n=${#X}
 $D/../t51/t51 $EXTRA t.ll > t.asm 2>t51.log || { echo "case $C T51-REJECT: $(head -c 200 t51.log)"; exit; }

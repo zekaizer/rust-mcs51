@@ -1,7 +1,19 @@
 # Rust/C -> LLVM IR -> 8051 (t51)
 
 `t51` translates LLVM IR (from stock rustc or clang, msp430 target: 16-bit
-pointers) into sdas8051 assembly. No LLVM fork; links against LLVM 22.
+pointers) into sdas8051 assembly. No LLVM fork; links against LLVM 22 or 23.
+
+## Toolchain
+- `LLVM` selects the LLVM install for every script (absolute path, default
+  `/usr/lib/llvm-22`), e.g. `LLVM=/opt/LLVM-23.1.8-Linux-X64 ./run.sh`.
+  `run.sh` builds `t51/t51` against it; the other scripts use that binary with
+  `$LLVM/bin/clang`, so build t51 with the same `LLVM` first.
+- Rust is pinned to 1.97 (LLVM 22 IR) in `rs/` and `xt/xt51/`. A t51 built
+  against LLVM 23 also reads that IR; a t51 built against LLVM 22 cannot read
+  IR from LLVM 23 (Rust >= 1.100 or clang 23).
+- `rt/rt51.bc` is LLVM 22 bitcode, readable by both.
+- The scripts call the simulator as `s51`; SDCC 4.5 packages name it
+  `ucsim_51`, so put an `s51` symlink on `PATH`.
 
 ## Code generator (`t51/t51.cpp`)
 - Memory model: values <= 4 bytes live in DATA frames, wider values (i64,
