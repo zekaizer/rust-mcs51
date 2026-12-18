@@ -26,4 +26,5 @@ fn main() {
         .unwrap_or_else(|e| panic!("{llvm}/bin/clang++: {e}"));
     assert!(status.success(), "compiling t51.cpp failed");
     println!("cargo:rustc-env=T51_EXE={}", exe.display());
+    println!("cargo:rustc-env=T51_LLVM_VERSION={}", llvm_config(&llvm, &["--version"])[0]);
 }

@@ -5,3 +5,10 @@ version = 4
 [[package]]
 name = "t51"
 version = "0.1.0"
+dependencies = [
+ "t51-image",
+]
+
+[[package]]
+name = "t51-image"
+version = "0.1.0"
