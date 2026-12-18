@@ -1,0 +1,23 @@
+# run.sh
+/build.ll
+/out/
+/t51/t51
+
+# cargo
+target/
+
+# test work dirs (ctest/htest/xt/fuzz)
+work/
+w/
+/fuzz/fail/
+
+# rt/build.sh intermediates (rt51.bc is kept: rebuilding needs compiler-rt sources)
+/rt/*.bc
+!/rt/rt51.bc
+/rt/sat.c
+/rt/*.tmp
+
+# hook/run.sh writes assembler/linker outputs next to its sources
+/hook/*
+!/hook/run.sh
+!/hook/hmain.c
