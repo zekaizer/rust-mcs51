@@ -1,12 +1,12 @@
 #!/bin/bash
 # usage: htest/run.sh file.c  -> clang(msp430)->t51 vs host gcc oracle
-LLVM=${LLVM:-/usr/lib/llvm-22}
+LLVM=${LLVM:-/usr/lib/llvm-23}
 F=$1; D=$(cd "$(dirname "$0")" && pwd); B=$(basename $F .c); W=$D/w/$B; rm -rf $W; mkdir -p $W
 CF="-mmcs51 --model-large --std-c11"
 gcc -O1 -ffp-contract=off -fno-builtin-fmod -fno-builtin-fmodf -lm -DHOST $D/$F -o $W/host -lm && X=$($W/host) || { echo "$B HOST-FAIL"; exit; }
 cd $W
 $LLVM/bin/clang --target=msp430-none-elf -Oz -ffreestanding -I$D -S -emit-llvm $D/$F -o t.ll 2>clang.log || { echo "$B CLANG-FAIL $(head -3 clang.log)"; exit; }
-$D/../t51/t51 $EXTRA t.ll > t.asm 2>t51.log || { echo "$B T51-REJECT: $(head -c 200 t51.log)"; exit; }
+$D/../target/debug/t51 $EXTRA t.ll > t.asm 2>t51.log || { echo "$B T51-REJECT: $(head -c 200 t51.log)"; exit; }
 sdas8051 -plosgff t.asm > as.log 2>&1 || { echo "$B ASM: $(head -3 as.log)"; exit; }
 sdcc $CF -DT51 -c $D/../ctest/main.c -o m.rel >/dev/null 2>&1
 sdcc $CF $LDX m.rel t.rel -o t.ihx > ld.log 2>&1 || { echo "$B LINK: $(head -3 ld.log)"; exit; }

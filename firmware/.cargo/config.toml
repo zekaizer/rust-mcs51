@@ -1,0 +1,14 @@
+# cargo reads this file only when run inside firmware/ (config discovery is by current directory).
+[build]
+target = "msp430-none-elf"
+rustflags = [
+    "-Zunstable-options", "-Cpanic=immediate-abort", "-Zlocation-detail=none", "-Zfmt-debug=none",
+    "-Clinker-plugin-lto", "-Clinker-flavor=ld",
+]
+
+[target.msp430-none-elf]
+# Built by `cargo build` in the repository root.
+linker = "../target/debug/t51-ld"
+
+[unstable]
+build-std = ["core"]

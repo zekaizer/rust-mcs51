@@ -1,0 +1,10 @@
+[package]
+name = "t51"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+t51-image = { path = "../t51-image" }
+
+[dev-dependencies]
+xtcore = { path = "../firmware/xtcore" }

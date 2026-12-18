@@ -1,0 +1,21 @@
+[workspace]
+members = ["images", "xtcore"]
+resolver = "2"
+
+# t51-ld takes exactly one fat-LTO bitcode module, so both profiles are the firmware profile.
+[profile.dev]
+opt-level = "z"
+panic = "abort"
+codegen-units = 1
+lto = "fat"
+debug = false
+debug-assertions = false
+overflow-checks = false
+incremental = false
+
+[profile.release]
+opt-level = "z"
+panic = "abort"
+codegen-units = 1
+lto = "fat"
+debug = false
