@@ -4,9 +4,9 @@
 pointers) into sdas8051 assembly. No LLVM fork; links against LLVM 22 or 23.
 
 ## Toolchain
-- `LLVM` selects the LLVM install (absolute path, default `/usr/lib/llvm-22`)
-  for `cargo build` and every script, e.g.
-  `LLVM=/opt/LLVM-23.1.8-Linux-X64 cargo build`. The `t51` package's build
+- `LLVM` selects the LLVM install (absolute path, default `/usr/lib/llvm-23`:
+  `llvm-23-dev`, `llvm-23` and `clang-23` from apt.llvm.org) for `cargo build`
+  and every script, e.g. `LLVM=/usr/lib/llvm-22 cargo build`. The `t51` package's build
   script compiles `t51/t51.cpp` against it; `target/debug/t51` runs the result.
   The scripts use that binary with `$LLVM/bin/clang`, so run `cargo build`
   with the same `LLVM` first.

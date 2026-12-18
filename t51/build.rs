@@ -1,4 +1,4 @@
-//! Compiles t51.cpp against the LLVM install named by $LLVM (default /usr/lib/llvm-22).
+//! Compiles t51.cpp against the LLVM install named by $LLVM (default /usr/lib/llvm-23).
 use std::{env, path::PathBuf, process::Command};
 
 fn llvm_config(llvm: &str, args: &[&str]) -> Vec<String> {
@@ -13,7 +13,7 @@ fn llvm_config(llvm: &str, args: &[&str]) -> Vec<String> {
 fn main() {
     println!("cargo:rerun-if-env-changed=LLVM");
     println!("cargo:rerun-if-changed=t51.cpp");
-    let llvm = env::var("LLVM").unwrap_or_else(|_| "/usr/lib/llvm-22".into());
+    let llvm = env::var("LLVM").unwrap_or_else(|_| "/usr/lib/llvm-23".into());
     let exe = PathBuf::from(env::var("OUT_DIR").unwrap()).join("t51");
     let status = Command::new(format!("{llvm}/bin/clang++"))
         .args(["-O1", "-std=c++17"])

@@ -1,6 +1,6 @@
 #!/bin/bash
 # usage: run.sh N  -> prints status line for test N
-LLVM=${LLVM:-/usr/lib/llvm-22}
+LLVM=${LLVM:-/usr/lib/llvm-23}
 N=$1; W=work/$N; rm -rf $W; mkdir -p $W; cd $W
 CF="-mmcs51 --model-large --std-c11"
 sim() { local h=$(grep -E " _halt\b" $1.map | awk '{print $2}'); printf "break 0x${h: -4}\nrun\ndump xram 0x7c00 0x7c2f\nquit\n" | timeout 20 s51 -t 8052 $1.ihx 2>&1 | grep -E "^0x7c" | cut -c 29-51 | tr -s ' \n' ' '; }

@@ -1,6 +1,6 @@
 #!/bin/bash
 # usage: htest/run.sh file.c  -> clang(msp430)->t51 vs host gcc oracle
-LLVM=${LLVM:-/usr/lib/llvm-22}
+LLVM=${LLVM:-/usr/lib/llvm-23}
 F=$1; D=$(cd "$(dirname "$0")" && pwd); B=$(basename $F .c); W=$D/w/$B; rm -rf $W; mkdir -p $W
 CF="-mmcs51 --model-large --std-c11"
 gcc -O1 -ffp-contract=off -fno-builtin-fmod -fno-builtin-fmodf -lm -DHOST $D/$F -o $W/host -lm && X=$($W/host) || { echo "$B HOST-FAIL"; exit; }

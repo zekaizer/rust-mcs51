@@ -1,6 +1,6 @@
 #!/bin/bash
 # usage: fuzz.sh SEED_FROM SEED_TO   -> one line per seed, failures kept in fail/
-LLVM=${LLVM:-/usr/lib/llvm-22}
+LLVM=${LLVM:-/usr/lib/llvm-23}
 D=$(cd "$(dirname "$0")" && pwd); CF="-mmcs51 --model-large --std-c11"
 sim() { local h=$(grep -E " _halt\b" $1.map | awk '{print $2}'); printf "break 0x${h: -4}\nrun\ndump xram 0x7c00 0x7c2f\nquit\n" | timeout 20 s51 -t 8052 $1.ihx 2>&1 | grep -E "^0x7c" | cut -c 29-51 | tr -s ' \n' ' '; }
 mkdir -p $D/fail $D/w; sdcc $CF -c $D/../ctest/main.c -o $D/w/ref_m.rel >/dev/null 2>&1; sdcc $CF -DT51 -c $D/../ctest/main.c -o $D/w/m.rel >/dev/null 2>&1
