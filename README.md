@@ -1,0 +1,62 @@
+# Rust/C -> LLVM IR -> 8051 (t51)
+
+`t51` translates LLVM IR (from stock rustc or clang, msp430 target: 16-bit
+pointers) into sdas8051 assembly. No LLVM fork; links against LLVM 22.
+
+## Code generator (`t51/t51.cpp`)
+- Memory model: values <= 4 bytes live in DATA frames, wider values (i64,
+  i128, double) in XDATA frames and are staged through DATA scratch. Frames are
+  static: call-DAG overlay + liveness-based slot sharing. If DATA exceeds
+  `-data-limit=N` (default 100 bytes) the largest frames move to XDATA.
+- Pointers are 16-bit XDATA addresses. Constant globals that are only loaded go
+  to CODE (MOVC). With `-code-window=0xC000` every constant goes to CODE (area
+  `T51C`, link with `-Wl-bT51C=0xC000`) and pointers of unknown origin pick
+  MOVC/MOVX at run time by their high byte. Fixed addresses (inttoptr) are XDATA.
+- Integers of any width (i128 tested): wide ops through loop helpers
+  (@r0/@r1), shared mul/udiv helpers, ctlz/cttz/ctpop, saturating ops.
+- Recursion: recursive call-graph SCCs share a frame base; intra-SCC calls push
+  and pop the caller frame on an XDATA soft stack (`SSTK`, 1 KB).
+- Dynamic alloca / VLA / alloca in recursive functions: soft stack, with
+  stacksave/stackrestore; released on return.
+- Function pointers: `_ind` entries, `jmp @a+dptr` trampoline.
+- float/double: FP instructions are lowered to compiler-rt soft-float calls;
+  pass `-rt=rt/rt51.bc` (built by `rt/build.sh <compiler-rt/lib/builtins>`,
+  includes saturating conversions, fmod/fmodf, sqrt/sqrtf (correctly rounded),
+  floor/ceil/trunc/round/rint/nearbyint/roundeven). Bit-exact vs host IEEE,
+  including NaN/inf/subnormals.
+- `-f32=sdcc`: f32 add/sub/div and int<->f32 conversions use SDCC's hand-written
+  libfloat (about 2.5x smaller ROM). Exact for finite normal values; differs
+  from IEEE for NaN/inf/subnormals and on exact rounding ties. f32 mul and all
+  comparisons stay on compiler-rt.
+- Stack checks: soft-stack growth traps at `__t51_trap_sstk` (`-sstack=N`
+  bytes, default 1024); a recursive call with less than `-hw-margin=N` (default
+  32) bytes of hardware stack left traps at `__t51_trap_hwstk`.
+- Vectors: element-wise ops are scalarized (LLVM Scalarizer); vector values,
+  constant-index insert/extract and shuffles are byte copies.
+- Atomics: atomicrmw/cmpxchg/atomic load-store and libatomic calls
+  (`__atomic_*`) run with EA cleared and restored; fences are dropped (single core).
+- Inline asm (8051 syntax): "r" operands are DATA addresses of byte 0 (use
+  `($N+1)` for the next byte), "i"/"n" become `#value`, `$$` is a literal `$`.
+- `-hook=fn`: register/PSW/DPTR-preserving entry `_fn_entry`, stack estimate.
+
+## Tests
+- `run.sh`: Rust no_std hook end to end.
+- `ctest/run.sh N` (1..19): C programs, clang->t51 vs SDCC.
+- `htest/run.sh file.c`: clang->t51 vs the same C built for the host
+  (vla, dem, cptr, misc, fp/fp32/fp64, fstress, mathf32/mathf64).
+  `EXTRA`/`LDX` pass t51/link flags. `htest/ovf.sh` checks the stack traps.
+- `xt/run.sh N` (1..4): Rust u128, recursion, f32, f64 vs host Rust.
+- `fuzz/fuzz.sh A B`: random UB-free C programs vs an expected-value oracle
+  (`EXTRA=-data-limit=30` stresses XDATA frames).
+- `hook/run.sh`: hook shim register preservation.
+
+## Limits
+- ROM: compiler-rt soft-float is large (f32 test ~38 KB, f64 ~32 KB); with
+  `-f32=sdcc` both fit in one image (~50 KB).
+- Hardware-stack check covers recursive calls only (non-recursive depth is
+  static; `-hook` reports it).
+- With `-code-window`, XDATA above the window is reachable only through fixed
+  (inttoptr) addresses, not through computed pointers.
+- Not handled: transcendental libm (sin, exp, log, ...), half/x87/fp128,
+  i1 vectors and variable-index vector element access, inline asm memory
+  operands and multiple outputs, exceptions/unwinding.

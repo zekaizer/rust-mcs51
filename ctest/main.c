@@ -1,0 +1,26 @@
+#include <stdint.h>
+void run_tests(void);
+#ifdef T51
+void rs_init(void);
+#endif
+static const uint8_t va[16] = {0xF0,0x05,0x34,0x92,0xA7,0x3B,0x78,0x56,0x34,0x12,0x07,0x00,0x1D,0x0B,0x05,0x02};
+static const uint8_t vb[16] = {0x7F,0x80,0xFF,0xFF,0x00,0x80,0x01,0x00,0x00,0x80,0xFD,0xFF,0x21,0x03,0xFA,0x09};
+void halt(void) { while (1) ; }
+static void load(const uint8_t *v)
+{
+    volatile __xdata uint8_t *in = (volatile __xdata uint8_t *)0x7D00;
+    uint8_t i;
+    for (i = 0; i < 16; i++)
+        in[i] = v[i];
+}
+void main(void)
+{
+#ifdef T51
+    rs_init();
+#endif
+    load(va);
+    run_tests();
+    load(vb);
+    run_tests();
+    halt();
+}
