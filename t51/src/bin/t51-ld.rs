@@ -5,7 +5,7 @@
 //! `-o`, which cargo uplifts to `target/msp430-none-elf/<profile>/<bin>`. Intermediates stay in
 //! `<out>.t51/`.
 //!
-//! Accepted argv (ld flavor, rustc 1.97); anything else is an error:
+//! Accepted argv (ld flavor, the rustc of firmware/rust-toolchain.toml); anything else is an error:
 //!   `<file>.o`                    exactly one, LLVM bitcode
 //!   `libcompiler_builtins-*.rlib` ignored: native msp430 code outside LTO; t51 has its own helpers
 //!   `-Bstatic` `-Bdynamic` `--strip-debug` `-plugin-opt=*` `-L <dir>`   ignored

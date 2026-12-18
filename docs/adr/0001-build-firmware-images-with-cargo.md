@@ -14,15 +14,18 @@ a breakpoint at `_halt` taken from the SDCC map file. Each script repeated the S
 simulator protocol, the xt case was chosen by an environment variable read at compile time, and
 the input vectors were duplicated between a C harness and a separate host oracle crate.
 
-t51 links against LLVM 22 or 23 and reads only bitcode from its own LLVM version or older. The
-msp430 target needs `build-std`, which Rust 1.97 accepts only with `RUSTC_BOOTSTRAP=1`. rustc links
+t51 links against LLVM 22 or 23; LLVM guarantees only that it reads bitcode from its own version or older. The
+msp430 target is tier 3 with no prebuilt `core`, so it needs cargo's unstable `build-std`, which a
+stable toolchain accepts only with `RUSTC_BOOTSTRAP=1`, a switch meant for building the compiler
+itself. rustc links
 each bin once with one configuration, and cargo fingerprints none of a linker's hidden inputs.
 
 ## Decision
 
 - Two workspaces. The root (stable Rust) holds the `t51` package (code generator, the `t51-ld`
-  linker, firmware tests) and the `t51-image` crate. `firmware/` pins Rust 1.97 and targets
-  msp430-none-elf with build-std.
+  linker, firmware tests) and the `t51-image` crate. `firmware/` pins
+  `nightly-2026-09-26`, the last nightly before Rust 1.100 branched (LLVM 23), and targets
+  msp430-none-elf with build-std. t51 is built against LLVM 23 by default.
 - Every bin target of `firmware/images` is one 8051 image. rustc links it with `t51-ld`
   (`target.msp430-none-elf.linker`); `-Clinker-plugin-lto` with fat LTO makes rustc pass the whole
   program as one bitcode object, and `-Clinker-flavor=ld` fixes the argument style regardless of the
@@ -44,11 +47,11 @@ each bin once with one configuration, and cargo fingerprints none of a linker's 
 ## Consequences
 
 - `cargo test` in the root builds and checks every image. Building images by hand needs
-  `cargo build` in the root first and `RUSTC_BOOTSTRAP=1` for cargo in `firmware/`.
+  `cargo build` in the root first, then `cargo build` in `firmware/`.
 - Code linked under two configurations needs two bins (`hook`, `hook_shim`); an xt case is one bin
   per `xtcore::Case`.
 - A rustc upgrade that changes the linker arguments fails the link with the argument named.
-- Moving the firmware toolchain past LLVM 22 needs t51 rebuilt against that LLVM or newer.
+- Moving the firmware toolchain to a newer LLVM needs t51 rebuilt against that LLVM or newer.
 - The fixture memory map (mailbox 0x7C00, input 0x7D00) is shared by firmware and tests through
   `xtcore::map`; the C harnesses repeat it as literals, and a mismatch fails the image's test.
 - The C scripts keep their `_halt` breakpoint protocol; Rust images use the simulator interface.

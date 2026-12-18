@@ -10,11 +10,15 @@ pointers) into sdas8051 assembly. No LLVM fork; links against LLVM 22 or 23.
   script compiles `t51/t51.cpp` against it; `target/debug/t51` runs the result.
   The scripts use that binary with `$LLVM/bin/clang`, so run `cargo build`
   with the same `LLVM` first.
-- Rust firmware lives in the `firmware/` workspace, pinned to Rust 1.97 (LLVM
-  22 bitcode). A t51 built against LLVM 23 also reads that bitcode; a t51 built
-  against LLVM 22 cannot read LLVM 23 bitcode (Rust >= 1.100 or clang 23).
+- Rust firmware lives in the `firmware/` workspace, pinned to
+  `nightly-2026-09-26`, the last nightly before Rust 1.100 branched (LLVM 23
+  bitcode). msp430-none-elf is a tier 3 target without a prebuilt `core`, so
+  firmware builds `core` with cargo's unstable `build-std`. LLVM guarantees
+  only that t51 reads bitcode from its own LLVM or older, so build t51 against
+  LLVM 23 (the default). A t51 built against LLVM 22 passed the firmware tests
+  with this nightly, but nothing promises it.
 - `cargo build` in the root builds `t51` and `t51-ld`, the linker of the
-  firmware bins. Then `RUSTC_BOOTSTRAP=1 cargo build` (or `--release`) inside
+  firmware bins. Then `cargo build` (or `--release`) inside
   `firmware/` links every bin of `firmware/images` into an Intel HEX image at
   `firmware/target/msp430-none-elf/<profile>/<bin>`; t51, sdas8051 and sdcc
   intermediates stay in `.../deps/<bin>-<hash>.t51/`. Each image's C harness,
@@ -65,7 +69,7 @@ pointers) into sdas8051 assembly. No LLVM fork; links against LLVM 22 or 23.
   every image in ucsim: `hook` against its required mailbox bytes,
   `hook_shim` additionally for register preservation, and `xt_u128`,
   `xt_recursion`, `xt_f32`, `xt_f64` against the host `xtcore::run_case` on
-  fixed and seeded inputs. Needs rustup with the 1.97 toolchain, SDCC and `s51`.
+  fixed and seeded inputs. Needs rustup (it installs the pinned nightly), SDCC and `s51`.
 - `ctest/run.sh N` (1..19): C programs, clang->t51 vs SDCC.
 - `htest/run.sh file.c`: clang->t51 vs the same C built for the host
   (vla, dem, cptr, misc, fp/fp32/fp64, fstress, mathf32/mathf64).

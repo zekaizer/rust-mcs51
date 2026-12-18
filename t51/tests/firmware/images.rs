@@ -28,7 +28,6 @@ fn build() -> Result<PathBuf, String> {
     }
     let out = cargo
         .current_dir(firmware_dir())
-        .env("RUSTC_BOOTSTRAP", "1")
         .env("CARGO_TARGET_MSP430_NONE_ELF_LINKER", env!("CARGO_BIN_EXE_t51-ld"))
         .args(["build", "--release", "--target-dir"])
         .arg(&target_dir)
