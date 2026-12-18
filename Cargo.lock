@@ -7,8 +7,13 @@ name = "t51"
 version = "0.1.0"
 dependencies = [
  "t51-image",
+ "xtcore",
 ]
 
 [[package]]
 name = "t51-image"
+version = "0.1.0"
+
+[[package]]
+name = "xtcore"
 version = "0.1.0"

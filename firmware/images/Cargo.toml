@@ -1,0 +1,11 @@
+[package]
+name = "images"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+xtcore = { path = "../xtcore" }
+
+[build-dependencies]
+t51-image = { path = "../../t51-image" }
+xtcore = { path = "../xtcore" }

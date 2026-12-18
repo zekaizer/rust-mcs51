@@ -1,7 +1,7 @@
-#![no_std]
+//! The hook images (`hook`, `hook_shim`): fixed checks over the 16 input bytes.
 
-const MAILBOX: *mut u8 = 0x7C00 as *mut u8;
-const INBUF: *const u8 = 0x7D00 as *const u8;
+const MAILBOX: *mut u8 = xtcore::map::MAILBOX as usize as *mut u8;
+const INBUF: *const u8 = xtcore::map::INBUF as usize as *const u8;
 
 #[inline(never)]
 fn sum16_mmio(base: *const u8, len: u8) -> u16 {
@@ -41,8 +41,7 @@ fn put(off: usize, v: u8) {
     unsafe { core::ptr::write_volatile(MAILBOX.add(off), v) }
 }
 
-#[no_mangle]
-pub extern "C" fn rs_hook() {
+pub fn run() {
     let s = sum16_mmio(INBUF, 16);
     put(0, (s >> 8) as u8);
     put(1, s as u8);
@@ -55,9 +54,4 @@ pub extern "C" fn rs_hook() {
     put(6, (m >> 8) as u8);
     put(7, m as u8);
     put(8, lut(unsafe { core::ptr::read_volatile(INBUF.add(1)) } & 7));
-}
-
-#[panic_handler]
-fn panic(_: &core::panic::PanicInfo) -> ! {
-    loop {}
 }

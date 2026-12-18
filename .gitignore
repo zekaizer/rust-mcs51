@@ -1,11 +1,7 @@
-# run.sh
-/build.ll
-/out/
-
 # cargo
 target/
 
-# test work dirs (ctest/htest/xt/fuzz)
+# test work dirs (ctest/htest/fuzz)
 work/
 w/
 /fuzz/fail/
@@ -15,8 +11,3 @@ w/
 !/rt/rt51.bc
 /rt/sat.c
 /rt/*.tmp
-
-# hook/run.sh writes assembler/linker outputs next to its sources
-/hook/*
-!/hook/run.sh
-!/hook/hmain.c

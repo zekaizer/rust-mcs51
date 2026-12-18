@@ -10,9 +10,16 @@ pointers) into sdas8051 assembly. No LLVM fork; links against LLVM 22 or 23.
   script compiles `t51/t51.cpp` against it; `target/debug/t51` runs the result.
   The scripts use that binary with `$LLVM/bin/clang`, so run `cargo build`
   with the same `LLVM` first.
-- Rust is pinned to 1.97 (LLVM 22 IR) in `rs/` and `xt/xt51/`. A t51 built
-  against LLVM 23 also reads that IR; a t51 built against LLVM 22 cannot read
-  IR from LLVM 23 (Rust >= 1.100 or clang 23).
+- Rust firmware lives in the `firmware/` workspace, pinned to Rust 1.97 (LLVM
+  22 bitcode). A t51 built against LLVM 23 also reads that bitcode; a t51 built
+  against LLVM 22 cannot read LLVM 23 bitcode (Rust >= 1.100 or clang 23).
+- `cargo build` in the root builds `t51` and `t51-ld`, the linker of the
+  firmware bins. Then `RUSTC_BOOTSTRAP=1 cargo build` (or `--release`) inside
+  `firmware/` links every bin of `firmware/images` into an Intel HEX image at
+  `firmware/target/msp430-none-elf/<profile>/<bin>`; t51, sdas8051 and sdcc
+  intermediates stay in `.../deps/<bin>-<hash>.t51/`. Each image's C harness,
+  t51 hooks and DATA start are declared in `firmware/images/build.rs`
+  (`t51_image::Image::bin`). See `docs/adr/0001-build-firmware-images-with-cargo.md`.
 - `rt/rt51.bc` is LLVM 22 bitcode, readable by both.
 - The scripts call the simulator as `s51`; SDCC 4.5 packages name it
   `ucsim_51`, so put an `s51` symlink on `PATH`.
@@ -54,15 +61,17 @@ pointers) into sdas8051 assembly. No LLVM fork; links against LLVM 22 or 23.
 - `-hook=fn`: register/PSW/DPTR-preserving entry `_fn_entry`, stack estimate.
 
 ## Tests
-- `run.sh`: Rust no_std hook end to end.
+- `cargo test` (root): builds `firmware/` with the fresh `t51-ld` and runs
+  every image in ucsim: `hook` against its required mailbox bytes,
+  `hook_shim` additionally for register preservation, and `xt_u128`,
+  `xt_recursion`, `xt_f32`, `xt_f64` against the host `xtcore::run_case` on
+  fixed and seeded inputs. Needs rustup with the 1.97 toolchain, SDCC and `s51`.
 - `ctest/run.sh N` (1..19): C programs, clang->t51 vs SDCC.
 - `htest/run.sh file.c`: clang->t51 vs the same C built for the host
   (vla, dem, cptr, misc, fp/fp32/fp64, fstress, mathf32/mathf64).
   `EXTRA`/`LDX` pass t51/link flags. `htest/ovf.sh` checks the stack traps.
-- `xt/run.sh N` (1..4): Rust u128, recursion, f32, f64 vs host Rust.
 - `fuzz/fuzz.sh A B`: random UB-free C programs vs an expected-value oracle
   (`EXTRA=-data-limit=30` stresses XDATA frames).
-- `hook/run.sh`: hook shim register preservation.
 
 ## Limits
 - ROM: compiler-rt soft-float is large (f32 test ~38 KB, f64 ~32 KB); with

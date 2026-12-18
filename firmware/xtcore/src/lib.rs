@@ -1,6 +1,37 @@
 #![no_std]
 //! Test cases shared by the host oracle and the 8051 build.
 
+/// XDATA fixture addresses shared by the firmware images and their tests.
+pub mod map {
+    /// Images write their results here.
+    pub const MAILBOX: u16 = 0x7C00;
+    /// Tests write inputs here before the run.
+    pub const INBUF: u16 = 0x7D00;
+}
+
+/// One case per image: f32 and f64 soft-float together exceed 64 KB of CODE.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Case {
+    U128,
+    Recursion,
+    F32,
+    F64,
+}
+
+impl Case {
+    pub const ALL: [Case; 4] = [Case::U128, Case::Recursion, Case::F32, Case::F64];
+
+    /// Name of the firmware bin that runs this case.
+    pub fn bin(self) -> &'static str {
+        match self {
+            Case::U128 => "xt_u128",
+            Case::Recursion => "xt_recursion",
+            Case::F32 => "xt_f32",
+            Case::F64 => "xt_f64",
+        }
+    }
+}
+
 fn u16_at(i: &[u8; 16], k: usize) -> u16 { u16::from_le_bytes([i[k], i[k + 1]]) }
 fn u32_at(i: &[u8; 16], k: usize) -> u32 { u32::from_le_bytes([i[k], i[k + 1], i[k + 2], i[k + 3]]) }
 fn u64_at(i: &[u8; 16], k: usize) -> u64 { (u32_at(i, k) as u64) | ((u32_at(i, (k + 4) % 12) as u64) << 32) }
@@ -68,14 +99,14 @@ fn case_f64(i: &[u8; 16], o: &mut Out) {
     o.put(&[(a > b) as u8, (a <= b) as u8, ((a - b) as u32 > 7) as u8, 0]);
 }
 
-pub fn run_case(case: u8, inp: &[u8; 16], out: &mut [u8; 64]) -> usize {
+/// Writes the output of `case` on `inp` to `out` and returns its length.
+pub fn run_case(case: Case, inp: &[u8; 16], out: &mut [u8; 64]) -> usize {
     let mut o = Out { b: out, n: 0 };
     match case {
-        1 => case_u128(inp, &mut o),
-        2 => case_recursion(inp, &mut o),
-        3 => case_f32(inp, &mut o),
-        4 => case_f64(inp, &mut o),
-        _ => {}
+        Case::U128 => case_u128(inp, &mut o),
+        Case::Recursion => case_recursion(inp, &mut o),
+        Case::F32 => case_f32(inp, &mut o),
+        Case::F64 => case_f64(inp, &mut o),
     }
     o.n
 }

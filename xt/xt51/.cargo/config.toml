@@ -1,6 +1,0 @@
-[build]
-target = "msp430-none-elf"
-rustflags = ["-Zunstable-options", "-Cpanic=immediate-abort", "-Zlocation-detail=none", "-Zfmt-debug=none"]
-
-[unstable]
-build-std = ["core"]
