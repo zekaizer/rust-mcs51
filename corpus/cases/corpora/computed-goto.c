@@ -1,6 +1,6 @@
-// XFAIL: => 07 0a 07 0a
+// RUN: => 07 0a 07 0a
 #include "io.h"
-/* A jump to a label whose address was taken. The backend cannot select brind. */
+/* A jump to a label whose address was taken. It becomes a switch. */
 NOINLINE static uint8_t f(uint8_t n)
 {
     static const void *const to[] = {&&a, &&b};

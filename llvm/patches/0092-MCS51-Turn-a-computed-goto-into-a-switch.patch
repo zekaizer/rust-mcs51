@@ -1,0 +1,143 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Luke Lee <zekaizer@gmail.com>
+Date: Sat, 26 Dec 2026 23:11:50 +0900
+Subject: [PATCH] MCS51: Turn a computed goto into a switch
+
+indirectbr could not be selected. The generic pass makes it a switch and
+the labels small numbers, which often lets the table go as well. A jump
+through A+DPTR would be shorter for many labels, but mcs51-ld follows the
+machine code to know the depth of the stack, and a switch shows every
+target.
+
+The address of a label that no goto uses, only compared for example, is
+selected as an address in CODE.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ llvm/lib/Target/MCS51/MCS51AsmPrinter.cpp    |  6 ++-
+ llvm/lib/Target/MCS51/MCS51ISelDAGToDAG.cpp  |  7 +++
+ llvm/lib/Target/MCS51/MCS51Subtarget.h       |  4 ++
+ llvm/lib/Target/MCS51/MCS51TargetMachine.cpp |  1 +
+ llvm/test/CodeGen/8051/label-address.ll      | 50 ++++++++++++++++++++
+ 5 files changed, 66 insertions(+), 2 deletions(-)
+ create mode 100644 llvm/test/CodeGen/8051/label-address.ll
+
+diff --git a/llvm/lib/Target/MCS51/MCS51AsmPrinter.cpp b/llvm/lib/Target/MCS51/MCS51AsmPrinter.cpp
+index 3bd55f2b1..746e491a1 100644
+--- a/llvm/lib/Target/MCS51/MCS51AsmPrinter.cpp
++++ b/llvm/lib/Target/MCS51/MCS51AsmPrinter.cpp
+@@ -631,9 +631,11 @@ public:
+               Expr, MCConstantExpr::create(MO.getOffset(), OutContext),
+               OutContext);
+         Inst.addOperand(MCOperand::createExpr(Expr));
+-      } else if (MO.isSymbol()) {
++      } else if (MO.isSymbol() || MO.isBlockAddress()) {
+         const MCExpr *Expr = MCSymbolRefExpr::create(
+-            GetExternalSymbolSymbol(MO.getSymbolName()), OutContext);
++            MO.isSymbol() ? GetExternalSymbolSymbol(MO.getSymbolName())
++                          : GetBlockAddressSymbol(MO.getBlockAddress()),
++            OutContext);
+         if (MO.getOffset())
+           Expr = MCBinaryExpr::createAdd(
+               Expr, MCConstantExpr::create(MO.getOffset(), OutContext),
+diff --git a/llvm/lib/Target/MCS51/MCS51ISelDAGToDAG.cpp b/llvm/lib/Target/MCS51/MCS51ISelDAGToDAG.cpp
+index 57d5c8454..eeada2b14 100644
+--- a/llvm/lib/Target/MCS51/MCS51ISelDAGToDAG.cpp
++++ b/llvm/lib/Target/MCS51/MCS51ISelDAGToDAG.cpp
+@@ -358,6 +358,13 @@ public:
+       CurDAG->RemoveDeadNode(N);
+       return;
+     }
++    if (auto *Label = dyn_cast<BlockAddressSDNode>(N);
++        Label && N->getOpcode() == ISD::BlockAddress) {
++      SDValue Addr = CurDAG->getTargetBlockAddress(
++          Label->getBlockAddress(), MVT::i16, Label->getOffset());
++      ReplaceNode(N, CurDAG->getMachineNode(MCS51::LDI16, DL, MVT::i16, Addr));
++      return;
++    }
+     if (N->getOpcode() == ISD::BUILD_PAIR &&
+         N->getValueType(0) == MVT::i16) {
+       SDValue Ops[] = {N->getOperand(0), N->getOperand(1)};
+diff --git a/llvm/lib/Target/MCS51/MCS51Subtarget.h b/llvm/lib/Target/MCS51/MCS51Subtarget.h
+index 6c864f457..7f1fffe12 100644
+--- a/llvm/lib/Target/MCS51/MCS51Subtarget.h
++++ b/llvm/lib/Target/MCS51/MCS51Subtarget.h
+@@ -32,6 +32,10 @@ public:
+     return &InstrInfo.getRegisterInfo();
+   }
+ 
++  // A switch in place of the jump: mcs51-ld follows the machine code to know
++  // the depth of the stack.
++  bool enableIndirectBrExpand() const override { return true; }
++
+   // Word values are pairs of independent bytes, so liveness per byte lets the
+   // allocator build a result in the place of an operand half that is dead.
+   bool enableSubRegLiveness() const override { return true; }
+diff --git a/llvm/lib/Target/MCS51/MCS51TargetMachine.cpp b/llvm/lib/Target/MCS51/MCS51TargetMachine.cpp
+index 1ffc80624..bb56fee6e 100644
+--- a/llvm/lib/Target/MCS51/MCS51TargetMachine.cpp
++++ b/llvm/lib/Target/MCS51/MCS51TargetMachine.cpp
+@@ -2983,6 +2983,7 @@ public:
+     // The places of locals depend on what is an interrupt handler.
+     addPass(createMCS51InterruptVectorsPass());
+     addPass(createAtomicExpandLegacyPass());
++    addPass(createIndirectBrExpandPass());
+     if (MCS51::getPlainMemory() != MCS51::Default) {
+       // Locals that need no address must be gone before the rest get places.
+       if (getOptLevel() == CodeGenOptLevel::None)
+diff --git a/llvm/test/CodeGen/8051/label-address.ll b/llvm/test/CodeGen/8051/label-address.ll
+new file mode 100644
+index 000000000..29dd31fb8
+--- /dev/null
++++ b/llvm/test/CodeGen/8051/label-address.ll
+@@ -0,0 +1,50 @@
++; RUN: llc -mtriple=mcs51 -O2 -verify-machineinstrs -o - %s | FileCheck %s
++; RUN: llc -mtriple=mcs51 -O0 -verify-machineinstrs -o - %s | FileCheck %s
++; RUN: llc -mtriple=mcs51 -O2 -mcs51-ram=xdata -verify-machineinstrs -o - %s | FileCheck %s
++; RUN: llc -mtriple=mcs51 -O2 -mcs51-ram=idata -verify-machineinstrs -o - %s | FileCheck %s
++; RUN: llc -mtriple=mcs51 -O2 -filetype=obj -o /dev/null %s
++target datalayout = "e-p:16:8-p1:8:8-p2:8:8-p3:8:8-p4:16:8-p5:16:8-p6:8:8-p7:8:8-p8:32:8-A2-i1:8-i8:8-i16:8-i32:8-i64:8-f32:8-f64:8-n8:16"
++target triple = "mcs51"
++
++@to = global [3 x ptr] [ptr blockaddress(@computed_goto, %a), ptr blockaddress(@computed_goto, %b), ptr blockaddress(@computed_goto, %c)]
++@main.ptr = global ptr @computed_goto
++@compared.ptr = global ptr @compared
++
++; A jump to a label whose address was taken is a switch: whoever follows the
++; machine code sees every target.
++; CHECK-LABEL: computed_goto:
++; CHECK-NOT: jmp @a
++; CHECK: .size computed_goto
++define i8 @computed_goto(i8 %n) {
++  %at = getelementptr [3 x ptr], ptr @to, i16 0, i8 %n
++  %label = load ptr, ptr %at
++  indirectbr ptr %label, [label %a, label %b, label %c]
++a:
++  br label %b
++b:
++  %r = phi i8 [ 7, %0 ], [ 10, %a ]
++  ret i8 %r
++c:
++  ret i8 1
++}
++
++; The address of a label that nothing jumps to by its address stays an address.
++; CHECK-LABEL: compared:
++; CHECK: mov dptr, #[[LABEL:\.Ltmp[0-9]+]]
++; CHECK: [[LABEL]]:
++define void @compared(ptr %p) {
++  %same = icmp eq ptr %p, blockaddress(@compared, %here)
++  br i1 %same, label %here, label %other
++here:
++  store volatile i8 1, ptr addrspace(4) inttoptr (i16 9 to ptr addrspace(4))
++  ret void
++other:
++  store volatile i8 2, ptr addrspace(4) inttoptr (i16 9 to ptr addrspace(4))
++  ret void
++}
++
++; The labels in the table are numbers, none of them null.
++; CHECK-LABEL: {{^}}to:
++; CHECK: .short 1
++; CHECK-NEXT: .short 2
++; CHECK-NEXT: .short 3
