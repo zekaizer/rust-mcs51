@@ -88,7 +88,7 @@ def build(source, work, level, args=()):
     script = HERE / 'support/xdata.ld'
     crt0 = work / 'crt0.o'
     tool([BIN / 'llvm-mc', '-triple=mcs51', '-filetype=obj', HERE / 'support/crt0.s', '-o', crt0], work)
-    link = ['-T', script, '--gc-sections', '--no-check-sections', '-Map=t.map']
+    link = ['-T', script, '--gc-sections', '-Map=t.map']
     if source.suffix == '.rs':
         tool([BIN / 'llvm-as', HERE / 'support/io.ll', '-o', 'io.bc'], work)
         env = {**os.environ, 'RUSTC_BOOTSTRAP': '1', 'RUSTC_ICE': '0'}
