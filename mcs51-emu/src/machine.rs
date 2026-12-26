@@ -143,7 +143,7 @@ pub struct Bit {
 /// let fault = machine.step().unwrap_err();
 /// assert_eq!(fault, Fault::NoIram { pc: 2, address: 0x90 });
 /// assert_eq!(fault.to_string(), "0x0002: there is no internal RAM at 0x90");
-/// assert_eq!((machine.pc, machine.registers().r[0]), (2, 0x90));
+/// assert_eq!((fault.pc(), machine.registers().r[0]), (2, 0x90));
 /// # Ok::<(), Fault>(())
 /// ```
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -247,6 +247,13 @@ impl<D: Device> Machine<D> {
         }
     }
 
+    /// The time since the last reset, on the oscillator of [`Config::oscillator_hz`].
+    pub fn elapsed(&self) -> Duration {
+        let hz = u64::from(self.config.oscillator_hz);
+        let nanos = self.bus.clock % hz * 1_000_000_000 / hz;
+        Duration::from_secs(self.bus.clock / hz) + Duration::from_nanos(nanos)
+    }
+
     /// Whether the program has come to its end: it jumps to itself or sleeps, and only a reset can change that.
     ///
     /// `true` is certain. The processor could enter no interrupt, whatever a device asks for: they are disabled, or a
@@ -324,6 +331,19 @@ impl fmt::Debug for Code {
     }
 }
 
+impl Fault {
+    /// The address of the instruction that did it. After a [`Fault::Device`], [`Machine::pc`] is already behind it.
+    pub fn pc(&self) -> u16 {
+        match *self {
+            Fault::NoCode { pc, .. }
+            | Fault::NoXdata { pc, .. }
+            | Fault::NoIram { pc, .. }
+            | Fault::UndefinedInstruction { pc }
+            | Fault::Device { pc, .. } => pc,
+        }
+    }
+}
+
 impl fmt::Display for Fault {
     fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
         match self {
@@ -365,10 +385,9 @@ mod tests {
     #[test]
     fn a_configuration_that_no_8051_has_is_refused() {
         let interrupt = Interrupt { number: 6, enable: Bit { address: 0xe8, bit: 0 }, priority: None };
-        let refuses = |iram_size, interrupt| {
-            let config = Config { iram_size, interrupts: vec![interrupt], ..Config::default() };
-            std::panic::catch_unwind(|| Machine::new(config, ())).is_err()
-        };
+        let new = |config| std::panic::catch_unwind(|| Machine::new(config, ()));
+        let refuses =
+            |iram_size, interrupt| new(Config { iram_size, interrupts: vec![interrupt], ..Config::default() }).is_err();
         assert!(!refuses(256, interrupt));
         assert!(refuses(257, interrupt));
         assert!(refuses(256, Interrupt { number: 32, ..interrupt }));
@@ -389,6 +408,23 @@ mod tests {
         assert_eq!(after(12_000_000, Duration::from_nanos(1)), 24);
         assert_eq!(after(11_059_200, Duration::from_millis(1)), 11_064);
         assert_eq!(after(12_000_000, Duration::ZERO), 0);
+    }
+
+    #[test]
+    fn clocks_become_the_time_since_the_reset() {
+        let mut machine = waiting(Config::default());
+        assert_eq!(machine.elapsed(), Duration::ZERO);
+        machine.run_for(Duration::from_micros(1500)).unwrap();
+        assert_eq!(machine.elapsed(), Duration::from_micros(1500));
+        // Three weeks at a frequency that does not divide a second.
+        machine.config.oscillator_hz = 11_059_200;
+        machine.bus.clock = 11_059_200 * 1_814_400 + 5_529_600;
+        assert_eq!(machine.elapsed(), Duration::from_millis(1_814_400_500));
+        machine.bus.clock = u64::MAX;
+        machine.config.oscillator_hz = u32::MAX;
+        assert_eq!(machine.elapsed().as_secs(), u64::MAX / u64::from(u32::MAX));
+        machine.reset();
+        assert_eq!(machine.elapsed(), Duration::ZERO);
     }
 
     #[test]
