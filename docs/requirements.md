@@ -73,7 +73,7 @@ The unused internal RAM comes from following the code of the boot ROM and of the
 | R13 | Inline assembly with one output of up to 4 bytes, and a memory clobber | useful | yes |
 | R15 | Calls to functions outside the module, with the calling convention of SDCC. Assembly wrappers then reach the ROM | yes | no |
 | R16 | Frames on the hardware stack or in registers, so that fixed internal RAM stays within the profile | 9 bytes with R0 to R7 | useful |
-| R17 | Mix with SDCC: a Rust part becomes a `.rel` file that links with C and assembly, both calling each other | yes, to move one part after the other | no |
+| R17 | Mix with SDCC: `mcs51-ld` links a Rust part with the `.rel` files of C and assembly, both calling each other | yes, to move one part after the other | no |
 | R18 | Internal RAM by address, below and above `0x80` | yes, it is shared with the ROM | yes |
 
 Code banking of the MS2131 V3 is out of scope, but nothing may make it impossible later.
