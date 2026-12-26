@@ -27,8 +27,80 @@ Compiles Rust into firmware images for chips with an 8051 (MCS-51) core.
 
 ## Status
 
-The `mcs51` target does not exist yet; `docs/adr/0002` and `0003` decide its structure. What works today is `t51`, a
-translator that borrows the msp430 target of the stock `rustc`. The rest of this file describes it.
+The `mcs51` target builds images of programs that keep to what the backend can do. Known today: handlers of interrupts
+do not link, and references work only to XDATA. `docs/adr/0002`, `0003` and `0004` decide its structure. The older
+`t51`, a translator that borrows the msp430 target of the stock `rustc`, stays until its tests pass on the new target;
+the last part of this file describes it.
+
+## Build the toolchain
+
+On x86-64 Linux with CMake, Ninja, Clang and curl:
+
+```sh
+llvm/build.sh                                 # our LLVM, once
+rust/build.sh                                 # makes the folder toolchain/; downloads rustc 1.100.1 (260 MB) once
+rustup toolchain link mcs51 "$PWD/toolchain"
+rust/test.py                                  # builds and tests two toolchains of its own; needs ucsim's s51
+```
+
+This repository does not build the runtime library (`rt/mcs51/libmcs51rt.a`) yet. Until then, `MCS51_RT` has to name the
+`libmcs51builtins.a` of a build of the LLVM fork. After a change of the toolchain, run `cargo clean` in the projects that
+use it: cargo does not see that it is another one.
+
+## Use it
+
+`examples/hello` is a complete project. Two files select the toolchain:
+
+```toml
+# rust-toolchain.toml
+[toolchain]
+channel = "mcs51"
+```
+
+```toml
+# .cargo/config.toml
+[build]
+target = "mcs51-unknown-none"
+```
+
+`cargo build --release` then writes to `target/mcs51-unknown-none/release`, `cargo build` to `debug` beside it:
+
+| File | |
+|---|---|
+| `hello.hex` | Intel HEX |
+| `hello.bin` | the same from the first byte of CODE on, gaps filled with 0xff |
+| `hello.elf`, `hello.map` | for tools and for reading addresses |
+| `hello.size` | how much of each memory is in use, and the room for the stack |
+
+The crate `mcs51/` has registers, interrupts and the start of the program.
+
+### The profile of the chip
+
+The linker takes the memories of the chip from a file `mcs51.toml`. Without one it assumes a plain 8052 with 64 KiB of
+CODE and 64 KiB of XDATA. `mcs51-ld/default.toml` describes every key; a profile has only those that differ:
+
+```toml
+[code]
+ranges = [[0x0000, 0x7fff]]
+
+[xdata]
+ranges = [[0x0000, 0x1fcf], [0x2000, 0x7fff]]   # a hole for the registers of the chip
+
+[budget]
+code = 0x6000
+```
+
+The file is beside the `Cargo.toml` of the crate of the chip, or of the firmware if there is no such crate, and a
+`build.rs` there says so, as other embedded crates do for `memory.x`:
+
+```rust
+fn main() {
+    println!("cargo::rustc-link-search={}", env!("CARGO_MANIFEST_DIR"));
+    println!("cargo::rerun-if-changed=mcs51.toml");
+}
+```
+
+A program that does not fit, an unknown key or a second profile is an error.
 
 ## t51
 
