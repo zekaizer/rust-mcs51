@@ -1,13 +1,15 @@
 #!/usr/bin/env python3
 """Checks single operations of LLVM IR on integers and f32: compiles them, runs them in ucsim, compares with Python.
 
-usage: ops.py [-j N] [-O LEVELS] [-s SEEDS] [-b FIRST_SEED] [-m MODES] [-k WORK_DIR] [REGEX]     random operands
+usage: ops.py [-j N] [-O LEVELS] [-s SEEDS] [-b FIRST_SEED] [-m MODES] [-r FIRST:COUNT] [-k WORK_DIR] [REGEX]
+                                                                 random operands
        ops.py --write                                            writes corpus/cases/ops/*.ll anew
 
 REGEX selects by name, such as `sdiv.32` or `fadd`. The modes: v, all operands are loaded; c, the last one is a
 constant; l, the first one is; f, the operation is in a function that gets its operands by value. A failure names the
 operands. The cases that --write makes contain the same operations with fixed operands and one checksum for each.
-Tools as for run.py.
+Tools and -r as for run.py: with 8 virtual registers the stored cases with 128-bit integers are refused as a whole, and
+here only the operations that need more.
 """
 import argparse, concurrent.futures, dataclasses, math, pathlib, random, re, tempfile, typing
 from fractions import Fraction
@@ -468,7 +470,7 @@ d:
     try:
         run.build(work / 'op.ll', work, level)
     except run.BuildError as e:
-        return str(e)[:300]
+        return run.TOO_FEW if run.TOO_FEW in str(e) else str(e)[:300]
     got = run.simulate(work)
     for i, v in enumerate(vectors):
         want, found = result(o, w, v), int.from_bytes(got.out[i * out:i * out + out], 'little')
@@ -624,22 +626,26 @@ def main():
     ap.add_argument('-m', default='vclf')
     ap.add_argument('-s', type=int, default=1)
     ap.add_argument('-b', type=int, default=0)
+    ap.add_argument('-r', type=run.registers, default=run.REGISTERS)
     ap.add_argument('-k', type=pathlib.Path)
     ap.add_argument('regex', nargs='?', default='')
     a = ap.parse_args()
     if a.write:
         return write()
+    run.REGISTERS = a.r
     with tempfile.TemporaryDirectory() as tmp, concurrent.futures.ThreadPoolExecutor(a.j) as pool:
         base = (a.k or pathlib.Path(tmp)).resolve()
         jobs = [(k, m, level, seed, base) for k in OPS if re.match(a.regex, f'{k[0]}.{k[1]}') for m in a.m for level in a.O
                 for seed in range(a.b, a.b + a.s)]
-        bad = done = 0
+        bad = done = refused = 0
         for ((name, w), mode, level, seed, _), wrong in zip(jobs, pool.map(check, jobs)):
             done += wrong is not None
-            if wrong:
+            if wrong == run.TOO_FEW:
+                refused += 1
+            elif wrong:
                 bad += 1
                 print(f'FAIL {name}.{w} mode {mode} -O{level} seed {seed}: {wrong}')
-    print(f'{done - bad} of {done} pass')
+    print(f'{done - bad - refused} of {done} pass' + (f', {refused} need more virtual registers' if refused else ''))
     raise SystemExit(bad > 0)
 
 

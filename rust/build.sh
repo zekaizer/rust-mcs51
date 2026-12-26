@@ -11,7 +11,7 @@
 #   bin/mcs51-emu                          the emulator that `cargo run` starts (mcs51-emu/)
 #   lib/rustlib/src/rust                   the sources of core, with rust/core.patch
 #
-# Needs llvm/build.sh to have run, the runtime library (MCS51_RT, default rt/mcs51/libmcs51rt.a), clang++, curl and
+# Needs llvm/build.sh to have run, the runtime libraries (MCS51_RT, default rt/mcs51/libmcs51rt.a), clang++, curl and
 # patch. The first run downloads about 260 MB to rust/dl.
 set -euo pipefail
 rust=$(cd "$(dirname "$0")" && pwd); repo=$(dirname "$rust")
@@ -21,7 +21,7 @@ rt=$(realpath "${MCS51_RT:-$repo/rt/mcs51/libmcs51rt.a}")
 target=mcs51-unknown-none
 die() { echo "rust/build.sh: $*" >&2; exit 1; }
 
-[ -e "$rt" ] || die "there is no runtime library $rt"
+for f in "$rt" "${rt%.a}"-{16,8}.a; do [ -e "$f" ] || die "there is no runtime library $f"; done
 for f in ld.lld llvm-ar llvm-as llvm-mc; do [ -x "$BUILD/bin/$f" ] || die "there is no $BUILD/bin/$f: run llvm/build.sh"; done
 
 out=${1:-$repo/toolchain}
@@ -94,8 +94,10 @@ cp "$rust/target.json" "$out/$ourlib/"
 cp "$work/startup.o" "$out/$ourlib/lib/self-contained/"
 # What the crate `mcs51` cannot say in Rust. It stays bitcode, so that ld.lld inlines it.
 "$BUILD/bin/llvm-as" "$repo/rt/mcs51/intrinsics.ll" -o "$work/intrinsics.bc"
-cp "$rt" "$out/$ourlib/lib/self-contained/libmcs51rt.a"
-"$BUILD/bin/llvm-ar" rs "$out/$ourlib/lib/self-contained/libmcs51rt.a" "$work/intrinsics.bc"
+for count in "" -16 -8; do
+  cp "${rt%.a}$count.a" "$out/$ourlib/lib/self-contained/libmcs51rt$count.a"
+  "$BUILD/bin/llvm-ar" rs "$out/$ourlib/lib/self-contained/libmcs51rt$count.a" "$work/intrinsics.bc"
+done
 cp -L "$BUILD/bin/ld.lld" "$out/$ourlib/llvm/bin/"
 cp -L "$BUILD"/lib/libLLVM.so.*-mcs51 "$out/$ourlib/llvm/lib/"
 patch -s -p1 -d "$out/lib/rustlib/src/rust" < "$rust/core.patch"

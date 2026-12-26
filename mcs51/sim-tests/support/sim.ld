@@ -31,6 +31,7 @@ SECTIONS {
   } > XRAM
   __bss_size = SIZEOF(.bss);
   /* Virtual registers: 0x30 to 0x47. The start-up code clears internal RAM. */
+  __mcs51_registers = 0x30;
   .idata 0x48 : {
     __mcs51_idata_start = .;
     *(.mcs51.data1 .mcs51.data1.init .mcs51.data1.init.* .mcs51.data2 .mcs51.data2.init .mcs51.data2.init.*)

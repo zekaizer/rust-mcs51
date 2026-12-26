@@ -1,8 +1,12 @@
 #!/usr/bin/env python3
 """Compiles the cases of the corpus for the 8051, runs them in ucsim and compares what they write.
 
-usage: run.py [-j N] [-O LEVELS] [-m xdata|idata|both] [-k WORK_DIR] [--interrupts] [--emulator MCS51_EMU] [FILE or DIR]...
+usage: run.py [-j N] [-O LEVELS] [-m xdata|idata|both] [-r FIRST:COUNT] [-k WORK_DIR] [--interrupts] [--emulator MCS51_EMU]
+              [FILE or DIR]...
        default: every file of corpus/cases
+
+-r says which bytes of internal RAM are the virtual registers, by default 0x30:24. A program that needs more of them than
+that is refused by the compiler; the summary counts these cases by themselves.
 
 A case is a .ll, .c or .rs file that defines `run_tests` and says in comments what to expect:
     RUN: ARGS => 05 7f        these bytes at XDATA 0x7C00 when the program halts
@@ -19,8 +23,8 @@ Cases reach their input and output through `#include "io.h"` (IN, OUT, put, put1
 put, put16; the crate has the panic handler). Both name XDATA, so the case does not depend on what a plain pointer means.
 
 Tools: MCS51_BIN (llc, ld.lld and others, default llvm/build/bin), CLANG (any clang 23, for the IR of C cases),
-MCS51_RUSTC (a rustc that knows mcs51-unknown-none), MCS51_RT (the runtime library), MCS51_LD (mcs51-ld, by default that
-of toolchain/).
+MCS51_RUSTC (a rustc that knows mcs51-unknown-none), MCS51_RT (the runtime library; those for fewer virtual registers are
+beside it), MCS51_LD (mcs51-ld, by default that of toolchain/).
 """
 import argparse, concurrent.futures, dataclasses, os, pathlib, re, shlex, shutil, signal, subprocess, sys, tempfile
 
@@ -36,6 +40,8 @@ DATALAYOUT = ('e-p:16:8-p1:8:8-p2:8:8-p3:8:8-p4:16:8-p5:16:8-p6:8:8-p7:8:8-p8:32
               'i1:8-i8:8-i16:8-i32:8-i64:8-f32:8-f64:8-n8:16')
 LEVELS = {'ll': '02', 'c': '02', 'rs': 'z'}
 EMULATOR = None  # the program mcs51-emu, in place of ucsim
+REGISTERS = (0x30, 24)  # address of the first virtual register, and their number
+TOO_FEW = 'virtual registers'  # in the message of the compiler when the program needs more of them
 groups = set()   # process groups of the tools that run now
 
 
@@ -126,15 +132,34 @@ def retarget(ir):
     return re.sub(r' "target-(?:cpu|features)"="[^"]*"', '', ir)
 
 
+def runtime():
+    """The runtime library for this number of virtual registers. The one for 24 has no number in its name."""
+    count = REGISTERS[1]
+    return RT if count == 24 else RT.removesuffix('.a') + f'-{count}.a'
+
+
+def registers(text):
+    """FIRST:COUNT, the value of -r."""
+    first, count = (int(n, 0) for n in text.split(':'))
+    return first, count
+
+
+def backend(ram):
+    first, count = REGISTERS
+    return [f'-mcs51-ram={ram}', f'-mcs51-first-register={first}', f'-mcs51-registers={count}']
+
+
 def build(source, work, level, args=(), ram='xdata', interrupts=False):
     """Builds the image work/t.elf and work/t.ihx from a .ll, .c or .rs file. `ram` is what plain pointers mean."""
     work.mkdir(parents=True, exist_ok=True)
     script = HERE / 'support/xdata.ld'
     crt0 = work / 'crt0.o'
     tool([BIN / 'llvm-mc', '-triple=mcs51', '-filetype=obj', HERE / 'support/crt0.s', '-o', crt0], work)
-    link = ['-T', script, '--gc-sections', '-Map=t.map']
+    first, count = REGISTERS
+    link = ['-T', script, '--gc-sections', '-Map=t.map', f'--defsym=__mcs51_registers={first}',
+            f'--defsym=__mcs51_registers_end={first + count}']
     if interrupts:
-        tool([BIN / 'llc', f'-mcs51-ram={ram}', '-O2', '-filetype=obj', HERE / 'support/interrupts.ll', '-o',
+        tool([BIN / 'llc', *backend(ram), '-O2', '-filetype=obj', HERE / 'support/interrupts.ll', '-o',
               'interrupts.o'], work)
         link += ['--wrap=run_tests', work / 'interrupts.o']
     if source.suffix == '.rs':
@@ -143,9 +168,9 @@ def build(source, work, level, args=(), ram='xdata', interrupts=False):
         rustc = [RUSTC, '-Zunstable-options', '--edition=2024', '--target=mcs51-unknown-none', f'-Copt-level={level}',
                  '-Cpanic=abort', '-Awarnings', '-Ccodegen-units=1']
         tool([*rustc, '--crate-type=rlib', HERE / 'support/io.rs', '-o', 'libio.rlib'], work, env=env)
-        flags = [f'-Clink-arg={a}' for a in ['-melf32-mcs51', '-mllvm', f'-mcs51-ram={ram}', crt0, 'io.bc', *link]]
+        flags = [f'-Clink-arg={a}' for a in ['-melf32-mcs51', *(f'-mllvm={o}' for o in backend(ram)), crt0, 'io.bc', *link]]
         # RT comes before the crates: compiler_builtins has a memcpy too, and lld takes the first one.
-        tool([*rustc, '-Clto=fat', f'-Clinker={BIN / "ld.lld"}', f'-Zpre-link-arg={RT}', *flags,
+        tool([*rustc, '-Clto=fat', f'-Clinker={BIN / "ld.lld"}', f'-Zpre-link-arg={runtime()}', *flags,
               '--extern=io=libio.rlib', *args, source, '-o', 't.elf'], work, env=env)
     else:
         ir = source
@@ -157,8 +182,8 @@ def build(source, work, level, args=(), ram='xdata', interrupts=False):
                   '-emit-llvm', source, '-o', 'm.ll'], work)
             ir = work / 't.ll'
             ir.write_text(retarget((work / 'm.ll').read_text()))
-        tool([BIN / 'llc', f'-mcs51-ram={ram}', f'-O{level}', '-filetype=obj', ir, '-o', 't.o'], work)
-        tool([BIN / 'ld.lld', '-m', 'elf32-mcs51', *link, 'crt0.o', 't.o', RT, '-o', 't.elf'], work)
+        tool([BIN / 'llc', *backend(ram), f'-O{level}', '-filetype=obj', ir, '-o', 't.o'], work)
+        tool([BIN / 'ld.lld', '-m', 'elf32-mcs51', *link, 'crt0.o', 't.o', runtime(), '-o', 't.elf'], work)
     tool([BIN / 'llvm-objcopy', '-O', 'ihex', 't.elf', 't.ihx'], work)
 
 
@@ -251,7 +276,8 @@ def simulate(work, timeout=20):
         return result
     result.out = bytes(s.xdata[0x7c00 + k] for k in range(256))
     lost = [f'R{k}' for k in range(2, 8) if s.iram[k] != k | 0x50]
-    lost += [f'0x{k:02x}' for k in range(0x38, 0x48) if s.iram[k] != k | 0x80]
+    first, count = REGISTERS
+    lost += [f'0x{k:02x}' for k in range(first + 8, first + count) if s.iram[k] != k | 0x80]
     if s.sp != start - 1:
         lost.append('SP')
     if lost:
@@ -279,7 +305,7 @@ def judge(case, level, ram, work, interrupts):
     except BuildError as e:
         if case.kind == 'REJECT':
             return ('' if case.expect in str(e) else f'fails with another message: {e}'), None
-        return ('' if case.kind == 'XFAIL' else str(e)), None
+        return (TOO_FEW if TOO_FEW in str(e) else '' if case.kind == 'XFAIL' else str(e)), None
     if case.kind == 'REJECT':  # a link with mcs51-ld fails as well when the stack is too small
         overflow = stack_overflow(stack_need(work), symbols(work))
         return ('' if overflow and case.expect in overflow else 'builds, but must be rejected'), None
@@ -302,12 +328,14 @@ def stop(number, _):
 
 
 def main():
+    global EMULATOR, REGISTERS
     signal.signal(signal.SIGTERM, stop)
     signal.signal(signal.SIGINT, stop)
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument('-j', type=int, default=8)
     ap.add_argument('-O', help='optimization levels, such as 02 or z; default: 0 and 2 for .ll and .c, z for .rs')
     ap.add_argument('-m', choices=['xdata', 'idata', 'both'], default='both', help='what plain pointers mean')
+    ap.add_argument('-r', type=registers, default=REGISTERS, metavar='FIRST:COUNT', help='place and number of the virtual registers')
     ap.add_argument('-k', type=pathlib.Path, help='keep the work files here')
     ap.add_argument('--interrupts', action='store_true',
                     help='run an interrupt handler after every instruction; leaves out interrupt-*, and ops/*.ll, '
@@ -315,7 +343,7 @@ def main():
     ap.add_argument('--emulator', help='run the cases on this mcs51-emu in place of ucsim')
     ap.add_argument('paths', nargs='*', type=pathlib.Path, default=[HERE / 'cases'])
     a = ap.parse_args()
-    global EMULATOR
+    REGISTERS = a.r
     if a.emulator:
         EMULATOR = os.path.abspath(shutil.which(a.emulator) or ap.error(f'there is no program {a.emulator}'))
     files = sorted(f.resolve() for p in a.paths
@@ -328,15 +356,19 @@ def main():
     with tempfile.TemporaryDirectory() as tmp, concurrent.futures.ThreadPoolExecutor(a.j) as pool:
         base = (a.k or pathlib.Path(tmp)).resolve()
         results = list(pool.map(lambda t: judge(*t[1], base / f'{t[0]:05}', a.interrupts), enumerate(todo)))
-    bad = 0
+    bad = refused = 0
     for (case, level, ram), (wrong, _) in zip(todo, results):
-        if wrong:
+        if wrong == TOO_FEW:
+            refused += 1
+        elif wrong:
             bad += 1
             print(f'FAIL {case} -O{level} {ram}: {wrong}')
     known = sum(c.kind == 'XFAIL' for c, _, _ in todo)
     ran = [r for _, r in results if r]
-    print(f'{len(todo) - bad} of {len(todo)} pass, {known} of them known failures; {sum(r.rom for r in ran)} bytes of code; '
-          f'{sum(r.need is None for r in ran)} programs without a known depth of the stack')
+    print(f'{len(todo) - bad - refused} of {len(todo)} pass, {known} of them known failures; '
+          + (f'{refused} need more virtual registers; ' if refused else '')
+          + f'{sum(r.rom for r in ran)} bytes of code; '
+          + f'{sum(r.need is None for r in ran)} programs without a known depth of the stack')
     sys.exit(bad > 0)
 
 

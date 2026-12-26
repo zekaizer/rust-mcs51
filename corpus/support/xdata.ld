@@ -29,8 +29,8 @@ SECTIONS {
     *(.bss .bss.* .mcs51.xdata.bss .mcs51.xdata.bss.* COMMON)
     __bss_end = .;
   } > XRAM
-  /* Virtual registers: 0x30..0x47. */
-  .idata 0x48 : {
+  /* The virtual registers end here. */
+  .idata __mcs51_registers_end : {
     __mcs51_idata_start = .;
     *(.mcs51.data1 .mcs51.data1.init.* .mcs51.data2 .mcs51.data2.init.*)
     __mcs51_idata_end = .;

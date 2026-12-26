@@ -89,8 +89,8 @@ __mcs51_start:
   inc dptr
   sjmp .Lbss1
 
-/* Same two input vectors and calls as ctest/main.c. The callee-saved bytes R2-R7 and 0x38-0x47
-   are set to known values before each call; the harness checks them and SP at the end. */
+/* Same two input vectors and calls as ctest/main.c. The callee-saved bytes R2-R7 and those of the virtual registers after
+   the first 8 are set to known values before each call; the harness checks them and SP at the end. */
 .Lrun:
   mov dptr, #vectors_a
   lcall load
@@ -130,13 +130,13 @@ seed_saved:
   mov @r0, a
   inc r0
   cjne r0, #8, .Lseed1
-  mov r0, #0x38
+  mov r0, #__mcs51_registers+7   ; not preserved, but there are no others if there are 8
 .Lseed2:
   mov a, r0
   orl a, #0x80
   mov @r0, a
   inc r0
-  cjne r0, #0x48, .Lseed2
+  cjne r0, #__mcs51_registers_end, .Lseed2
   ret
 
 .section .rodata.vectors,"a"

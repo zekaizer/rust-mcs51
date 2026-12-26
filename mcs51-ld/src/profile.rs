@@ -47,7 +47,7 @@ pub struct Iram {
 #[derive(Clone, Copy, Debug, PartialEq, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Registers {
-    first: u8,
+    pub first: u8,
     count: u8,
 }
 

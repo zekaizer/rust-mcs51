@@ -38,7 +38,7 @@ On x86-64 Linux with CMake, Ninja, Clang and curl:
 
 ```sh
 llvm/build.sh                                 # our LLVM, once
-rt/mcs51/build.sh                             # the runtime library, after each build of LLVM
+rt/mcs51/build.sh                             # the runtime libraries, after each build of LLVM
 rust/build.sh                                 # makes the folder toolchain/; downloads rustc 1.100.1 (260 MB) once
 rustup toolchain link mcs51 "$PWD/toolchain"
 rust/test.py                                  # builds and tests two toolchains of its own; needs ucsim's s51

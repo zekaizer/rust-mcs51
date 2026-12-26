@@ -1,13 +1,13 @@
 #!/usr/bin/env python3
 """Compiles random programs for the 8051, runs them in ucsim and sorts the failures by cause.
 
-usage: fuzz.py [-j N] [-O LEVELS] [-m xdata|idata] GENERATOR FROM TO
+usage: fuzz.py [-j N] [-O LEVELS] [-m xdata|idata] [-r FIRST:COUNT] GENERATOR FROM TO
                                              seeds FROM to TO; one line per failure, then a summary
        fuzz.py ... --keep GENERATOR SEED     reduces a failure to corpus/cases/fuzz/GENERATOR-SEED, as XFAIL; SEED may
                                              also be the file of a program
        fuzz.py ... --like CAUSE GENERATOR FILE    whether a program fails like this, for reducing by hand
        fuzz.py ... --ir GENERATOR SEED       writes the module that the backend gets, a case for `--keep ir`
--m is what a plain pointer means, by default xdata.
+-m is what a plain pointer means, by default xdata. -r is as for run.py; a stored case does not say it.
 
 GENERATOR   program                                  expected output from
     c       C without undefined behaviour            the generator itself; llubi while a case is reduced
@@ -21,6 +21,7 @@ numbers and names; equal ones count as one cause. The kinds:
     rejected        the compiler refuses the program
     two memories    it refuses a reference that can mean a constant or RAM, as docs/adr/0003 decides; no defect
     too large       it refuses an object or a stack frame that internal RAM cannot hold; no defect
+    registers       it refuses 128-bit arithmetic with 8 virtual registers; no defect
     hang, lost      the program does not halt, or jumps into erased code
     register lost   a register that a callee keeps is not kept
     stack           internal RAM is full; with -m idata no defect, unless a small program needs much
@@ -185,6 +186,7 @@ def cause(message):
         return 'crash', (re.findall(r'SIG[A-Z]+', message) or [message])[0]
     text = parts[0]
     kind = 'too large' if re.search(r'cannot fit in internal RAM|object in internal RAM can have|will not fit in region', text) else \
+        'registers' if run.TOO_FEW in text else \
         'crash' if re.search(r'LLVM ERROR|Assertion|UNREACHABLE', text) else \
         'two memories' if 'must have one memory' in text else 'rejected'
     text = re.sub(r'.*(Assertion `)', r'\1', text)
@@ -332,7 +334,7 @@ def survey(bench, name, todo, jobs):
                 print(f'       {len(seeds):6} {text.removeprefix(kind).removeprefix(": ") or "-"}'
                       + f'\n              seeds {where}{" ..." if len(seeds) > 6 else ""}'
                       + (f'; stored as {", ".join(known[text][:3])}' if ': ' in text and text in known else ''))
-    return any(k not in ('two memories', 'too large') for k in kinds)
+    return any(k not in ('two memories', 'too large', 'registers') for k in kinds)
 
 
 def module(bench, seed, level):
@@ -373,7 +375,8 @@ def keep(bench, name, seed, levels, jobs):
     print(f'{name} {seed} -O{level}: {first}', file=sys.stderr)
     if first.cause and len(same := set(stored()[str(first)]) - {path.name}) >= 3:
         raise SystemExit(f'has cases already: {", ".join(sorted(same))}')
-    bench.gen.like = [sys.executable, os.path.abspath(__file__), f'-O{level}', f'-m{bench.ram}', '--like', str(first), name]
+    bench.gen.like = [sys.executable, os.path.abspath(__file__), f'-O{level}', f'-m{bench.ram}',
+                      '-r%d:%d' % run.REGISTERS, '--like', str(first), name]
     with concurrent.futures.ThreadPoolExecutor(jobs) as pool:
         small = bench.gen.reduce(text, lambda t: str(bench.judge(t, level, first=first)) == str(first), pool, jobs,
                                  lambda s: print(f'\r{s}      ', end='', file=sys.stderr, flush=True))
@@ -393,6 +396,7 @@ def main():
     ap.add_argument('-j', type=int, default=8)
     ap.add_argument('-O', help='optimization levels; default: 0 and 2 for c and ir, z for rust')
     ap.add_argument('-m', choices=['xdata', 'idata'], default='xdata', help='what plain pointers mean')
+    ap.add_argument('-r', type=run.registers, default=run.REGISTERS, metavar='FIRST:COUNT', help='the virtual registers')
     ap.add_argument('--t51', action='store_true', help='build with t51; only for rust')
     ap.add_argument('--like', metavar='CAUSE', help='with a file for SEED: exit 0 if it fails like this, 1 if not')
     ap.add_argument('--ir', action='store_true', help='write the module that the backend gets for one program')
@@ -403,6 +407,7 @@ def main():
     if len(a.seeds) != (1 if a.keep or a.like or a.ir else 2) or a.t51 and (a.generator != 'rust' or a.keep):
         ap.error('wrong arguments')
     levels = a.O or GENERATORS[a.generator].levels
+    run.REGISTERS = a.r
     with tempfile.TemporaryDirectory() as tmp:
         bench = Bench(a.generator, pathlib.Path(tmp).resolve(), a.m, a.t51)
         if a.ir:

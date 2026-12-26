@@ -16,7 +16,7 @@ w/
 # toolchain (rust/build.sh)
 /llvm/src
 /llvm/build
-/rt/mcs51/libmcs51rt.a
+/rt/mcs51/libmcs51rt*.a
 /rust/dl
 /rust/stage
 /toolchain/

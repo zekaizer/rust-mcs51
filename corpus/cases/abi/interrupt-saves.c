@@ -19,7 +19,11 @@ typedef unsigned int u16;
 typedef unsigned long u32;
 #define SAMPLE ((volatile XDATA u8 *)0x7e00)
 
-/* SAMPLE: PSW A B DPL DPH R0-R7 30-47. Bit 0 of PSW is the parity of A. */
+extern u8 __attribute__((address_space(2))) __mcs51_registers[], __mcs51_registers_end[]; /* the virtual registers */
+#define FIRST ((u8)(u16)__mcs51_registers)
+#define COUNT ((u8)((u16)__mcs51_registers_end - (u16)__mcs51_registers))
+
+/* SAMPLE: PSW A B DPL DPH R0-R7 and the virtual registers. Bit 0 of PSW is the parity of A. */
 asm(".section .text.sample,\"ax\"\n"
     ".globl sample\n"
     "sample:\n"
@@ -29,13 +33,13 @@ asm(".section .text.sample,\"ax\"\n"
     "  movx @dptr, a\n"
     "  inc dptr\n"
     "  inc r0\n"
-    "  cjne r0, #0x48, 1b\n"
-    "  mov r0, #0x47\n"
+    "  cjne r0, #__mcs51_registers_end, 1b\n"
+    "  mov r0, #__mcs51_registers_end-1\n"
     "2: mov a, r0\n"
     "  xrl a, #0xa5\n"
     "  mov @r0, a\n"
     "  dec r0\n"
-    "  cjne r0, #0x2f, 2b\n"
+    "  cjne r0, #__mcs51_registers-1, 2b\n"
     "  mov r0, #7\n"
     "3: mov a, r0\n"
     "  xrl a, #0xa5\n"
@@ -66,12 +70,12 @@ asm(".section .text.sample,\"ax\"\n"
     "  movx @dptr, a\n"
     "  inc r0\n"
     "  cjne r0, #8, 4b\n"
-    "  mov r0, #0x30\n"
+    "  mov r0, #__mcs51_registers\n"
     "5: inc dptr\n"
     "  mov a, @r0\n"
     "  movx @dptr, a\n"
     "  inc r0\n"
-    "  cjne r0, #0x48, 5b\n"
+    "  cjne r0, #__mcs51_registers_end, 5b\n"
     "  mov dptr, #0x7e00\n"
     "  mov r0, #5\n"
     "6: pop 0xe0\n"
@@ -84,7 +88,7 @@ asm(".section .text.sample,\"ax\"\n"
     "  mov @r0, a\n"
     "  inc dptr\n"
     "  inc r0\n"
-    "  cjne r0, #0x48, 7b\n"
+    "  cjne r0, #__mcs51_registers_end, 7b\n"
     "  ret\n");
 extern void sample(void);
 
@@ -164,8 +168,8 @@ void run_tests(void) {
   sample();
   static const u8 want[5] = {0xe7, 0x45, 0x55, 0x27, 0x26};
   u8 changed = 0;
-  for (u8 i = 0; i != 37; ++i) {
-    u8 at = i < 13 ? i - 5 : i - 13 + 0x30;
+  for (u8 i = 0; i != 13 + COUNT; ++i) {
+    u8 at = i < 13 ? i - 5 : i - 13 + FIRST;
     if (SAMPLE[i] != (i < 5 ? want[i] : (u8)(at ^ 0xa5))) ++changed;
   }
   put(changed);
@@ -176,8 +180,8 @@ void run_tests(void) {
 #endif
   put(DONE);
   if (changed)
-    for (u8 i = 0; i != 37; ++i) {
-      u8 at = i < 13 ? i - 5 : i - 13 + 0x30;
+    for (u8 i = 0; i != 13 + COUNT; ++i) {
+      u8 at = i < 13 ? i - 5 : i - 13 + FIRST;
       if (SAMPLE[i] != (i < 5 ? want[i] : (u8)(at ^ 0xa5))) put(i < 5 ? 0xf0 + i : at);
     }
 }

@@ -75,6 +75,8 @@ pub fn generate(profile: &Profile, origin: &str, startup: &[Step]) -> String {
     script.line(&format!("/* Made by mcs51-ld from {origin}. */"));
     script.line("ENTRY(__mcs51_start)");
     script.chip(profile);
+    // For the runtime library, which is compiled without knowing their place.
+    script.line(&format!("__mcs51_registers = {:#x};", profile.iram.registers.first));
     script.line("MEMORY {");
     for (name, ranges) in [("CODE", &code), ("XDATA", &xdata), ("IRAM", &iram)] {
         for (i, r) in ranges.iter().enumerate() {
