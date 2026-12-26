@@ -33,6 +33,7 @@ SECTIONS {
   /* Virtual registers: 0x30 to 0x47. The start-up code clears internal RAM. */
   .iram 0x48 (NOLOAD) : { *(.mcs51.data1.bss .mcs51.data2.bss) __stack_start = .; } > IRAM
   .comment 0 : { *(.comment) }
+  .mcs51.calls 0 : { *(.mcs51.calls) }
   .symtab 0 : { *(.symtab) }
   .strtab 0 : { *(.strtab) }
   .shstrtab 0 : { *(.shstrtab) }
