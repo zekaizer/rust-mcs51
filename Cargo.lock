@@ -25,6 +25,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "mcs51-emu"
+version = "0.1.0"
+
+[[package]]
 name = "mcs51-ld"
 version = "0.1.0"
 dependencies = [
