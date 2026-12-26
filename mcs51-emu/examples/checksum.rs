@@ -107,7 +107,7 @@ const HANDLER: [u8; 7] = [
 
 /// The chip: an 8052 with memory on both sides of the registers of the unit, and one interrupt more.
 fn chip<D: Device>(unit: D) -> Machine<(Standard8052, D)> {
-    let mut config = Config { xdata: vec![0x0000..=0x7fff, 0x9000..=0xffff], ..Config::default() };
+    let mut config = Config { xdata: [0x0000..=0x7fff, 0x9000..=0xffff].into(), ..Config::default() };
     config.interrupts.push(INTERRUPT);
     let mut machine = Machine::new(config, (Standard8052::default(), unit));
     machine.load(&Image::from_binary(0, &PROGRAM));

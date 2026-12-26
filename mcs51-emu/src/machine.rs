@@ -73,7 +73,7 @@ pub struct Machine<D> {
 ///
 /// let mut config = Config {
 ///     iram_size: 128,
-///     xdata: vec![0x0000..=0x03ff],
+///     xdata: (0x0000..=0x03ff).into(),
 ///     oscillator_hz: 24_000_000,
 ///     clocks_per_cycle: 1,
 ///     ..Config::default()
@@ -87,7 +87,7 @@ pub struct Config {
     /// Bytes of internal RAM, 128 or 256.
     pub iram_size: usize,
     /// The XDATA that the chip has as plain memory. Registers in XDATA need no entry: a device answers for them.
-    pub xdata: Vec<RangeInclusive<u16>>,
+    pub xdata: Ranges,
     /// The interrupts, the one served first among equals first. Their bits, like PCON, count as [`Bus::sfr`] holds them:
     /// a device that answers for such a register has to keep the value there.
     ///
@@ -113,6 +113,47 @@ pub struct Config {
     /// The length of the entry of an interrupt in machine cycles, from the end of the last instruction to the start of the
     /// handler: 2 in the original.
     pub interrupt_cycles: u8,
+}
+
+/// The addresses that a chip has in one of its memories: one range, several, or none.
+///
+/// ```
+/// use mcs51_emu::Ranges;
+///
+/// let small = Ranges::from(0x0000..=0x03ff);
+/// assert!(small.contains(0x03ff) && !small.contains(0x0400));
+///
+/// let with_a_gap = Ranges::from([0x0000..=0x7fff, 0x9000..=0xffff]);
+/// assert!(with_a_gap.contains(0x9000) && !with_a_gap.contains(0x8000));
+///
+/// assert!(!Ranges::default().contains(0));
+/// ```
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Ranges(Vec<RangeInclusive<u16>>);
+
+impl Ranges {
+    /// Whether `address` is in one of the ranges.
+    pub fn contains(&self, address: u16) -> bool {
+        self.0.iter().any(|range| range.contains(&address))
+    }
+}
+
+impl From<RangeInclusive<u16>> for Ranges {
+    fn from(range: RangeInclusive<u16>) -> Self {
+        Ranges(vec![range])
+    }
+}
+
+impl<const N: usize> From<[RangeInclusive<u16>; N]> for Ranges {
+    fn from(ranges: [RangeInclusive<u16>; N]) -> Self {
+        Ranges(ranges.into())
+    }
+}
+
+impl FromIterator<RangeInclusive<u16>> for Ranges {
+    fn from_iter<I: IntoIterator<Item = RangeInclusive<u16>>>(ranges: I) -> Self {
+        Ranges(ranges.into_iter().collect())
+    }
 }
 
 /// One interrupt of the processor. `IE.7` enables them all together.
@@ -292,7 +333,6 @@ impl<D: Device> Machine<D> {
 }
 
 impl Default for Config {
-    #[expect(clippy::single_range_in_vec_init, reason = "it is a list of ranges")]
     fn default() -> Self {
         let interrupt = |number| Interrupt {
             number,
@@ -301,7 +341,7 @@ impl Default for Config {
         };
         Config {
             iram_size: 256,
-            xdata: vec![0..=0xffff],
+            xdata: (0..=0xffff).into(),
             interrupts: (0..6).map(interrupt).collect(),
             oscillator_hz: 12_000_000,
             clocks_per_cycle: 12,

@@ -3,7 +3,7 @@ use std::time::Duration;
 use Place::*;
 
 use crate::sfr::{self, ACC, B as REGISTER_B, DPH, DPL, IE, IP, PCON, PSW, SP};
-use crate::{Bus, Config, Device, Fault, Image, Machine};
+use crate::{Bus, Config, Device, Fault, Image, Machine, Ranges};
 
 /// Where the programs of these tests begin.
 const START: u16 = 0x0123;
@@ -502,7 +502,7 @@ fn the_opcode_a5_is_a_fault() {
 fn xdata_that_the_chip_does_not_have_is_a_fault() {
     for opcode in [0xe0, 0xe2, 0xe3, 0xf0, 0xf2, 0xf3] {
         let mut machine = machine_with((), &[opcode]);
-        machine.config.xdata = vec![0..=0x11ff, 0x2000..=0x2fff];
+        machine.config.xdata = [0..=0x11ff, 0x2000..=0x2fff].into();
         for address in [0x1200, 0x1fff, 0x3000] {
             put(&mut machine, &vec![(Dptr, address), (Sfr(0xa0), address >> 8), (R(0), address), (R(1), address)]);
             assert_fault(&mut machine, Fault::NoXdata { pc: START, address });
@@ -866,7 +866,7 @@ fn only_the_registers_of_the_processor_do_not_reach_the_device() {
 fn a_device_answers_for_xdata_that_is_no_memory() {
     // movx a,@dptr; movx @r1,a, where P2 comes from the latch.
     let mut machine = machine_with(Everywhere::default(), &[0xe0, 0xf3]);
-    machine.config.xdata.clear();
+    machine.config.xdata = Ranges::default();
     put(&mut machine, &vec![(Dptr, 0x8001), (R(1), 0x42)]);
     let before = State::of(&machine).xdata;
     machine.step().unwrap();
@@ -899,7 +899,7 @@ impl Device for WriteOnly {
 fn the_reason_of_a_device_ends_the_run() {
     // movx a,@dptr with no memory behind the device: its reason counts, not the missing memory.
     let mut machine = machine_with(WriteOnly, &[0xe0]);
-    machine.config.xdata.clear();
+    machine.config.xdata = Ranges::default();
     put(&mut machine, &vec![(Dptr, 0x8000)]);
     let message = "the register at 0x8000 cannot be read".to_owned();
     assert_fault(&mut machine, Fault::Device { pc: START, message });
@@ -1091,7 +1091,7 @@ fn no_program_makes_the_emulator_panic() {
     };
     for iram_size in [128, 256] {
         let program: Vec<u8> = (0..0x1_0000).map(|_| random() as u8).collect();
-        let config = Config { iram_size, xdata: vec![0..=0x3fff, 0x8000..=0xbfff], ..Config::default() };
+        let config = Config { iram_size, xdata: [0..=0x3fff, 0x8000..=0xbfff].into(), ..Config::default() };
         let mut machine = Machine::new(config, Lines::default());
         machine.load(&Image::from_binary(0, &program));
         let mut faults = 0;

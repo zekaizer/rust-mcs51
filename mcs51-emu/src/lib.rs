@@ -25,6 +25,6 @@ pub mod sfr;
 
 pub use device::{Bus, Device};
 pub use image::Image;
-pub use machine::{Bit, Config, Fault, Interrupt, Machine};
+pub use machine::{Bit, Config, Fault, Interrupt, Machine, Ranges};
 pub use recorder::{Access, Address, Effect, Recorder};
 pub use registers::Registers;

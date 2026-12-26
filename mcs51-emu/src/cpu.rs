@@ -642,7 +642,7 @@ impl<D: Device> Machine<D> {
 
     /// `address` as an index into XDATA, if the chip has plain memory there.
     fn xdata(&self, address: u16) -> Result<usize, Fault> {
-        if self.config.xdata.iter().any(|range| range.contains(&address)) {
+        if self.config.xdata.contains(address) {
             Ok(address.into())
         } else {
             Err(Fault::NoXdata { pc: self.bus.pc, address })
