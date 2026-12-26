@@ -1,5 +1,5 @@
-// RUN: => 00 00 00 00 00 00 00 00 00 00 00 00 f0 05 34 92 3b 00 00 00 00 00 00 00 00 00 00 00 00 7f 80 ff ff 80
-// RUN: -Cdebuginfo=2 => 00 00 00 00 00 00 00 00 00 00 00 00 f0 05 34 92 3b
+// RUN: => 00 00 00 00 00 00 00 00 00 00 f0 05 34 92 3b 00 00 00 00 00 00 00 00 00 00 7f 80 ff ff 80
+// RUN: -Cdebuginfo=2 => 00 00 00 00 00 00 00 00 00 00 f0 05 34 92 3b
 #![no_std]
 #![no_main]
 #![allow(static_mut_refs)]
@@ -62,7 +62,7 @@ pub extern "C" fn run_tests() {
         put(low(&ZERO));
         let result = argument(ZERO, ODD, VALUE);
         put(low(&result));
-        again(4);
+        again(2);
         put(result.0[1] ^ 1);
     }
     let first = Two([inp(1), inp(2), 0]);

@@ -1,6 +1,6 @@
-; RUN: => 85 7e 11 fc 3c e7 e7 17 20 90 c1 13 00 07 07 01 4d 00 00  85 7e 11 fc 3c e7 e7 17 20 90 c1 13 00 07 07 01 4d 00 80
-; Every operation that reads and changes a byte: the old values, the last one, two exchanges that compare, and IE. The
-; operations clear EA and put it back to what it was.
+; RUN: => 85 7e 11 fc 3c e7 e7 17 20 90 c1 13 00 07 07 01 4d 00 00  85 7e 11 fc 3c e7 e7 17 20 90 c1 13 00 07 07 01 4d 00 00
+; Every operation that reads and changes a byte: the old values, the last one, two exchanges that compare, and
+; what changed in IE. The operations clear EA and put it back to what it was, first off and then on.
 target datalayout = "e-p:16:8-p1:8:8-p2:8:8-p3:8:8-p4:16:8-p5:16:8-p6:8:8-p7:8:8-p8:32:8-A2-i1:8-i8:8-i16:8-i32:8-i64:8-f32:8-f64:8-n8:16"
 target triple = "mcs51"
 @cell = internal global i8 0
@@ -16,6 +16,7 @@ define void @put(i8 %v) noinline {
 }
 
 define void @operations() noinline {
+  %before = load volatile i8, ptr addrspace(7) inttoptr (i8 -88 to ptr addrspace(7))
   store volatile i8 0, ptr @cell
   %zero = load volatile i8, ptr @cell
   store atomic i8 -123, ptr @cell seq_cst, align 1
@@ -73,13 +74,16 @@ define void @operations() noinline {
   call void @put(i8 %c1.old)
   call void @put(i8 %c1.b)
   %ie = load volatile i8, ptr addrspace(7) inttoptr (i8 -88 to ptr addrspace(7))
-  call void @put(i8 %ie)
+  %changed = xor i8 %ie, %before
+  call void @put(i8 %changed)
   ret void
 }
 
 define void @run_tests() {
   call void @operations()
-  store volatile i8 -128, ptr addrspace(7) inttoptr (i8 -88 to ptr addrspace(7))
+  %ie = load volatile i8, ptr addrspace(7) inttoptr (i8 -88 to ptr addrspace(7))
+  %on = or i8 %ie, -128
+  store volatile i8 %on, ptr addrspace(7) inttoptr (i8 -88 to ptr addrspace(7))
   call void @operations()
   ret void
 }
