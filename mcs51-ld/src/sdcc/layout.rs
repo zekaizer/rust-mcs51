@@ -17,6 +17,8 @@ pub struct Layout {
     /// The variables whose address code contains, by the place of that address in CODE. An address in two halves has two
     /// entries.
     addresses: BTreeMap<u16, Place>,
+    /// The variable `_bp`. A function with its locals on the stack finds them through it.
+    pub frame_pointer: Option<Place>,
     /// The bytes that several objects share.
     pub shared: Option<Shared>,
 }
@@ -102,6 +104,8 @@ impl Layout {
                 let symbols = part.outside.iter().map(|(at, name)| ((start + at) as u16, Target::Symbol(name.clone())));
                 shared.targets.extend(symbols);
             }
+            let pointer = part.symbols.iter().find(|(_, name)| part.memory == Memory::Data && name == "_bp");
+            self.frame_pointer = self.frame_pointer.or(pointer.map(|(at, _)| (Memory::Data, (start + at) as u16)));
             let symbols = part.symbols.iter().map(|(at, name)| ((start + at) as u16, function(name).is_some()));
             let section = Section {
                 object: object.into(),
@@ -222,6 +226,27 @@ pub fn short(object: &str) -> &str {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_frame_pointer_has_a_name() {
+        let part = |name: &str, memory| Part {
+            section: String::new(),
+            mark: name.into(),
+            memory,
+            size: 4,
+            is_overlay: false,
+            symbols: vec![(3, name.into())],
+            variables: Vec::new(),
+            outside: Vec::new(),
+        };
+        let place = |parts: &[Part]| {
+            let mut layout = Layout::default();
+            layout.add("_bp.rel", true, parts, |_| Some(0x50));
+            layout.frame_pointer
+        };
+        assert_eq!(place(&[part("_x", Memory::Data), part("_bp", Memory::Code)]), None);
+        assert_eq!(place(&[part("_x", Memory::Data), part("_bp", Memory::Data)]), Some((Memory::Data, 0x53)));
+    }
 
     #[test]
     fn only_code_has_addresses_of_variables() {

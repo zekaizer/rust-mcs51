@@ -443,7 +443,9 @@ impl Walk {
                 if let Some(bytes) = search.records.switches.get(&at) {
                     self.reach(state.sp - RETURN_ADDRESS + i16::from(*bytes), at, &calls, None);
                     let (high, low) = (state.pop(), state.pop());
-                    state.resume();
+                    // `Contexts::frames` finds the programs where another task changes it.
+                    let frame_pointer = search.layout.and_then(|layout| layout.frame_pointer);
+                    state.resume(frame_pointer.map(|(_, address)| address as u8));
                     self.back(search, at, state, &calls, high, low)?;
                     break;
                 }
@@ -690,6 +692,7 @@ mod tests {
     use super::*;
     use crate::elf::Chunk;
     use crate::profile::Span;
+    use crate::sdcc::Memory;
 
     /// CODE from address 0, in hexadecimal. What follows a semicolon is a comment.
     fn code(text: &str) -> Vec<Chunk> {
@@ -1022,6 +1025,27 @@ mod tests {
             e6 60 fd            ; 06: mov a, @r0; jz 06
             c0 e0 d0 e0 d0 e0 22 ; 09: push acc; pop acc; pop acc; ret";
         assert_eq!(depth(waits_for_a_local), 2);
+    }
+
+    #[test]
+    fn a_switch_keeps_the_frame_pointer_of_c() {
+        // A function of C with a frame. The one at 10 switches.
+        let frame = "
+            c0 28 85 81 28      ; 00: push 28; mov 28, sp
+            c0 e0 12 00 10      ; 05: push acc; lcall 10
+            85 28 81 d0 28 22   ; 0a: mov sp, 28; pop 28; ret
+            22                  ; 10: ret";
+        let (code, records) = (code(frame), switches([(0x10, 2)]));
+        let depth = |frame_pointer: Option<u16>| {
+            let mut layout = Layout::default();
+            layout.frame_pointer = frame_pointer.map(|at| (Memory::Data, at));
+            let mut search = Search::new(machine(&code), 0xffff, &records);
+            search.layout = Some(&layout);
+            search.function(0).map(|chain| links(&chain)).map_err(|unknown| unknown.why)
+        };
+        assert_eq!(depth(Some(0x28)), Ok(vec![(0x07, 4), (0x10, 2)]));
+        assert_eq!(depth(Some(0x29)), Err(Why::StackPointer));
+        assert_eq!(depth(None), Err(Why::StackPointer));
     }
 
     #[test]

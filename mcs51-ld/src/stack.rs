@@ -260,20 +260,24 @@ fn conflicts(
     profile: &Profile,
     need: &Need,
 ) -> (Vec<String>, Option<Reason>) {
-    let context = |name, entry, is_handler| conflicts::Context { name, entry, is_handler };
-    let tasks = search.records.tasks.iter().map(|(name, entry)| context(format!("task {name}"), *entry, false));
-    let mut contexts = vec![context("program".into(), elf.entry, false)];
-    contexts.extend(tasks);
+    let tasks = need.contexts.iter().map(|(context, chain)| conflicts::Context {
+        name: context.to_string(),
+        entry: if let Context::Task(name) = context { search.records.tasks[name] } else { elf.entry },
+        is_handler: false,
+        unknown: chain.as_ref().err().cloned(),
+    });
+    let mut contexts = tasks.collect::<Vec<_>>();
+    let handler = |name, entry| conflicts::Context { name, entry, is_handler: true, unknown: None };
     let mut called = BTreeSet::new();
     for (number, vector) in script::handlers(elf) {
         // The search for the depth ends at the first handler that is not clear.
         _ = search.function(vector);
         called.extend(search.interrupts(vector));
-        contexts.push(context(format!("interrupt {number}"), vector, true));
+        contexts.push(handler(format!("interrupt {number}"), vector));
     }
     for (name, entry) in search.records.interrupts.iter().filter(|(_, entry)| !called.contains(entry)) {
         _ = search.function(*entry);
-        contexts.push(context(format!("interrupt {name}"), *entry, true));
+        contexts.push(handler(format!("interrupt {name}"), *entry));
     }
     let protected = profile.interrupts.protected.iter().flat_map(|name| names.find(name)).collect();
     let nests = need.handlers.as_ref().map_or(true, |handlers| handlers.at_once > 1);

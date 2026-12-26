@@ -2,11 +2,11 @@
 //! places, handlers in C that get to Rust, and handlers that switch to another task.
 
 use std::collections::btree_map::Entry;
-use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 use super::search::Search;
 use super::sharing::Loss;
-use super::trace::{Access, Frame, Id, Trace};
+use super::trace::{Access, Frame, Id, Step, Trace};
 use crate::map::Names;
 use crate::sdcc::{Layout, Place, Shared, Variable, short};
 
@@ -18,7 +18,12 @@ pub struct Context {
     pub entry: u16,
     /// It interrupts others, wherever they are. Tasks and the program only take turns, where one calls a switch.
     pub is_handler: bool,
+    /// Why nobody can follow it to its end. Then the traces have only a part of it.
+    pub unknown: Option<String>,
 }
+
+/// The instruction `pop` with a direct address.
+const POP: u8 = 0xd0;
 
 /// Two contexts that use the same variable.
 #[derive(Debug, PartialEq, Eq)]
@@ -32,11 +37,10 @@ pub struct Conflict {
 
 /// Everything that a search knows, for the questions below.
 pub struct Contexts<'a> {
-    traces: &'a HashMap<u16, Trace>,
+    search: &'a Search<'a>,
     layout: &'a Layout,
     /// The functions that no handler can interrupt.
     protected: &'a BTreeSet<u16>,
-    switches: &'a HashMap<u16, u8>,
     /// The frames in which another task can go on.
     waiting: BTreeSet<Id>,
 }
@@ -71,8 +75,7 @@ enum Scope {
 
 impl<'a> Contexts<'a> {
     pub fn new(search: &'a Search, layout: &'a Layout, protected: &'a BTreeSet<u16>) -> Contexts<'a> {
-        let switches = &search.records.switches;
-        let mut contexts = Contexts { traces: &search.traces, layout, protected, switches, waiting: BTreeSet::new() };
+        let mut contexts = Contexts { search, layout, protected, waiting: BTreeSet::new() };
         let frames = || {
             let frames = |(entry, trace): (&u16, &'a Trace)| {
                 let entry = *entry;
@@ -82,7 +85,7 @@ impl<'a> Contexts<'a> {
         };
         loop {
             let waits = |(id, frame): &(Id, &Frame)| {
-                let is_switch = |at: &u16| switches.contains_key(at);
+                let is_switch = |at: &u16| search.records.switches.contains_key(at);
                 let mut callees = frame.calls.iter().map(|(_, callee)| callee.id(*id));
                 frame.steps.keys().any(is_switch)
                     || callees.any(|callee| is_switch(&callee.0) || contexts.waiting.contains(&callee))
@@ -105,7 +108,7 @@ impl<'a> Contexts<'a> {
         };
         let mut problems = Vec::new();
         for context in contexts.iter().filter(|context| context.is_handler) {
-            if let Some(way) = self.way_to_switch(context.entry) {
+            if let Some(way) = self.way_to_switch((context.entry, 0)) {
                 problems.push(format!(
                     "{} switches to another task: {}\n\
                      A handler runs on the stack of what it interrupts, and must return to it. Set a variable that a task \
@@ -122,6 +125,19 @@ impl<'a> Contexts<'a> {
                     line(&way).join(" -> ")
                 ));
             }
+        }
+
+        let frames = self.frames(contexts);
+        if !frames.is_empty() {
+            let what = |(context, way): &(&Context, Option<Vec<u16>>)| match way {
+                Some(way) => line(way).join(" -> "),
+                None => format!("not known, as {}", context.unknown.as_deref().unwrap_or("?")),
+            };
+            let sides = frames.iter().map(|side| format!("\n  {}: {}", side.0.name, what(side))).collect::<String>();
+            problems.push(format!(
+                "these switch to another task in a function of C that needs _bp, its frame pointer, afterwards. A switch \
+                 does not keep it{sides}\nSwitch to another task outside of such a function"
+            ));
         }
 
         let mut known = BTreeSet::new();
@@ -184,7 +200,7 @@ impl<'a> Contexts<'a> {
     /// The function with the instruction at `at`. An object of SDCC has no symbol for one that is `static`.
     fn name(&self, at: u16, names: &Names) -> String {
         let (start, name) = names.before(at).unwrap_or((0, "?"));
-        let functions = self.traces.values().flat_map(|trace| trace.frames.iter().map(|frame| frame.function));
+        let functions = self.search.traces.values().flat_map(|trace| trace.frames.iter().map(|frame| frame.function));
         let function = functions.filter(|function| (start..=at).contains(function)).max();
         match (function, self.layout.code(at)) {
             (Some(function), Some(code)) if function > start || name.starts_with('.') => {
@@ -237,7 +253,7 @@ impl<'a> Contexts<'a> {
     /// Where the handler at `entry` gets to code that is not from SDCC, if the handler itself is in C. The instructions
     /// are as in [`Conflict`].
     pub fn way_to_rust(&self, entry: u16) -> Option<Vec<u16>> {
-        let (reached, order) = self.reach(entry, &BTreeSet::new());
+        let (reached, order) = self.reach((entry, 0), &BTreeSet::new());
         let first = &self.frame((entry, 0))?.steps;
         let is_rust = |at: &u16| self.layout.code(*at).is_none();
         // The vector can come from Rust. It has a jump to the handler.
@@ -251,13 +267,60 @@ impl<'a> Contexts<'a> {
         })
     }
 
-    /// Where the handler at `entry` gets to a switch. The instructions are as in [`Conflict`].
-    fn way_to_switch(&self, entry: u16) -> Option<Vec<u16>> {
-        let (reached, order) = self.reach(entry, &BTreeSet::new());
+    /// Where the code from the frame `id` on gets to a switch. The instructions are as in [`Conflict`].
+    fn way_to_switch(&self, id: Id) -> Option<Vec<u16>> {
+        let (reached, order) = self.reach(id, &BTreeSet::new());
         order.iter().find_map(|id| {
-            let at = *self.frame(*id)?.steps.keys().find(|at| self.switches.contains_key(at))?;
+            let at = *self.frame(*id)?.steps.keys().find(|at| self.search.records.switches.contains_key(at))?;
             Some(self.chain(&reached, *id, at))
         })
+    }
+
+    /// The contexts that switch to another task where a function of C needs the frame pointer afterwards, each with the way
+    /// to the switch as in [`Conflict`]. Empty if only one does: the others leave the frame pointer as it is. Without a way
+    /// if nobody knows whether that context does it too.
+    fn frames<'c>(&self, contexts: &'c [Context]) -> Vec<(&'c Context, Option<Vec<u16>>)> {
+        let tasks = contexts.iter().filter(|context| !context.is_handler);
+        let ways = tasks.map(|context| (context, self.way_from_frame(context.entry)));
+        let ways = ways.filter(|(context, way)| way.is_some() || context.unknown.is_some()).collect::<Vec<_>>();
+        if ways.len() > 1 && ways.iter().any(|(_, way)| way.is_some()) { ways } else { Vec::new() }
+    }
+
+    /// Where the context at `entry` switches while a function of C has changed the frame pointer.
+    fn way_from_frame(&self, entry: u16) -> Option<Vec<u16>> {
+        let (reached, order) = self.reach((entry, 0), &BTreeSet::new());
+        order.iter().filter(|id| self.waiting.contains(id)).find_map(|id| {
+            let frame = self.frame(*id)?;
+            let changed = self.with_frame_pointer_changed(frame);
+            if let Some(at) = changed.iter().find(|at| self.search.records.switches.contains_key(at)) {
+                return Some(self.chain(&reached, *id, *at));
+            }
+            let mut calls = frame.calls.iter().filter(|(at, _)| changed.contains(at));
+            calls.find_map(|(at, callee)| {
+                let callee = callee.id(*id);
+                let way = self.way_to_switch(callee)?;
+                Some([self.chain(&reached, *id, *at), vec![self.frame(callee)?.function], way].concat())
+            })
+        })
+    }
+
+    /// The instructions of a frame between those with which a function of C sets the frame pointer and the `pop` that gives
+    /// the caller its value back.
+    fn with_frame_pointer_changed(&self, frame: &Frame) -> BTreeSet<u16> {
+        let writes = |step: &Step| {
+            step.uses
+                .iter()
+                .any(|(place, access)| Some(*place) == self.layout.frame_pointer && *access == Access::Write)
+        };
+        let is_end = |at: &u16| self.search.machine.byte(*at) == Ok(POP) && frame.steps.get(at).is_some_and(writes);
+        let mut waiting =
+            frame.steps.iter().filter(|(at, step)| writes(step) && !is_end(at)).map(|(at, _)| *at).collect::<Vec<_>>();
+        let mut found = BTreeSet::new();
+        while let Some(at) = waiting.pop() {
+            let next = frame.steps.get(&at).into_iter().flat_map(|step| &step.next);
+            waiting.extend(next.filter(|next| !is_end(next) && found.insert(**next)));
+        }
+        found
     }
 
     /// The way to an instruction in a frame, as in [`Conflict`].
@@ -273,7 +336,7 @@ impl<'a> Contexts<'a> {
     }
 
     fn frame(&self, (entry, index): Id) -> Option<&Frame> {
-        self.traces.get(&entry)?.frames.get(index)
+        self.search.traces.get(&entry)?.frames.get(index)
     }
 
     /// The instructions of a frame, without the functions that it jumps to if they are among `leave_out`.
@@ -288,10 +351,10 @@ impl<'a> Contexts<'a> {
         found
     }
 
-    /// The frames that run from `entry` on, and their order by the number of calls.
-    fn reach(&self, entry: u16, leave_out: &BTreeSet<u16>) -> (Reached, Vec<Id>) {
-        let (mut reached, mut order) = (Reached::from([((entry, 0), None)]), Vec::new());
-        let mut waiting = VecDeque::from([(entry, 0)]);
+    /// The frames that run from the frame `first` on, and their order by the number of calls.
+    fn reach(&self, first: Id, leave_out: &BTreeSet<u16>) -> (Reached, Vec<Id>) {
+        let (mut reached, mut order) = (Reached::from([(first, None)]), Vec::new());
+        let mut waiting = VecDeque::from([first]);
         while let Some(id) = waiting.pop_front() {
             let Some(frame) = self.frame(id) else { continue };
             order.push(id);
@@ -314,7 +377,7 @@ impl<'a> Contexts<'a> {
         let nothing = BTreeSet::new();
         // A function that switches lets others go on, whether interrupts can come or not.
         let leave_out = if scope == Scope::Interrupted { self.protected } else { &nothing };
-        let (reached, order) = self.reach(entry, leave_out);
+        let (reached, order) = self.reach((entry, 0), leave_out);
         let mut sites = BTreeMap::<_, BTreeMap<_, _>>::new();
         for id in order {
             let Some(frame) = self.frame(id).filter(|_| scope != Scope::Waiting || self.waiting.contains(&id)) else {
@@ -392,6 +455,10 @@ mod tests {
     const VARIABLES: u16 = 0x50;
     const OVERLAY: u16 = 0x58;
 
+    fn context(entry: u16, is_handler: bool) -> Context {
+        Context { name: String::new(), entry, is_handler, unknown: None }
+    }
+
     fn image(code: &[Code]) -> Vec<Chunk> {
         let mut bytes = vec![0; 0x100];
         for (at, text) in code.concat() {
@@ -442,8 +509,7 @@ mod tests {
 
     /// The instructions of the program and of the handler at 10 that use the same variable.
     fn conflicts(protected: &[u16], layout: &Layout, code: &[Code]) -> BTreeSet<[u16; 2]> {
-        let contexts =
-            [(0x00, false), (0x10, true)].map(|(entry, is_handler)| Context { name: String::new(), entry, is_handler });
+        let contexts = [(0x00, false), (0x10, true)].map(|(entry, is_handler)| context(entry, is_handler));
         with(Records::default(), layout, code, |search| {
             search.function(0x10).unwrap();
             let protected = protected.iter().copied().collect();
@@ -558,8 +624,7 @@ mod tests {
         let code: Code = &[(0x20, "8f 50 00 12 00 28 80 06"), (0x28, "c0 51 c0 52 85 50 82 22"), (0x30, "22")];
         let records = Records { unlisted: BTreeSet::from([0x40]), ..Records::default() };
         let layout = layout(&[], &[]);
-        let contexts =
-            [(0x00, false), (0x10, true)].map(|(entry, is_handler)| Context { name: String::new(), entry, is_handler });
+        let contexts = [(0x00, false), (0x10, true)].map(|(entry, is_handler)| context(entry, is_handler));
         with(records, &layout, &[BOTH, code, &[(0x40, "22")]], |search| {
             search.function(0x10).unwrap();
             let protected = BTreeSet::new();
@@ -573,10 +638,10 @@ mod tests {
 
     #[test]
     fn tasks_change_places_only_at_a_switch() {
-        let contexts = [0x00, 0x10].map(|entry| Context { name: String::new(), entry, is_handler: false });
+        let contexts = [0x00, 0x10].map(|entry| context(entry, false));
         let tasks: Code = &[(0x00, "12 00 20 80 fe"), (0x10, "12 00 20 80 fb"), (0x40, "c5 81 22")];
         let is_fine = |code: Code| {
-            let records = Records { switches: HashMap::from([(0x40, 2)]), ..Records::default() };
+            let records = Records { switches: [(0x40, 2)].into(), ..Records::default() };
             let layout = layout(&[], &[]);
             with(records, &layout, &[tasks, code], |search| {
                 search.task(0x10).unwrap();
@@ -593,6 +658,42 @@ mod tests {
         assert!(!is_fine(&[(0x20, "8f 50 12 00 40 e5 50 22")]));
         // The same through another function: mov 50, r7; lcall 28; mov a, 50; ret; 28: ljmp 40
         assert!(!is_fine(&[(0x20, "8f 50 12 00 28 e5 50 22"), (0x28, "02 00 40")]));
+    }
+
+    #[test]
+    fn tasks_that_need_the_frame_pointer_after_a_switch() {
+        /// Functions of C with a frame: push 28; mov 28, sp; lcall 40; mov sp, 28; pop 28; ret
+        const WAITS: &str = "c0 28 85 81 28 12 00 40 85 28 81 d0 28 22";
+        // The same without a call.
+        const WORKS: &str = "c0 28 85 81 28 00 00 00 85 28 81 d0 28 22";
+        let tasks: Code = &[(0x00, "12 00 20 80 fe"), (0x40, "c5 81 22"), (0x50, WAITS), (0x60, WORKS)];
+        let frames = |blink: &str, function: &str, unknown: Option<&str>| {
+            let records = Records { switches: [(0x40, 2)].into(), ..Records::default() };
+            let mut layout = layout(&[], &[]);
+            layout.frame_pointer = Some((Memory::Data, 0x28));
+            with(records, &layout, &[tasks, &[(0x10, blink), (0x20, function)]], |search| {
+                search.task(0x10).unwrap();
+                let blink = Context { unknown: unknown.map(String::from), ..context(0x10, false) };
+                let (contexts, protected) = ([context(0x00, false), blink], BTreeSet::new());
+                let frames = Contexts::new(search, &layout, &protected).frames(&contexts);
+                frames.into_iter().map(|(context, way)| (context.entry, way)).collect::<Vec<_>>()
+            })
+        };
+        // lcall 50; sjmp 10
+        let waits = "12 00 50 80 fb";
+        let main = (0x00, Some(vec![0x00, 0x20, 0x25, 0x40, 0x40]));
+        assert_eq!(frames(waits, WAITS, None), [main.clone(), (0x10, Some(vec![0x10, 0x50, 0x55, 0x40, 0x40]))]);
+        // The task switches itself, or has a function with a frame that does not wait. Then only main needs its value.
+        assert_eq!(frames("12 00 40 80 fb", WAITS, None), []);
+        assert_eq!(frames("12 00 60 12 00 40 80 f8", WAITS, None), []);
+        // Nobody knows what else the task does.
+        assert_eq!(frames("12 00 40 80 fb", WAITS, Some("it is too complex")), [main, (0x10, None)]);
+        assert_eq!(frames("12 00 40 80 fb", WORKS, Some("it is too complex")), []);
+        // A function without a frame that ends with a jump to one with a frame: ljmp 50
+        let task = (0x10, Some(vec![0x10, 0x50, 0x55, 0x40, 0x40]));
+        assert_eq!(frames(waits, "02 00 50", None), [(0x00, Some(vec![0x00, 0x20, 0x55, 0x40, 0x40])), task]);
+        // It has waited before it goes there: lcall 40; ljmp 60
+        assert_eq!(frames(waits, "12 00 40 02 00 60", None), []);
     }
 
     #[test]

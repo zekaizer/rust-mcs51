@@ -211,9 +211,10 @@ protected = ["_add"]    # the names of the symbols; what only these functions ca
 ```
 
 - Handlers interrupt the program and the tasks, and other handlers if the program sets priorities. Tasks take turns, so
-  between them only the functions count from which a task can go on to another. There `protected` changes nothing, and
-  `__reentrant` is not enough: such a function finds its locals through `_bp`, which the other task changes. Switch
-  outside of C.
+  between them only the functions count from which a task can go on to another. There `protected` changes nothing.
+- A function that is `__reentrant` finds its locals on the stack through `_bp`, and a switch does not keep that. So the
+  link fails if two tasks can switch in functions of C that have changed `_bp`. Main counts as a task. Switch outside of
+  such a function. One task may do it, and all may in functions that need no `_bp`.
 - This holds for the libraries of SDCC too. Those in its folders `*-stack-auto` are for objects compiled with
   `--stack-auto`.
 - The linker does not know when interrupts are on. A function that `main` calls before it turns them on, and a handler

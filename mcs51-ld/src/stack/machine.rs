@@ -466,12 +466,14 @@ impl State {
         byte
     }
 
-    /// Goes on after other tasks have run. The stack and the register bank are the same as before, nothing else is.
-    pub fn resume(&mut self) {
+    /// Goes on after other tasks have run. The stack, the register bank and the byte `kept` are the same as before,
+    /// nothing else is.
+    pub fn resume(&mut self, kept: Option<u8>) {
         self.scatter_stack();
-        let bank = self.direct[usize::from(PSW)];
-        self.direct.fill(Unknown);
-        self.direct[usize::from(PSW)] = bank;
+        let before = std::mem::replace(&mut self.direct, [Unknown; 256]);
+        for address in [Some(PSW), kept].into_iter().flatten().map(usize::from) {
+            self.direct[address] = before[address];
+        }
         self.carry = None;
     }
 

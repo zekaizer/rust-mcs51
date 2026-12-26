@@ -313,7 +313,7 @@ mod tests {
         let mut search = Search::new(machine, 0, records);
         search.layout = Some(&layout);
         search.program().unwrap();
-        let context = |entry, is_handler| Context { name: String::new(), entry, is_handler };
+        let context = |entry, is_handler| Context { name: String::new(), entry, is_handler, unknown: None };
         let mut contexts = vec![context(0, false)];
         for entry in records.tasks.values() {
             search.task(*entry).unwrap();

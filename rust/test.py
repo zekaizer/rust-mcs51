@@ -1695,58 +1695,79 @@ class Sdcc(unittest.TestCase):
         self.assertIn('two contexts can run _part at the same time', message)
         self.assertRegex(message, r'\n *program: .*main.* -> _part\n *interrupt 1: \w+ -> _part\n')
 
-    def test_a_c_function_that_two_tasks_call(self):
-        part = """
-            extern void pause(void);
-            __xdata unsigned char seen;
-            void part(void) {
-                unsigned char i, t[4];
-                for (i = 0; i < 4; i++) t[i] = seen + i;
-                WAIT
-                for (seen = i = 0; i < 4; i++) seen += t[i];
-            }"""
-        script = PROFILE_HERE.replace('}\n', """
-            println!("cargo::rustc-link-arg={}/part.rel", env!("CARGO_MANIFEST_DIR"));
-        }\n""")
-        source = """
-            use mcs51::task::Task;
-            unsafe extern "C" {
-                fn part();
-                #[link_name = "seen"] static mut SEEN: u8;
+    # Main and the task `blink` call `part`, which gives 4 * seen + 6. `pause` switches from one to the other.
+    TASKS = """
+        use mcs51::task::Task;
+        unsafe extern "C" {
+            fn part();
+            #[link_name = "seen"] static mut SEEN: u8;
+        }
+        #[unsafe(no_mangle)] static mut OUT: [u8; 2] = [0; 2];
+        #[unsafe(no_mangle)]
+        extern "C" fn pause() { unsafe { core::mem::zeroed::<Task<blink>>().switch() } }
+        fn sum(seed: u8) -> u8 { unsafe { SEEN = seed; part(); (&raw const SEEN).read_volatile() } }
+        #[mcs51::task]
+        fn blink(main: Task<blink>) -> ! {
+            unsafe { (&raw mut OUT).cast::<u8>().add(1).write_volatile(sum(20)) }
+            loop { unsafe { main.switch() } }
+        }
+        #[mcs51::entry]
+        fn main(blink: Task<blink>) -> ! {
+            unsafe {
+                (&raw mut OUT).cast::<u8>().write_volatile(sum(1));
+                blink.switch();
             }
-            #[unsafe(no_mangle)] static mut OUT: [u8; 2] = [0; 2];
-            #[unsafe(no_mangle)]
-            extern "C" fn pause() { unsafe { core::mem::zeroed::<Task<blink>>().switch() } }
-            fn sum(seed: u8) -> u8 { unsafe { SEEN = seed; part(); (&raw const SEEN).read_volatile() } }
-            #[mcs51::task]
-            fn blink(main: Task<blink>) -> ! {
-                unsafe { (&raw mut OUT).cast::<u8>().add(1).write_volatile(sum(20)) }
-                loop { unsafe { main.switch() } }
-            }
-            #[mcs51::entry]
-            fn main(blink: Task<blink>) -> ! {
-                unsafe {
-                    (&raw mut OUT).cast::<u8>().write_volatile(sum(1));
-                    blink.switch();
-                }
-                loop {}
-            }"""
-        def project(wait, profile=''):
-            p = Crate.project(self, source, profile)
-            (p.path / 'part.c').write_text(part.replace('WAIT', wait))
-            (p.path / 'build.rs').write_text(script)
-            self.compile(p, 'part.c')
-            return p
+            loop {}
+        }"""
+    WITH_AN_ARRAY = """{
+            unsigned char i, t[4];
+            for (i = 0; i < 4; i++) t[i] = seen + i;
+            WAIT
+            for (seen = i = 0; i < 4; i++) seen += t[i];
+        }"""
 
-        with self.subTest('nobody waits in it'):
-            folder = project('').build()
-            self.assertEqual(simulate_symbol(folder / 'app.hex', '_OUT', 2), bytes([4 * 1 + 6, 4 * 20 + 6]))
+    def tasks(self, body, profile='', source=TASKS, options=()):
+        p = Crate.project(self, source, profile)
+        (p.path / 'part.c').write_text(f'extern void pause(void); __xdata unsigned char seen; void part(void) {body}')
+        (p.path / 'build.rs').write_text(PROFILE_HERE.replace('}\n', """
+            println!("cargo::rustc-link-arg={}/part.rel", env!("CARGO_MANIFEST_DIR"));
+            println!("cargo::rustc-link-search=%s/small");
+            println!("cargo::rustc-link-lib=sdcc");
+        }\n""" % SDCC_LIBRARIES))
+        self.compile(p, 'part.c', *options)
+        return p
+
+    def check_tasks(self, project):
+        self.assertEqual(simulate_symbol(project.build() / 'app.hex', '_OUT', 2), bytes([4 * 1 + 6, 4 * 20 + 6]))
+
+    def test_a_c_function_that_two_tasks_call(self):
+        self.check_tasks(self.tasks(self.WITH_AN_ARRAY.replace('WAIT', '')))
         for profile in ['', '[interrupts]\nprotected = ["_part"]\n']:
             with self.subTest('both wait in it', profile=profile):
-                message = project('pause();', profile).rejected()
+                message = self.tasks(self.WITH_AN_ARRAY.replace('WAIT', 'pause();'), profile).rejected()
                 self.assertIn('two contexts can run _part at the same time', message)
                 self.assertRegex(message, r'\n *program: .*main.* -> _part\n *task blink: .*blink.* -> _part\n'
                                           r' *No task may switch to another one in such a function\n')
+
+    def test_a_c_function_with_a_frame_in_which_tasks_wait(self):
+        """Its locals are on the stack, but it finds them through `_bp`."""
+        waits = self.WITH_AN_ARRAY.replace('WAIT', 'pause();')
+        for name, body, options in [('reentrant', '__reentrant ' + waits, ()), ('stack', waits, ['--stack-auto'])]:
+            for profile in ['', '[stack]\nsize = 60\n[tasks.blink]\nsize = 60\n']:
+                with self.subTest(name, profile=profile):
+                    message = self.tasks(body, profile, options=options).rejected()
+                    self.assertRegex(message, r'error: these switch to another task in a function of C that needs _bp, its '
+                                              r'frame pointer, afterwards\. A switch does not keep it\n'
+                                              r' *program: .*main.* -> _part -> _pause -> __mcs51_task_swap\n'
+                                              r' *task blink: .*blink.* -> _part -> _pause -> __mcs51_task_swap\n'
+                                              r' *Switch to another task outside of such a function\n')
+                    self.assertNotIn('it is not known how much stack', message)
+        with self.subTest('only main'):
+            self.check_tasks(self.tasks('__reentrant ' + waits, source=self.TASKS.replace('sum(20)', '4 * 20 + 6')))
+        with self.subTest('no frame'):
+            p = self.tasks('__reentrant { unsigned char n = seen; pause(); seen = 4 * n + 6; }')
+            self.assertNotIn('_bp', (p.path / 'part.asm').read_text())
+            self.check_tasks(p)
 
     def test_a_handler_in_c_that_calls_rust(self):
         """It does not save the registers of Rust."""
