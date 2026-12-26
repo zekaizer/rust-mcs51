@@ -9,3 +9,8 @@ publish = false
 [[example]]
 name = "checksum"
 test = true
+
+[[test]]
+name = "ucsim"
+path = "tests/ucsim/main.rs"
+harness = false
