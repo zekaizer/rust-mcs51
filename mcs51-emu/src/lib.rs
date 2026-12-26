@@ -19,10 +19,12 @@ mod image;
 mod machine;
 pub mod peripherals;
 pub mod pins;
+mod recorder;
 mod registers;
 pub mod sfr;
 
 pub use device::{Bus, Device};
 pub use image::Image;
 pub use machine::{Bit, Config, Fault, Interrupt, Machine};
+pub use recorder::{Access, Address, Effect, Recorder};
 pub use registers::Registers;
