@@ -29,7 +29,7 @@
 #define REENT __reentrant
 #else
 #define REENT
-#define XMEM
+#define XMEM __attribute__((address_space(4)))
 #define NOINLINE __attribute__((noinline))
 #define MEMSET __builtin_memset
 #endif

@@ -4,7 +4,7 @@
 #define XMEM __xdata
 #define NOINLINE
 #else
-#define XMEM
+#define XMEM __attribute__((address_space(4)))
 #define NOINLINE __attribute__((noinline))
 #endif
 #define IN ((volatile XMEM uint8_t *)0x7D00)

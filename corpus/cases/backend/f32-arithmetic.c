@@ -8,8 +8,8 @@
 #else
 #define NI __attribute__((noinline))
 #endif
-#define IN ((volatile uint8_t *)0x7D00)
-#define OUT ((volatile uint8_t *)0x7C00)
+#define IN ((volatile __attribute__((address_space(4))) uint8_t *)0x7D00)
+#define OUT ((volatile __attribute__((address_space(4))) uint8_t *)0x7C00)
 static uint8_t pos;
 static void put(float v) { union { float f; uint8_t b[4]; } x; x.f = v; for (uint8_t i = 0; i < 4; i++) OUT[pos++] = x.b[i]; }
 NI static float op(uint8_t k, float a, float b) { switch (k) { case 0: return a + b; case 1: return a - b; case 2: return a * b; default: return a / b; } }

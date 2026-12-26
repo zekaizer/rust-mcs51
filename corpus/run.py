@@ -1,15 +1,18 @@
 #!/usr/bin/env python3
 """Compiles the cases of the corpus for the 8051, runs them in ucsim and compares what they write.
 
-usage: run.py [-j N] [-O LEVELS] [-k WORK_DIR] [--interrupts] [FILE or DIR]...     default: every file of corpus/cases
+usage: run.py [-j N] [-O LEVELS] [-m xdata|idata|both] [-k WORK_DIR] [--interrupts] [FILE or DIR]...
+                                                                            default: every file of corpus/cases
 
 A case is a .ll, .c or .rs file that defines `run_tests` and says in comments what to expect:
     RUN: ARGS => 05 7f        these bytes at XDATA 0x7C00 when the program halts
     REJECT: ARGS => TEXT      the build fails with a message that contains TEXT
     XFAIL: ARGS => 05 7f      a RUN that is known to fail; an error once it passes
-ARGS go to clang or rustc and may be empty. The program is called twice, with the input vectors of support/crt0.s at
-XDATA 0x7D00. It fails as well when it does not halt, runs out of stack or loses a register that a callee keeps. With
-debug information (-g, -Cdebuginfo=N) it also fails when the DWARF is not valid or the image is not the same without it.
+ARGS go to clang or rustc and may be empty. A line holds for both meanings of a plain pointer, -mcs51-ram=xdata and
+-mcs51-ram=idata (docs/adr/0003); `RUN(idata): ...` holds for one of them. The program is called twice, with the input
+vectors of support/crt0.s at XDATA 0x7D00. It fails as well when it does not halt, runs out of stack or loses a
+register that a callee keeps. With debug information (-g, -Cdebuginfo=N) it also fails when the DWARF is not valid or
+the image is not the same without it.
 
 Cases reach their input and output through `#include "io.h"` (IN, OUT, put, put16, in16) or `use io::*;` (inp, in16, arr,
 put, put16; the crate has the panic handler). Both name XDATA, so the case does not depend on what a plain pointer means.
@@ -28,7 +31,6 @@ RT = os.environ.get('MCS51_RT', str(ROOT / 'rt/mcs51/libmcs51rt.a'))
 INPUT = bytes.fromhex('7f80ffff0080010000 80fdff2103fa09'.replace(' ', ''))  # the second vector of crt0.s
 DATALAYOUT = ('e-p:16:8-p1:8:8-p2:8:8-p3:8:8-p4:16:8-p5:16:8-p6:8:8-p7:8:8-p8:32:8-A2-'
               'i1:8-i8:8-i16:8-i32:8-i64:8-f32:8-f64:8-n8:16')
-RAM = '-mcs51-ram=xdata'  # what plain pointers mean, docs/adr/0003
 LEVELS = {'ll': '02', 'c': '02', 'rs': 'z'}
 
 
@@ -40,6 +42,7 @@ class BuildError(Exception):
 class Case:
     path: pathlib.Path
     kind: str            # RUN, REJECT or XFAIL
+    rams: list           # the meanings of a plain pointer it holds for
     args: list
     expect: str
 
@@ -57,10 +60,11 @@ class Outcome:
 
 
 def cases(path):
-    found = re.findall(r'^\s*(?://|;)\s*(RUN|REJECT|XFAIL):(.*?)=>[ \t]*(.*?)\s*$', path.read_text(), re.M)
+    found = re.findall(r'^\s*(?://|;)\s*(RUN|REJECT|XFAIL)(?:\((xdata|idata)\))?:(.*?)=>[ \t]*(.*?)\s*$', path.read_text(), re.M)
     if not found:
         raise SystemExit(f'{path}: no RUN, REJECT or XFAIL line')
-    return [Case(path, kind, shlex.split(args), expect) for kind, args, expect in found]
+    return [Case(path, kind, [ram] if ram else ['xdata', 'idata'], shlex.split(args), expect)
+            for kind, ram, args, expect in found]
 
 
 def tool(cmd, cwd, timeout=120, env=None):
@@ -84,15 +88,16 @@ def retarget(ir):
     return re.sub(r' "target-(?:cpu|features)"="[^"]*"', '', ir)
 
 
-def build(source, work, level, args=(), interrupts=False):
-    """Builds the image work/t.elf and work/t.ihx from a .ll, .c or .rs file."""
+def build(source, work, level, args=(), ram='xdata', interrupts=False):
+    """Builds the image work/t.elf and work/t.ihx from a .ll, .c or .rs file. `ram` is what plain pointers mean."""
     work.mkdir(parents=True, exist_ok=True)
     script = HERE / 'support/xdata.ld'
     crt0 = work / 'crt0.o'
     tool([BIN / 'llvm-mc', '-triple=mcs51', '-filetype=obj', HERE / 'support/crt0.s', '-o', crt0], work)
     link = ['-T', script, '--gc-sections', '-Map=t.map']
     if interrupts:
-        tool([BIN / 'llc', '-O2', '-filetype=obj', HERE / 'support/interrupts.ll', '-o', 'interrupts.o'], work)
+        tool([BIN / 'llc', f'-mcs51-ram={ram}', '-O2', '-filetype=obj', HERE / 'support/interrupts.ll', '-o',
+              'interrupts.o'], work)
         link += ['--wrap=run_tests', work / 'interrupts.o']
     if source.suffix == '.rs':
         tool([BIN / 'llvm-as', HERE / 'support/io.ll', '-o', 'io.bc'], work)
@@ -100,7 +105,7 @@ def build(source, work, level, args=(), interrupts=False):
         rustc = [RUSTC, '-Zunstable-options', '--edition=2024', '--target=mcs51-unknown-none', f'-Copt-level={level}',
                  '-Cpanic=abort', '-Awarnings', '-Ccodegen-units=1']
         tool([*rustc, '--crate-type=rlib', HERE / 'support/io.rs', '-o', 'libio.rlib'], work, env=env)
-        flags = [f'-Clink-arg={a}' for a in ['-melf32-mcs51', '-mllvm', RAM, crt0, 'io.bc', *link]]
+        flags = [f'-Clink-arg={a}' for a in ['-melf32-mcs51', '-mllvm', f'-mcs51-ram={ram}', crt0, 'io.bc', *link]]
         # RT comes before the crates: compiler_builtins has a memcpy too, and lld takes the first one.
         tool([*rustc, '-Clto=fat', f'-Clinker={BIN / "ld.lld"}', f'-Zpre-link-arg={RT}', *flags,
               '--extern=io=libio.rlib', *args, source, '-o', 't.elf'], work, env=env)
@@ -114,7 +119,7 @@ def build(source, work, level, args=(), interrupts=False):
                   '-emit-llvm', source, '-o', 'm.ll'], work)
             ir = work / 't.ll'
             ir.write_text(retarget((work / 'm.ll').read_text()))
-        tool([BIN / 'llc', RAM, f'-O{level}', '-filetype=obj', ir, '-o', 't.o'], work)
+        tool([BIN / 'llc', f'-mcs51-ram={ram}', f'-O{level}', '-filetype=obj', ir, '-o', 't.o'], work)
         tool([BIN / 'ld.lld', '-m', 'elf32-mcs51', *link, 'crt0.o', 't.o', RT, '-o', 't.elf'], work)
     tool([BIN / 'llvm-objcopy', '-O', 'ihex', 't.elf', 't.ihx'], work)
 
@@ -127,7 +132,7 @@ def simulate(work, timeout=20):
         if addr:
             sym[name] = int(addr[0], 16)
     start = sym['__stack_start'] & 0xff
-    rom = sum(int(m[1]) for m in re.finditer(r'(?m)^\.(?:vectors|vector\d+|text|data) +(\d+)',
+    rom = sum(int(m[1]) for m in re.finditer(r'(?m)^\.(?:vectors|vector\d+|text|data|idata) +(\d+)',
                                              tool([BIN / 'llvm-size', '-A', 't.elf'], work)))
     cmds = [f'break 0x{sym["halt"] & 0xffff:04x}', 'run', 'dump xram 0x7c00 0x7cff', 'dump xram 0x7d00 0x7d0f',
             'dump iram 0 0xff', 'dump sfr 0x81 0x81', 'state', 'quit']
@@ -160,21 +165,21 @@ def simulate(work, timeout=20):
     return result
 
 
-def debug_problem(case, level, work, interrupts):
+def debug_problem(case, level, ram, work, interrupts):
     """What is wrong with the debug information of work/t.elf, or ''."""
     verify = subprocess.run([str(BIN / 'llvm-dwarfdump'), '--verify', 't.elf'], cwd=work, capture_output=True, text=True)
     if verify.returncode or 'No errors.' not in verify.stdout:
         return 'llvm-dwarfdump --verify: ' + ' | '.join(re.findall(r'error: .*', verify.stdout + verify.stderr)[:3])
     plain = [a for a in case.args if not re.match(r'-g|-Cdebuginfo=', a)]
-    build(case.path, work / 'plain', level, plain, interrupts)
+    build(case.path, work / 'plain', level, plain, ram, interrupts)
     same = (work / 'plain/t.ihx').read_bytes() == (work / 't.ihx').read_bytes()
     return '' if same else 'debug information changes the image'
 
 
-def judge(case, level, work, interrupts):
+def judge(case, level, ram, work, interrupts):
     """'' when the case behaves as its comment says, else what is wrong. The second value is the size of the image."""
     try:
-        build(case.path, work, level, case.args, interrupts)
+        build(case.path, work, level, case.args, ram, interrupts)
     except BuildError as e:
         if case.kind == 'REJECT':
             return ('' if case.expect in str(e) else f'fails with another message: {e}'), 0
@@ -183,7 +188,7 @@ def judge(case, level, work, interrupts):
         return 'builds, but must be rejected', 0
     r = simulate(work, 120 if interrupts else 20)
     if not r.problem and any(re.match(r'-g|-Cdebuginfo=', a) for a in case.args):
-        r.problem = debug_problem(case, level, work, interrupts)
+        r.problem = debug_problem(case, level, ram, work, interrupts)
     want = bytes.fromhex(case.expect)
     wrong = r.problem or (f'\n    want {want.hex(" ")}\n    got  {r.out[:len(want)].hex(" ")}'
                           if r.out[:len(want)] != want else '')
@@ -196,6 +201,7 @@ def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument('-j', type=int, default=8)
     ap.add_argument('-O', help='optimization levels, such as 02 or z; default: 0 and 2 for .ll and .c, z for .rs')
+    ap.add_argument('-m', choices=['xdata', 'idata', 'both'], default='both', help='what plain pointers mean')
     ap.add_argument('-k', type=pathlib.Path, help='keep the work files here')
     ap.add_argument('--interrupts', action='store_true',
                     help='run an interrupt handler after every instruction; leaves out interrupt-*, and ops/*.ll, '
@@ -205,18 +211,19 @@ def main():
     files = sorted(f.resolve() for p in a.paths
                    for f in ([p] if p.is_file() else p.rglob('*')) if f.suffix in ('.ll', '.c', '.rs')
                    and not (a.interrupts and (f.name.startswith('interrupt-') or f.match('ops/*.ll'))))
-    todo = [(c, l) for f in files for c in cases(f) for l in a.O or LEVELS[f.suffix[1:]]]
+    todo = [(c, l, r) for f in files for c in cases(f) for r in c.rams if a.m in (r, 'both')
+            for l in a.O or LEVELS[f.suffix[1:]]]
     if not todo:
         raise SystemExit('no cases')
     with tempfile.TemporaryDirectory() as tmp, concurrent.futures.ThreadPoolExecutor(a.j) as pool:
         base = (a.k or pathlib.Path(tmp)).resolve()
-        results = list(pool.map(lambda t: judge(t[1][0], t[1][1], base / f'{t[0]:05}', a.interrupts), enumerate(todo)))
+        results = list(pool.map(lambda t: judge(*t[1], base / f'{t[0]:05}', a.interrupts), enumerate(todo)))
     bad = 0
-    for (case, level), (wrong, _) in zip(todo, results):
+    for (case, level, ram), (wrong, _) in zip(todo, results):
         if wrong:
             bad += 1
-            print(f'FAIL {case} -O{level}: {wrong}')
-    known = sum(c.kind == 'XFAIL' for c, _ in todo)
+            print(f'FAIL {case} -O{level} {ram}: {wrong}')
+    known = sum(c.kind == 'XFAIL' for c, _, _ in todo)
     print(f'{len(todo) - bad} of {len(todo)} pass, {known} of them known failures; '
           f'{sum(rom for _, rom in results)} bytes of code')
     sys.exit(bad > 0)

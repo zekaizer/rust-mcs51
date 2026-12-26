@@ -1,7 +1,7 @@
 // RUN: => 00 05 80 80 00 00 ff
 #include <stdint.h>
-#define IN ((volatile uint8_t *)0x7D00)
-#define OUT ((volatile uint8_t *)0x7C00)
+#define IN ((volatile __attribute__((address_space(4))) uint8_t *)0x7D00)
+#define OUT ((volatile __attribute__((address_space(4))) uint8_t *)0x7C00)
 #define NI __attribute__((noinline))
 #define FILL uint8_t b[8]; for (uint8_t j = 0; j < 8; j++) b[j] = IN[j]; OUT[15] = b[IN[8] & 7];
 NI uint8_t ret0(void) { FILL return 0; }

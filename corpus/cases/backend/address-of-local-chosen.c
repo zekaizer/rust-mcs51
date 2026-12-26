@@ -4,8 +4,8 @@
 // RUN: -DT=4 => f0 a8 fd a3
 #include <stdint.h>
 /* The address of a local chosen by a condition. Stays inside the function. */
-#define IN ((volatile uint8_t *)0x7D00)
-#define OUT ((volatile uint8_t *)0x7C00)
+#define IN ((volatile __attribute__((address_space(4))) uint8_t *)0x7D00)
+#define OUT ((volatile __attribute__((address_space(4))) uint8_t *)0x7C00)
 #ifdef __SDCC
 #define NI
 #else

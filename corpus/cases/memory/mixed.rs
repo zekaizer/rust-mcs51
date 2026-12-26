@@ -5,7 +5,7 @@
 // RUN: --cfg 't="pointer"' => 03 25 7a 16 25 16
 // XFAIL: --cfg 't="behind"' => 05 03 34 04 80 03 ff 04
 // RUN: --cfg 't="empty"' => 0a 77 77 0a 77 77
-// XFAIL: --cfg 't="returned"' => 6f 6e f0 69 64 6c 65 05 6f 66 66 34 6f 66 66 7f 69 64 6c 65 80 6f 6e ff
+// RUN: --cfg 't="returned"' => 6f 6e f0 69 64 6c 65 05 6f 66 66 34 6f 66 66 7f 69 64 6c 65 80 6f 6e ff
 // REJECT: --cfg 't="kept"' => constant 'mixed::c::TABLE'
 // REJECT: --cfg 't="text"' => ("off")
 // REJECT: --cfg 't="written"' => writes to constant

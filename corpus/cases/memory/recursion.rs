@@ -1,7 +1,8 @@
 // RUN: --cfg 't="own"' => e0 0a 34 92 4c fe 80 ff fe c4
 // RUN: --cfg 't="shared"' => 00 05 07 12 34 34 3b 56 78 92 a7 f0 00 00 00 01 7f 80 80 80 fd ff ff ff
 // RUN: --cfg 't="iterative"' => 11 00 0e 00 5d 00 93 6a fe 00 81 00 fe 00 fe 00
-// REJECT: --cfg 't="both"' => recursion::c::walk' can be active more than once (it can call itself)
+// RUN(idata): --cfg 't="both"' => a8 a3
+// REJECT(xdata): --cfg 't="both"' => recursion::c::walk' can be active more than once (it can call itself)
 //! Locals of functions that can be active more than once: each call has its own.
 //! The expected bytes come from the same source built for the host.
 #![no_std]
@@ -114,6 +115,6 @@ mod c {
         if n == 0 { sum(&here) } else { walk(n - 1, &here) }
     }
     pub fn run() {
-        put(walk(3, &List(7, None)));
+        put(walk(3, &List(inp(4), None)));
     }
 }

@@ -8,8 +8,8 @@ define internal i8 @f(i16 %i) noinline {
   br label %fill
 fill:
   %j = phi i16 [ 0, %0 ], [ %j1, %fill ]
-  %q = getelementptr i8, ptr inttoptr (i16 32000 to ptr), i16 %j
-  %v = load volatile i8, ptr %q
+  %q = getelementptr i8, ptr addrspace(4) inttoptr (i16 32000 to ptr addrspace(4)), i16 %j
+  %v = load volatile i8, ptr addrspace(4) %q
   %p = getelementptr i8, ptr %a, i16 %j
   store volatile i8 %v, ptr %p
   %j1 = add nuw i16 %j, 1
@@ -26,10 +26,10 @@ done:
   ret i8 %r
 }
 define void @run_tests() {
-  %i = load volatile i8, ptr inttoptr (i16 32002 to ptr)
+  %i = load volatile i8, ptr addrspace(4) inttoptr (i16 32002 to ptr addrspace(4))
   %k = and i8 %i, 1
   %z = zext i8 %k to i16
   %r = call i8 @f(i16 %z)
-  store volatile i8 %r, ptr inttoptr (i16 31744 to ptr)
+  store volatile i8 %r, ptr addrspace(4) inttoptr (i16 31744 to ptr addrspace(4))
   ret void
 }

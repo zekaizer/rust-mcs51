@@ -18,6 +18,27 @@ __mcs51_start:
   dec a
   mov sp, a
 
+  mov dptr, #__mcs51_idata_load
+  mov r0, #__mcs51_idata_start
+.Lidata:
+  mov a, r0
+  xrl a, #__mcs51_idata_end
+  jz .Libss
+  clr a
+  movc a, @a+dptr
+  mov @r0, a
+  inc dptr
+  inc r0
+  sjmp .Lidata
+.Libss:
+  mov a, r0
+  xrl a, #__stack_start
+  jz .Lxdata
+  mov @r0, #0
+  inc r0
+  sjmp .Libss
+
+.Lxdata:
   mov dptr, #__mcs51_data_start
   mov r2, dpl
   mov r3, dph

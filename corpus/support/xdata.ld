@@ -1,3 +1,4 @@
+/* An 8052 with 256 bytes of internal RAM and XDATA at 0x0100. Globals can be in either, whatever plain pointers mean. */
 ENTRY(reset)
 MEMORY {
   CODE (rx) : ORIGIN = 0, LENGTH = 0x10000
@@ -29,10 +30,16 @@ SECTIONS {
     __bss_end = .;
   } > XRAM
   /* Virtual registers: 0x30..0x47. */
-  .mcs51_data1 0x48 (NOLOAD) : {
+  .idata 0x48 : {
+    __mcs51_idata_start = .;
+    *(.mcs51.data1 .mcs51.data2)
+    __mcs51_idata_end = .;
+  } > DATA_RAM AT> CODE
+  __mcs51_idata_load = LOADADDR(.idata);
+  .ibss (NOLOAD) : {
     *(.mcs51.data1.bss .mcs51.data2.bss)
     __stack_start = .;
   } > DATA_RAM
-  .unsupported : { *(.mcs51.data1 .mcs51.data2 .mcs51.pdata* .mcs51.bit*) }
+  .unsupported : { *(.mcs51.pdata* .mcs51.bit*) }
 }
-ASSERT(SIZEOF(.unsupported) == 0, "initialized DATA, PDATA or BIT globals: startup code does not handle them")
+ASSERT(SIZEOF(.unsupported) == 0, "PDATA or BIT globals: startup code does not handle them")

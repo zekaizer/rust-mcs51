@@ -12,8 +12,8 @@
 #else
 #define NI __attribute__((noinline))
 #endif
-#define IN ((volatile uint8_t *)0x7D00)
-#define OUT ((volatile uint8_t *)0x7C00)
+#define IN ((volatile __attribute__((address_space(4))) uint8_t *)0x7D00)
+#define OUT ((volatile __attribute__((address_space(4))) uint8_t *)0x7C00)
 static uint8_t pos;
 static void put(uint8_t v) { OUT[pos++] = v; }
 struct s { uint8_t a; uint16_t b; uint8_t c[5]; };
