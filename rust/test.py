@@ -1,0 +1,486 @@
+#!/usr/bin/env python3
+"""Tests of the toolchain as its user sees it: cargo builds small programs, ucsim runs their images.
+
+usage: rust/test.py [-t FOLDER] [unittest arguments, such as -k PATTERN]
+  -t FOLDER  test this toolchain. Without it, rust/build.sh makes two new ones first (what it needs, it says itself).
+Needs s51, the simulator of ucsim, and llvm-mc of llvm/build. `cargo` is started from the folder itself, so rustup stays as it is.
+"""
+import os
+import pathlib
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+import unittest
+
+RUST = pathlib.Path(__file__).resolve().parent
+REPO = RUST.parent
+TARGET = 'mcs51-unknown-none'
+MC = pathlib.Path(os.environ.get('MCS51_BIN', REPO / 'llvm/build/bin')) / 'llvm-mc'
+
+MANIFEST = '[package]\nname = "app"\nversion = "0.1.0"\nedition = "2024"\n[features]\nother = []\n[workspace]\n' \
+           '[profile.release]\nopt-level = "z"\n'
+CONFIG = f'[build]\ntarget = "{TARGET}"\n'
+PROFILE_HERE = 'fn main() {\n    println!("cargo::rustc-link-search={}", env!("CARGO_MANIFEST_DIR"));\n' \
+               '    println!("cargo::rerun-if-changed=mcs51.toml");\n}\n'
+HEAD = '#![no_std]\n#![no_main]\n#[panic_handler]\nfn panic(_: &core::panic::PanicInfo) -> ! { loop {} }\n'
+
+
+def program(body, items=''):
+    """A program that runs `body` and then stops. `out(byte)` stores the next result in OUT."""
+    return HEAD + '''
+        #[unsafe(no_mangle)] static mut OUT: [u8; 32] = [0; 32];
+        #[unsafe(no_mangle)] static mut COUNT: u8 = 0;
+        #[inline(never)]
+        fn out(byte: u8) {
+            unsafe {
+                let n = (&raw mut COUNT).read_volatile();
+                (&raw mut OUT).cast::<u8>().add(n as usize).write_volatile(byte);
+                (&raw mut COUNT).write_volatile(n + 1);
+            }
+        }
+    ''' + items + '#[unsafe(no_mangle)] extern "C" fn main() -> ! {\n' + body + '\nloop {}\n}\n'
+
+
+def cargo(folder, *args, toolchain=None):
+    """Runs cargo as rustup would: with the tools of one toolchain, and without settings of the tester."""
+    env = {k: v for k, v in os.environ.items() if not k.startswith(('RUST', 'MCS51', 'CARGO_'))}
+    env |= {'PATH': f'{toolchain or Project.toolchain}/bin:/usr/bin:/bin'}
+    env |= {k: os.environ[k] for k in ('CARGO_HOME', 'CARGO_NET_OFFLINE') if k in os.environ}
+    return subprocess.run(['cargo', *args], cwd=folder, env=env, text=True, capture_output=True)
+
+
+class Project:
+    """A package in a folder of its own, removed at the end of the test."""
+
+    toolchain: pathlib.Path
+
+    def __init__(self, test, files):
+        self.path = pathlib.Path(tempfile.mkdtemp(prefix='mcs51-test-'))
+        test.addCleanup(shutil.rmtree, self.path)
+        self.write({'Cargo.toml': MANIFEST, '.cargo/config.toml': CONFIG, **files})
+        self.test = test
+
+    def write(self, files):
+        for name, text in files.items():
+            (self.path / name).parent.mkdir(parents=True, exist_ok=True)
+            (self.path / name).write_text(text)
+
+    def build(self, *args, **kwargs):
+        """Builds without a warning and returns the folder of the results."""
+        args = args or ('--release',)
+        r = cargo(self.path, 'build', *args, **kwargs)
+        if r.returncode:
+            raise AssertionError(r.stderr)
+        self.test.assertNotIn('warning', r.stderr)
+        return self.path / 'target' / TARGET / ('release' if '--release' in args else 'debug')
+
+    def rejected(self, *args):
+        """The messages of a build that must fail, and must leave no image."""
+        r = cargo(self.path, 'build', '--release', *args)
+        self.test.assertNotEqual(r.returncode, 0, 'builds, but must be rejected')
+        self.test.assertEqual([p for p in self.path.glob('target/**/*') if p.suffix in ('.hex', '.elf')], [])
+        return r.stderr
+
+
+def symbols(image):
+    table = {}
+    for line in image.with_suffix('.map').read_text().splitlines():
+        if m := re.match(r' *([0-9a-f]+) +[0-9a-f]+ +[0-9a-f]+ +\d+ .{12} {17}(\S+)$', line):
+            table[m[2]] = int(m[1], 16)
+    return table
+
+
+def simulate(image, address, size, steps=100000):
+    """XDATA from `address` after `steps` instructions of the Intel HEX file `image`. RAM starts with any contents."""
+    commands = f'step {steps}\ndump xram {address} {address + size - 1}\nquit\n'
+    log = subprocess.run(['s51', '-t', '8052', image], input=commands, text=True, capture_output=True, errors='replace',
+                         timeout=60).stdout
+    dump = {}
+    for m in re.finditer(r'(?m)^0x([0-9a-f]{4}) +((?:[0-9a-f]{2} )+)', log.split('Simulated')[-1]):
+        dump |= {int(m[1], 16) + i: int(b, 16) for i, b in enumerate(m[2].split())}
+    return bytes(dump[address + i] for i in range(size))
+
+
+def results(image):
+    """What a `program` passed to `out`."""
+    at = symbols(image)
+    count = simulate(image, at['COUNT'], 1)[0]
+    return simulate(image, at['OUT'], count) if count else b''
+
+
+def code(image):
+    """The bytes of an Intel HEX file by address."""
+    out = {}
+    for line in image.read_text().splitlines():
+        record = bytes.fromhex(line[1:])
+        assert sum(record) & 0xff == 0, f'checksum of {line}'
+        if record[3] == 0:
+            out |= {int.from_bytes(record[1:3], 'big') + i: b for i, b in enumerate(record[4:-1])}
+    return out
+
+
+class Hello(unittest.TestCase):
+    """examples/hello, in its place, because it uses the crate `mcs51` beside it."""
+
+    def greets(self, profile):
+        target = pathlib.Path(tempfile.mkdtemp(prefix='mcs51-test-'))
+        self.addCleanup(shutil.rmtree, target)
+        r = cargo(REPO / 'examples/hello', 'build', '--locked', '--profile', profile, '--target-dir', target)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        image = target / TARGET / ('debug' if profile == 'dev' else profile) / 'hello.hex'
+        subprocess.run(['s51', '-t', 'C52', '-X', '11.0592M', '-S', f'uart=0,in=/dev/null,out={target}/sent', image],
+                       input='step 1 s\nquit\n', text=True, capture_output=True, timeout=60)
+        self.assertEqual((target / 'sent').read_bytes(), b'Hello, 8051!\r\n')
+
+    def test_release(self):
+        self.greets('release')
+
+    def test_dev(self):
+        self.greets('dev')
+
+
+class Outputs(unittest.TestCase):
+    def test_all_files_hold_the_same_image(self):
+        folder = Project(self, {'src/main.rs': program('out(7);')}).build()
+        image = code(folder / 'app.hex')
+        binary = (folder / 'app.bin').read_bytes()
+        self.assertEqual(len(binary), max(image) + 1)
+        self.assertEqual({a: binary[a] for a in image}, image)
+        self.assertIn(f'CODE   {len(image):6}', (folder / 'app.size').read_text())
+        self.assertTrue((folder / 'app.elf').exists())
+
+    def test_image_follows_the_features(self):
+        """cargo links nothing when it goes back to features it has built before."""
+        p = Project(self, {'src/main.rs': program('out(if cfg!(feature = "other") { 2 } else { 1 });')})
+        for features, expected in [((), 1), (('--features', 'other'), 2), ((), 1), (('--features', 'other'), 2)]:
+            folder = p.build('--release', *features)
+            self.assertEqual(results(folder / 'app.hex'), bytes([expected]))
+
+    def test_examples_have_a_folder_of_their_own(self):
+        p = Project(self, {'src/main.rs': program('out(1);'), 'examples/app.rs': program('out(2);')})
+        for _ in range(2):
+            p.build('--release', '--bins')
+            folder = p.build('--release', '--examples')
+            self.assertEqual(results(folder / 'app.hex'), b'\1')
+            self.assertEqual(results(folder / 'examples/app.hex'), b'\2')
+
+
+class Rust(unittest.TestCase):
+    def run_program(self, *args, **files):
+        folder = Project(self, {'src/main.rs': program(*args), **files}).build()
+        return results(folder / 'app.hex')
+
+    def test_statics_have_their_values(self):
+        self.assertEqual(self.run_program(
+            'unsafe { for p in [&raw mut SET, &raw mut CLEAR] { out(p.read_volatile()); } }',
+            '#[unsafe(no_mangle)] static mut SET: u8 = 0xa5; #[unsafe(no_mangle)] static mut CLEAR: u8 = 0;'),
+            b'\xa5\0')
+
+    def test_c_types_are_those_of_sdcc(self):
+        self.assertEqual(self.run_program('''
+            use core::ffi::*;
+            out(size_of::<c_short>() as u8); out(size_of::<c_int>() as u8); out(size_of::<c_long>() as u8);
+            out(size_of::<c_longlong>() as u8); out(size_of::<c_float>() as u8); out(size_of::<c_double>() as u8);
+            out(size_of::<*const c_void>() as u8); out(c_char::MIN as u8);'''), bytes([2, 2, 4, 8, 4, 4, 2, 0]))
+
+    def test_the_host_sees_a_stable_compiler(self):
+        """Build scripts and procedural macros are compiled as by the stable release."""
+        r = Project(self, {'src/main.rs': program('out(0);'), 'build.rs': '#![feature(rustc_private)]\nfn main() {}'})
+        self.assertIn('may not be used on the stable release channel', r.rejected())
+
+
+class CAbi(unittest.TestCase):
+    def rustc(self, source, *args):
+        p = Project(self, {'lib.rs': '#![no_std]\n' + source})
+        r = subprocess.run([Project.toolchain / 'bin/rustc', '--target', TARGET, '--edition=2024', '--crate-type=lib',
+                            '-O', 'lib.rs', *args], cwd=p.path, text=True, capture_output=True)
+        return p.path, r
+
+    def test_shapes(self):
+        """The types in the LLVM IR of `extern "C" fn(T, u8) -> T`, see rust/backend/abi.rs."""
+        shapes = {'u8': 'i8', 'i16': 'i16', 'u32': 'i32', 'u64': 'i64', 'f32': 'float', 'f64': 'double', 'bool': 'i1',
+                  '*const u8': 'ptr', 'extern "C" fn(S<9>) -> S<9>': 'ptr', 'W': 'i16', 'U': 'i32',
+                  'S<1>': 'i8', 'S<2>': 'i16', 'S<3>': 'i32', 'S<4>': 'i32', 'S<5>': 'i64', 'S<8>': 'i64'}
+        source = '''#![allow(improper_ctypes_definitions, dead_code)]
+            #[derive(Clone, Copy)] #[repr(C)] pub struct S<const N: usize>([u8; N]);
+            #[derive(Clone, Copy)] #[repr(transparent)] pub struct W(u16);
+            #[derive(Clone, Copy)] #[repr(C)] pub union U { a: u32, b: f32 }
+            #[unsafe(no_mangle)] pub extern "C" fn large(x: S<9>, _: u8) -> S<9> { x }
+            #[unsafe(no_mangle)] pub extern "C" fn empty(_: S<0>, x: u8) -> S<0> { let _ = x; S([]) }
+            #[unsafe(no_mangle)] pub fn call(f: extern "C" fn(S<3>, S<9>) -> S<3>, a: S<3>, b: S<9>) -> S<3> { f(a, b) }
+        ''' + ''.join(f'#[unsafe(no_mangle)] pub extern "C" fn f{i}(x: {t}, _: u8) -> {t} {{ x }}\n'
+                      for i, t in enumerate(shapes))
+        folder, r = self.rustc(source, '--emit=llvm-ir')
+        self.assertEqual(r.returncode, 0, r.stderr)
+        kind = r'(void|ptr|float|double|i\d+|\[\d+ x i\d+\])(?= |$)'
+        found = {}
+        for line in (folder / 'lib.ll').read_text().splitlines():
+            line = re.sub(r'range\([^)]*\) |captures\([^)]*\) ?|initializes\(\(.*?\)\) ?|sret\([^)]*\) ?', '', line)
+            if m := re.match(r'(?:define|  %\S+ = (?:tail )?(call)) (.*?)([@%][\w.]+)\((.*)\)', line):
+                arguments = [re.match(kind, a)[1] for a in m[4].split(', ')]
+                found['indirect' if m[1] else m[3][1:]] = [re.search(kind, m[2])[1], *arguments]
+        self.assertEqual({t: found[f'f{i}'] for i, t in enumerate(shapes)}, {t: [k, k, 'i8'] for t, k in shapes.items()})
+        self.assertEqual(found['large'], ['void', 'ptr', '[5 x i16]', 'i8'])
+        self.assertEqual(found['empty'], ['void', 'i8'])
+        self.assertEqual(found['indirect'], ['i32', 'i32', '[5 x i16]'])
+
+    def test_what_rustc_cannot_do_is_an_error(self):
+        source = '#[unsafe(no_mangle)] pub fn f() {}'
+        for args, message in [(['-Ctarget-cpu=cc2530'], 'the profile of the chip'),
+                              (['--emit=asm'], 'ld.lld generates the machine code')]:
+            with self.subTest(args):
+                _, r = self.rustc(source, *args)
+                self.assertNotEqual(r.returncode, 0)
+                self.assertIn(message, r.stderr)
+
+
+class Crate(unittest.TestCase):
+    """What the crate `mcs51` expects from the linker."""
+
+    def project(self, source, profile=''):
+        dependency = f'[dependencies]\nmcs51 = {{ path = "{REPO}/mcs51", default-features = false, features = ["panic-halt"] }}\n'
+        return Project(self, {'Cargo.toml': MANIFEST + dependency, 'build.rs': PROFILE_HERE, 'mcs51.toml': profile,
+                              'src/main.rs': '#![no_std]\n#![no_main]\n' + source})
+
+    def place(self, declarations, reads):
+        source = 'use mcs51::*;\nmcs51::place! {' + declarations + '}\n' + '''
+            const RESULT: Xdata<[u8; 8]> = unsafe { Xdata::new(0x700) };
+            #[mcs51::entry]
+            fn main() -> ! {''' + ''.join(f'RESULT.at({i}).write({r});' for i, r in enumerate(reads)) + 'loop {} }'
+        folder = self.project(source, '[xdata]\nranges = [[0, 0xff]]\n').build()
+        return simulate(folder / 'app.hex', 0x700, len(reads))
+
+    def test_place_in_xdata(self):
+        self.assertEqual(self.place('static A: Xdata<[u8; 9]>; static B: Xdata<u8> = 0x5a;',
+                                    ['A.at(0).read()', 'A.at(8).read()', 'B.read()']), b'\0\0\x5a')
+
+    @unittest.expectedFailure  # The backend takes the address of a static in another memory for one in XDATA.
+    def test_place_in_internal_ram_and_code(self):
+        self.assertEqual(self.place('static A: Idata<[u8; 9]>; static B: Code<[u8; 2]> = [3, 4];',
+                                    ['A.at(0).read()', 'A.at(8).read()', 'B.at(1).read()']), b'\0\0\4')
+
+    @unittest.expectedFailure  # The backend leaves the address of the handler at the vector instead of a jump.
+    def test_an_interrupt_handler(self):
+        folder = self.project('''use mcs51::reg51::*;
+            #[mcs51::interrupt(TIMER0)]
+            fn tick() { P1.toggle_bits(1); }
+            #[mcs51::entry]
+            fn main() -> ! { ET0.set(); loop {} }''').build()
+        self.assertEqual(code(folder / 'app.hex')[0x0b], 2)
+
+    def test_startup_has_only_what_the_program_needs(self):
+        folder = self.project('''use mcs51::reg51::*;
+            #[mcs51::entry]
+            fn main() -> ! { P1.write(0x55); loop {} }''').build()
+        # mov sp, #0x47; ljmp main; mov P1, #0x55; sjmp .
+        self.assertEqual((folder / 'app.bin').read_bytes().hex(' '), '75 81 47 02 00 06 75 90 55 80 fe')
+
+
+class Linking(unittest.TestCase):
+    def project(self, profile, body='out(1);', items=''):
+        files = {'src/main.rs': program(body, items)}
+        if profile is not None:
+            files |= {'build.rs': PROFILE_HERE, 'mcs51.toml': profile}
+        return Project(self, files)
+
+    def test_code_and_data_stay_in_their_ranges(self):
+        """Neither CODE nor XDATA fits in its first range."""
+        items = ''.join(f'''
+            #[inline(never)] fn f{i}(x: u8) {{ out(x ^ {i}); out(unsafe {{ (&raw const D{i}).read_volatile()[29] }}); }}
+            #[unsafe(no_mangle)] static mut D{i}: [u8; 30] = [{i + 1}; 30];
+            #[unsafe(no_mangle)] static mut B{i}: [u8; 30] = [0; 30];''' for i in range(4))
+        body = 'let x = unsafe { (&raw const COUNT).read_volatile() };' + ''.join(f'''
+            f{i}(x);
+            unsafe {{ (&raw mut B{i}).cast::<u8>().add(29).write_volatile(1); }}''' for i in range(4))
+        folder = self.project('[code]\nranges = [[0x0000, 0x017f], [0x1000, 0x1fff]]\n'
+                              '[xdata]\nranges = [[0x0000, 0x007f], [0x0200, 0x02ff]]', body, items).build()
+        self.assertEqual(results(folder / 'app.hex'), bytes([0, 1, 1, 2, 2, 3, 3, 4]))
+        used = code(folder / 'app.hex')
+        self.assertTrue(any(a < 0x180 for a in used) and any(a >= 0x1000 for a in used))
+        self.assertFalse([hex(a) for a in used if 0x180 <= a < 0x1000 or a >= 0x2000])
+        at = [a for name, a in symbols(folder / 'app.hex').items() if re.fullmatch('[BD][0-3]|OUT|COUNT', name)]
+        self.assertTrue(any(a < 0x80 for a in at) and any(a >= 0x200 for a in at))
+        self.assertFalse([hex(a) for a in at if a == 0 or 0x80 - 30 < a < 0x200 or a > 0x300 - 30])
+
+    def test_initial_values_on_both_sides_of_a_hole(self):
+        items = ''.join(f'#[unsafe(no_mangle)] static mut D{i}: [u8; 40] = [{i + 1}; 40];' for i in range(3))
+        body = ''.join(f'out(unsafe {{ (&raw const D{i}).cast::<u8>().add(39).read_volatile() }});' for i in range(3))
+        folder = self.project('[xdata]\nranges = [[0x0000, 0x005f], [0x0200, 0x02ff]]', body, items).build()
+        self.assertEqual(results(folder / 'app.hex'), b'\1\2\3')
+        self.assertEqual(sorted(symbols(folder / 'app.hex')[f'D{i}'] for i in range(3)), [0x01, 0x29, 0x200])
+
+    def with_assembly(self, assembly, *args):
+        p = self.project(*args)
+        (p.path / 'part.s').write_text(assembly)
+        subprocess.run([MC, '-triple=mcs51', '-filetype=obj', 'part.s', '-o', 'part.o'], cwd=p.path, check=True)
+        link = f'    println!("cargo::rustc-link-arg={p.path}/part.o");\n'
+        p.write({'build.rs': PROFILE_HERE.replace('}\n', link + '}\n')})
+        return p
+
+    def test_a_vector_is_at_its_place_and_code_after_it(self):
+        assembly = '.section .mcs51.vector.1,"ax"\nljmp tick\n.text\ntick: reti\n'
+        used = code(self.with_assembly(assembly, '').build() / 'app.hex')
+        self.assertEqual([a for a in used if a < 0x0e], [0, 1, 2, 0x0b, 0x0c, 0x0d])
+        self.assertEqual((used[0], used[0x0b], used[used[0x0c] << 8 | used[0x0d]]), (0x02, 0x02, 0x32))
+        self.assertIn('[interrupts] count = 1', self.with_assembly(assembly, '[interrupts]\ncount = 1').rejected())
+
+    def test_variables_in_internal_ram_are_cleared(self):
+        """One in each of the two places that the virtual registers leave."""
+        assembly = '''
+            .section .mcs51.data1.bss,"aw",@nobits
+            low: .space 40
+            .section .mcs51.data2.bss,"aw",@nobits
+            high: .space 80
+            .section .text.sum,"ax"
+            .globl sum
+            sum:                    ; ORs the first and last byte of both into OUT
+              mov r0, #low
+              mov a, @r0
+              mov r0, #low + 39
+              orl a, @r0
+              mov r0, #high
+              orl a, @r0
+              mov r0, #high + 79
+              orl a, @r0
+              mov dptr, #OUT
+              movx @dptr, a
+              ret'''
+        body, items = 'out(9); out(8); unsafe { sum() }', 'unsafe extern "C" { fn sum(); }'
+        for profile, places in [('', 'variables 120\nstack: 104 bytes, 0x98 to 0xff'),
+                                ('[iram]\nranges = [[0x20, 0xef]]\n[stack]\nrange = [0xc0, 0xef]',
+                                 'variables 120\nstack: 48 bytes, 0xc0 to 0xef')]:
+            p = self.with_assembly(assembly, profile, body, items)
+            folder = p.build()
+            self.assertIn(places, (folder / 'app.size').read_text())
+            image = folder / 'app.hex'
+            self.assertEqual(simulate(image, symbols(image)['OUT'], 2), b'\0\x08')
+        self.assertIn('internal RAM needs to be cleared',
+                      self.with_assembly(assembly, '[startup]\nclear = false', body, items).rejected())
+
+    def test_memories_without_a_place_are_an_error(self):
+        for section in ['.mcs51.pdata.bss,"awR",@nobits', '.mcs51.bit.bss,"awR",@nobits', '.mcs51.data2,"awR"',
+                        '.mcs51.data1.init,"awR"']:
+            with self.subTest(section):
+                p = self.with_assembly(f'.section {section}\n.space 1\n', '')
+                self.assertIn('the startup code cannot do it', p.rejected())
+
+    def test_a_vector_without_a_jump_is_an_error(self):
+        """Two bytes, like the address of a handler. A backend that makes vectors does not accept them either."""
+        items = '#[used] #[unsafe(link_section = ".mcs51.vector.1")] static V: [u8; 2] = [0x12, 0x34];'
+        self.assertRegex(self.project('', items=items).rejected(),
+                         'interrupt 1 is not a jump|must hold the address of a function')
+
+    def test_an_image_for_another_start(self):
+        """No vectors, no startup beyond the jump to `main`: the first byte is the first of the program."""
+        profile = '[code]\nranges = [[0x4000, 0x7fff]]\n[interrupts]\ncount = 0\n' \
+                  '[startup]\nstack = false\ncopy = false\nclear = false'
+        folder = Project(self, {
+            'src/main.rs': HEAD + '#[unsafe(no_mangle)] extern "C" fn main() -> ! { loop {} }',
+            'build.rs': PROFILE_HERE, 'mcs51.toml': profile}).build()
+        self.assertEqual((folder / 'app.bin').read_bytes()[:3], b'\x02\x40\x03')
+        self.assertEqual(min(code(folder / 'app.hex')), 0x4000)
+
+    def test_what_startup_does_not_do_is_an_error(self):
+        self.assertIn('needs to be cleared', self.project('[startup]\nclear = false').rejected())
+        items = '#[unsafe(no_mangle)] static mut SET: u8 = 5;'
+        body = 'out(unsafe { (&raw const SET).read_volatile() });'
+        self.assertIn('has an initial value', self.project('[startup]\ncopy = false', body, items).rejected())
+
+    def test_what_does_not_fit_is_an_error(self):
+        for profile, message in [
+                ('[code]\nranges = [[0, 0x3f]]', 'will not fit in region'),
+                ('[xdata]\nranges = [[0, 0x0f]]', 'will not fit in region'),
+                ('[stack]\nsize = 200', 'less than 200 bytes of internal RAM are left for the stack'),
+                ('[budget]\ncode = 50', 'more than its budget'),
+                ('[budget]\nxdata = 32', 'the program takes 33 bytes of XDATA, 1 more than its budget'),
+                ('[budget]\niram = 31', 'the program takes 32 bytes of IRAM, 1 more than its budget'),
+                ('ram = "idata"', 'the compiler cannot do this yet'),
+                ('[code]\nstart = 0', 'unknown field `start`')]:
+            with self.subTest(profile):
+                self.assertIn(message, self.project(profile).rejected())
+        items = '#[used] #[unsafe(link_section = ".special")] static S: u8 = 1;'
+        self.assertIn('no place to the section .special', self.project(None, items=items).rejected())
+
+    def test_the_profile_of_a_dependency(self):
+        """The usual case: the crate of the chip brings the profile."""
+        chip = {'chip/Cargo.toml': '[package]\nname = "chip"\nversion = "0.1.0"\nedition = "2024"\n',
+                'chip/src/lib.rs': '#![no_std]', 'chip/build.rs': PROFILE_HERE,
+                'chip/mcs51.toml': '[code]\nranges = [[0x2000, 0x3fff]]'}
+        p = Project(self, {'Cargo.toml': MANIFEST + '[dependencies]\nchip = { path = "chip" }\n',
+                           'src/main.rs': program('out(1);') + 'use chip as _;', **chip})
+        self.assertEqual(min(code(p.build() / 'app.hex')), 0x2000)
+        p.write({'chip/mcs51.toml': '[code]\nranges = [[0x3000, 0x3fff]]'})
+        self.assertEqual(min(code(p.build() / 'app.hex')), 0x3000)
+        p.write({'build.rs': PROFILE_HERE, 'mcs51.toml': ''})
+        r = cargo(p.path, 'build', '--release')
+        self.assertNotEqual(r.returncode, 0)
+        self.assertIn('two profiles', r.stderr)
+
+
+class Commands(unittest.TestCase):
+    def test_check_clippy_doc_and_fmt(self):
+        p = Project(self, {'src/main.rs': HEAD.replace('loop {}', 'loop { core::hint::spin_loop() }') + '''
+            #[unsafe(no_mangle)]
+            extern "C" fn main() -> ! {
+                loop {
+                    core::hint::spin_loop()
+                }
+            }'''})
+        for command in [('check',), ('clippy', '--', '-Dwarnings'), ('doc',), ('fmt',)]:
+            with self.subTest(command):
+                r = cargo(p.path, *command)
+                self.assertEqual(r.returncode, 0, r.stderr)
+
+
+class Reproducible(unittest.TestCase):
+    other: pathlib.Path | None = None
+
+    def test_two_toolchains_build_the_same_image(self):
+        """The image has the path of a source file of `core`, which must not say where the toolchain is."""
+        if not self.other:
+            self.skipTest('needs two toolchains: run without -t')
+        source = '''#![no_std]
+            #![no_main]
+            #[unsafe(no_mangle)] static mut OUT: [u8; 128] = [0; 128];
+            #[unsafe(no_mangle)] static mut RADIX: u32 = 0;
+            #[panic_handler]
+            fn panic(info: &core::panic::PanicInfo) -> ! {
+                let file = info.location().unwrap().file().as_bytes();
+                for i in 0..file.len().min(128) {
+                    unsafe { (&raw mut OUT).cast::<u8>().add(i).write_volatile(file[i]) };
+                }
+                loop {}
+            }
+            #[unsafe(no_mangle)] extern "C" fn main() -> ! {
+                unsafe { (&raw mut RADIX).write_volatile(37) };
+                let _ = char::from_digit(1, unsafe { (&raw const RADIX).read_volatile() });
+                loop {}
+            }'''
+        images = []
+        for toolchain in [Project.toolchain, self.other]:
+            folder = Project(self, {'src/main.rs': source}).build(toolchain=toolchain)
+            image = folder / 'app.hex'
+            path = simulate(image, symbols(image)['OUT'], 128).rstrip(b'\0').decode()
+            self.assertRegex(path, '^/rustc/[0-9a-f]{40}/library/core/src/char/convert.rs$')
+            images.append([(folder / f'app.{kind}').read_bytes() for kind in ('hex', 'bin', 'size')])
+        self.assertEqual(*images)
+
+
+def main():
+    if '-t' in sys.argv:
+        i = sys.argv.index('-t')
+        Project.toolchain = pathlib.Path(sys.argv[i + 1]).resolve()
+        del sys.argv[i:i + 2]
+    else:
+        # Two places whose paths differ in length.
+        places = [RUST / 'stage/test/one', RUST / 'stage/test/another/two']
+        for place in places:
+            subprocess.run([RUST / 'build.sh', place], check=True)
+        Project.toolchain, Reproducible.other = places
+    unittest.main()
+
+
+if __name__ == '__main__':
+    main()

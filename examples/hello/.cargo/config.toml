@@ -1,0 +1,2 @@
+[build]
+target = "mcs51-unknown-none"

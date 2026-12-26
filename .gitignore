@@ -12,8 +12,10 @@ w/
 /rt/sat.c
 /rt/*.tmp
 
-# the pinned LLVM (llvm/build.sh) and the assembled toolchain
+# the pinned LLVM (llvm/build.sh), the pinned rustc and the assembled toolchain (rust/build.sh)
 /llvm/src
 /llvm/build
+/rust/dl
+/rust/stage
 /toolchain/
 __pycache__/

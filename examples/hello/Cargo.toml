@@ -1,0 +1,11 @@
+[package]
+name = "hello"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[dependencies]
+mcs51 = { path = "../../mcs51", default-features = false, features = ["panic-halt"] }
+
+[profile.release]
+opt-level = "z"

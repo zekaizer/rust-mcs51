@@ -1,0 +1,27 @@
+{
+  "arch": "mcs51",
+  "atomic-cas": false,
+  "data-layout": "e-p:16:8-p1:8:8-p2:8:8-p3:8:8-p4:16:8-p5:16:8-p6:8:8-p7:8:8-p8:32:8-A2-i1:8-i8:8-i16:8-i32:8-i64:8-f32:8-f64:8-n8:16",
+  "default-codegen-backend": "mcs51",
+  "default-codegen-units": 1,
+  "eh-frame-header": false,
+  "emit-debug-gdb-scripts": false,
+  "exe-suffix": ".elf",
+  "linker": "mcs51-ld",
+  "linker-flavor": "gnu-lld",
+  "llvm-target": "mcs51",
+  "max-atomic-width": 0,
+  "metadata": {
+    "description": "8051 (MCS-51) microcontrollers",
+    "host_tools": false,
+    "std": false,
+    "tier": 3
+  },
+  "obj-is-bitcode": true,
+  "panic-strategy": "abort",
+  "relocation-model": "static",
+  "requires-lto": true,
+  "target-c-int-width": 16,
+  "target-pointer-width": 16,
+  "trap-unreachable": false
+}
