@@ -72,6 +72,7 @@ pub struct Interrupts {
     pub count: u8,
     first: Option<u16>,
     step: u16,
+    pub priorities: u8,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Deserialize)]
@@ -153,7 +154,7 @@ impl Default for Startup {
 
 impl Default for Interrupts {
     fn default() -> Interrupts {
-        Interrupts { count: 6, first: None, step: 8 }
+        Interrupts { count: 6, first: None, step: 8, priorities: 2 }
     }
 }
 
@@ -221,6 +222,9 @@ impl Profile {
             ));
         }
 
+        if self.interrupts.priorities == 0 {
+            return Err("[interrupts] priorities = 0: a chip has at least one".into());
+        }
         if self.interrupts.count > 0 {
             if u32::from(self.interrupts.step) < JUMP {
                 return Err(format!("[interrupts] step: a vector takes {JUMP} bytes"));
@@ -328,6 +332,7 @@ mod tests {
             ("[stack]\nrange = [0x40, 0x7f]", "[stack]"),
             ("[interrupts]\nstep = 2", "3 bytes"),
             ("[interrupts]\nfirst = 2", "[interrupts]"),
+            ("[interrupts]\npriorities = 0", "at least one"),
             ("[code]\nranges = [[0, 0x1f]]", "[interrupts]"),
             ("ram = \"idata\"", "yet"),
         ] {

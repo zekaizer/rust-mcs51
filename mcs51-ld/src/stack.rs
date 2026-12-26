@@ -21,6 +21,8 @@ pub struct Need {
     program: Chain,
     /// By number.
     handlers: Vec<(u8, Chain)>,
+    /// How many handlers can run at once: each interrupts one of a lower priority.
+    priorities: usize,
 }
 
 /// The deepest chain of calls: the functions and the bytes that each has on the stack.
@@ -46,9 +48,6 @@ impl Chain {
     }
 }
 
-/// A low priority and a high one. A handler interrupts only those of a lower priority, so not more run at once.
-const PRIORITIES: usize = 2;
-
 impl Need {
     /// The error says what the machine code leaves open.
     pub fn of(elf: &Elf, names: &Names, profile: &Profile) -> Result<Need, String> {
@@ -60,14 +59,15 @@ impl Need {
             let links = search.function(vector).map_err(|unknown| format!("interrupt {number}: {}", open(unknown)))?;
             Ok((number, Chain::new(&links, names)))
         });
-        Ok(Need { program, handlers: handlers.collect::<Result<_, String>>()? })
+        let priorities = profile.interrupts.priorities.into();
+        Ok(Need { program, handlers: handlers.collect::<Result<_, String>>()?, priorities })
     }
 
     /// Those of the program, and of the deepest handlers that can run at once.
     pub fn bytes(&self) -> u32 {
         let mut handlers = self.handlers.iter().map(|(_, chain)| u32::from(chain.bytes())).collect::<Vec<_>>();
         handlers.sort_unstable_by(|a, b| b.cmp(a));
-        u32::from(self.program.bytes()) + handlers.iter().take(PRIORITIES).sum::<u32>()
+        u32::from(self.program.bytes()) + handlers.iter().take(self.priorities).sum::<u32>()
     }
 
     /// The deepest chains of calls, a line for each function.
@@ -80,9 +80,8 @@ impl Need {
                 writeln!(out, "{bytes:9}  {name}").unwrap();
             }
         }
-        if self.handlers.len() > PRIORITIES {
-            writeln!(out, "{PRIORITIES} handlers can run at once, one of each priority: the deepest ones count")
-                .unwrap();
+        if self.handlers.len() > self.priorities {
+            writeln!(out, "handlers that count: the {} deepest, one for each priority", self.priorities).unwrap();
         }
         out
     }
@@ -132,6 +131,10 @@ mod tests {
 
     /// A program that calls `f`, which pushes a byte, with these handlers by number.
     fn need(f: &[u8], handlers: &[(u8, u32)]) -> Result<Need, String> {
+        need_on("", f, handlers)
+    }
+
+    fn need_on(profile: &str, f: &[u8], handlers: &[(u8, u32)]) -> Result<Need, String> {
         let chunk = |address, bytes: &[u8]| Chunk { address, bytes: bytes.to_vec() };
         let code = vec![
             chunk(0x00, &[0x75, 0x81, 0x47]),             // mov sp, #47
@@ -142,7 +145,7 @@ mod tests {
         ];
         let section = |&(number, address)| Section { name: format!(".vector.{number}"), address, size: 3 };
         let elf = Elf { code, sections: handlers.iter().map(section).collect(), ..Elf::default() };
-        Need::of(&elf, &Names::parse(MAP), &Profile::default())
+        Need::of(&elf, &Names::parse(MAP), &Profile::parse(profile).unwrap())
     }
 
     const PUSHES: [u8; 5] = [0xc0, 0xe0, 0xd0, 0xe0, 0x22];
@@ -156,9 +159,18 @@ mod tests {
         assert_eq!(
             need.chains(),
             "    3  program\n        3  app::f\n    2  interrupt 0\n        2  app::tick\n    3  interrupt 1\n        \
-             3  app::rx\n    3  interrupt 5\n        3  app::rx\n2 handlers can run at once, one of each priority: the \
-             deepest ones count\n"
+             3  app::rx\n    3  interrupt 5\n        3  app::rx\nhandlers that count: the 2 deepest, one \
+             for each priority\n"
         );
+    }
+
+    #[test]
+    fn one_handler_of_each_priority_counts() {
+        let handlers = [(0, 0x20), (1, 0x30), (5, 0x30)];
+        let bytes = |profile| need_on(profile, &PUSHES, &handlers).unwrap().bytes();
+        assert_eq!(bytes("[interrupts]\npriorities = 1"), 3 + 3);
+        assert_eq!(bytes("[interrupts]\npriorities = 2"), 3 + 3 + 3);
+        assert_eq!(bytes("[interrupts]\npriorities = 4"), 3 + 3 + 3 + 2);
     }
 
     #[test]

@@ -51,6 +51,9 @@ count = 6
 # Default: 3 bytes after the start of CODE, where the jump to the startup code is.
 first = 0x0003
 step = 8
+# The levels that the program can choose for an interrupt. A handler interrupts only those of a lower level, so this many
+# can be on the stack at once. Some chips have 4.
+priorities = 2
 
 # The link fails if the program takes more bytes than this. Default: no limit but the ranges.
 [budget]

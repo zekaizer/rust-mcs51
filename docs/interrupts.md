@@ -49,7 +49,7 @@ The link fails when a handler has no slot, or when there are two for one interru
 
 The stack needs room for handlers on top of the deepest place of the program. `mcs51-ld` computes it: for each handler 2
 bytes for the return address, the saved registers and what it calls. It does not know the priorities that the program
-sets, so it counts the two deepest handlers, as if they had different ones.
+sets, so it counts the deepest handlers, one for each priority that the chip has (`[interrupts] priorities`).
 
 ## What the program must do
 
