@@ -1,0 +1,178 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Luke Lee <zekaizer@gmail.com>
+Date: Sun, 27 Dec 2026 05:48:05 +0900
+Subject: [PATCH] MCS51: Keep the start of a loop counter that another block
+ reads
+
+A loop that counts up to 0 becomes DJNZ with the start negated. That nothing
+reads the counter was checked behind the loop, but not in another successor of
+the block that sets the start.
+
+No function changes in 2425 modules of the corpus, of the generators, of
+gcc-torture and c-testsuite, and in the reference firmware.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ llvm/lib/Target/MCS51/MCS51TargetMachine.cpp  | 35 ++++++------
+ .../8051/peephole-register-liveness.mir       | 54 +++++++++++++++++++
+ 2 files changed, 70 insertions(+), 19 deletions(-)
+
+diff --git a/llvm/lib/Target/MCS51/MCS51TargetMachine.cpp b/llvm/lib/Target/MCS51/MCS51TargetMachine.cpp
+index 1702ea813..be46bb56a 100644
+--- a/llvm/lib/Target/MCS51/MCS51TargetMachine.cpp
++++ b/llvm/lib/Target/MCS51/MCS51TargetMachine.cpp
+@@ -141,18 +141,17 @@ static bool addressesRegister(const MachineInstr &MI, MCRegister Reg,
+   });
+ }
+ 
+-/// Whether anything can read what Reg holds after MI. The live-ins of the
+-/// blocks must be complete.
+-static bool isLiveAfter(const MachineInstr &MI, MCRegister Reg) {
+-  const MachineBasicBlock &MBB = *MI.getParent();
++/// Whether anything can read what Reg holds in front of From. The live-ins of
++/// the blocks must be complete.
++static bool isLiveAt(const MachineBasicBlock &MBB,
++                     MachineBasicBlock::const_iterator From, MCRegister Reg) {
+   const MachineRegisterInfo &MRI = MBB.getParent()->getRegInfo();
+   const TargetRegisterInfo &TRI = *MRI.getTargetRegisterInfo();
+   // The halves of a pair can end at different places.
+   for (MCPhysReg Part : TRI.subregs_inclusive(Reg)) {
+     if (!TRI.subregs(Part).empty())
+       continue;
+-    SmallVector<MachineBasicBlock::const_iterator, 4> Starts(
+-        1, std::next(MI.getIterator()));
++    SmallVector<MachineBasicBlock::const_iterator, 4> Starts(1, From);
+     SmallVector<const MachineBasicBlock *, 4> Blocks(1, &MBB);
+     SmallPtrSet<const MachineBasicBlock *, 8> Seen;
+     while (!Blocks.empty()) {
+@@ -189,6 +188,10 @@ static bool isLiveAfter(const MachineInstr &MI, MCRegister Reg) {
+   return false;
+ }
+ 
++static bool isLiveAfter(const MachineInstr &MI, MCRegister Reg) {
++  return isLiveAt(*MI.getParent(), std::next(MI.getIterator()), Reg);
++}
++
+ /// Lets Reg live on from its last definition in the block to MI.
+ static void extendLiveRange(MachineInstr &MI, MCRegister Reg) {
+   const TargetRegisterInfo &TRI =
+@@ -2056,7 +2059,8 @@ public:
+     }
+     // A single-block loop that steps a register and tests it for zero becomes
+     // DJNZ: DEC Rn; MOV A,Rn; JNZ self, or the same counting up to zero from a
+-    // constant (the start value is negated).
++    // constant (the start value is negated). The register is 0 behind the loop
++    // in each case.
+     for (MachineBasicBlock &MBB : MF) {
+       if (MBB.succ_size() != 2 || !MBB.isSuccessor(&MBB))
+         continue;
+@@ -2073,11 +2077,7 @@ public:
+            Step->getOpcode() != MCS51::INC_RN) ||
+           Step->getOperand(0).getReg() != R)
+         continue;
+-      // A is not live around the loop.
+-      bool ALive = false;
+-      for (MachineBasicBlock *Succ : MBB.successors())
+-        ALive |= Succ->isLiveIn(MCS51::A);
+-      if (ALive)
++      if (isLiveAfter(*Term, MCS51::A))
+         continue;
+       // The loop must be short enough for DJNZ's 8-bit reach.
+       unsigned Bytes = 0;
+@@ -2093,12 +2093,6 @@ public:
+           OtherUse = true;
+       if (OtherUse)
+         continue;
+-      MachineBasicBlock *Exit = nullptr;
+-      for (MachineBasicBlock *Succ : MBB.successors())
+-        if (Succ != &MBB)
+-          Exit = Succ;
+-      if (!Exit || Exit->isLiveIn(R))
+-        continue;
+       if (Step->getOpcode() == MCS51::INC_RN) {
+         // Counting up to zero from a constant: count down from its negation.
+         MachineBasicBlock *Pre = nullptr;
+@@ -2118,7 +2112,10 @@ public:
+             break;
+           }
+         }
+-        if (!Init)
++        // Another successor of the block can read the constant.
++        if (!Init || any_of(Pre->successors(), [&](MachineBasicBlock *Succ) {
++              return Succ != &MBB && isLiveAt(*Succ, Succ->begin(), R);
++            }))
+           continue;
+         Init->getOperand(1).setImm((-Init->getOperand(1).getImm()) & 0xff);
+       }
+diff --git a/llvm/test/CodeGen/8051/peephole-register-liveness.mir b/llvm/test/CodeGen/8051/peephole-register-liveness.mir
+index 9459d42af..6815055ed 100644
+--- a/llvm/test/CodeGen/8051/peephole-register-liveness.mir
++++ b/llvm/test/CodeGen/8051/peephole-register-liveness.mir
+@@ -18,6 +18,8 @@
+   define void @round_trip_over_step_r1() { ret void }
+   define void @copy_back() { ret void }
+   define void @constant_in_a() { ret void }
++  define void @counted_loop() { ret void }
++  define void @counted_loop_start_in_other_block() { ret void }
+   define void @constants() { ret void }
+   define void @constants_around_bit() { ret void }
+ ...
+@@ -292,6 +294,58 @@ body:             |
+     RET_NOA implicit $a
+ ...
+ 
++# A loop that counts up to 0 counts down instead, from the negated start, unless
++# another block reads the start.
++# CHECK-LABEL: name: counted_loop
++# CHECK:       MOV_RN_IMM 6
++# CHECK:       DJNZ_RN
++---
++name:            counted_loop
++tracksRegLiveness: true
++body:             |
++  bb.0:
++    successors: %bb.1
++    $r5 = MOV_RN_IMM 250
++
++  bb.1:
++    successors: %bb.1, %bb.2
++    liveins: $r5
++    $r5 = INC_RN $r5
++    MOV_A_RN $r5, implicit-def $a
++    JNZ %bb.1, implicit $a
++
++  bb.2:
++    RET_NOA
++...
++
++# CHECK-LABEL: name: counted_loop_start_in_other_block
++# CHECK:       MOV_RN_IMM 250
++# CHECK-NOT:   DJNZ_RN
++---
++name:            counted_loop_start_in_other_block
++tracksRegLiveness: true
++body:             |
++  bb.0:
++    successors: %bb.1, %bb.3
++    liveins: $a
++    $r5 = MOV_RN_IMM 250
++    JZ %bb.3, implicit $a
++
++  bb.1:
++    successors: %bb.1, %bb.2
++    liveins: $r5
++    $r5 = INC_RN $r5
++    MOV_A_RN $r5, implicit-def $a
++    JNZ %bb.1, implicit $a
++
++  bb.2:
++    RET_NOA
++
++  bb.3:
++    liveins: $r5
++    RET_NOA implicit $r5
++...
++
+ # Equal constants go through A, unless A holds a value.
+ # CHECK-LABEL: name: constants
+ # CHECK:       CLR_A
