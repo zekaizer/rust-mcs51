@@ -44,7 +44,8 @@ impl Layout {
         let starts = parts.iter().map(|part| address(&part.mark).filter(|_| part.size > 0)).collect::<Vec<_>>();
         for (part, start) in parts.iter().zip(&starts) {
             let Some(start) = *start else { continue };
-            for (at, target, offset) in &part.variables {
+            // The initial values of variables have relocations as well, and their addresses are those of another memory.
+            for (at, target, offset) in part.variables.iter().filter(|_| part.memory == Memory::Code) {
                 if let Some(target_start) = starts[*target] {
                     let variable = (parts[*target].memory, (target_start + offset) as u16);
                     self.addresses.insert((start + at) as u16, variable);
@@ -89,5 +90,32 @@ impl Layout {
     /// The variable whose address, or a half of it, is the byte at `address` in CODE.
     pub fn address_of(&self, address: u16) -> Option<Place> {
         self.addresses.get(&address).copied()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_code_has_addresses_of_variables() {
+        let part = |mark: &str, memory, variables| Part {
+            mark: mark.into(),
+            memory,
+            size: 0x10,
+            is_overlay: false,
+            symbols: Vec::new(),
+            variables,
+        };
+        let parts = [
+            part("code", Memory::Code, vec![(1, 2, 0)]),
+            // A pointer with an initial value.
+            part("initialized", Memory::Xdata, vec![(2, 2, 0)]),
+            part("variables", Memory::Data, vec![]),
+        ];
+        let mut layout = Layout::default();
+        layout.add("a.rel", true, &parts, |mark| Some(if mark == "variables" { 0x50 } else { 0x20 }));
+        assert_eq!(layout.address_of(0x21), Some((Memory::Data, 0x50)));
+        assert_eq!(layout.address_of(0x22), None);
     }
 }
