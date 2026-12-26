@@ -225,8 +225,8 @@ def on_target(work, inputs, entry, ram, options=(), panics=False):
 
 
 def suites():
-    import lit, rust
-    return {**lit.SUITES, **rust.SUITES}
+    import c, lit, rust
+    return {**lit.SUITES, **rust.SUITES, **c.SUITES}
 
 
 def main():
