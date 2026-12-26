@@ -24,6 +24,7 @@ numbers and names; equal ones count as one cause. The kinds:
     hang, lost      the program does not halt, or jumps into erased code
     register lost   a register that a callee keeps is not kept
     stack           internal RAM is full; with -m idata no defect, unless a small program needs much
+    depth           the program uses more stack than mcs51-ld computes: a defect of mcs51-ld
     oracle          the program itself is not valid: a mistake in the generator, not in the toolchain
 
 --keep writes the failure into the case, `fails: KIND: MESSAGE`, by which a survey recognises it, and leaves `cause:` to be
@@ -211,10 +212,13 @@ def attempt(source, work, level, want, ram, t51):
     else:
         r = run.simulate(work, HALT)
         if r.problem:
-            kind = 'register lost' if 'changed for' in r.problem else 'stack' if 'stack' in r.problem else \
-                'hang' if 'halt' in r.problem else 'lost' if 'erased' in r.problem else 'wrong result'
-            raise Failure(kind, '' if kind == 'hang' else r.problem)
+            kind = 'register lost' if 'changed for' in r.problem else 'depth' if 'mcs51-ld computes' in r.problem else \
+                'stack' if 'stack' in r.problem else 'hang' if 'halt' in r.problem else \
+                'lost' if 'erased' in r.problem else 'wrong result'
+            raise Failure(kind, '' if kind == 'hang' else re.sub(r'\d+', 'N', r.problem) if kind in ('stack', 'depth') else r.problem)
         got = r.out[:len(want)]
+        if got != want and r.overflow:
+            raise Failure('stack', re.sub(r'\d+', 'N', r.overflow))
     if got != want:
         raise Failure('wrong result', '')
 

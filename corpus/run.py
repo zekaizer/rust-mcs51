@@ -6,20 +6,21 @@ usage: run.py [-j N] [-O LEVELS] [-m xdata|idata|both] [-k WORK_DIR] [--interrup
 
 A case is a .ll, .c or .rs file that defines `run_tests` and says in comments what to expect:
     RUN: ARGS => 05 7f        these bytes at XDATA 0x7C00 when the program halts
-    REJECT: ARGS => TEXT      the build fails with a message that contains TEXT
+    REJECT: ARGS => TEXT      the build fails with a message that contains TEXT, or `stack needs` more than there is
     XFAIL: ARGS => 05 7f      a RUN that is known to fail; an error once it passes
 ARGS go to clang or rustc and may be empty. A line holds for both meanings of a plain pointer, -mcs51-ram=xdata and
 -mcs51-ram=idata (docs/adr/0003), and for the default optimization levels. `RUN(idata): ...` limits it to one meaning,
 `RUN -O0: ...` to some levels, `RUN(idata) -O0: ...` to both. The program is called twice, with the input vectors of
-support/crt0.s at XDATA 0x7D00. It fails as well when it does not halt, runs out of stack or loses a register that a
-callee keeps. With debug information (-g, -Cdebuginfo=N) it also fails when the DWARF is not valid or the image is not
-the same without it.
+support/crt0.s at XDATA 0x7D00. It fails as well when it does not halt, runs out of stack, loses a register that a
+callee keeps or uses more stack than mcs51-ld computes from its machine code. With debug information (-g,
+-Cdebuginfo=N) it also fails when the DWARF is not valid or the image is not the same without it.
 
 Cases reach their input and output through `#include "io.h"` (IN, OUT, put, put16, in16) or `use io::*;` (inp, in16, arr,
 put, put16; the crate has the panic handler). Both name XDATA, so the case does not depend on what a plain pointer means.
 
 Tools: MCS51_BIN (llc, ld.lld and others, default llvm/build/bin), CLANG (any clang 23, for the IR of C cases),
-MCS51_RUSTC (a rustc that knows mcs51-unknown-none), MCS51_RT (the runtime library).
+MCS51_RUSTC (a rustc that knows mcs51-unknown-none), MCS51_RT (the runtime library), MCS51_LD (mcs51-ld, by default that
+of toolchain/).
 """
 import argparse, concurrent.futures, dataclasses, os, pathlib, re, shlex, shutil, signal, subprocess, sys, tempfile
 
@@ -29,6 +30,7 @@ BIN = pathlib.Path(os.environ.get('MCS51_BIN', ROOT / 'llvm/build/bin'))
 CLANG = os.environ.get('CLANG', '/usr/lib/llvm-23/bin/clang')
 RUSTC = os.environ.get('MCS51_RUSTC', str(ROOT / 'toolchain/bin/rustc'))
 RT = os.environ.get('MCS51_RT', str(ROOT / 'rt/mcs51/libmcs51rt.a'))
+LD = os.environ.get('MCS51_LD') or next(map(str, ROOT.glob('toolchain/lib/rustlib/*/bin/mcs51-ld')), 'mcs51-ld')
 INPUT = bytes.fromhex('7f80ffff0080010000 80fdff2103fa09'.replace(' ', ''))  # the second vector of crt0.s
 DATALAYOUT = ('e-p:16:8-p1:8:8-p2:8:8-p3:8:8-p4:16:8-p5:16:8-p6:8:8-p7:8:8-p8:32:8-A2-'
               'i1:8-i8:8-i16:8-i32:8-i64:8-f32:8-f64:8-n8:16')
@@ -59,8 +61,9 @@ class Case:
 class Outcome:
     out: bytes           # XDATA 0x7C00-0x7CFF
     rom: int
-    stack: int           # deepest use in bytes
     problem: str = ''    # why the run does not count, whatever it wrote
+    need: int | None = None     # bytes of stack that mcs51-ld computes, None if it cannot
+    overflow: str = ''   # set if that is more than there is: then nothing that the program does means anything
 
 
 @dataclasses.dataclass
@@ -199,32 +202,62 @@ def emulate(work, halt, timeout):
                  if fault and 'there is no program' in fault[1] else fault[1] if fault else 'does not reach halt')
 
 
-def simulate(work, timeout=20):
-    """Runs the image work/t.elf, which is also work/t.ihx, until `halt`."""
+def stack_need(work):
+    """The bytes of stack that work/t.elf can use, computed from its code. None for a recursion and the like."""
+    try:
+        r = subprocess.run([LD, '--stack', 't.elf'], cwd=work, capture_output=True, text=True)
+    except FileNotFoundError:
+        raise SystemExit(f'there is no program {LD}: run rust/build.sh or set MCS51_LD')
+    need = re.match(r'the program needs (\d+) bytes of stack\n', r.stdout)
+    if not need and not r.stderr.startswith('error: '):
+        raise SystemExit(f'{LD}: {r.stderr or r.stdout}')
+    return int(need[1]) if need else None
+
+
+def symbols(work):
     sym = {}
     for line in tool([BIN / 'llvm-nm', 't.elf'], work).splitlines():
         *addr, _, name = line.split()
         if addr:
             sym[name] = int(addr[0], 16)
+    return sym
+
+
+def stack_overflow(need, sym):
+    size = 0x100 - (sym['__stack_start'] & 0xff)
+    return f'stack needs {need} bytes, but there are {size}' if need and need > size else ''
+
+
+def simulate(work, timeout=20):
+    """Runs the image work/t.elf, which is also work/t.ihx, until `halt`."""
+    sym = symbols(work)
     start = sym['__stack_start'] & 0xff
-    rom = sum(int(m[1]) for m in re.finditer(r'(?m)^\.(?:vectors|vector\d+|text|data|idata) +(\d+)',
+    rom = sum(int(m[1]) for m in re.finditer(r'(?m)^\.(?:vectors|vector\.\d+|text|data|idata) +(\d+)',
                                              tool([BIN / 'llvm-size', '-A', 't.elf'], work)))
+    need = stack_need(work)
+    # The highest SP does not show it: a frame is allocated by adding to SP, which goes on at 0.
+    overflow = stack_overflow(need, sym)
+    result = Outcome(b'', rom, need=need, overflow=overflow)
     s = (emulate if EMULATOR else ucsim)(work, sym['halt'] & 0xffff, timeout)
     if not s:
-        return Outcome(b'', rom, 0, f'does not halt in {timeout} s')
-    if s.top >= 0xff:  # the program goes on with whatever it wrote over
-        return Outcome(b'', rom, s.top - start + 1, 'stack reaches the end of internal RAM')
-    if s.problem:
-        return Outcome(b'', rom, 0, s.problem)
-    result = Outcome(bytes(s.xdata[0x7c00 + k] for k in range(256)), rom, s.top - start + 1)
+        result.problem = overflow or f'does not halt in {timeout} s'
+    elif need and not overflow and s.top - start + 1 > need:
+        result.problem = f'mcs51-ld computes {need} bytes of stack, but the program uses {s.top - start + 1}'
+    elif s.top >= 0xff and need != 0x100 - start:  # the program goes on with whatever it wrote over
+        result.problem = overflow or 'stack reaches the end of internal RAM'
+    elif s.problem:
+        result.problem = overflow or s.problem
+    if result.problem:
+        return result
+    result.out = bytes(s.xdata[0x7c00 + k] for k in range(256))
     lost = [f'R{k}' for k in range(2, 8) if s.iram[k] != k | 0x50]
     lost += [f'0x{k:02x}' for k in range(0x38, 0x48) if s.iram[k] != k | 0x80]
     if s.sp != start - 1:
         lost.append('SP')
     if lost:
-        result.problem = 'changed for the caller: ' + ' '.join(lost)
+        result.problem = overflow or 'changed for the caller: ' + ' '.join(lost)
     elif bytes(s.xdata[0x7d00 + k] for k in range(16)) != INPUT:
-        result.problem = 'wrote to its input'
+        result.problem = overflow or 'wrote to its input'
     return result
 
 
@@ -240,24 +273,25 @@ def debug_problem(case, level, ram, work, interrupts):
 
 
 def judge(case, level, ram, work, interrupts):
-    """'' when the case behaves as its comment says, else what is wrong. The second value is the size of the image."""
+    """'' when the case behaves as its comment says, else what is wrong. The second value is the Outcome if it ran."""
     try:
         build(case.path, work, level, case.args, ram, interrupts)
     except BuildError as e:
         if case.kind == 'REJECT':
-            return ('' if case.expect in str(e) else f'fails with another message: {e}'), 0
-        return ('' if case.kind == 'XFAIL' else str(e)), 0
-    if case.kind == 'REJECT':
-        return 'builds, but must be rejected', 0
+            return ('' if case.expect in str(e) else f'fails with another message: {e}'), None
+        return ('' if case.kind == 'XFAIL' else str(e)), None
+    if case.kind == 'REJECT':  # a link with mcs51-ld fails as well when the stack is too small
+        overflow = stack_overflow(stack_need(work), symbols(work))
+        return ('' if overflow and case.expect in overflow else 'builds, but must be rejected'), None
     r = simulate(work, 120 if interrupts else 20)
     if not r.problem and any(re.match(r'-g|-Cdebuginfo=', a) for a in case.args):
         r.problem = debug_problem(case, level, ram, work, interrupts)
     want = bytes.fromhex(case.expect)
-    wrong = r.problem or (f'\n    want {want.hex(" ")}\n    got  {r.out[:len(want)].hex(" ")}'
+    wrong = r.problem or (r.overflow or f'\n    want {want.hex(" ")}\n    got  {r.out[:len(want)].hex(" ")}'
                           if r.out[:len(want)] != want else '')
     if case.kind == 'XFAIL':
-        return ('' if wrong else 'passes now: turn XFAIL into RUN'), r.rom
-    return wrong, r.rom
+        return ('' if wrong else 'passes now: turn XFAIL into RUN'), r
+    return wrong, r
 
 
 def stop(number, _):
@@ -300,8 +334,9 @@ def main():
             bad += 1
             print(f'FAIL {case} -O{level} {ram}: {wrong}')
     known = sum(c.kind == 'XFAIL' for c, _, _ in todo)
-    print(f'{len(todo) - bad} of {len(todo)} pass, {known} of them known failures; '
-          f'{sum(rom for _, rom in results)} bytes of code')
+    ran = [r for _, r in results if r]
+    print(f'{len(todo) - bad} of {len(todo)} pass, {known} of them known failures; {sum(r.rom for r in ran)} bytes of code; '
+          f'{sum(r.need is None for r in ran)} programs without a known depth of the stack')
     sys.exit(bad > 0)
 
 

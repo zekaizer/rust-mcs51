@@ -473,7 +473,7 @@ d:
     for i, v in enumerate(vectors):
         want, found = result(o, w, v), int.from_bytes(got.out[i * out:i * out + out], 'little')
         if want != found and not (o.ret == 'f' and is_nan(want) and is_nan(found)):
-            return f'{got.problem} {", ".join(map(hex, v))} -> {found:#x}, not {want:#x}'
+            return f'{got.problem or got.overflow} {", ".join(map(hex, v))} -> {found:#x}, not {want:#x}'
     return got.problem
 
 

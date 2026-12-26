@@ -7,12 +7,12 @@ MEMORY {
 }
 SECTIONS {
   .vectors 0 : { KEEP(*(.vectors)) } > CODE
-  .vector0 0x0003 : { KEEP(*(.mcs51.vector.0)) } > CODE
-  .vector1 0x000b : { KEEP(*(.mcs51.vector.1)) } > CODE
-  .vector2 0x0013 : { KEEP(*(.mcs51.vector.2)) } > CODE
-  .vector3 0x001b : { KEEP(*(.mcs51.vector.3)) } > CODE
-  .vector4 0x0023 : { KEEP(*(.mcs51.vector.4)) } > CODE
-  .vector5 0x002b : { KEEP(*(.mcs51.vector.5)) } > CODE
+  .vector.0 0x0003 : { KEEP(*(.mcs51.vector.0)) } > CODE
+  .vector.1 0x000b : { KEEP(*(.mcs51.vector.1)) } > CODE
+  .vector.2 0x0013 : { KEEP(*(.mcs51.vector.2)) } > CODE
+  .vector.3 0x001b : { KEEP(*(.mcs51.vector.3)) } > CODE
+  .vector.4 0x0023 : { KEEP(*(.mcs51.vector.4)) } > CODE
+  .vector.5 0x002b : { KEEP(*(.mcs51.vector.5)) } > CODE
   .text 0x0030 : {
     *(.text.startup)
     *(.mcs51.common .mcs51.common.*) *(.text .text.*)
