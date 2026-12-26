@@ -4,6 +4,7 @@ use std::collections::hash_map::Entry;
 use std::collections::{BTreeSet, HashMap};
 use std::rc::Rc;
 
+use super::calls::Records;
 use super::machine::Byte::Stacked;
 use super::machine::{Byte, Caller, Machine, Next, State};
 use crate::elf::Chunk;
@@ -72,6 +73,8 @@ struct Function {
     peak: Peak,
     /// The state of the processor when it returns, one for each value that SP can have then.
     ends: Vec<State>,
+    /// Those of `Records::interrupts` that it gets to.
+    interrupts: BTreeSet<u16>,
     /// It gives the stack pointer a fixed value.
     has_place: bool,
     /// Where it jumps to the start of the program.
@@ -99,13 +102,23 @@ struct Call {
     back: u16,
 }
 
+/// What a walk begins with.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Kind {
+    /// Nothing has called it, and it may choose the place of its stack.
+    Program,
+    /// Nothing has called it. Its address was on its stack, and is gone when it runs.
+    Task,
+    Function,
+}
+
 pub struct Search<'a> {
     machine: Machine<'a>,
     /// The start of the program.
     program: u16,
     /// The program gives the stack pointer a fixed value at its start.
     has_place: bool,
-    pointers: &'a Pointers,
+    records: &'a Records,
     /// The functions that are done.
     functions: HashMap<u16, Result<Rc<Function>, Unknown>>,
     /// The functions that wait for one that they call, the outermost first.
@@ -114,14 +127,14 @@ pub struct Search<'a> {
 
 impl<'a> Search<'a> {
     /// `entry` is the start of the program, and `registers` the internal RAM that the compiler uses like registers.
-    pub fn new(code: &'a [Chunk], entry: u16, registers: Span, pointers: &'a Pointers) -> Search<'a> {
+    pub fn new(code: &'a [Chunk], entry: u16, registers: Span, records: &'a Records) -> Search<'a> {
         let machine = Machine { code, registers };
-        Search { machine, program: entry, has_place: false, pointers, functions: HashMap::new(), open: Vec::new() }
+        Search { machine, program: entry, has_place: false, records, functions: HashMap::new(), open: Vec::new() }
     }
 
     /// The deepest chain of calls of the program. Nothing has called it, so it has no return address.
     pub fn program(&mut self) -> Result<Vec<Link>, Unknown> {
-        let program = self.walk(self.program, true)?;
+        let program = self.walk(self.program, Kind::Program)?;
         self.has_place = program.has_place;
         self.check_restart(&program)?;
         Ok(self.chain(&program.peak, 0))
@@ -132,6 +145,22 @@ impl<'a> Search<'a> {
         let function = self.summary(entry)?;
         self.check_restart(&function)?;
         Ok(self.chain(&function.peak, -RETURN_ADDRESS))
+    }
+
+    /// The deepest chain of calls of the task that begins with the function at `entry`. Nothing has called that function, so
+    /// it has no return address and cannot return. Call [`Search::program`] first.
+    pub fn task(&mut self, entry: u16) -> Result<Vec<Link>, Unknown> {
+        let task = self.walk(entry, Kind::Task)?;
+        self.check_restart(&task)?;
+        Ok(self.chain(&task.peak, 0))
+    }
+
+    /// Those of `Records::interrupts` that the function at `entry` gets to. Call [`Search::function`] with it first.
+    pub fn interrupts(&self, entry: u16) -> BTreeSet<u16> {
+        match self.functions.get(&entry) {
+            Some(Ok(function)) => function.interrupts.clone(),
+            _ => BTreeSet::new(),
+        }
     }
 
     /// A jump to the start of the program ends everything before it, unless the stack goes on where it is.
@@ -179,19 +208,17 @@ impl<'a> Search<'a> {
         if let Some(known) = self.functions.get(&entry) {
             return known.clone();
         }
-        let result = self.walk(entry, false).map(Rc::new);
+        let result = self.walk(entry, Kind::Function).map(Rc::new);
         self.functions.insert(entry, result.clone());
         result
     }
 
     /// Follows the code from `entry` with what is known of the functions it calls. If that does not tell where the stack
     /// pointer goes, follows it once more, through these functions as well.
-    fn walk(&mut self, entry: u16, is_program: bool) -> Result<Function, Unknown> {
+    fn walk(&mut self, entry: u16, kind: Kind) -> Result<Function, Unknown> {
         self.open.push(entry);
-        let result = Walk::new(entry, self.program, is_program, false).run(self).or_else(|unknown| match unknown.why {
-            why if why.depends_on_caller() => {
-                Walk::new(entry, self.program, is_program, true).run(self).map_err(|_| unknown)
-            }
+        let result = Walk::new(entry, self.program, kind, false).run(self).or_else(|unknown| match unknown.why {
+            why if why.depends_on_caller() => Walk::new(entry, self.program, kind, true).run(self).map_err(|_| unknown),
             _ => Err(unknown),
         });
         self.open.pop();
@@ -209,7 +236,7 @@ struct Walk {
     entry: u16,
     /// The start of the program.
     program: u16,
-    is_program: bool,
+    kind: Kind,
     /// Follow every call with the values of the caller.
     is_detailed: bool,
     waiting: Vec<(State, Vec<Call>)>,
@@ -218,21 +245,23 @@ struct Walk {
     peak: Peak,
     ends: Vec<State>,
     start: Option<u8>,
+    interrupts: BTreeSet<u16>,
     restart: Option<u16>,
 }
 
 impl Walk {
-    fn new(entry: u16, program: u16, is_program: bool, is_detailed: bool) -> Walk {
+    fn new(entry: u16, program: u16, kind: Kind, is_detailed: bool) -> Walk {
         Walk {
             entry,
             program,
-            is_program,
+            kind,
             is_detailed,
             waiting: vec![(State::new(entry), Vec::new())],
             seen: HashMap::new(),
             peak: Peak { at: entry, ..Peak::default() },
             ends: Vec::new(),
             start: None,
+            interrupts: BTreeSet::new(),
             restart: None,
         }
     }
@@ -244,9 +273,19 @@ impl Walk {
                 let (at, mut height) = (state.pc, state.sp);
                 let unknown = |why| Unknown { why, at, path: path(search, &calls) };
                 patience = patience.checked_sub(1).ok_or_else(|| unknown(Why::Patience))?;
+                if search.records.interrupts.iter().any(|(_, function)| *function == at) {
+                    self.interrupts.insert(at);
+                }
+                if let Some(bytes) = search.records.switches.get(&at) {
+                    self.reach(state.sp - RETURN_ADDRESS + i16::from(*bytes), at, &calls, None);
+                    let (high, low) = (state.pop(), state.pop());
+                    state.resume();
+                    self.back(at, state, calls.clone(), high, low).map_err(unknown)?;
+                    break;
+                }
 
                 let base = calls.last().map_or(0, |call| call.sp + RETURN_ADDRESS);
-                let caller = Caller { base, is_program: self.is_program && calls.is_empty() };
+                let caller = Caller { base, is_program: self.kind == Kind::Program && calls.is_empty() };
                 let next = state.step(&search.machine, &caller).map_err(unknown)?;
                 if !(-0x100..0x100).contains(&(state.sp - base)) {
                     return Err(unknown(Why::Growth));
@@ -264,7 +303,7 @@ impl Walk {
 
                 let targets = match &next {
                     Next::Call(target) => vec![*target],
-                    Next::Pointer => match search.pointers.get(&at) {
+                    Next::Pointer => match search.records.pointers.get(&at) {
                         None => return Err(unknown(Why::Jump)),
                         Some(targets) if targets.is_empty() => return Err(unknown(Why::NoFunction)),
                         Some(targets) => targets.iter().copied().collect(),
@@ -294,7 +333,13 @@ impl Walk {
                 break;
             }
         }
-        Ok(Function { peak: self.peak, ends: self.ends, has_place: self.start.is_some(), restart: self.restart })
+        Ok(Function {
+            peak: self.peak,
+            ends: self.ends,
+            interrupts: self.interrupts,
+            has_place: self.start.is_some(),
+            restart: self.restart,
+        })
     }
 
     /// Goes through a function whose return address is on top of the stack.
@@ -322,6 +367,7 @@ impl Walk {
             match search.summary(function) {
                 Ok(known) => {
                     self.restart = self.restart.or(known.restart);
+                    self.interrupts.extend(&known.interrupts);
                     self.reach(state.sp + known.peak.height, at, calls, Some((function, sp)));
                     let (high, low) = (state.stacked(state.sp), state.stacked(state.sp - 1));
                     for end in &known.ends {
@@ -362,10 +408,12 @@ impl Walk {
     /// Goes to a return address: that of a call within the walk, or that of the function itself.
     fn back(&mut self, at: u16, mut state: State, mut calls: Vec<Call>, high: Byte, low: Byte) -> Result<(), Why> {
         match (high, low) {
-            (Stacked(0), Stacked(-1)) => match self.ends.iter_mut().find(|end| end.sp == state.sp) {
-                Some(end) => _ = end.join(&state),
-                None => self.ends.push(state),
-            },
+            (Stacked(0), Stacked(-1)) if self.kind != Kind::Task => {
+                match self.ends.iter_mut().find(|end| end.sp == state.sp) {
+                    Some(end) => _ = end.join(&state),
+                    None => self.ends.push(state),
+                }
+            }
             _ => {
                 let (Some(high), Some(low)) = (high.value(), low.value()) else { return Err(Why::Return) };
                 state.pc = u16::from_be_bytes([high, low]);
@@ -405,7 +453,11 @@ mod tests {
 
     /// The program starts at `entry`.
     fn search_from<T>(entry: u16, text: &str, find: impl FnOnce(&mut Search) -> T) -> T {
-        find(&mut Search::new(&code(text), entry, Span::new(0x30, 0x48), &Pointers::new()))
+        search_with(&Records::default(), entry, text, find)
+    }
+
+    fn search_with<T>(records: &Records, entry: u16, text: &str, find: impl FnOnce(&mut Search) -> T) -> T {
+        find(&mut Search::new(&code(text), entry, Span::new(0x30, 0x48), records))
     }
 
     /// The depth of the function at 0, without its return address.
@@ -464,9 +516,9 @@ mod tests {
         image[0].bytes.extend([0xc0, 0x00, 0xd0, 0x00, 0x22]);
         image[0].bytes.resize(0x0900, 0);
         image[0].bytes.extend([0x01, 0x01]);
-        let pointers = Pointers::new();
+        let records = Records::default();
         assert_eq!(
-            links(&Search::new(&image, 0xffff, Span::new(0x30, 0x48), &pointers).function(0x07fe).unwrap()),
+            links(&Search::new(&image, 0xffff, Span::new(0x30, 0x48), &records).function(0x07fe).unwrap()),
             [(0x07fe, 2), (0x0801, 3)]
         );
     }
@@ -645,7 +697,7 @@ mod tests {
         );
         let depth = |targets: &[u16]| {
             let pointers = Pointers::from([(0x05, targets.iter().copied().collect())]);
-            Search::new(&code, 0xffff, Span::new(0x30, 0x48), &pointers)
+            Search::new(&code, 0xffff, Span::new(0x30, 0x48), &Records { pointers, ..Records::default() })
                 .function(0)
                 .map(|chain| chain.iter().map(|link| link.bytes).sum::<u16>())
         };
@@ -722,5 +774,102 @@ mod tests {
         assert_eq!(unknown("12 12 34 22"), (Why::NoProgram, 0x1234));
         assert_eq!(unknown("00"), (Why::NoProgram, 0x01));
         assert_eq!(unknown("a5"), (Why::NoInstruction, 0x00));
+    }
+
+    fn switches(records: impl IntoIterator<Item = (u16, u8)>) -> Records {
+        Records { switches: records.into_iter().collect(), ..Records::default() }
+    }
+
+    #[test]
+    fn a_task_has_no_return_address() {
+        let task = "
+            12 00 05            ; 00: lcall 05
+            80 fb               ; 03: sjmp 00
+            c0 e0 d0 e0 22      ; 05: push acc; pop acc; ret";
+        let chain = search(task, |s| s.task(0)).unwrap();
+        assert_eq!(links(&chain), [(0x00, 0), (0x05, 3)]);
+        // 00: push acc; pop acc; ret
+        let unknown = search("c0 e0 d0 e0 22", |s| s.task(0)).unwrap_err();
+        assert_eq!((unknown.why, unknown.at), (Why::Return, 0x04));
+        // 00: mov sp, #2f; sjmp 03
+        assert_eq!(search("75 81 2f 80 fe", |s| s.task(0)).unwrap_err().why, Why::StackPointer);
+    }
+
+    #[test]
+    fn a_switch_counts_its_bytes_and_comes_back() {
+        let yields = "
+            c0 e0               ; 00: push acc
+            12 00 08            ; 02: lcall 08
+            d0 e0 22            ; 05: pop acc; ret
+            c5 30 c5 81 c5 30 22 ; 08: xch a, 30; xch a, sp; xch a, 30; ret";
+        assert_eq!(unknown(yields).0, Why::StackPointer);
+        for (bytes, links_of_switch) in [(2, 2), (7, 7)] {
+            let chain = search_with(&switches([(0x08, bytes)]), 0xffff, yields, |s| s.function(0)).unwrap();
+            assert_eq!(links(&chain), [(0x02, 3), (0x08, links_of_switch)]);
+        }
+    }
+
+    #[test]
+    fn a_jump_to_a_switch_uses_the_return_address_of_the_function() {
+        let jumps = "
+            12 00 07            ; 00: lcall 07
+            c0 e0 80 fc         ; 03: push acc; sjmp 03
+            02 00 0a            ; 07: ljmp 0a
+            f5 81 22            ; 0a: mov sp, a; ret";
+        let search = |text: &str| search_with(&switches([(0x0a, 4)]), 0xffff, text, |s| s.function(0));
+        assert_eq!(search(jumps).unwrap_err().why, Why::Growth);
+        let chain = search(&jumps.replace("c0 e0 80 fc ", "00 00 00 22 ")).unwrap();
+        assert_eq!(links(&chain), [(0x00, 2), (0x0a, 4)]);
+    }
+
+    #[test]
+    fn other_tasks_change_the_registers_during_a_switch() {
+        // The count in r2 is known before the switch only.
+        let counted = "
+            7a 02               ; 00: mov r2, #2
+            12 00 0c            ; 02: lcall 0c
+            c0 e0 da fc         ; 05: push acc; djnz r2, 05
+            22 00 00            ; 09: ret
+            22                  ; 0c: ret";
+        let why = |records| search_with(&records, 0xffff, counted, |s| s.function(0)).unwrap_err().why;
+        assert_eq!(why(switches([])), Why::Return);
+        assert_eq!(why(switches([(0x0c, 2)])), Why::Growth);
+        // So the stack pointer has to be on the stack, not in r2.
+        let in_register = "
+            aa 81 c0 e0         ; 00: mov r2, sp; push acc
+            12 00 0c            ; 04: lcall 0c
+            8a 81 22 00 00      ; 07: mov sp, r2; ret
+            22                  ; 0c: ret";
+        let depth = |text| {
+            let chain = search_with(&switches([(0x0c, 2)]), 0xffff, text, |s| s.function(0));
+            chain.map(|chain| links(&chain)).map_err(|unknown| unknown.why)
+        };
+        assert_eq!(depth(in_register), Err(Why::StackPointer));
+        let on_stack = "
+            c0 81 c0 e0         ; 00: push sp; push acc
+            12 00 0c            ; 04: lcall 0c
+            d0 e0 d0 81 22      ; 07: pop acc; pop sp; ret  <- SP is 1 more than before
+            22                  ; 0c: ret";
+        assert_eq!(depth(on_stack), Err(Why::Return));
+        assert_eq!(depth(&on_stack.replace("d0 81 22", "15 81 22")), Ok(vec![(0x04, 4), (0x0c, 2)]));
+    }
+
+    #[test]
+    fn the_functions_for_interrupts_that_a_handler_gets_to() {
+        let handlers = "
+            12 00 0c 32         ; 00: lcall 0c; reti
+            02 00 0d            ; 04: ljmp 0d
+            32                  ; 07: reti
+            00 00 00 00         ; 08
+            22                  ; 0c: ret
+            22                  ; 0d: ret";
+        let interrupts = BTreeSet::from([("a".into(), 0x0c), ("b".into(), 0x0d)]);
+        let records = Records { interrupts, ..Records::default() };
+        search_with(&records, 0xffff, handlers, |search| {
+            for (entry, expected) in [(0x00, &[0x0c][..]), (0x04, &[0x0d]), (0x07, &[]), (0x0d, &[0x0d])] {
+                search.function(entry).unwrap();
+                assert_eq!(search.interrupts(entry), expected.iter().copied().collect(), "{entry:#x}");
+            }
+        });
     }
 }

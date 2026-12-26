@@ -5,7 +5,7 @@ use std::fmt::Write;
 use crate::elf::Elf;
 use crate::profile::{Profile, Span};
 use crate::script::{self, BSS, DATA, IRAM, IRAM_DATA, LOCALS};
-use crate::stack::Need;
+use crate::stack::{Context, Need};
 
 pub struct Usage {
     program: u32,
@@ -15,8 +15,7 @@ pub struct Usage {
     variables: u32,
     /// `None` if only whoever starts the image knows the place.
     stack: Option<Span>,
-    /// The error says why it is not known.
-    stack_need: Result<Need, String>,
+    stack_need: Need,
 }
 
 fn internal(Span { start, end }: Span) -> String {
@@ -30,7 +29,7 @@ fn internal(Span { start, end }: Span) -> String {
 const BANK: u32 = 8;
 
 impl Usage {
-    pub fn of(elf: &Elf, profile: &Profile, stack_need: Result<Need, String>) -> Usage {
+    pub fn of(elf: &Elf, profile: &Profile, stack_need: Need) -> Usage {
         let sum = |part: &str| elf.sections.iter().filter(|s| s.name.starts_with(part)).map(|s| s.size).sum::<u32>();
         let code = elf.code.iter().map(|c| c.bytes.len() as u32).sum::<u32>();
         let initial_values = sum(DATA) + sum(IRAM_DATA);
@@ -62,12 +61,12 @@ impl Usage {
     /// Why the program may not fit in the stack.
     pub fn stack_problem(&self, profile: &Profile) -> Option<String> {
         let place = self.stack?;
-        match &self.stack_need {
-            Ok(need) if need.bytes() > place.end - place.start => Some(format!(
-                "the program needs {} bytes of stack, but there are only {}\n{}",
-                need.bytes(),
+        let (program, need) = self.stack_need.stacks().next()?;
+        match need {
+            Ok(bytes) if bytes > place.end - place.start => Some(format!(
+                "the program needs {bytes} bytes of stack, but there are only {}\n{}",
                 internal(place),
-                need.chains().trim_end()
+                self.stack_need.chains(|context| context == program).trim_end()
             )),
             Err(reason) if profile.stack.size.is_none() => Some(format!(
                 "it is not known how much stack the program needs: {reason}\nIf you know it, say it with [stack] size in \
@@ -99,11 +98,14 @@ impl Usage {
             writeln!(out, "{memory:6} {used:6}  {budget:>6}  {exists:6}  {parts}").unwrap();
         }
         let place = self.stack.map_or("set by whoever starts the image".into(), internal);
-        match &self.stack_need {
-            Ok(need) => write!(out, "stack: {place}; the program needs {}\n{}", need.bytes(), need.chains()),
-            Err(reason) => writeln!(out, "stack: {place}; it is not known how much the program needs: {reason}"),
+        for (context, need) in self.stack_need.stacks() {
+            let place = if *context == Context::Program { &place } else { "none" };
+            match need {
+                Ok(bytes) => writeln!(out, "stack: {place}; the {context} needs {bytes}"),
+                Err(reason) => writeln!(out, "stack: {place}; it is not known how much the {context} needs: {reason}"),
+            }
+            .unwrap();
         }
-        .unwrap();
-        out
+        out + &self.stack_need.chains(|_| true)
     }
 }

@@ -26,7 +26,7 @@ use elf::Elf;
 use map::Names;
 use profile::{Profile, Ram};
 use report::Usage;
-use stack::Need;
+use stack::{Context, Need};
 
 const PROFILE: &str = "mcs51.toml";
 
@@ -118,8 +118,16 @@ fn print_stack(file: &Path, directories: &[String]) -> Result<(), String> {
     let (profile, _) = find_profile(values(directories, "-L"))?;
     let elf = Elf::parse(&read(file)?).ok_or("this is not a 32-bit ELF file")?;
     let need = Need::of(&elf, &names(file)?, &profile)?;
-    print!("the program needs {} bytes of stack\n{}", need.bytes(), need.chains());
-    Ok(())
+    let mut unknown = Vec::new();
+    for (context, bytes) in need.stacks() {
+        match bytes {
+            Ok(bytes) => println!("the {context} needs {bytes} bytes of stack"),
+            Err(reason) if *context == Context::Program => unknown.push(reason.into()),
+            Err(reason) => unknown.push(format!("{context}: {reason}")),
+        }
+    }
+    print!("{}", need.chains(|_| true));
+    if unknown.is_empty() { Ok(()) } else { Err(unknown.join("\nerror: ")) }
 }
 
 /// The names of the functions in the program `file`.
@@ -143,7 +151,7 @@ fn finish(profile: &Profile, elf: &Elf, output: &Path) -> Result<(), String> {
     if let Some(s) = elf.sections.iter().find(|s| !script::has_place_for(&s.name)) {
         return Err(format!("the profile gives no place to the section {} ({} bytes)", s.name, s.size));
     }
-    let usage = Usage::of(elf, profile, Need::of(elf, &names(output)?, profile));
+    let usage = Usage::of(elf, profile, Need::of(elf, &names(output)?, profile)?);
     let problems = usage.over_budget(profile).into_iter().chain(usage.stack_problem(profile)).collect::<Vec<_>>();
     if !problems.is_empty() {
         return Err(problems.join("\nerror: "));

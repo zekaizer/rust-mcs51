@@ -313,6 +313,15 @@ impl State {
         byte
     }
 
+    /// Goes on after other tasks have run. The stack and the register bank are the same as before, nothing else is.
+    pub fn resume(&mut self) {
+        self.scatter_stack();
+        let bank = self.direct[usize::from(PSW)];
+        self.direct.fill(Unknown);
+        self.direct[usize::from(PSW)] = bank;
+        self.carry = None;
+    }
+
     /// A pointer writes to some place in the stack.
     fn scatter_stack(&mut self) {
         self.stack.values_mut().for_each(|byte| *byte = byte.shared());
