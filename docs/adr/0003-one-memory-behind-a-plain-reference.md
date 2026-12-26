@@ -37,10 +37,8 @@ larger. One example, the receive path of a Wi-Fi firmware in Rust, against 1036 
 - A fixed address outside the RAM of the profile, used as a plain pointer, fails the link.
 - The profile gives the place and the number of the virtual registers. The default is 24 bytes.
 - The profile says where frames live: at fixed places in XDATA, or on the hardware stack in internal RAM.
-- The profile gives a stack budget to each task and interrupt. The link fails when the deepest call exceeds it, or when
-  recursion or a call through an unknown pointer leaves the depth open.
-- Giving up the processor to another task is `unsafe`: every register is lost, and no reference to a local may be alive,
-  because a scheduler may move stack frames.
+- The link fails when the deepest call exceeds the stack, or when recursion or a call through an unknown pointer leaves
+  the depth open and the profile does not state it. ADR 0007 covers interrupts and tasks.
 
 ## Consequences
 
@@ -49,6 +47,6 @@ larger. One example, the receive path of a Wi-Fi firmware in Rust, against 1036 
 - A library that casts numbers to pointers works only where they lie in the RAM of the profile.
 - With frames on the hardware stack, internal RAM limits the depth of calls: at most 256 bytes for registers, virtual
   registers, variables and every stack.
-- With frames at fixed places, functions that both main and an interrupt call need a rule, in the ADR for R3 with R4.
+- With frames at fixed places, functions that both main and an interrupt call need a rule: ADR 0007.
 - `docs/requirements.md` has two chips as examples: the RTL8188E with references and frames in internal RAM, the MS2131
   with both in XDATA.
