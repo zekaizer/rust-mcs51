@@ -264,7 +264,6 @@ class Crate(unittest.TestCase):
         self.assertEqual(self.place('static A: Idata<[u8; 9]>; static B: Code<[u8; 2]> = [3, 4];',
                                     ['A.at(0).read()', 'A.at(8).read()', 'B.at(1).read()']), b'\0\0\4')
 
-    @unittest.expectedFailure  # The backend leaves the address of the handler at the vector instead of a jump.
     def test_an_interrupt_handler(self):
         folder = self.project('''use mcs51::reg51::*;
             #[mcs51::interrupt(TIMER0)]

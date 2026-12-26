@@ -1,7 +1,6 @@
 //! Timer 0 interrupts every 50 ms and counts; the main loop shows the count on P1.
 #![no_std]
 #![no_main]
-// XFAIL: the backend does not make interrupt vectors
 // AT 40 ms: P1 = 01
 // AT 120 ms: P1 = 03
 // AT 1030 ms: P1 = 15
