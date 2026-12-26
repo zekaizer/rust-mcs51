@@ -32,12 +32,12 @@ SECTIONS {
   /* Virtual registers: 0x30..0x47. */
   .idata 0x48 : {
     __mcs51_idata_start = .;
-    *(.mcs51.data1 .mcs51.data2)
+    *(.mcs51.data1 .mcs51.data1.init.* .mcs51.data2 .mcs51.data2.init.*)
     __mcs51_idata_end = .;
   } > DATA_RAM AT> CODE
   __mcs51_idata_load = LOADADDR(.idata);
   .ibss (NOLOAD) : {
-    *(.mcs51.data1.bss .mcs51.data2.bss)
+    *(.mcs51.data1.bss .mcs51.data1.bss.* .mcs51.data2.bss .mcs51.data2.bss.*)
     __stack_start = .;
   } > DATA_RAM
   .unsupported : { *(.mcs51.pdata* .mcs51.bit*) }
