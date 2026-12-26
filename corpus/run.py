@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
 """Compiles the cases of the corpus for the 8051, runs them in ucsim and compares what they write.
 
-usage: run.py [-j N] [-O LEVELS] [-m xdata|idata|both] [-k WORK_DIR] [--interrupts] [FILE or DIR]...
-                                                                            default: every file of corpus/cases
+usage: run.py [-j N] [-O LEVELS] [-m xdata|idata|both] [-k WORK_DIR] [--interrupts] [--emulator MCS51_EMU] [FILE or DIR]...
+       default: every file of corpus/cases
 
 A case is a .ll, .c or .rs file that defines `run_tests` and says in comments what to expect:
     RUN: ARGS => 05 7f        these bytes at XDATA 0x7C00 when the program halts
@@ -21,7 +21,7 @@ put, put16; the crate has the panic handler). Both name XDATA, so the case does 
 Tools: MCS51_BIN (llc, ld.lld and others, default llvm/build/bin), CLANG (any clang 23, for the IR of C cases),
 MCS51_RUSTC (a rustc that knows mcs51-unknown-none), MCS51_RT (the runtime library).
 """
-import argparse, concurrent.futures, dataclasses, os, pathlib, re, shlex, signal, subprocess, sys, tempfile
+import argparse, concurrent.futures, dataclasses, os, pathlib, re, shlex, shutil, signal, subprocess, sys, tempfile
 
 HERE = pathlib.Path(__file__).resolve().parent
 ROOT = HERE.parent
@@ -33,7 +33,8 @@ INPUT = bytes.fromhex('7f80ffff0080010000 80fdff2103fa09'.replace(' ', ''))  # t
 DATALAYOUT = ('e-p:16:8-p1:8:8-p2:8:8-p3:8:8-p4:16:8-p5:16:8-p6:8:8-p7:8:8-p8:32:8-A2-'
               'i1:8-i8:8-i16:8-i32:8-i64:8-f32:8-f64:8-n8:16')
 LEVELS = {'ll': '02', 'c': '02', 'rs': 'z'}
-groups = set()  # process groups of the tools that run now
+EMULATOR = None  # the program mcs51-emu, in place of ucsim
+groups = set()   # process groups of the tools that run now
 
 
 class BuildError(Exception):
@@ -60,6 +61,16 @@ class Outcome:
     rom: int
     stack: int           # deepest use in bytes
     problem: str = ''    # why the run does not count, whatever it wrote
+
+
+@dataclasses.dataclass
+class State:
+    """Of the 8051 when the simulator stops."""
+    xdata: dict          # or bytes; the same for iram
+    iram: dict
+    sp: int
+    top: int             # the highest SP of the run
+    problem: str         # why it stopped anywhere but at `halt`
 
 
 def cases(path):
@@ -148,8 +159,48 @@ def build(source, work, level, args=(), ram='xdata', interrupts=False):
     tool([BIN / 'llvm-objcopy', '-O', 'ihex', 't.elf', 't.ihx'], work)
 
 
+def limited(cmd, work, timeout, input=None):
+    """Runs a simulator. None after `timeout` seconds of processor time: the load of the computer must not count."""
+    r = execute(['prlimit', f'--cpu={timeout}:{timeout + 1}', *cmd], work, None, input)
+    (work / 'sim.log').write_text(r.stdout + r.stderr)
+    return None if r.returncode == -signal.SIGXCPU else r
+
+
+def ucsim(work, halt, timeout):
+    # Erased code is 0xff, `mov r7, a`: a program that jumps there runs on to the last address.
+    cmds = [f'break {halt:#06x}', 'break 0xffff', 'run', 'dump xram 0x7c00 0x7cff', 'dump xram 0x7d00 0x7d0f',
+            'dump iram 0 0xff', 'dump sfr 0x81 0x81', 'state', 'quit']
+    r = limited(['s51', '-t', '8052', 't.ihx'], work, timeout, '\n'.join(cmds) + '\n')
+    if not r:
+        return None
+    xdata, iram = {}, {}
+    for m in re.finditer(r'(?m)^0x([0-9a-f]{4}|[0-9a-f]{2}) {5,}((?:[0-9a-f]{2} ){8})', r.stdout):
+        for k, byte in enumerate(m[2].split()):
+            (xdata if len(m[1]) == 4 else iram)[int(m[1], 16) + k] = int(byte, 16)
+    pc = re.search(r'(?m)^Stop at 0x([0-9a-f]+): .*Breakpoint', r.stdout)
+    sp = re.search(r'(?m)^0x81 SP:.* 0x([0-9a-f]{2}) ', r.stdout)
+    top = re.search(r'Most value of stack pointer= 0x([0-9a-f]+)', r.stdout)
+    pc, sp, top = (int(m[1], 16) if m else 0 for m in (pc, sp, top))
+    return State(xdata, iram, sp, top, '' if pc == halt else 'runs into erased code' if pc == 0xffff else 'does not reach halt')
+
+
+def emulate(work, halt, timeout):
+    """mcs51-emu ends the run where the program stops, or at the first fault."""
+    r = limited([EMULATOR, 't.elf', '--dump'], work, timeout)
+    if not r:
+        return None
+    xdata, iram = (bytes.fromhex(''.join(re.findall(rf'(?m)^{space} 0x\w+: (.*)$', r.stderr))) for space in ('xdata', 'iram'))
+    registers = re.search(r'(?m)^pc=0x(\w+) .* sp=0x(\w+) .*\nhighest sp=0x(\w+)$', r.stderr)
+    if not registers:
+        raise SystemExit(f'{EMULATOR}: {r.stderr}')
+    pc, sp, top = (int(value, 16) for value in registers.groups())
+    fault = re.search(r'(?m)^error: \w+: (.*)$', r.stderr)
+    return State(xdata, iram, sp, top, '' if pc == halt and not fault else 'runs into erased code'
+                 if fault and 'there is no program' in fault[1] else fault[1] if fault else 'does not reach halt')
+
+
 def simulate(work, timeout=20):
-    """Runs work/t.ihx until `halt`, for `timeout` seconds of processor time: the load of the computer must not count."""
+    """Runs the image work/t.elf, which is also work/t.ihx, until `halt`."""
     sym = {}
     for line in tool([BIN / 'llvm-nm', 't.elf'], work).splitlines():
         *addr, _, name = line.split()
@@ -158,36 +209,21 @@ def simulate(work, timeout=20):
     start = sym['__stack_start'] & 0xff
     rom = sum(int(m[1]) for m in re.finditer(r'(?m)^\.(?:vectors|vector\d+|text|data|idata) +(\d+)',
                                              tool([BIN / 'llvm-size', '-A', 't.elf'], work)))
-    # Erased code is 0xff, `mov r7, a`: a program that jumps there runs on to the last address.
-    cmds = [f'break 0x{sym["halt"] & 0xffff:04x}', 'break 0xffff', 'run',
-            'dump xram 0x7c00 0x7cff', 'dump xram 0x7d00 0x7d0f', 'dump iram 0 0xff', 'dump sfr 0x81 0x81', 'state', 'quit']
-    r = execute(['prlimit', f'--cpu={timeout}:{timeout + 1}', 's51', '-t', '8052', 't.ihx'], work, None,
-                '\n'.join(cmds) + '\n')
-    if r.returncode == -signal.SIGXCPU:
+    s = (emulate if EMULATOR else ucsim)(work, sym['halt'] & 0xffff, timeout)
+    if not s:
         return Outcome(b'', rom, 0, f'does not halt in {timeout} s')
-    log = r.stdout
-    (work / 'sim.log').write_text(log)
-    xram, iram = {}, {}
-    for m in re.finditer(r'(?m)^0x([0-9a-f]{4}|[0-9a-f]{2}) {5,}((?:[0-9a-f]{2} ){8})', log):
-        for k, byte in enumerate(m[2].split()):
-            (xram if len(m[1]) == 4 else iram)[int(m[1], 16) + k] = int(byte, 16)
-    sp = re.search(r'(?m)^0x81 SP:.* 0x([0-9a-f]{2}) ', log)
-    top = re.search(r'Most value of stack pointer= 0x([0-9a-f]+)', log)
-    top = int(top[1], 16) if top else 0
-    if top >= 0xff:  # the program goes on with whatever it wrote over
-        return Outcome(b'', rom, top - start + 1, 'stack reaches the end of internal RAM')
-    if re.search(r'(?m)^Stop at 0x00ffff:', log):
-        return Outcome(b'', rom, 0, 'runs into erased code')
-    if not (sp and re.search(r'(?m)^Stop at .*Breakpoint', log)):
-        return Outcome(b'', rom, 0, 'does not reach halt')
-    result = Outcome(bytes(xram[0x7c00 + k] for k in range(256)), rom, top - start + 1)
-    lost = [f'R{k}' for k in range(2, 8) if iram[k] != k | 0x50]
-    lost += [f'0x{k:02x}' for k in range(0x38, 0x48) if iram[k] != k | 0x80]
-    if int(sp[1], 16) != start - 1:
+    if s.top >= 0xff:  # the program goes on with whatever it wrote over
+        return Outcome(b'', rom, s.top - start + 1, 'stack reaches the end of internal RAM')
+    if s.problem:
+        return Outcome(b'', rom, 0, s.problem)
+    result = Outcome(bytes(s.xdata[0x7c00 + k] for k in range(256)), rom, s.top - start + 1)
+    lost = [f'R{k}' for k in range(2, 8) if s.iram[k] != k | 0x50]
+    lost += [f'0x{k:02x}' for k in range(0x38, 0x48) if s.iram[k] != k | 0x80]
+    if s.sp != start - 1:
         lost.append('SP')
     if lost:
         result.problem = 'changed for the caller: ' + ' '.join(lost)
-    elif bytes(xram[0x7d00 + k] for k in range(16)) != INPUT:
+    elif bytes(s.xdata[0x7d00 + k] for k in range(16)) != INPUT:
         result.problem = 'wrote to its input'
     return result
 
@@ -242,8 +278,12 @@ def main():
     ap.add_argument('--interrupts', action='store_true',
                     help='run an interrupt handler after every instruction; leaves out interrupt-*, and ops/*.ll, '
                          'which would take up to an hour each: ops/arithmetic.rs calls most of the runtime library')
+    ap.add_argument('--emulator', help='run the cases on this mcs51-emu in place of ucsim')
     ap.add_argument('paths', nargs='*', type=pathlib.Path, default=[HERE / 'cases'])
     a = ap.parse_args()
+    global EMULATOR
+    if a.emulator:
+        EMULATOR = os.path.abspath(shutil.which(a.emulator) or ap.error(f'there is no program {a.emulator}'))
     files = sorted(f.resolve() for p in a.paths
                    for f in ([p] if p.is_file() else p.rglob('*')) if f.suffix in ('.ll', '.c', '.rs')
                    and not (a.interrupts and (f.name.startswith('interrupt-') or f.match('ops/*.ll'))))
