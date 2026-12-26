@@ -1,0 +1,89 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Luke Lee <zekaizer@gmail.com>
+Date: Sat, 26 Dec 2026 20:17:48 +0900
+Subject: [PATCH] MCS51: Expect variables below the imaginary registers
+
+The check that a stack frame fits in internal RAM counted all variables as
+if they were behind the registers. 40 bytes of them fit below, so it refused
+frames that have enough room. Count what no layout can avoid.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ llvm/lib/Target/MCS51/MCS51FrameLowering.cpp | 12 +++++++-----
+ llvm/test/CodeGen/8051/idata-frame-size.ll   | 19 ++++++++++++++++---
+ 2 files changed, 23 insertions(+), 8 deletions(-)
+
+diff --git a/llvm/lib/Target/MCS51/MCS51FrameLowering.cpp b/llvm/lib/Target/MCS51/MCS51FrameLowering.cpp
+index b221808c9..e33a8c8ac 100644
+--- a/llvm/lib/Target/MCS51/MCS51FrameLowering.cpp
++++ b/llvm/lib/Target/MCS51/MCS51FrameLowering.cpp
+@@ -238,18 +238,20 @@ static void emitStackAdjustment(MachineBasicBlock &MBB,
+         .setMIFlag(FrameFlag);
+ }
+ 
+-// Internal RAM behind the virtual registers and the variables. The runtime
+-// library and what the program calls take their part of it as well. 0 when the
+-// variables alone do not fit: the linker names their region.
++// Internal RAM behind the virtual registers and the variables. As many variables
++// as fit may be below the registers. The runtime library and what the program
++// calls take their part of it as well. 0 when the variables alone do not fit:
++// the linker names their region.
+ static uint64_t getStackRoom(const MachineFunction &MF) {
+   const Module &M = *MF.getFunction().getParent();
+-  uint64_t Used =
++  uint64_t End =
+       MF.getSubtarget().getRegisterInfo()->getEncodingValue(MCS51::IM23) + 1;
++  uint64_t Used = 8 + 24; // R0 to R7 and the imaginary registers.
+   for (const GlobalVariable &GV : M.globals())
+     if (!GV.isDeclaration() && (GV.getAddressSpace() == MCS51::Data ||
+                                 GV.getAddressSpace() == MCS51::IData))
+       Used += M.getDataLayout().getTypeAllocSize(GV.getValueType());
+-  return Used < 256 ? 256 - Used : 0;
++  return Used < 256 ? 256 - std::max(Used, End) : 0;
+ }
+ 
+ void MCS51FrameLowering::emitPrologue(MachineFunction &MF,
+diff --git a/llvm/test/CodeGen/8051/idata-frame-size.ll b/llvm/test/CodeGen/8051/idata-frame-size.ll
+index 08120822e..ef940fa86 100644
+--- a/llvm/test/CodeGen/8051/idata-frame-size.ll
++++ b/llvm/test/CodeGen/8051/idata-frame-size.ll
+@@ -1,13 +1,15 @@
+ ; RUN: split-file %s %t
+ ; RUN: llc -mtriple=mcs51 -mcs51-ram=idata -o /dev/null %t/fits.ll
++; RUN: llc -mtriple=mcs51 -mcs51-ram=idata -o /dev/null %t/below.ll
+ ; RUN: not llc -mtriple=mcs51 -mcs51-ram=idata -o /dev/null %t/large.ll 2>&1 | FileCheck %t/large.ll
+ ; RUN: llc -mtriple=mcs51 -mcs51-ram=xdata -o /dev/null %t/large.ll
+ 
+ ; The stack begins behind the virtual registers and the variables in internal
+-; RAM. A frame that is larger than the rest wraps around.
++; RAM, of which 40 bytes fit below the registers. A frame that is larger than
++; the rest wraps around.
+ 
+ ;--- fits.ll
+-@variable = internal global [10 x i8] zeroinitializer
++@variable = internal global [50 x i8] zeroinitializer
+ declare void @use(ptr, ptr)
+ define void @fits() {
+   %a = alloca [100 x i8]
+@@ -17,9 +19,20 @@ define void @fits() {
+   ret void
+ }
+ 
++;--- below.ll
++@variable = internal global [40 x i8] zeroinitializer
++declare void @use(ptr, ptr)
++define void @below() {
++  %a = alloca [100 x i8]
++  %b = alloca [80 x i8]
++  call void @use(ptr %a, ptr %b)
++  store volatile i8 1, ptr @variable
++  ret void
++}
++
+ ;--- large.ll
+ ; CHECK: the stack frame of 'large' cannot fit in internal RAM: 173 bytes of locals, {{[0-9]+}} saved registers and a return address, but 174 bytes are free
+-@variable = internal global [10 x i8] zeroinitializer
++@variable = internal global [50 x i8] zeroinitializer
+ declare void @use(ptr, ptr)
+ define void @large() {
+   %a = alloca [100 x i8]
