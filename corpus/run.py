@@ -10,6 +10,9 @@ A case is a .ll, .c or .rs file that defines `run_tests` and says in comments wh
 ARGS go to clang or rustc and may be empty. The program is called twice, with the input vectors of support/crt0.s at
 XDATA 0x7D00. It fails as well when it does not halt, runs out of stack or loses a register that a callee keeps.
 
+Cases reach their input and output through `#include "io.h"` (IN, OUT, put, put16, in16) or `use io::*;` (inp, in16, arr,
+put, put16; the crate has the panic handler). Both name XDATA, so the case does not depend on what a plain pointer means.
+
 Tools: MCS51_BIN (llc, ld.lld and others, default llvm/build/bin), CLANG (any clang 23, for the IR of C cases),
 MCS51_RUSTC (a rustc that knows mcs51-unknown-none), MCS51_RT (the runtime library).
 """
@@ -87,17 +90,20 @@ def build(source, work, level, args=()):
     tool([BIN / 'llvm-mc', '-triple=mcs51', '-filetype=obj', HERE / 'support/crt0.s', '-o', crt0], work)
     link = ['-T', script, '--gc-sections', '--no-check-sections', '-Map=t.map']
     if source.suffix == '.rs':
-        flags = [f'-Clink-arg={a}' for a in ['-melf32-mcs51', RT, crt0, *link]]
+        tool([BIN / 'llvm-as', HERE / 'support/io.ll', '-o', 'io.bc'], work)
         env = {**os.environ, 'RUSTC_BOOTSTRAP': '1', 'RUSTC_ICE': '0'}
-        tool([RUSTC, '-Zunstable-options', '--edition=2024', '--target=mcs51-unknown-none', f'-Copt-level={level}',
-              '-Cpanic=abort', '-Awarnings', '-Ccodegen-units=1', '-Clto=fat', f'-Clinker={BIN / "ld.lld"}', *flags,
-              *args, source, '-o', 't.elf'], work, env=env)
+        rustc = [RUSTC, '-Zunstable-options', '--edition=2024', '--target=mcs51-unknown-none', f'-Copt-level={level}',
+                 '-Cpanic=abort', '-Awarnings', '-Ccodegen-units=1']
+        tool([*rustc, '--crate-type=rlib', HERE / 'support/io.rs', '-o', 'libio.rlib'], work, env=env)
+        flags = [f'-Clink-arg={a}' for a in ['-melf32-mcs51', RT, crt0, 'io.bc', *link]]
+        tool([*rustc, '-Clto=fat', f'-Clinker={BIN / "ld.lld"}', *flags, '--extern=io=libio.rlib', *args, source,
+              '-o', 't.elf'], work, env=env)
     else:
         ir = source
         if source.suffix == '.c':
             opt = {'0': '-O0', '2': '-Oz'}[level]
-            tool([CLANG, '--target=msp430-none-elf', opt, '-ffreestanding', '-w', *args, '-S', '-emit-llvm', source,
-                  '-o', 'm.ll'], work)
+            tool([CLANG, '--target=msp430-none-elf', opt, '-ffreestanding', '-w', '-I', HERE / 'support', *args, '-S',
+                  '-emit-llvm', source, '-o', 'm.ll'], work)
             ir = work / 't.ll'
             ir.write_text(retarget((work / 'm.ll').read_text()))
         tool([BIN / 'llc', f'-O{level}', '-filetype=obj', ir, '-o', 't.o'], work)
