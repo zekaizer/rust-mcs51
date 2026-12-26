@@ -1435,6 +1435,59 @@ class Sdcc(unittest.TestCase):
         self.assertIn('two contexts can run _part at the same time', message)
         self.assertRegex(message, r'\n *program: .*main.* -> _part\n *interrupt 1: \w+ -> _part\n')
 
+    def test_a_c_function_that_two_tasks_call(self):
+        part = """
+            extern void pause(void);
+            __xdata unsigned char seen;
+            void part(void) {
+                unsigned char i, t[4];
+                for (i = 0; i < 4; i++) t[i] = seen + i;
+                WAIT
+                for (seen = i = 0; i < 4; i++) seen += t[i];
+            }"""
+        script = PROFILE_HERE.replace('}\n', """
+            println!("cargo::rustc-link-arg={}/part.rel", env!("CARGO_MANIFEST_DIR"));
+        }\n""")
+        source = """
+            use mcs51::task::Task;
+            unsafe extern "C" {
+                #[link_name = "_part"] fn part();
+                #[link_name = "_seen"] static mut SEEN: u8;
+            }
+            #[unsafe(no_mangle)] static mut OUT: [u8; 2] = [0; 2];
+            #[unsafe(export_name = "_pause")]
+            extern "C" fn pause() { unsafe { core::mem::zeroed::<Task<blink>>().switch() } }
+            fn sum(seed: u8) -> u8 { unsafe { SEEN = seed; part(); (&raw const SEEN).read_volatile() } }
+            #[mcs51::task]
+            fn blink(main: Task<blink>) -> ! {
+                unsafe { (&raw mut OUT).cast::<u8>().add(1).write_volatile(sum(20)) }
+                loop { unsafe { main.switch() } }
+            }
+            #[mcs51::entry]
+            fn main(blink: Task<blink>) -> ! {
+                unsafe {
+                    (&raw mut OUT).cast::<u8>().write_volatile(sum(1));
+                    blink.switch();
+                }
+                loop {}
+            }"""
+        def project(wait, profile=''):
+            p = Crate.project(self, source, profile)
+            (p.path / 'part.c').write_text(part.replace('WAIT', wait))
+            (p.path / 'build.rs').write_text(script)
+            self.compile(p, 'part.c')
+            return p
+
+        with self.subTest('nobody waits in it'):
+            folder = project('').build()
+            self.assertEqual(simulate_symbol(folder / 'app.hex', 'OUT', 2), bytes([4 * 1 + 6, 4 * 20 + 6]))
+        for profile in ['', '[interrupts]\nprotected = ["_part"]\n']:
+            with self.subTest('both wait in it', profile=profile):
+                message = project('pause();', profile).rejected()
+                self.assertIn('two contexts can run _part at the same time', message)
+                self.assertRegex(message, r'\n *program: .*main.* -> _part\n *task blink: .*blink.* -> _part\n'
+                                          r' *No task may switch to another one in such a function\n')
+
     def test_a_handler_in_c_that_calls_rust(self):
         """It does not save the registers of Rust."""
         main = """

@@ -34,7 +34,7 @@ pub struct Conflict {
 pub struct Contexts<'a> {
     traces: &'a HashMap<u16, Trace>,
     layout: &'a Layout,
-    /// The functions that no other context can interrupt.
+    /// The functions that no handler can interrupt.
     protected: &'a BTreeSet<u16>,
     switches: &'a HashMap<u16, u8>,
     /// The frames in which another task can go on.
@@ -130,7 +130,8 @@ impl<'a> Contexts<'a> {
             let chains = sides.each_ref().map(|(_, chain)| line(chain));
             let mut functions = chains.each_ref().map(|chain| chain[chain.len() - 1].clone());
             functions.sort_unstable();
-            if known.contains(&functions) {
+            let takes_turns = sides.iter().all(|(index, _)| !contexts[*index].is_handler);
+            if known.contains(&(functions.clone(), takes_turns)) {
                 continue;
             }
             let [a, b] = &functions;
@@ -148,11 +149,16 @@ impl<'a> Contexts<'a> {
                 continue;
             }
             shared.push(format!("{what}, but {but}{sides}"));
-            known.insert(functions);
+            known.insert((functions, takes_turns));
         }
         if let Some(last) = shared.last_mut() {
-            *last += "\nCompile such a function as __reentrant, or call it only in critical sections and add it to [interrupts] \
-                      protected in mcs51.toml";
+            if known.iter().any(|(_, takes_turns)| !takes_turns) {
+                *last += "\nCompile such a function as __reentrant, or call it only in critical sections and add it to \
+                          [interrupts] protected in mcs51.toml";
+            }
+            if known.iter().any(|(_, takes_turns)| *takes_turns) {
+                *last += "\nNo task may switch to another one in such a function";
+            }
         }
         problems.extend(shared);
         (problems, avoidable)
@@ -306,7 +312,8 @@ impl<'a> Contexts<'a> {
 
     fn uses(&self, entry: u16, scope: Scope) -> Uses {
         let nothing = BTreeSet::new();
-        let leave_out = if scope == Scope::Any { &nothing } else { self.protected };
+        // A function that switches lets others go on, whether interrupts can come or not.
+        let leave_out = if scope == Scope::Interrupted { self.protected } else { &nothing };
         let (reached, order) = self.reach(entry, leave_out);
         let mut sites = BTreeMap::<_, BTreeMap<_, _>>::new();
         for id in order {
@@ -573,8 +580,11 @@ mod tests {
             let layout = layout(&[], &[]);
             with(records, &layout, &[tasks, code], |search| {
                 search.task(0x10).unwrap();
-                let protected = BTreeSet::new();
-                Contexts::new(search, &layout, &protected).conflicts(&contexts, false).is_empty()
+                let [none, all] = [vec![], vec![0x20]].map(BTreeSet::from_iter);
+                let conflicts = |protected| Contexts::new(search, &layout, protected).conflicts(&contexts, false);
+                // It is the function itself that lets the others go on.
+                assert_eq!(conflicts(&none), conflicts(&all));
+                conflicts(&none).is_empty()
             })
         };
         // mov 50, r7; mov a, 50; ret
