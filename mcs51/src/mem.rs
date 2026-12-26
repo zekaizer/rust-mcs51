@@ -47,6 +47,7 @@
 
 use crate::raw;
 use core::cell::UnsafeCell;
+use core::fmt;
 use core::marker::PhantomData;
 use core::mem::MaybeUninit;
 
@@ -129,6 +130,22 @@ macro_rules! handle {
             }
         }
         impl<T> Copy for $name<T> {}
+
+        impl<T> PartialEq for $name<T> {
+            /// Compares the addresses, not the values.
+            #[inline(always)]
+            fn eq(&self, other: &Self) -> bool {
+                self.0 == other.0
+            }
+        }
+        impl<T> Eq for $name<T> {}
+
+        impl<T> fmt::Debug for $name<T> {
+            /// Prints the address, not the value.
+            fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                self.0.fmt(f)
+            }
+        }
 
         // SAFETY: a handle is an address. Accesses go through functions that work on whole values of plain bytes or on
         // memory that never changes, so no access from an interrupt can make an invalid value.
@@ -448,5 +465,42 @@ unsafe impl<T: Copy> Sync for Table<T> {}
 impl<T: Copy> Table<T> {
     pub const fn new(value: T) -> Self {
         Self(value)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    extern crate std;
+    use super::*;
+
+    /// Has none of the traits.
+    #[derive(Clone, Copy)]
+    struct Opaque;
+
+    #[derive(Debug, PartialEq, Eq)]
+    struct Device {
+        buffer: Xdata<Opaque>,
+        flags: Idata<Opaque>,
+        table: Code<Opaque>,
+    }
+
+    fn device(at: u8) -> Device {
+        unsafe { Device { buffer: Xdata::new(at as u16), flags: Idata::new(at), table: Code::new(at as u16) } }
+    }
+
+    #[test]
+    fn a_structure_of_handles_derives_the_traits() {
+        let text = |at| std::format!("{:?}", device(at));
+        assert!(device(5) == device(5) && device(5) != device(6));
+        assert_eq!(text(5), text(5));
+        assert_ne!(text(5), text(6));
+    }
+
+    #[test]
+    fn placed_variables_compare_and_print() {
+        crate::place! { static A: Xdata<u8>; static B: Xdata<u8>; }
+        assert_eq!(A, A);
+        assert_ne!(A, B);
+        assert!(std::format!("{A:?}").starts_with("0x"));
     }
 }
