@@ -74,6 +74,20 @@ target = "mcs51-unknown-none"
 
 The crate `mcs51/` has registers, interrupts and the start of the program.
 
+### Run and test on the computer
+
+The toolchain has an emulator, `mcs51-emu`. With two more lines in `.cargo/config.toml`, `cargo run` starts the program in
+it and shows what it sends over the serial port:
+
+```toml
+[target.mcs51-unknown-none]
+runner = "mcs51-emu"
+```
+
+The emulator is also a library, for tests that `cargo test` runs on the computer: a test loads the image into a machine,
+connects models of the hardware around it, and looks at what the program does. `examples/hello/tests` shows how, and
+`mcs51-emu/README.md` says how to write a model and what a test in an emulator cannot tell about the chip.
+
 ### The profile of the chip
 
 The linker takes the memories of the chip from a file `mcs51.toml`. Without one it assumes a plain 8052 with 64 KiB of
