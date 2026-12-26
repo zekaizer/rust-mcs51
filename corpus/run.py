@@ -9,10 +9,11 @@ A case is a .ll, .c or .rs file that defines `run_tests` and says in comments wh
     REJECT: ARGS => TEXT      the build fails with a message that contains TEXT
     XFAIL: ARGS => 05 7f      a RUN that is known to fail; an error once it passes
 ARGS go to clang or rustc and may be empty. A line holds for both meanings of a plain pointer, -mcs51-ram=xdata and
--mcs51-ram=idata (docs/adr/0003); `RUN(idata): ...` holds for one of them. The program is called twice, with the input
-vectors of support/crt0.s at XDATA 0x7D00. It fails as well when it does not halt, runs out of stack or loses a
-register that a callee keeps. With debug information (-g, -Cdebuginfo=N) it also fails when the DWARF is not valid or
-the image is not the same without it.
+-mcs51-ram=idata (docs/adr/0003), and for the default optimization levels. `RUN(idata): ...` limits it to one meaning,
+`RUN -O0: ...` to some levels, `RUN(idata) -O0: ...` to both. The program is called twice, with the input vectors of
+support/crt0.s at XDATA 0x7D00. It fails as well when it does not halt, runs out of stack or loses a register that a
+callee keeps. With debug information (-g, -Cdebuginfo=N) it also fails when the DWARF is not valid or the image is not
+the same without it.
 
 Cases reach their input and output through `#include "io.h"` (IN, OUT, put, put16, in16) or `use io::*;` (inp, in16, arr,
 put, put16; the crate has the panic handler). Both name XDATA, so the case does not depend on what a plain pointer means.
@@ -46,6 +47,7 @@ class Case:
     rams: list           # the meanings of a plain pointer it holds for
     args: list
     expect: str
+    levels: str          # '' for the default ones
 
     def __str__(self):
         p = self.path
@@ -61,11 +63,12 @@ class Outcome:
 
 
 def cases(path):
-    found = re.findall(r'^\s*(?://|;)\s*(RUN|REJECT|XFAIL)(?:\((xdata|idata)\))?:(.*?)=>[ \t]*(.*?)\s*$', path.read_text(), re.M)
+    found = re.findall(r'^\s*(?://|;)\s*(RUN|REJECT|XFAIL)(?:\((xdata|idata)\))?(?: -O(\w+))?:(.*?)=>[ \t]*(.*?)\s*$',
+                       path.read_text(), re.M)
     if not found:
         raise SystemExit(f'{path}: no RUN, REJECT or XFAIL line')
-    return [Case(path, kind, [ram] if ram else ['xdata', 'idata'], shlex.split(args), expect)
-            for kind, ram, args, expect in found]
+    return [Case(path, kind, [ram] if ram else ['xdata', 'idata'], shlex.split(args), expect, levels)
+            for kind, ram, levels, args, expect in found]
 
 
 def kill(group):
@@ -244,7 +247,7 @@ def main():
                    for f in ([p] if p.is_file() else p.rglob('*')) if f.suffix in ('.ll', '.c', '.rs')
                    and not (a.interrupts and (f.name.startswith('interrupt-') or f.match('ops/*.ll'))))
     todo = [(c, l, r) for f in files for c in cases(f) for r in c.rams if a.m in (r, 'both')
-            for l in a.O or LEVELS[f.suffix[1:]]]
+            for l in a.O or c.levels or LEVELS[f.suffix[1:]] if l in (c.levels or l)]
     if not todo:
         raise SystemExit('no cases')
     with tempfile.TemporaryDirectory() as tmp, concurrent.futures.ThreadPoolExecutor(a.j) as pool:
