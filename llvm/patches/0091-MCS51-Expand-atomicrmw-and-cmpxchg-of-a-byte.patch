@@ -1,0 +1,225 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Luke Lee <zekaizer@gmail.com>
+Date: Sat, 26 Dec 2026 23:05:10 +0900
+Subject: [PATCH] MCS51: Expand atomicrmw and cmpxchg of a byte
+
+Neither could be selected, so the atomic_flag of C did not compile. Both
+become a load and a store with the interrupts off. EA goes back to what it
+was, and JBC reads and clears it at once, so that an interrupt which clears
+it for good is not undone. That is 11 bytes for each operation besides its
+load, change and store.
+
+As the expansion is IR in front of the memory model, it holds for every
+operation and every memory. Larger types are refused as before.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ llvm/lib/Target/MCS51/MCS51ISelLowering.cpp | 64 +++++++++++++++
+ llvm/lib/Target/MCS51/MCS51ISelLowering.h   | 12 +++
+ llvm/test/CodeGen/8051/atomic-byte-rmw.ll   | 87 +++++++++++++++++++++
+ 3 files changed, 163 insertions(+)
+ create mode 100644 llvm/test/CodeGen/8051/atomic-byte-rmw.ll
+
+diff --git a/llvm/lib/Target/MCS51/MCS51ISelLowering.cpp b/llvm/lib/Target/MCS51/MCS51ISelLowering.cpp
+index 846809dee..971a1f278 100644
+--- a/llvm/lib/Target/MCS51/MCS51ISelLowering.cpp
++++ b/llvm/lib/Target/MCS51/MCS51ISelLowering.cpp
+@@ -13,11 +13,15 @@
+ #include "llvm/CodeGen/MachineRegisterInfo.h"
+ #include "llvm/CodeGen/SelectionDAG.h"
+ #include "llvm/IR/GlobalVariable.h"
++#include "llvm/IR/IRBuilder.h"
++#include "llvm/IR/InlineAsm.h"
+ #include "llvm/IR/Module.h"
+ #include "llvm/MC/MCContext.h"
+ #include "llvm/Support/ErrorHandling.h"
+ #include "llvm/Support/MathExtras.h"
+ #include "llvm/Target/TargetMachine.h"
++#include "llvm/Transforms/Utils/BasicBlockUtils.h"
++#include "llvm/Transforms/Utils/LowerAtomic.h"
+ #include <algorithm>
+ #include "llvm/Support/Casting.h"
+ #include "llvm/Support/KnownBits.h"
+@@ -783,6 +787,66 @@ void MCS51TargetLowering::ReplaceNodeResults(
+   llvm_unreachable("unexpected MCS-51 operation with illegal result type");
+ }
+ 
++/// Turns the interrupts off. The result, whether they were on, goes to
++/// leaveCritical. JBC reads and clears EA at once: an interrupt that clears it
++/// for good is not undone.
++static Value *enterCritical(IRBuilderBase &Builder) {
++  auto *Type = FunctionType::get(Builder.getInt8Ty(), false);
++  return Builder.CreateCall(
++      Type, InlineAsm::get(Type,
++                           "mov a, #1\n"
++                           "\tjbc 0xaf, .Lcritical${:uid}\n"
++                           "\tclr a\n"
++                           ".Lcritical${:uid}:",
++                           "={a},~{memory}", /*hasSideEffects=*/true));
++}
++
++static void leaveCritical(IRBuilderBase &Builder, Value *WereOn) {
++  auto *Type =
++      FunctionType::get(Builder.getInt8Ty(), {Builder.getInt8Ty()}, false);
++  Builder.CreateCall(
++      Type,
++      InlineAsm::get(Type, "rrc a\n\tmov 0xaf, c", "={a},0,~{c},~{memory}",
++                     /*hasSideEffects=*/true),
++      {WereOn});
++}
++
++void MCS51TargetLowering::emitExpandAtomicRMW(AtomicRMWInst *RMW) const {
++  IRBuilder<> Builder(RMW);
++  Value *WereOn = enterCritical(Builder);
++  LoadInst *Old = Builder.CreateAlignedLoad(
++      RMW->getType(), RMW->getPointerOperand(), RMW->getAlign(),
++      /*isVolatile=*/true);
++  Value *New = buildAtomicRMWValue(RMW->getOperation(), Builder, Old,
++                                   RMW->getValOperand());
++  Builder.CreateAlignedStore(New, RMW->getPointerOperand(), RMW->getAlign(),
++                             /*isVolatile=*/true);
++  leaveCritical(Builder, WereOn);
++  RMW->replaceAllUsesWith(Old);
++  RMW->eraseFromParent();
++}
++
++void MCS51TargetLowering::emitExpandAtomicCmpXchg(
++    AtomicCmpXchgInst *Exchange) const {
++  IRBuilder<> Builder(Exchange);
++  Value *Pointer = Exchange->getPointerOperand();
++  Value *WereOn = enterCritical(Builder);
++  LoadInst *Old = Builder.CreateAlignedLoad(
++      Exchange->getCompareOperand()->getType(), Pointer, Exchange->getAlign(),
++      /*isVolatile=*/true);
++  Value *Equal = Builder.CreateICmpEQ(Old, Exchange->getCompareOperand());
++  Builder.SetInsertPoint(
++      SplitBlockAndInsertIfThen(Equal, Exchange, /*Unreachable=*/false));
++  Builder.CreateAlignedStore(Exchange->getNewValOperand(), Pointer,
++                             Exchange->getAlign(), /*isVolatile=*/true);
++  Builder.SetInsertPoint(Exchange);
++  leaveCritical(Builder, WereOn);
++  Value *Result = Builder.CreateInsertValue(
++      PoisonValue::get(Exchange->getType()), Old, 0);
++  Exchange->replaceAllUsesWith(Builder.CreateInsertValue(Result, Equal, 1));
++  Exchange->eraseFromParent();
++}
++
+ SDValue MCS51TargetLowering::LowerOperation(SDValue Op,
+                                             SelectionDAG &DAG) const {
+   SDLoc DL(Op);
+diff --git a/llvm/lib/Target/MCS51/MCS51ISelLowering.h b/llvm/lib/Target/MCS51/MCS51ISelLowering.h
+index dc7b1a969..750b6f57b 100644
+--- a/llvm/lib/Target/MCS51/MCS51ISelLowering.h
++++ b/llvm/lib/Target/MCS51/MCS51ISelLowering.h
+@@ -41,6 +41,18 @@ public:
+   void ReplaceNodeResults(SDNode *N, SmallVectorImpl<SDValue> &Results,
+                           SelectionDAG &DAG) const override;
+ 
++  // Reading and changing a byte takes more than one instruction.
++  AtomicExpansionKind
++  shouldExpandAtomicRMWInIR(const AtomicRMWInst *) const override {
++    return AtomicExpansionKind::CustomExpand;
++  }
++  AtomicExpansionKind
++  shouldExpandAtomicCmpXchgInIR(const AtomicCmpXchgInst *) const override {
++    return AtomicExpansionKind::CustomExpand;
++  }
++  void emitExpandAtomicRMW(AtomicRMWInst *RMW) const override;
++  void emitExpandAtomicCmpXchg(AtomicCmpXchgInst *Exchange) const override;
++
+   // A byte comes back in A; the caller reads nothing else, whatever the
+   // extension attribute of the result says.
+   EVT getTypeForExtReturn(LLVMContext &Context, EVT VT,
+diff --git a/llvm/test/CodeGen/8051/atomic-byte-rmw.ll b/llvm/test/CodeGen/8051/atomic-byte-rmw.ll
+new file mode 100644
+index 000000000..27976ce08
+--- /dev/null
++++ b/llvm/test/CodeGen/8051/atomic-byte-rmw.ll
+@@ -0,0 +1,87 @@
++; RUN: split-file %s %t
++; RUN: llc -mtriple=mcs51 -O2 -verify-machineinstrs -o - %t/ok.ll | FileCheck %s
++; RUN: llc -mtriple=mcs51 -O0 -verify-machineinstrs -o - %t/ok.ll | FileCheck %s
++; RUN: llc -mtriple=mcs51 -O2 -mcs51-ram=idata -verify-machineinstrs -o - %t/ram.ll | FileCheck %s --check-prefix=IDATA
++; RUN: not llc -mtriple=mcs51 -filetype=null %t/word.ll 2>&1 | FileCheck %s --check-prefix=WORD
++; RUN: not llc -mtriple=mcs51 -filetype=null %t/word-exchange.ll 2>&1 | FileCheck %s --check-prefix=WORD
++
++; WORD: error: unsupported {{.*}}: target supports atomics up to 1 bytes, but this atomic accesses 2 bytes
++
++;--- ok.ll
++; No interrupt comes between the load and the store, and EA is what it was
++; before (175 is its address): an interrupt that clears EA for good must not be undone.
++; CHECK-LABEL: exchange:
++; CHECK: mov a, #1
++; CHECK-NEXT: jbc 175, [[ON:\.Lcritical[0-9]+]]
++; CHECK-NEXT: clr a
++; CHECK-NEXT: [[ON]]:
++; CHECK: movx a, @dptr
++; CHECK-NOT: 175
++; CHECK: movx @dptr, a
++; CHECK: rrc a
++; CHECK-NEXT: mov 175, c
++define i8 @exchange(ptr addrspace(4) %p, i8 %v) {
++  %old = atomicrmw xchg ptr addrspace(4) %p, i8 %v seq_cst
++  ret i8 %old
++}
++
++; CHECK-LABEL: add:
++; CHECK: jbc 175
++; CHECK: movx a, @dptr
++; CHECK: movx @dptr, a
++; CHECK: mov 175, c
++define void @add(ptr addrspace(4) %p) {
++  %old = atomicrmw add ptr addrspace(4) %p, i8 1 monotonic
++  ret void
++}
++
++; An operation that needs a branch.
++; CHECK-LABEL: signed_max:
++; CHECK: jbc 175
++; CHECK: movx a, @dptr
++; CHECK: movx @dptr, a
++; CHECK: mov 175, c
++define i8 @signed_max(ptr addrspace(4) %p, i8 %v) {
++  %old = atomicrmw max ptr addrspace(4) %p, i8 %v acq_rel
++  ret i8 %old
++}
++
++; CHECK-LABEL: compare_exchange:
++; CHECK: jbc 175
++; CHECK: movx a, @dptr
++; CHECK: movx @dptr, a
++; CHECK: mov 175, c
++; CHECK: ret
++define { i8, i1 } @compare_exchange(ptr addrspace(4) %p, i8 %expected, i8 %new) {
++  %r = cmpxchg ptr addrspace(4) %p, i8 %expected, i8 %new acq_rel monotonic
++  ret { i8, i1 } %r
++}
++
++;--- ram.ll
++target datalayout = "e-p:16:8-p1:8:8-p2:8:8-p3:8:8-p4:16:8-p5:16:8-p6:8:8-p7:8:8-p8:32:8-A2-i1:8-i8:8-i16:8-i32:8-i64:8-f32:8-f64:8-n8:16"
++target triple = "mcs51"
++@flag = internal global i8 0
++@main.ptr = global ptr @main
++
++; The memory model sees the accesses.
++; IDATA-LABEL: main:
++; IDATA: jbc 175
++; IDATA-NOT: movx
++; IDATA: mov 175, c
++define i8 @main() {
++  %old = atomicrmw xchg ptr @flag, i8 1 seq_cst
++  ret i8 %old
++}
++
++;--- word.ll
++define i16 @word(ptr addrspace(4) %p) {
++  %old = atomicrmw add ptr addrspace(4) %p, i16 1 seq_cst
++  ret i16 %old
++}
++
++;--- word-exchange.ll
++define i1 @word(ptr addrspace(4) %p) {
++  %r = cmpxchg ptr addrspace(4) %p, i16 1, i16 2 seq_cst seq_cst
++  %ok = extractvalue { i16, i1 } %r, 1
++  ret i1 %ok
++}
