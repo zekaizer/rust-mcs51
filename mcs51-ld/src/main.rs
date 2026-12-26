@@ -19,7 +19,7 @@ mod stack;
 
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
-use std::process::{Command, ExitCode};
+use std::process::{Command, ExitCode, Stdio};
 use std::{env, fs};
 
 use elf::Elf;
@@ -63,7 +63,8 @@ fn link(args: Vec<String>) -> Result<(), String> {
         .arg("-T")
         .arg(part("ld"))
         .arg(format!("-Map={}", part("map").display()))
-        .args(["startup.o", "libmcs51rt.a"].map(|f| root.join("lib/self-contained").join(f)));
+        .args(["startup.o", "libmcs51rt.a"].map(|f| root.join("lib/self-contained").join(f)))
+        .stdout(Stdio::inherit());
     if profile.code.ranges.len() > 1 || profile.xdata.ranges.len() > 1 || profile.iram_for_variables().len() > 1 {
         // What does not fit in one range goes to the next.
         lld.arg("--enable-non-contiguous-regions");
@@ -74,9 +75,12 @@ fn link(args: Vec<String>) -> Result<(), String> {
     let mut startup = script::startup(&profile);
     let elf = loop {
         write(&part("ld"), script::generate(&profile, &origin, &startup))?;
-        let result = lld.status().map_err(|e| format!("{}: {e}", lld.get_program().display()))?;
-        if !result.success() {
-            return Err(format!("ld.lld failed ({result})"));
+        let result = lld.output().map_err(|e| format!("{}: {e}", lld.get_program().display()))?;
+        let messages = String::from_utf8_lossy(&result.stderr);
+        eprint!("{messages}");
+        if !result.status.success() {
+            return Err(what_does_not_fit(&messages, &part("map"))
+                .unwrap_or_else(|| format!("ld.lld failed ({})", result.status)));
         }
         let elf = Elf::parse(&read(&output)?).ok_or("ld.lld wrote a file that is not a 32-bit ELF file")?;
         let all = startup.len();
@@ -107,6 +111,17 @@ fn print_stack(file: &Path) -> Result<(), String> {
 /// The names of the functions in the program `file`.
 fn names(file: &Path) -> Result<Names, String> {
     Ok(Names::parse(&String::from_utf8_lossy(&read(&file.with_extension("map"))?)))
+}
+
+/// `ld.lld` names only the section and the region. This names the variables behind them.
+fn what_does_not_fit(messages: &str, map: &Path) -> Option<String> {
+    let (_, memory) = [("XDATA", "XDATA"), ("IRAM", "internal RAM")]
+        .into_iter()
+        .find(|(region, _)| messages.contains(&format!("will not fit in region '{region}")))?;
+    let map = fs::read_to_string(map).ok()?;
+    let largest = map::variables(&map, memory).into_iter().take(5);
+    let largest = largest.map(|(name, size)| format!("{name} {size}")).collect::<Vec<_>>().join(", ");
+    Some(format!("the variables do not fit in the {memory} of the profile. The largest, in bytes: {largest}"))
 }
 
 /// Checks the linked program and writes the files made from it.

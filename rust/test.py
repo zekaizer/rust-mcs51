@@ -446,7 +446,7 @@ class Linking(unittest.TestCase):
     def test_what_does_not_fit_is_an_error(self):
         for profile, message in [
                 ('[code]\nranges = [[0, 0x3f]]', 'will not fit in region'),
-                ('[xdata]\nranges = [[0, 0x0f]]', 'will not fit in region'),
+                ('[xdata]\nranges = [[0, 0x0f]]', 'in the XDATA of the profile. The largest, in bytes: OUT 32, COUNT 1\n'),
                 ('[stack]\nsize = 200', 'less than 200 bytes of internal RAM are left for the stack'),
                 ('[budget]\ncode = 50', 'more than its budget'),
                 ('[budget]\nxdata = 32', 'the program takes 33 bytes of XDATA, 1 more than its budget'),

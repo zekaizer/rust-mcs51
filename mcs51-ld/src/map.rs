@@ -1,10 +1,12 @@
-//! The link map of `ld.lld`. It has the names of Rust as the programmer wrote them.
+//! The link map of `ld.lld`. It has the names of Rust as the programmer wrote them, and it is there even if the program
+//! does not fit.
 
 use std::collections::BTreeMap;
 
 /// A line of the map about a part of the program.
 struct Entry<'a> {
     address: u32,
+    size: u32,
     memory: &'a str,
     name: Name<'a>,
 }
@@ -24,11 +26,24 @@ fn entry(line: &str) -> Option<Entry<'_>> {
     let (numbers, rest) = line.split_at_checked(NUMBERS)?;
     let (memory, name) = rest.split_at_checked(MEMORY)?;
     let name = name.strip_prefix(INDENTATION)?;
+    let mut numbers = numbers.split_whitespace().map_while(|number| u32::from_str_radix(number, 16).ok());
     Some(Entry {
-        address: u32::from_str_radix(numbers.split_whitespace().next()?, 16).ok()?,
+        address: numbers.next()?,
+        size: numbers.nth(1)?,
         memory: memory.trim_end(),
         name: name.strip_prefix(INDENTATION).map_or(Name::Input(name), Name::Symbol),
     })
+}
+
+/// The variables in `memory`, called as in the map, and their sizes. The largest come first.
+pub fn variables<'a>(map: &'a str, memory: &str) -> Vec<(&'a str, u32)> {
+    let variable = |entry: Entry<'a>| match entry.name {
+        Name::Symbol(name) if entry.memory == memory && entry.size > 0 => Some((name, entry.size)),
+        _ => None,
+    };
+    let mut found = map.lines().filter_map(entry).filter_map(variable).collect::<Vec<_>>();
+    found.sort_by_key(|(_, size)| std::cmp::Reverse(*size));
+    found
 }
 
 /// The names of functions by address. Code without a symbol has the name of its section.
@@ -88,5 +103,22 @@ mod tests {
         ] {
             assert_eq!(names.at(address), name);
         }
+    }
+
+    #[test]
+    fn variables_by_size() {
+        let map = "     VMA      LMA     Size Align Memory       Out     In      Symbol
+       3        3       81     1 CODE         .text
+      37       37       4d     1 CODE                         main
+       8       84       15     1 internal RAM .iram.data
+       8       84       14     1 internal RAM         app.o:(.mcs51.data2.init.VALUES)
+       8       84       14     1 internal RAM                 app::VALUES
+      1c       98        0     1 internal RAM         __mcs51_iram_0_end = .
+      48       48       3c     1 internal RAM         app.o:(.mcs51.data2.bss.BUFFER)
+      48       48       3c     1 internal RAM                 <app::Buffer as Default>::BUFFER
+       0        0       91     1              .comment
+";
+        assert_eq!(variables(map, "internal RAM"), [("<app::Buffer as Default>::BUFFER", 60), ("app::VALUES", 20)]);
+        assert_eq!(variables(map, "XDATA"), []);
     }
 }
