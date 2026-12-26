@@ -44,8 +44,10 @@ impl fmt::Display for Context {
 pub struct Need {
     contexts: BTreeMap<Context, Result<Chain, String>>,
     handlers: Result<Handlers, String>,
-    /// What goes wrong where contexts share functions of C.
+    /// What goes wrong between contexts.
     pub conflicts: Vec<String>,
+    /// Where nobody can tell whether something does.
+    pub warnings: Vec<String>,
     /// Why objects cannot share the bytes that they share in this program.
     pub unshared: Option<Reason>,
 }
@@ -176,9 +178,9 @@ impl Need {
             Ok(Handlers { chains, at_once, reason, lets_in })
         };
         let handlers = handlers();
-        let mut need = Need { contexts, handlers, conflicts: Vec::new(), unshared: None };
+        let mut need = Need { contexts, handlers, conflicts: Vec::new(), warnings: Vec::new(), unshared: None };
         if let Some(layout) = search.layout {
-            (need.conflicts, need.unshared) = conflicts(&mut search, layout, elf, names, profile, &need);
+            (need.conflicts, need.warnings, need.unshared) = conflicts(&mut search, layout, elf, names, profile, &need);
         }
         Ok(need)
     }
@@ -251,7 +253,7 @@ fn priorities(
     (all, format!("one for each priority, as {reason}"))
 }
 
-/// What goes wrong where contexts share functions of C, and why objects cannot share bytes. `need` has the rest.
+/// What goes wrong between contexts, what may do so unseen, and why objects cannot share bytes. `need` has the rest.
 fn conflicts(
     search: &mut Search,
     layout: &Layout,
@@ -259,7 +261,7 @@ fn conflicts(
     names: &Names,
     profile: &Profile,
     need: &Need,
-) -> (Vec<String>, Option<Reason>) {
+) -> (Vec<String>, Vec<String>, Option<Reason>) {
     let tasks = need.contexts.iter().map(|(context, chain)| conflicts::Context {
         name: context.to_string(),
         entry: if let Context::Task(name) = context { search.records.tasks[name] } else { elf.entry },
@@ -267,29 +269,35 @@ fn conflicts(
         unknown: chain.as_ref().err().cloned(),
     });
     let mut contexts = tasks.collect::<Vec<_>>();
-    let handler = |name, entry| conflicts::Context { name, entry, is_handler: true, unknown: None };
+    let mut handler = |search: &mut Search, name, entry| {
+        let unknown = search.function(entry).err().map(|unknown| explain(&unknown, names));
+        contexts.push(conflicts::Context { name, entry, is_handler: true, unknown });
+    };
     let mut called = BTreeSet::new();
     for (number, vector) in script::handlers(elf) {
         // The search for the depth ends at the first handler that is not clear.
-        _ = search.function(vector);
+        handler(search, format!("interrupt {number}"), vector);
         called.extend(search.interrupts(vector));
-        contexts.push(handler(format!("interrupt {number}"), vector));
     }
     for (name, entry) in search.records.interrupts.iter().filter(|(_, entry)| !called.contains(entry)) {
-        _ = search.function(*entry);
-        contexts.push(handler(format!("interrupt {name}"), *entry));
+        handler(search, format!("interrupt {name}"), *entry);
     }
+    let warnings = contexts.iter().filter(|context| context.is_handler).filter_map(|context| {
+        let (name, unknown) = (&context.name, context.unknown.as_ref()?);
+        Some(format!("nothing checks if {name} switches to another task, as the linker cannot follow it: {unknown}"))
+    });
+    let warnings = if search.records.switches.is_empty() { Vec::new() } else { warnings.collect() };
     let protected = profile.interrupts.protected.iter().flat_map(|name| names.find(name)).collect();
     let nests = need.handlers.as_ref().map_or(true, |handlers| handlers.at_once > 1);
     let all = Contexts::new(search, layout, &protected);
     let (problems, avoidable) = all.problems(&contexts, nests, names);
-    let Some(shared) = &layout.shared else { return (problems, None) };
+    let Some(shared) = &layout.shared else { return (problems, warnings, None) };
     let reason = |cure| move |why| Reason { why, cure };
     let unshared = need.hidden().map(reason(FOLLOW)).or(avoidable.map(reason(KEEP_APART))).or_else(|| {
         let loss = sharing::loss(search, layout, &contexts)?;
         Some(reason(NO_OVERLAY)(all.loss(loss, shared, names)))
     });
-    (problems, unshared)
+    (problems, warnings, unshared)
 }
 
 const FOLLOW: &str = "The linker must be able to follow all calls for that";
@@ -621,6 +629,21 @@ mod tests {
         }
         let [problem] = &conflicts("", &[], &[(0x11, "interrupt rx")])[..] else { panic!() };
         assert!(problem.starts_with("interrupt rx switches to another task: "), "{problem}");
+    }
+
+    #[test]
+    fn a_handler_that_nobody_can_follow_may_switch() {
+        // At 11 a handler that jumps through DPTR.
+        let warnings = |handlers: &[_], records: &[_]| need_on("", &[0x22, 0x73], handlers, records).warnings;
+        let [warning] = &warnings(&[(1, 0x11), (2, 0x20)], &TASK)[..] else { panic!() };
+        let reason = "nothing says where the jmp @a+dptr at 0x0011 in app::f goes (calls: app::f)";
+        let what = "nothing checks if interrupt 1 switches to another task, as the linker cannot follow it";
+        assert_eq!(*warning, format!("{what}: {reason}"));
+        let none = <[&str; 0]>::default();
+        assert_eq!(warnings(&[(2, 0x20)], &TASK), none);
+        assert_eq!(warnings(&[(1, 0x11)], &[]), none);
+        // There is no C that a task could share.
+        assert_eq!(need_with(&[0x73], "", &PUSHES, &[], &[TASK[0], (0x60, "switch 2")]).warnings, none);
     }
 
     #[test]

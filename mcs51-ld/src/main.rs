@@ -261,12 +261,13 @@ fn finish(profile: &Profile, elf: &Elf, need: Need, overlay: Overlay, output: &P
     if let Some(s) = elf.sections.iter().find(|s| !script::has_place_for(&s.name)) {
         return Err(format!("the profile gives no place to the section {} ({} bytes)", s.name, s.size));
     }
-    let mut problems = need.conflicts.clone();
+    let (mut problems, warnings) = (need.conflicts.clone(), need.warnings.clone());
     let usage = Usage::of(elf, profile, need, overlay);
     problems.extend(usage.over_budget(profile).into_iter().chain(usage.stack_problems(profile)));
     if !problems.is_empty() {
         return Err(problems.join("\nerror: "));
     }
+    warnings.iter().for_each(|warning| eprintln!("warning: {warning}"));
     write(&output.with_extension("hex"), image::hex(&elf.code))?;
     write(&output.with_extension("bin"), image::binary(&elf.code, profile.code.ranges[0].start))?;
     write(&output.with_extension("size"), usage.text(profile))

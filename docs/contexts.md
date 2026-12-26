@@ -42,7 +42,8 @@ The compiler takes a call for a point where other tasks run if it is this one, o
 neither in the program nor in the runtime library. At every other point only interrupts can come.
 
 A handler must not switch, as it runs on the stack of what it interrupts: the link fails if one gets to a function with
-the record `switch N`, and `[interrupts] protected` does not change this.
+the record `switch N`, and `[interrupts] protected` does not change this. If the linker cannot follow a handler to its
+end and the profile gives the sizes of the stacks, it warns that the handler may do so.
 
 ## Functions in C
 

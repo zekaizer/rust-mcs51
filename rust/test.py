@@ -521,6 +521,20 @@ class Tasks(unittest.TestCase):
             message = Crate.project(self, source, profile).rejected()
             self.assertRegex(message, r'interrupt 1 switches to another task: .*\bpoll -> __mcs51_task_swap\n')
 
+    def test_a_handler_that_the_linker_cannot_follow(self):
+        """The profile says how much stack there is, so the program links. The handler could switch unseen."""
+        source = self.SOURCE.replace('#[mcs51::entry]', """
+            #[inline(never)]
+            fn down(n: u8) { if n != 0 { down(n - 1); COUNT.write(COUNT.read() + 1) } }
+            #[mcs51::interrupt(TIMER0)]
+            fn tick() { down(COUNT.read() & 3) }
+            #[mcs51::entry]""")
+        profile = 'ram = "idata"\n[stack]\nsize = 40\n[tasks.blink]\nsize = 40\n'
+        r = cargo(Crate.project(self, source, profile).path, 'build', '--release')
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertRegex(r.stderr, r'warning: linker stderr: nothing checks if interrupt 1 switches to another task, as '
+                                   r'the linker cannot follow it: a function calls itself: \S*down -> \S*down\n')
+
     # Main and three tasks. `turn` waits, two calls deep in `pause`, and `brief` does not wait. The handler comes again
     # after every instruction, and calls `mix` as the others do. All of these have locals.
     THREE = '''
