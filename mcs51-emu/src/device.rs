@@ -14,7 +14,7 @@ pub struct Bus {
     pub iram: [u8; 0x100],
     /// The special function registers as the processor wrote them, by address.
     pub sfr: sfr::Registers,
-    /// Clocks of the oscillator since the last reset, up to the start of the current instruction.
+    /// Clocks of the oscillator since the last reset, up to the end of the current instruction.
     pub clock: u64,
     /// The address of the current instruction.
     pub pc: u16,
@@ -44,6 +44,10 @@ impl fmt::Debug for Bus {
 }
 
 /// Hardware around the processor.
+///
+/// An instruction first takes its time and then does its work: [`advance`](Device::advance) comes before the reads and
+/// writes of the same instruction. What it writes thus counts from its end, as on the chip, and [`Bus::clock`] is the
+/// time of the access.
 ///
 /// Every method has a default that does nothing. `None` and `false` mean that the address is not one of this device;
 /// the access then goes to the next device and in the end to the plain memory in [`Bus`].
@@ -80,8 +84,9 @@ pub trait Device {
         false
     }
 
-    /// Time passes: the length of the instruction just done, or a machine cycle while the processor is idle. Not called
-    /// in power-down, where the oscillator stands still.
+    /// Time passes: the length of the next instruction, or a machine cycle while the processor is idle. [`Bus::clock`]
+    /// is already at the end of it. Not called in power-down, where the oscillator stands still; the clock of the bus goes
+    /// on there, for the world outside.
     fn advance(&mut self, clocks: u32, bus: &mut Bus) {}
 
     /// The interrupts this device asks for, as a mask of their numbers. Asked after each instruction and in power-down.

@@ -78,24 +78,30 @@ pub fn is_halted<D: Device>(machine: &Machine<D>) -> bool {
 impl<D: Device> Machine<D> {
     /// One step without a look at [`Bus::fail`](crate::Bus::fail).
     fn turn(&mut self) -> Result<(), Fault> {
-        let sleep = self.sleep();
-        let mut oscillator_runs = true;
-        let cycles = if let Some((interrupt, priority)) = self.next_interrupt() {
-            self.enter(interrupt, priority)?;
-            self.config.cycles[usize::from(LCALL)]
-        } else if sleep != 0 {
-            self.cpu.hold = false;
-            oscillator_runs = sleep & POWER_DOWN == 0;
-            1
-        } else {
-            self.instruction()?
-        };
-        let clocks = u32::from(cycles) * self.config.clocks_per_cycle;
-        self.bus.clock += u64::from(clocks);
-        if oscillator_runs {
-            self.device.advance(clocks, &mut self.bus);
+        if let Some((interrupt, priority)) = self.next_interrupt() {
+            self.bus.pc = self.pc;
+            self.pass(LCALL);
+            return self.enter(interrupt, priority);
         }
-        Ok(())
+        match self.sleep() {
+            0 => self.instruction(),
+            sleep => {
+                self.cpu.hold = false;
+                let clocks = self.config.clocks_per_cycle;
+                self.bus.clock += u64::from(clocks);
+                if sleep & POWER_DOWN == 0 {
+                    self.device.advance(clocks, &mut self.bus);
+                }
+                Ok(())
+            }
+        }
+    }
+
+    /// Lets the time of an instruction pass.
+    fn pass(&mut self, opcode: u8) {
+        let clocks = u32::from(self.config.cycles[usize::from(opcode)]) * self.config.clocks_per_cycle;
+        self.bus.clock += u64::from(clocks);
+        self.device.advance(clocks, &mut self.bus);
     }
 
     /// The bits of PCON that make the processor sleep.
@@ -126,7 +132,6 @@ impl<D: Device> Machine<D> {
     }
 
     fn enter(&mut self, interrupt: Interrupt, priority: u8) -> Result<(), Fault> {
-        self.bus.pc = self.pc;
         self.call(8 * u16::from(interrupt.number) + 3)?;
         self.cpu.active |= 1 << priority;
         self.bus.sfr[PCON] &= !(IDLE | POWER_DOWN);
@@ -160,22 +165,21 @@ impl<D: Device> Machine<D> {
 
 /// Instructions.
 impl<D: Device> Machine<D> {
-    /// Does the instruction at `pc` and returns its length in machine cycles. A fault leaves everything as it was before
-    /// the instruction.
-    fn instruction(&mut self) -> Result<u8, Fault> {
+    /// Does the instruction at `pc`. A fault leaves the registers and memories as they were before the instruction, but
+    /// its time has passed.
+    fn instruction(&mut self) -> Result<(), Fault> {
         self.bus.pc = self.pc;
-        let opcode = self.fetch();
-        match opcode.and_then(|opcode| self.execute(opcode).map(|()| opcode)) {
-            Ok(opcode) => {
+        let opcode = self.fetch()?;
+        self.pass(opcode);
+        let result = self.execute(opcode);
+        match result {
+            Ok(()) => {
                 let parity = self.bus.sfr[ACC].count_ones() as u8 & P;
                 self.bus.sfr[PSW] = self.bus.sfr[PSW] & !P | parity;
-                Ok(self.config.cycles[usize::from(opcode)])
             }
-            Err(fault) => {
-                self.pc = self.bus.pc;
-                Err(fault)
-            }
+            Err(_) => self.pc = self.bus.pc,
         }
+        result
     }
 
     /// Everything that can fault comes first in each instruction: the bytes of the instruction, then RAM, then devices

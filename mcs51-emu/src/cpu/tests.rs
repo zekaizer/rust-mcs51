@@ -463,12 +463,12 @@ fn a_write_to_psw_selects_the_bank_and_cannot_set_the_parity() {
     assert_eq!((machine.bus.sfr[ACC], machine.bus.sfr[PSW]), (0x03, 0xfe));
 }
 
-/// Does one step that must end with `fault` and checks that it changed nothing.
+/// Does one step that must end with `fault` and checks that it changed nothing but the time.
 fn assert_fault<D: Device>(machine: &mut Machine<D>, fault: Fault) {
-    let (state, clock, stack_peak) = (State::of(machine), machine.bus.clock, machine.stack_peak);
+    let (state, stack_peak) = (State::of(machine), machine.stack_peak);
     assert_eq!(machine.step(), Err(fault.clone()));
     assert_eq!(state.differences(&State::of(machine)), Vec::<String>::new(), "after {fault:?}");
-    assert_eq!((clock, stack_peak), (machine.bus.clock, machine.stack_peak), "after {fault:?}");
+    assert_eq!(stack_peak, machine.stack_peak, "after {fault:?}");
 }
 
 #[test]
@@ -607,6 +607,44 @@ fn an_interrupt_calls_its_handler() {
         assert_eq!((machine.bus.pc, machine.stack_peak), (START, 9));
         assert_eq!(machine.bus.clock - clock, 24);
     }
+}
+
+/// Notes when each of its methods is called.
+#[derive(Default)]
+struct Calls(Vec<(&'static str, u64)>);
+
+impl Device for Calls {
+    fn advance(&mut self, _: u32, bus: &mut Bus) {
+        self.0.push(("advance", bus.clock));
+    }
+
+    fn read_sfr(&mut self, _: u8, _: bool, bus: &mut Bus) -> Option<u8> {
+        self.0.push(("read", bus.clock));
+        None
+    }
+
+    fn write_sfr(&mut self, _: u8, _: u8, bus: &mut Bus) -> bool {
+        self.0.push(("write", bus.clock));
+        false
+    }
+
+    fn interrupts(&self, bus: &Bus) -> u32 {
+        u32::from(bus.clock == 12)
+    }
+
+    fn enter_interrupt(&mut self, _: u8, bus: &mut Bus) {
+        self.0.push(("enter", bus.clock));
+    }
+}
+
+#[test]
+fn time_passes_before_the_accesses_of_an_instruction() {
+    // inc p1
+    let mut machine = machine_with(Calls::default(), &[0x05, 0x90]);
+    machine.bus.sfr[IE] = 0x81;
+    machine.step().unwrap();
+    machine.step().unwrap();
+    assert_eq!(machine.device.0, [("advance", 12), ("read", 12), ("write", 12), ("advance", 36), ("enter", 36)]);
 }
 
 #[test]
