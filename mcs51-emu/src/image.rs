@@ -182,6 +182,11 @@ pub enum ParseError {
     },
     /// A HEX file has no end record, so a part of it may be missing.
     NoEndRecord,
+    /// A part of the file is not in the first 16 MiB. No 8051 has more program memory, with banks or without.
+    TooHigh {
+        /// The address of the part.
+        address: usize,
+    },
     /// Two parts of the file set the same byte of program memory.
     Overlap {
         /// The address of the first such byte.
@@ -203,6 +208,7 @@ impl fmt::Display for ParseError {
             ParseError::Checksum { line } => write!(f, "line {line}: wrong checksum"),
             ParseError::RecordType { line, kind } => write!(f, "line {line}: unknown type {kind}"),
             ParseError::NoEndRecord => write!(f, "the end of the HEX file is missing"),
+            ParseError::TooHigh { address } => write!(f, "no 8051 has program memory at {address:#x}"),
             ParseError::Overlap { address } => write!(f, "two contents for program memory at {address:#06x}"),
         }
     }
@@ -327,6 +333,11 @@ struct Contents(BTreeMap<usize, u8>);
 
 impl Contents {
     fn add(&mut self, address: usize, bytes: &[u8]) -> Result<(), ParseError> {
+        // The addresses of chips with a linear program memory have 24 bits.
+        const END: usize = 0x100_0000;
+        if address >= END || bytes.len() > END - address {
+            return Err(ParseError::TooHigh { address });
+        }
         for (address, byte) in (address..).zip(bytes) {
             if self.0.insert(address, *byte).is_some() {
                 return Err(ParseError::Overlap { address });
@@ -653,6 +664,11 @@ mod tests {
     }
 
     #[test]
+    fn program_memory_ends_at_16_mib() {
+        assert_eq!(segments(b":0200000400FFFB\n:01FFFF000100\n:00000001FF"), [(0xff_ffff, vec![1])]);
+    }
+
+    #[test]
     fn debug_has_ranges_instead_of_contents() {
         let image = Image::parse(b":03000000020003F8\n:0100100001EE\n:00000001FF").unwrap();
         assert_eq!(format!("{image:?}"), "Image { segments: [0x0000..0x0003, 0x0010..0x0011], symbols: 0, .. }");
@@ -690,6 +706,12 @@ mod tests {
             (b":0100000401FA".to_vec(), RecordLength { line: 1 }, ""),
             (b":00000006FA".to_vec(), RecordType { line: 1, kind: 6 }, "line 1: unknown type 6"),
             (b":0100000001FE\n:0100000001FE\n:00000001FF".to_vec(), Overlap { address: 0 }, ""),
+            (
+                b":020000040100F9\n:0100000001FE\n:00000001FF".to_vec(),
+                TooHigh { address: 0x100_0000 },
+                "no 8051 has program memory at 0x1000000",
+            ),
+            (b":0200000400FFFB\n:02FFFF000101FE\n:00000001FF".to_vec(), TooHigh { address: 0xff_ffff }, ""),
         ] {
             let found = Image::parse(&file).unwrap_err();
             assert_eq!(found, error);
