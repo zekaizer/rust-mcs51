@@ -92,26 +92,20 @@ n/a           atomic.rs:121:int_nand # needs atomic operations
 n/a           atomic.rs:128:int_or # needs atomic operations
 n/a           atomic.rs:135:int_xor # needs atomic operations
 n/a           atomic.rs:142:int_min # needs atomic operations
-n/a           atomic.rs:14:store_illegal_rt_store_acquire_ordering # needs atomic operations
 n/a           atomic.rs:152:int_max # needs atomic operations
 n/a           atomic.rs:162:ptr_add_null # needs atomic operations
 n/a           atomic.rs:179:ptr_add_data # needs atomic operations
 n/a           atomic.rs:205:ptr_bitops # needs atomic operations
 n/a           atomic.rs:219:ptr_bitops_tagging # needs atomic operations
-n/a           atomic.rs:22:store_illegal_rt_store_acq_rel_ordering # needs atomic operations
-n/a           atomic.rs:247:static_S_FALSE: # needs atomic operations
-n/a           atomic.rs:248:static_S_TRUE: # needs atomic operations
 n/a           atomic.rs:249:static_S_INT: # needs atomic operations
 n/a           atomic.rs:250:static_S_UINT: # needs atomic operations
-n/a           atomic.rs:252:static_init # uses an item that is n/a
+n/a           atomic.rs:252:static_init # needs atomic operations
 n/a           atomic.rs:262:atomic_access_bool # needs atomic operations
-n/a           atomic.rs:30:store_illegal_rt_load_release_ordering # needs atomic operations
 n/a           atomic.rs:311:atomic_compare_exchange # needs atomic operations
 n/a           atomic.rs:349:atomic_compare_exchange_illegal_acq_rel # needs atomic operations
 n/a           atomic.rs:361:atomic_compare_exchange_illegal_release # needs atomic operations
 n/a           atomic.rs:373:atomic_compare_exchange_weak_illegal_acq_rel # needs atomic operations
 n/a           atomic.rs:385:atomic_compare_exchange_weak_illegal_release # needs atomic operations
-n/a           atomic.rs:38:store_illegal_rt_load_acq_rel_ordering # needs atomic operations
 n/a           atomic.rs:397:atomic_swap # needs atomic operations
 n/a           atomic.rs:410:atomic_add # needs atomic operations
 n/a           atomic.rs:424:atomic_sub # needs atomic operations
@@ -132,6 +126,10 @@ n/a           atomic.rs:80:uint_or # needs atomic operations
 n/a           atomic.rs:87:uint_xor # needs atomic operations
 n/a           atomic.rs:94:uint_min # needs atomic operations
 pass,pass     atomic::atomic_alignment
+pass,pass     atomic::store_illegal_rt_load_acq_rel_ordering
+pass,pass     atomic::store_illegal_rt_load_release_ordering
+pass,pass     atomic::store_illegal_rt_store_acq_rel_ordering
+pass,pass     atomic::store_illegal_rt_store_acquire_ordering
 n/a           bool.rs:4:test_bool # needs an allocator
 pass,pass     bool::test_bool_not
 pass,pass     bool::test_bool_to_option

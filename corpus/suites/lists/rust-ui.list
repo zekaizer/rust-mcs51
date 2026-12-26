@@ -1155,7 +1155,7 @@ n/a           consts/oncecell-const-init-57781.rs # needs an allocator
 pass,pass     consts/packed_pattern.rs
 pass,pass     consts/packed_pattern2.rs
 pass,pass     consts/promote_borrowed_field.rs
-n/a           consts/promoted_const_call4.rs # has no code for a pointer of 16 bits
+pass,pass     consts/promoted_const_call4.rs
 pass,pass     consts/promotion-mutable-ref.rs
 pass,pass     consts/references.rs
 pass,pass     consts/repeat_match.rs
@@ -1375,7 +1375,7 @@ pass,pass     deref/deref-newtype-method-call.rs
 pass,pass     deref/deref-newtype-slice-coercion.rs
 pass,pass     deref/dereferenceable-type-behavior-22992.rs
 pass,pass     derives/clone-copy/derive-clone-basic.rs
-n/a           derives/clone-copy/misbehaving-clone-impl.rs # has no code for a pointer of 16 bits
+pass,pass     derives/clone-copy/misbehaving-clone-impl.rs
 pass,pass     derives/coercepointee/deriving-coerce-pointee.rs
 n/a           derives/debug/derive-Debug-enum-variants.rs # needs an allocator
 n/a           derives/debug/derive-Debug-use-ufcs-struct.rs # needs an allocator
@@ -2147,7 +2147,7 @@ pass,pass     linkage-attr/issue-12133-2.rs
 pass,pass     linkage-attr/issue-12133-3.rs
 n/a           linkage-attr/link-section-placement.rs # needs more than 16 bits in usize
 pass,pass     linkage-attr/linkage-attr-does-not-panic-llvm-issue-33992.rs
-reject,reject linkage-attr/linkage1.rs # ld.lld: ld.lld: error: t.elf.lto.o:(function main: .text.main+0x2)MCS-51 XDATA access from section '.text.main # a pointer for code outside the program
+n/a,reject    linkage-attr/linkage1.rs # the IR ends the same way without the backend: undefined behaviour: Memory access is out of bounds. Accessed size: 2, Address: 0 # a pointer for code outside the program
 pass,pass     linkage-attr/msvc-static-data-import.rs
 pass,pass     linkage-attr/propagate-generic-issue-18804/main.rs
 n/a           linkage-attr/raw-dylib/elf/as_needed.rs#as_needed # only for elf
@@ -2188,7 +2188,7 @@ pass,pass     liveness/liveness-assign-imm-local-after-ret.rs
 pass,pass     liveness/unused-assignments-diverging-branch-issue-156416.rs
 n/a           liveness/var-defined-after-early-return.rs # needs an allocator
 pass,pass     loop-match/break-to-block.rs
-n/a           loop-match/drop-in-match-arm.rs # has no code for a pointer of 16 bits
+pass,pass     loop-match/drop-in-match-arm.rs
 pass,pass     loop-match/loop-match.rs
 pass,pass     loop-match/macro.rs
 n/a           loop-match/nested.rs # needs an allocator

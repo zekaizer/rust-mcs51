@@ -270,7 +270,7 @@ pass,pass     20031216-1.c
 pass,pass     20040208-1.c
 pass,pass     20040218-1.c
 pass,pass     20040223-1.c
-reject,reject 20040302-1.c # cannot select brind # cannot select brind
+pass,pass     20040302-1.c
 pass,pass     20040307-1.c
 n/a           20040308-1.c # clang: fields must have a constant size: 'variable length array in structure' extension will neve
 pass,pass     20040309-1.c
@@ -386,7 +386,7 @@ pass,pass     20071108-1.c
 pass,pass     20071120-1.c
 pass,pass     20071202-1.c
 pass,pass     20071205-1.c
-reject,reject 20071210-1.c # cannot select brind # cannot select brind
+pass,pass     20071210-1.c
 n/a           20071211-1.c # assertion in the interpreter, with a 16-bit int
 reject,reject 20071213-1.c # variable arguments # variable arguments
 pass,pass     20071216-1.c
@@ -462,7 +462,7 @@ pass,pass     20170401-2.c
 pass,pass     20170419-1.c
 pass,pass     20171008-1.c
 pass,pass     20180112-1.c
-n/a           20180131-1.c # undefined behaviour: Unreachable code. in the interpreter, with a 16-bit int
+n/a,pass      20180131-1.c # undefined behaviour: Unreachable code. in the interpreter, with a 16-bit int
 pass,pass     20180226-1.c
 n/a           20180921-1.c # clang: chained comparison 'X < Y <= Z' does not behave the same as a mathematical expression [-Wp
 n/a           20181120-1.c # needs an int of 32 bits
@@ -493,8 +493,8 @@ pass,pass     920429-1.c
 n/a           920501-1.c # needs __builtin_apply
 pass,pass     920501-2.c
 pass,pass     920501-3.c
-reject,reject 920501-4.c # cannot select brind # cannot select brind
-reject,reject 920501-5.c # cannot select brind # cannot select brind
+pass,pass     920501-4.c
+pass,pass     920501-5.c
 fail,fail     920501-6.c # does not halt in 2.5 * 10^9 clocks # does not halt in 2.5 * 10^9 clocks
 n/a           920501-7.c # needs functions in functions
 reject,reject 920501-8.c # variable arguments # variable arguments
@@ -728,7 +728,7 @@ pass,pass     990127-1.c
 pass,reject   990127-2.c #  # no runtime function for an operation
 pass,pass     990128-1.c
 pass,pass     990130-1.c
-n/a,reject    990208-1.c # assertion in the interpreter, with a 16-bit int; on this computer: exit code -6 # cannot select BlockAddress<@doit, %3>
+n/a,pass      990208-1.c # assertion in the interpreter, with a 16-bit int; on this computer: exit code -6
 pass,pass     990211-1.c
 pass,pass     990222-1.c
 pass,pass     990324-1.c
@@ -1156,7 +1156,7 @@ pass,pass     pr39233.c
 pass,pass     pr39240.c
 pass,pass     pr39339.c
 reject,reject pr39501.c # no runtime function for an operation # no runtime function for an operation
-n/a           pr40022.c # undefined behaviour: Misaligned memory access. Address: 0x15, Required alignment: in the interpreter, with a 16-bit int
+pass,pass     pr40022.c
 pass,pass     pr40057.c
 pass,pass     pr40386.c
 pass,pass     pr40404.c
@@ -1360,7 +1360,7 @@ pass,pass     pr64756.c
 pass,pass     pr64957.c
 reject,reject pr64979.c # variable arguments # variable arguments
 pass,pass     pr65053-1.c
-reject,reject pr65053-2.c # assertion in LLVM: InOperandVal.getValueType() == TLI.getPointerTy(DAG.getDataLayout()) && "Memory operands ex # assertion in LLVM: InOperandVal.getValueType() == TLI.getPointerTy(DAG.getDataLayout()) && "Memory operands ex
+pass,pass     pr65053-2.c
 pass,pass     pr65170.c
 pass,pass     pr65215-1.c
 pass,pass     pr65215-2.c
@@ -1390,7 +1390,7 @@ pass,pass     pr68185.c
 pass,pass     pr68249.c
 pass,pass     pr68250.c
 pass,pass     pr68321.c
-reject,reject pr68328.c # assertion in LLVM: InOperandVal.getValueType() == TLI.getPointerTy(DAG.getDataLayout()) && "Memory operands ex # assertion in LLVM: InOperandVal.getValueType() == TLI.getPointerTy(DAG.getDataLayout()) && "Memory operands ex
+pass,pass     pr68328.c
 pass,pass     pr68376-1.c
 pass,pass     pr68376-2.c
 pass,pass     pr68381.c
@@ -1415,7 +1415,7 @@ pass,pass     pr70127.c
 pass,pass     pr70222-1.c
 pass,pass     pr70222-2.c
 pass,pass     pr70429.c
-n/a           pr70460.c # undefined behaviour: Indirect branch on poison. in the interpreter, with a 16-bit int
+pass,pass     pr70460.c
 pass,pass     pr70566.c
 pass,pass     pr70586.c
 n/a           pr70602.c # needs an int of 32 bits
@@ -1465,7 +1465,7 @@ pass,pass     pr81423.c
 pass,pass     pr81503.c
 pass,pass     pr81555.c
 pass,pass     pr81556.c
-reject,reject pr81588.c # assertion in LLVM: InOperandVal.getValueType() == TLI.getPointerTy(DAG.getDataLayout()) && "Memory operands ex # assertion in LLVM: InOperandVal.getValueType() == TLI.getPointerTy(DAG.getDataLayout()) && "Memory operands ex
+pass,pass     pr81588.c
 pass,pass     pr81913.c
 pass,pass     pr82192.c
 n/a           pr82210.c # clang: fields must have a constant size: 'variable length array in structure' extension will neve

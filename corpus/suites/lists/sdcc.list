@@ -65,7 +65,7 @@ pass,pass     array.c.in[int,__xdata]
 n/a           assert.c # assertion in the interpreter, with a 16-bit int
 pass,pass     ast_constant_folding.c
 n/a           ato.c # undefined behaviour: Indirect call through a function pointer with mismatched sig in the interpreter, with a 16-bit int
-reject,reject atomic.c # cannot select AtomicSwap<(load store seq_cst (s8) on @f1, addrspace 4)> # cannot select AtomicSwap<(load store seq_cst (s8) on @f1, addrspace 4)>
+pass,pass     atomic.c
 pass,pass     auto.c
 pass,pass     banked.c.in[char]
 pass,pass     banked.c.in[int]
