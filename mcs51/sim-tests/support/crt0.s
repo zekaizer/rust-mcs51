@@ -13,6 +13,20 @@ start:
   mov @r0, a
   djnz r0, .Liram
 
+  mov dptr, #__mcs51_idata_load
+  mov r0, #__mcs51_idata_start
+.Lidata:
+  mov a, r0
+  xrl a, #__mcs51_idata_end
+  jz .Ldata
+  clr a
+  movc a, @a+dptr
+  mov @r0, a
+  inc dptr
+  inc r0
+  sjmp .Lidata
+.Ldata:
+
   /* .data: R2-R3 from, DPTR to, R4-R5 count */
   mov dptr, #__mcs51_data_size
   mov r4, dpl

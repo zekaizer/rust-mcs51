@@ -2,7 +2,8 @@
 """Builds the examples and the programs of sim-tests with cargo for the 8051, runs them in ucsim and checks them. The
 programs of misuse must not build.
 
-usage: run.py [-v] [NAME]...     default: every program; -v prints the size of each image
+usage: run.py [-v] [-m xdata|idata|both] [NAME]...
+       default: every program, with references to XDATA and with references to internal RAM; -v prints the size of each image
 
 A program says in comments what to expect:
     // AT 20 ms: P1 = fe                    a register, after this time at 12 MHz
@@ -36,13 +37,13 @@ def tool(*cmd, **kw):
     return r.stdout
 
 
-def cargo(name, support):
-    """Builds the program `name`. Returns the messages of a build that failed."""
+def cargo(name, support, ram):
+    """Builds the program `name`, where a reference means `ram`. Returns the messages of a build that failed."""
     link = ['-melf32-mcs51', RT, support / 'crt0.o', support / 'intrinsics.bc', f'-T{HERE}/support/sim.ld',
-            '--gc-sections', '--no-check-sections', '--orphan-handling=error', '-mllvm', '-mcs51-ram=xdata',
+            '--gc-sections', '--no-check-sections', '--orphan-handling=error', '-mllvm', f'-mcs51-ram={ram}',
             *os.environ.get('LINK_ARGS', '').split()]
     env = {**os.environ, 'RUSTC': str(RUSTC), 'RUSTC_BOOTSTRAP': '1', 'RUSTC_ICE': '0',
-           'CARGO_TARGET_DIR': str(TARGET), 'CARGO_TARGET_MCS51_UNKNOWN_NONE_LINKER': str(BIN / 'ld.lld'),
+           'CARGO_TARGET_DIR': str(TARGET / ram), 'CARGO_TARGET_MCS51_UNKNOWN_NONE_LINKER': str(BIN / 'ld.lld'),
            'CARGO_TARGET_MCS51_UNKNOWN_NONE_RUSTFLAGS':
                ' '.join(['-Zunstable-options', '-Alinker_messages', *(f'-Clink-arg={a}' for a in link), *os.environ.get('RUST_ARGS', '').split()])}
     r = subprocess.run([RUSTC.parent / 'cargo', 'build', '--quiet', '--offline', '--release', '--target',
@@ -89,8 +90,8 @@ def run(image, ms, out):
     return {'sfr': sfr, 'xdata': xram, 'iram': iram, 'state': re.search(r'CPU state= (\w+)', log)[1]}
 
 
-def judge(source, work, verbose):
-    bad = check(source, work, verbose)
+def judge(source, ram, work, verbose):
+    bad = check(source, ram, work, verbose)
     if m := re.search(r'(?m)^// XFAIL: (.*)$', source.read_text()):
         if not bad:
             return ['works now, remove XFAIL']
@@ -101,20 +102,20 @@ def judge(source, work, verbose):
     return bad
 
 
-def check(source, work, verbose):
+def check(source, ram, work, verbose):
     """What is wrong with a program, as lines."""
     name, text, bad = source.stem, source.read_text(), []
-    messages = cargo(name, work.parent)
+    messages = cargo(name, work.parent, ram)
     if rejects := re.findall(r'(?m)^// REJECT: (.*)$', text):
         missing = [r for r in rejects if r not in messages]
         return [f'not rejected with `{r}`' for r in missing] + [messages] * bool(missing and verbose)
     if messages:
         errors = [l.strip() for l in messages.splitlines() if 'error' in l]
         return ['does not build: ' + '\n    '.join(e[-400:] for e in errors[:6])]
-    elf = TARGET / f'mcs51-unknown-none/release/{name}.elf'
+    elf = TARGET / ram / f'mcs51-unknown-none/release/{name}.elf'
     size = sum(int(m[1]) for m in re.finditer(r'(?m)^\.(?:text|data) +(\d+)', tool(BIN / 'llvm-size', '-A', elf)))
     if verbose:
-        print(f'{name}: {size} bytes')
+        print(f'{name} {ram}: {size} bytes')
     if (m := re.search(r'(?m)^// SIZE <= (\d+)', text)) and size > int(m[1]):
         bad.append(f'{size} bytes, more than {m[1]}')
     code = functions(elf)
@@ -151,6 +152,7 @@ def check(source, work, verbose):
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument('-v', action='store_true')
+    ap.add_argument('-m', choices=['xdata', 'idata', 'both'], default='both', help='what a reference means')
     ap.add_argument('names', nargs='*')
     a = ap.parse_args()
     sources = sorted(CRATE.glob('*/src/bin/*.rs'), key=lambda p: p.stem)
@@ -162,14 +164,15 @@ def main():
         support = pathlib.Path(tmp)
         tool(BIN / 'llvm-mc', '-triple=mcs51', '-filetype=obj', HERE / 'support/crt0.s', '-o', support / 'crt0.o')
         tool(BIN / 'llvm-as', ROOT / 'rt/mcs51/intrinsics.ll', '-o', support / 'intrinsics.bc')
-        work = [support / s.stem for s in sources]
+        todo = [(s, ram) for ram in ('xdata', 'idata') if a.m in (ram, 'both') for s in sources]
+        work = [support / f'{s.stem}-{ram}' for s, ram in todo]
         for w in work:
             w.mkdir()
-        for source, bad in zip(sources, pool.map(judge, sources, work, [a.v] * len(work))):
+        for (source, ram), bad in zip(todo, pool.map(judge, *zip(*todo), work, [a.v] * len(work))):
             failed += bool(bad)
             for b in bad:
-                print(f'FAIL {source.stem}: {b}')
-    print(f'{len(sources) - failed} of {len(sources)} programs pass')
+                print(f'FAIL {source.stem} {ram}: {b}')
+    print(f'{len(todo) - failed} of {len(todo)} programs pass')
     sys.exit(failed > 0)
 
 

@@ -31,15 +31,24 @@ SECTIONS {
   } > XRAM
   __bss_size = SIZEOF(.bss);
   /* Virtual registers: 0x30 to 0x47. The start-up code clears internal RAM. */
-  .iram 0x48 (NOLOAD) : { *(.mcs51.data1.bss .mcs51.data2.bss) __stack_start = .; } > IRAM
+  .idata 0x48 : {
+    __mcs51_idata_start = .;
+    *(.mcs51.data1 .mcs51.data1.init .mcs51.data1.init.* .mcs51.data2 .mcs51.data2.init .mcs51.data2.init.*)
+    __mcs51_idata_end = .;
+  } > IRAM AT> CODE
+  __mcs51_idata_load = LOADADDR(.idata);
+  .iram (NOLOAD) : {
+    *(.mcs51.data1.bss .mcs51.data1.bss.* .mcs51.data2.bss .mcs51.data2.bss.*)
+    __stack_start = .;
+  } > IRAM
   .comment 0 : { *(.comment) }
   .mcs51.calls 0 : { *(.mcs51.calls) }
   .symtab 0 : { *(.symtab) }
   .strtab 0 : { *(.strtab) }
   .shstrtab 0 : { *(.shstrtab) }
-  .unsupported : { *(.mcs51.data1 .mcs51.data2 .mcs51.pdata* .mcs51.bit*) }
+  .unsupported : { *(.mcs51.pdata* .mcs51.bit*) }
 }
-ASSERT(SIZEOF(.unsupported) == 0, "the start-up code of the simulator tests does not copy values to internal RAM")
+ASSERT(SIZEOF(.unsupported) == 0, "the start-up code of the simulator tests has nothing for PDATA and bits")
 /* A backend that does not know the section leaves the address of the handler there, and the processor would run it. */
 ASSERT(SIZEOF(.vector0) != 2 && SIZEOF(.vector1) != 2 && SIZEOF(.vector2) != 2
        && SIZEOF(.vector3) != 2 && SIZEOF(.vector4) != 2 && SIZEOF(.vector5) != 2,
