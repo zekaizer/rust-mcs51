@@ -108,6 +108,11 @@ def simulate(image, address, size, steps=100000):
     return bytes(dump[address + i] for i in range(size))
 
 
+def simulate_symbol(image, name, size):
+    """`size` bytes of XDATA from the variable `name` when the program has stopped."""
+    return simulate(image, symbols(image)[name], size)
+
+
 def results(image):
     """What a `program` passed to `out`."""
     at = symbols(image)
@@ -683,6 +688,70 @@ class InternalRam(unittest.TestCase):
         r = subprocess.run([Project.toolchain / 'bin/mcs51-emu', p.build() / 'app.elf'], text=True, capture_output=True)
         self.assertEqual(r.returncode, 1)
         self.assertIn('there is no XDATA at 0x1234', r.stderr)
+
+
+class VirtualRegisters(unittest.TestCase):
+    """`[iram] registers`: place and number."""
+
+    def project(self, profile, *args):
+        return Project(self, {'src/main.rs': program(*args), 'build.rs': PROFILE_HERE, 'mcs51.toml': profile})
+
+    def test_place_and_number(self):
+        """Runtime library, floats, calls through a pointer and an interrupt handler, on a chip with 128 bytes. What the
+        linker does not give to the program keeps its contents."""
+        items = '''
+            unsafe extern "C" { #[link_name = "__mcs51_sfr_write"] fn sfr(const_address: u8, value: u8); }
+            #[unsafe(no_mangle)] static mut TICKS: u8 = 1;
+            static mut N: u32 = 0x12345;
+            static mut F: f32 = 2.5;
+            #[inline(never)] fn mix(a: u16, b: u16, c: u16, d: u16) -> u16 { (a ^ b).wrapping_mul(c).wrapping_sub(d) }
+            static MIX: [fn(u16, u16, u16, u16) -> u16; 1] = [mix];
+            extern "C" fn tick() {
+                unsafe {
+                    let n = (&raw const TICKS).read_volatile();
+                    (&raw mut TICKS).write_volatile(n.wrapping_mul(3) / 2 + 1);
+                }
+            }
+            #[used] #[unsafe(link_section = ".mcs51.vector.1")] static VECTOR: extern "C" fn() = tick;'''
+        body = '''
+            unsafe { sfr(0x89, 2); sfr(0x8c, 0x80); sfr(0xa8, 0x82); sfr(0x88, 0x10); }   // timer 0 every 128 cycles
+            let n = unsafe { (&raw const N).read_volatile() };
+            for b in (n / 7).to_le_bytes() { out(b); }
+            for b in n.wrapping_mul(n).to_le_bytes() { out(b); }
+            let f = unsafe { (&raw const F).read_volatile() };
+            out((f * 4.0) as u8);
+            let k = n as usize & 0;
+            for b in MIX[k](n as u16, 3, 5, 7).to_le_bytes() { out(b); }
+            while unsafe { (&raw const TICKS).read_volatile() } < 9 {}
+            unsafe { sfr(0xa8, 0) };'''
+        n = 0x12345
+        want = (n // 7).to_bytes(4, 'little') + (n * n & 0xffffffff).to_bytes(4, 'little') + bytes([10]) \
+            + (((n & 0xffff ^ 3) * 5 - 7) & 0xffff).to_bytes(2, 'little')
+        for first, count in (0x30, 24), (0x30, 8), (0x08, 24), (0x15, 16), (0x78, 8):
+            for ram in 'xdata', 'idata':
+                with self.subTest(first=hex(first), count=count, ram=ram):
+                    p = self.project(f'ram = "{ram}"\n[iram]\nsize = 128\nregisters = {{ first = {first}, count = {count} }}\n'
+                                     '[stack]\nsize = 16',
+                                     body, items)
+                    folder = p.build()
+                    read = emulate if ram == 'idata' else simulate_symbol
+                    self.assertEqual(read(folder / 'app.hex', 'OUT', len(want)), want)
+                    self.assertIn(f'virtual registers {count},', (folder / 'app.size').read_text())
+
+    def test_the_fewest_leave_the_most(self):
+        """16 bytes more for a variable than with the default."""
+        items = '#[unsafe(no_mangle)] static mut BUFFER: [u8; 66] = [0; 66];'
+        body = 'unsafe { (&raw mut BUFFER).cast::<u8>().write_volatile(1) }; out(1);'
+        profile = 'ram = "idata"\n[iram]\nsize = 128\nregisters = { first = 0x08, count = 8 }\n[stack]\nsize = 12'
+        self.project(profile, body, items).build()
+        self.assertIn('BUFFER 66', self.project(profile.replace('count = 8', 'count = 24'), body, items).rejected())
+
+    def test_what_needs_more_is_an_error(self):
+        body = 'let n = core::hint::black_box(3u128); for b in (n * n / 5).to_le_bytes() { out(b); }'
+        profile = '[iram]\nregisters = { first = 0x30, count = 8 }'
+        self.assertIn('128-bit integers need 16 virtual registers, not 8', self.project(profile, body).rejected())
+        folder = self.project(profile.replace('8', '16'), body).build()
+        self.assertEqual(results(folder / 'app.hex'), bytes([1] + [0] * 15))
 
 
 class Commands(unittest.TestCase):

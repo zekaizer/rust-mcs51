@@ -57,6 +57,12 @@ fn link(args: Vec<String>) -> Result<(), String> {
         Ram::Xdata => "-mcs51-ram=xdata",
         Ram::Idata => "-mcs51-ram=idata",
     };
+    let registers = profile.iram.registers;
+    // The library for 24 has no number in its name.
+    let runtime = match registers.count {
+        24 => "libmcs51rt.a".into(),
+        count => format!("libmcs51rt-{count}.a"),
+    };
     let root = target_root()?;
     let mut lld = Command::new(root.join("llvm/bin/ld.lld"));
     // Symbols say where calls through pointers go. The image has none of them anyway.
@@ -64,10 +70,12 @@ fn link(args: Vec<String>) -> Result<(), String> {
         .args(["-m", "elf32-mcs51", "--gc-sections"])
         // What a plain reference means and where locals live.
         .args(["-mllvm", ram])
+        .args(["-mllvm", &format!("-mcs51-first-register={}", registers.first)])
+        .args(["-mllvm", &format!("-mcs51-registers={}", registers.count)])
         .arg("-T")
         .arg(part("ld"))
         .arg(format!("-Map={}", part("map").display()))
-        .args(["startup.o", "libmcs51rt.a"].map(|f| root.join("lib/self-contained").join(f)))
+        .args(["startup.o", &runtime].map(|f| root.join("lib/self-contained").join(f)))
         .stdout(Stdio::inherit());
     if profile.code.ranges.len() > 1 || profile.xdata().len() > 1 || profile.iram_for_variables().len() > 1 {
         // What does not fit in one range goes to the next.

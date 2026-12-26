@@ -112,6 +112,10 @@ ram = "idata"
 size = 128
 ```
 
+The compiler uses 24 bytes of internal RAM like registers. `registers = { first = 0x08, count = 8 }` in `[iram]` puts them
+at another place and gives 16 of them back to the program. The code gets larger, in `corpus/cases/ctest` by 2.3 % with 8
+and by 0.1 % with 16.
+
 The build fails when the program and its interrupt handlers can need more stack than there is, and names the chain of
 calls. The linker follows the machine code of the whole image for that, so it covers assembly and the startup code too.
 It cannot tell the depth of a recursion, of code outside of the image such as a ROM, or of code that moves the stack

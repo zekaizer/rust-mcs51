@@ -48,7 +48,7 @@ pub struct Iram {
 #[serde(deny_unknown_fields)]
 pub struct Registers {
     pub first: u8,
-    count: u8,
+    pub count: u8,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Deserialize)]
@@ -199,11 +199,17 @@ impl Profile {
             return Err(format!("[iram] the range {bad} is not within {all}"));
         }
         let registers = self.iram.registers;
-        if (registers.first, registers.count) != (0x30, 24) {
-            return Err("[iram] registers: the compiler can use only { first = 0x30, count = 24 } yet".into());
+        if !matches!(registers.count, 8 | 16 | 24) {
+            return Err(format!("[iram] registers: count = {}: the compiler can use 8, 16 or 24", registers.count));
         }
         if !ranges.iter().any(|r| r.contains(registers.span())) {
             return Err(format!("[iram] registers: {} is not within the ranges", registers.span()));
+        }
+        if registers.span().end > 0x80 {
+            return Err(format!(
+                "[iram] registers: {} is not below 0x80, where an instruction can name an address",
+                registers.span()
+            ));
         }
 
         if let Some(stack) = self.stack.range {
@@ -276,12 +282,8 @@ impl Iram {
 }
 
 impl Registers {
-    pub fn count(self) -> u32 {
-        self.count.into()
-    }
-
     pub fn span(self) -> Span {
-        Span::new(self.first.into(), u32::from(self.first) + self.count())
+        Span::new(self.first.into(), u32::from(self.first) + u32::from(self.count))
     }
 }
 
@@ -336,7 +338,9 @@ mod tests {
             ("[iram]\nsize = 128\nranges = [[8, 200]]", "not within"),
             ("[iram]\nranges = [[0, 127]]", "not within"),
             ("[iram]\nranges = [[0x50, 0x7f]]", "registers"),
-            ("[iram]\nregisters = { first = 0x30, count = 8 }", "only"),
+            ("[iram]\nregisters = { first = 0x30, count = 12 }", "8, 16 or 24"),
+            ("[iram]\nregisters = { first = 0x00, count = 8 }", "not within the ranges"),
+            ("[iram]\nregisters = { first = 0x70, count = 24 }", "below 0x80"),
             ("[stack]\nrange = [0x40, 0x7f]", "[stack]"),
             ("[interrupts]\nstep = 2", "3 bytes"),
             ("[interrupts]\nfirst = 2", "[interrupts]"),
@@ -370,5 +374,10 @@ mod tests {
             [Span::new(0x08, 0x30), Span::new(0x48, 0x80), Span::new(0xc0, 0x100)]
         );
         assert_eq!(free("[iram]\nsize = 128\nranges = [[0x30, 0x5f]]"), [Span::new(0x48, 0x60)]);
+        assert_eq!(free("[iram]\nsize = 128\nregisters = { first = 0x08, count = 8 }"), [Span::new(0x10, 0x80)]);
+        assert_eq!(
+            free("[iram]\nregisters = { first = 0x70, count = 16 }"),
+            [Span::new(0x08, 0x70), Span::new(0x80, 0x100)]
+        );
     }
 }

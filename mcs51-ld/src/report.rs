@@ -50,7 +50,12 @@ impl Usage {
         [
             ("CODE", self.program + self.initial_values, size(&profile.code.ranges), profile.budget.code),
             ("XDATA", self.statics + self.locals, size(&profile.xdata()), profile.budget.xdata),
-            ("IRAM", BANK + profile.iram.registers.count() + self.variables, profile.iram.size(), profile.budget.iram),
+            (
+                "IRAM",
+                BANK + u32::from(profile.iram.registers.count) + self.variables,
+                profile.iram.size(),
+                profile.budget.iram,
+            ),
         ]
     }
 
@@ -82,7 +87,7 @@ impl Usage {
     }
 
     pub fn text(&self, profile: &Profile) -> String {
-        let registers = profile.iram.registers.count();
+        let registers = profile.iram.registers.count;
         let parts = [
             format!("program {}, initial values {}", self.program, self.initial_values),
             format!("statics {}, locals {}", self.statics, self.locals),
