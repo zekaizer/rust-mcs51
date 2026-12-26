@@ -4,8 +4,9 @@
 //! The section `.mcs51.calls` has records from the compiler and from assembly. Each is an address, two bytes with the
 //! low one first, and a text that ends with a zero. `docs/contexts.md` lists the texts for code that runs at the same
 //! time. The other two are `function i16(i8)` for a function and `call i16(i8)` for each signature that the
-//! `jmp @a+dptr` at the address is used for. Signatures are equal if the same registers and stack bytes hold the same
-//! types. [`Elf::address_taken`] comes from the linker.
+//! `jmp @a+dptr` or `ret` at the address is used for. Signatures are equal if the same registers and stack bytes hold
+//! the same types; those with the calling convention of SDCC begin with `sdcc`. [`Elf::address_taken`] comes from the
+//! linker.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
@@ -26,8 +27,10 @@ pub struct Records {
     pub unlisted: BTreeSet<u16>,
 }
 
-/// The signature of the functions that code without records can call. All others need our calling convention.
-const PLAIN: &str = "void()";
+/// Code without records can call the functions with this signature. All others need our calling convention.
+fn is_plain(signature: &str) -> bool {
+    signature == "void()" || signature.starts_with("sdcc ")
+}
 
 /// A call through a pointer can reach the functions with its signature whose address the program takes. A function from
 /// an assembler has no signature here, so it can be the target of each call. The first function of a task is never the
@@ -71,14 +74,14 @@ pub fn read(elf: &Elf, labels: &BTreeSet<u16>) -> Result<Records, String> {
 
     let tasks = records.tasks.values().collect::<BTreeSet<_>>();
     let targets = elf.address_taken.iter().filter(|function| !tasks.contains(function) && !labels.contains(function));
-    let fitting = |signature: &str| {
-        let fits = |function: &&u16| functions.get(function).is_none_or(|known| known.contains(&signature));
+    let fitting = |is_right: &dyn Fn(&str) -> bool| {
+        let fits = |function: &&u16| functions.get(function).is_none_or(|known| known.iter().any(|s| is_right(s)));
         targets.clone().filter(fits).copied().collect::<BTreeSet<_>>()
     };
     for (address, signature) in calls {
-        records.pointers.entry(address).or_default().extend(fitting(signature));
+        records.pointers.entry(address).or_default().extend(fitting(&|known| known == signature));
     }
-    records.unlisted = fitting(PLAIN);
+    records.unlisted = fitting(&is_plain);
     Ok(records)
 }
 
@@ -169,18 +172,19 @@ mod tests {
     }
 
     #[test]
-    fn a_call_without_a_record_reaches_the_functions_that_need_no_convention() {
+    fn a_call_without_a_record_reaches_the_functions_that_c_can_call() {
         let calls = [
             record(0x100, "function void()"),
             record(0x200, "function void(i8)"),
             record(0x300, "function void()"),
             record(0x300, "task blink"),
+            record(0x600, "function sdcc i16(i8)"),
         ];
-        let elf =
-            Elf { calls: calls.concat(), address_taken: vec![0x100, 0x200, 0x300, 0x400, 0x500], ..Elf::default() };
+        let taken = vec![0x100, 0x200, 0x300, 0x400, 0x500, 0x600];
+        let elf = Elf { calls: calls.concat(), address_taken: taken, ..Elf::default() };
         let unlisted = |labels: &[u16]| read(&elf, &labels.iter().copied().collect()).unwrap().unlisted;
-        assert_eq!(unlisted(&[]), BTreeSet::from([0x100, 0x400, 0x500]));
-        assert_eq!(unlisted(&[0x400, 0x600]), BTreeSet::from([0x100, 0x500]));
+        assert_eq!(unlisted(&[]), BTreeSet::from([0x100, 0x400, 0x500, 0x600]));
+        assert_eq!(unlisted(&[0x400, 0x700]), BTreeSet::from([0x100, 0x500, 0x600]));
     }
 
     #[test]

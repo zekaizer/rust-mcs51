@@ -19,7 +19,7 @@ const RETI: u8 = 0x32;
 /// Instructions that one walk may follow. The largest functions take some ten thousand.
 const PATIENCE: u32 = 200_000;
 
-/// Where the program can go from each `jmp @a+dptr` that takes its address from a pointer.
+/// Where the program can go from each `jmp @a+dptr` or `ret` that takes its address from a pointer.
 pub type Pointers = HashMap<u16, BTreeSet<u16>>;
 
 /// Why the depth is not known.
@@ -450,7 +450,11 @@ impl Walk {
 
                 let base = calls.last().map_or(0, |call| call.sp + RETURN_ADDRESS);
                 let caller = Caller { base, is_program: self.kind == Kind::Program && calls.is_empty() };
-                let next = state.step(&search.machine, &caller).map_err(unknown)?;
+                let next = match state.step(&search.machine, &caller).map_err(unknown)? {
+                    // A call that needs DPTR for an argument puts the address on the stack instead.
+                    Next::Back(high, low) if search.records.pointers.contains_key(&at) => Next::Pointer(high, low),
+                    next => next,
+                };
                 if !(-0x100..0x100).contains(&(state.sp - base)) {
                     return Err(unknown(Why::Growth));
                 }
@@ -956,6 +960,25 @@ mod tests {
         assert_eq!(depth(&[]).map_err(|unknown| unknown.why), Err(Why::NoFunction));
         let recursion = depth(&[0x06, 0x00]).unwrap_err();
         assert_eq!((recursion.why, recursion.path), (Why::Recursion, vec![0x00, 0x04, 0x00]));
+    }
+
+    #[test]
+    fn a_call_through_a_pointer_can_put_the_address_on_the_stack() {
+        let code = code(
+            "12 00 04 22            ; 00: lcall 04; ret
+             c0 30 c0 31 22         ; 04: push 30; push 31; ret
+             c0 e0 c0 e0 c0 e0      ; 09: push acc; push acc; push acc
+             d0 e0 d0 e0 d0 e0 22   ; 0f: pop acc; pop acc; pop acc; ret",
+        );
+        let depth = |pointers| {
+            Search::new(machine(&code), 0xffff, &Records { pointers, ..Records::default() })
+                .function(0)
+                .map(|chain| chain.iter().map(|link| link.bytes).sum::<u16>())
+        };
+        // The two bytes are gone when the function begins.
+        assert_eq!(depth(Pointers::from([(0x08, BTreeSet::from([0x03]))])), Ok(2 + 2 + 2));
+        assert_eq!(depth(Pointers::from([(0x08, BTreeSet::from([0x03, 0x09]))])), Ok(2 + 2 + 3));
+        assert_eq!(depth(Pointers::new()).map_err(|unknown| (unknown.why, unknown.at)), Err((Why::Return, 0x08)));
     }
 
     #[test]
