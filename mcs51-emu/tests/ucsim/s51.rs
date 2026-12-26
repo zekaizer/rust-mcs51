@@ -129,6 +129,16 @@ fn simulate(file: Option<&File>, seed: u32, commands: &[String]) -> Result<Run, 
     })
 }
 
+/// The program from `start` to `end` with the names of the instructions.
+pub fn disassemble(file: &File, start: u16, end: u16) -> Result<String, String> {
+    let list = format!("dc {start:#06x} {end:#06x}");
+    let mut command = Command::new("s51");
+    command.args(["-q", "-t", CPU, "-e", &list, "-e", "quit"]).arg(&file.0).stdin(Stdio::null());
+    let output = command.output().map_err(|error| format!("s51: {error}"))?;
+    let text = String::from_utf8_lossy(&output.stdout);
+    Ok(text.lines().filter(|line| line.contains("0x")).collect::<Vec<_>>().join("\n"))
+}
+
 /// Reads what the commands of [`simulate`] print. `None` if anything is missing.
 fn parse(text: &str) -> Option<Run> {
     let line = |start| text.lines().find(|line| line.contains(start));

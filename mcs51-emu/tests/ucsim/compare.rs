@@ -117,6 +117,11 @@ impl<'a> Comparison<'a> {
             ucsim: after.ucsim,
         })
     }
+
+    /// The program from `start` to `end` with the names of the instructions.
+    pub fn listing(&self, start: u16, end: u16) -> Result<String, String> {
+        s51::disassemble(&self.file, start, end)
+    }
 }
 
 /// Sets the side of the world outside of all pins.

@@ -1,9 +1,9 @@
-//! Compares the emulator with ucsim.
+//! Compares the emulator with ucsim, instruction by instruction and program by program.
 //!
 //! `cargo test` does a few seconds of it, always from the same seed. More, from other seeds:
 //!
 //! ```text
-//! cargo test --release -p mcs51-emu --test ucsim -- --seed 7 --instructions 1000000
+//! cargo test --release -p mcs51-emu --test ucsim -- --seed 7 --instructions 1000000 --programs 5000
 //! ```
 //!
 //! A failure names the first instruction after which the machines differ. That does not say which one is right: look
@@ -16,6 +16,7 @@
 mod compare;
 mod instructions;
 mod known;
+mod programs;
 mod random;
 mod s51;
 mod state;
@@ -26,8 +27,9 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::{env, thread};
 
 use compare::Comparison;
+use programs::Program;
 use random::Random;
-use s51::Levels;
+use s51::{End, Levels};
 
 /// Runs of ucsim at the same time.
 const THREADS: usize = 3;
@@ -37,12 +39,13 @@ const ENOUGH: usize = 3;
 struct Options {
     seed: u64,
     instructions: usize,
+    programs: usize,
     /// Parts of the names of the tests to run, as for any other test. All if there are none.
     filters: Vec<String>,
 }
 
 fn options() -> Result<Options, String> {
-    let mut options = Options { seed: 1, instructions: 20_000, filters: Vec::new() };
+    let mut options = Options { seed: 1, instructions: 20_000, programs: 100, filters: Vec::new() };
     let mut arguments = env::args().skip(1);
     while let Some(argument) = arguments.next() {
         let mut number = || {
@@ -52,6 +55,7 @@ fn options() -> Result<Options, String> {
         match argument.as_str() {
             "--seed" => options.seed = number()?,
             "--instructions" => options.instructions = number()? as usize,
+            "--programs" => options.programs = number()? as usize,
             // `cargo test -- ARGUMENTS` gives these to every test.
             "--nocapture" | "--show-output" | "--quiet" | "-q" => {}
             _ if argument.starts_with('-') => return Err(format!("unknown argument {argument}")),
@@ -80,7 +84,7 @@ fn compare(options: Options) -> Result<bool, String> {
     };
     println!("comparing with ucsim {version}, seed {}", options.seed);
 
-    let Options { seed, instructions, filters } = options;
+    let Options { seed, instructions, programs, filters } = options;
     let test = |name: &str, count, job: &(dyn Fn(usize) -> Result<(), String> + Sync)| {
         let chosen = filters.is_empty() || filters.iter().any(|filter| name.contains(filter));
         !chosen || run(name, count, job)
@@ -90,6 +94,7 @@ fn compare(options: Options) -> Result<bool, String> {
     let results = [
         test("known_differences", known::CASES.len(), &|number| known::CASES[number].check()),
         test("instructions", batches, &|number| compare_instructions(&mut random(number))),
+        test("programs", programs, &|number| compare_program(&mut random(number))),
     ];
     Ok(!results.contains(&false))
 }
@@ -110,6 +115,24 @@ fn levels(random: &mut Random) -> Levels {
     levels[1] |= 0x02;
     levels[2] = 0xff;
     levels
+}
+
+fn compare_program(random: &mut Random) -> Result<(), String> {
+    let program = Program::random(random);
+    let seed = random.next() as u32;
+    let levels = levels(random);
+    let end = End::Clock(1_000 + random.below(60_000) as u64);
+    if Comparison::new(&program.image(), seed, levels).run(end)?.is_same() {
+        return Ok(());
+    }
+    let differs = |program: &Program| {
+        Comparison::new(&program.image(), seed, levels).run(end).is_ok_and(|outcome| !outcome.is_same())
+    };
+    let program = program.reduce(differs);
+    let image = program.image();
+    let comparison = Comparison::new(&image, seed, levels);
+    let (first, last) = program.extent();
+    Err(format!("{}\n{}", comparison.first_difference(end)?, comparison.listing(first, last)?))
 }
 
 /// Does `job` for the numbers below `count` and reports. False if one of them failed.
