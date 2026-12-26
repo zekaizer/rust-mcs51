@@ -16,6 +16,7 @@ pub struct Machine<D> {
     pub pc: u16,
     /// The highest value of the stack pointer after a push or a call since the last reset.
     pub stack_peak: u8,
+    pub(crate) cpu: cpu::State,
 }
 
 /// What differs between one 8051 and another. The default is an 8052 with 64 KiB of XDATA.
@@ -94,6 +95,7 @@ impl<D: Device> Machine<D> {
             config,
             pc: 0,
             stack_peak: 0,
+            cpu: cpu::State::default(),
         };
         machine.reset();
         machine
@@ -125,7 +127,7 @@ impl<D: Device> Machine<D> {
     /// Runs until `done` returns true, which it is asked before each instruction, or until `limit` clocks have passed.
     /// Returns whether `done` ended the run.
     pub fn run_until(&mut self, limit: u64, mut done: impl FnMut(&Self) -> bool) -> Result<bool, Fault> {
-        let end = self.bus.clock + limit;
+        let end = self.bus.clock.saturating_add(limit);
         loop {
             if done(self) {
                 return Ok(true);
