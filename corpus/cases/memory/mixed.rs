@@ -12,7 +12,7 @@
 // REJECT: --cfg 't="written"' => writes to constant
 //! Constants stay in CODE. Where they meet RAM in one function, the program works when the control flow tells the two
 //! apart, and does not link when only the address could.
-//! The expected bytes come from the same source built for the host. The known failures need the return of a pair.
+//! The expected bytes come from the same source built for the host.
 #![no_std]
 #![no_main]
 #![allow(static_mut_refs)]

@@ -13,10 +13,9 @@
 // RUN: --cfg 't="13"' => 75 f3
 // RUN: --cfg 't="14"' => a8 80
 // RUN: --cfg 't="15"' => 3b ae a4 68 d0 7f fe 7f 00 36
-// XFAIL: --cfg 't="16"' => f3 fc ef e6 f1 ff 5f 53 48 3f 27 00
+// RUN: --cfg 't="16"' => f3 fc ef e6 f1 ff 5f 53 48 3f 27 00
 //! Ordinary Rust idioms, one per `t`: references to locals, slices, iterators, `&mut self`, closures, `Option<&mut T>`.
-//! The expected bytes come from the same source built for the host. Of the known failures, 11 needs the return of a pair
-//! and 16 the division of signed bytes.
+//! The expected bytes come from the same source built for the host.
 #![no_std]
 #![no_main]
 #![allow(static_mut_refs)]
