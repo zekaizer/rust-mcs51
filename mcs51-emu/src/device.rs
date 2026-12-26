@@ -23,6 +23,9 @@ pub struct Bus {
     pub pc: u16,
     /// The pins of the ports, where the chip and the world outside meet.
     pub pins: Pins,
+    /// How often each timer has overflowed in the current [`Device::advance`], by its number. Each timer writes its own
+    /// entry and the serial ports take their baud rates from there, so a timer comes before them in a chip.
+    pub overflows: [u32; 8],
     /// The message of the first call of [`Bus::fail`].
     pub(crate) failure: Option<String>,
 }

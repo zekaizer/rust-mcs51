@@ -1,3 +1,4 @@
+use super::falls;
 use crate::{Bit, Bus, Device, pins, sfr};
 
 /// The bit PD of PCON.
@@ -44,7 +45,7 @@ pub struct ExternalInterruptConfig {
 impl ExternalInterrupt {
     /// An interrupt at another place than those of the 8051.
     pub fn new(config: ExternalInterruptConfig) -> Self {
-        ExternalInterrupt { config, sampled: true }
+        ExternalInterrupt { config, sampled: false }
     }
 
     /// INT0 of the 8051: P3.2, with its bits in `TCON`.
@@ -70,17 +71,17 @@ impl ExternalInterrupt {
 
 impl Device for ExternalInterrupt {
     fn reset(&mut self, _: &mut Bus) {
-        self.sampled = true;
+        self.sampled = false;
     }
 
     fn advance(&mut self, _: u32, bus: &mut Bus) {
         let level = bus.pins.level(self.config.pin);
+        let falls = falls(&mut self.sampled, level);
         if !bus.sfr.bit(self.config.edge) {
             bus.sfr.set_bit(self.config.request, !level);
-        } else if self.sampled && !level {
+        } else if falls {
             bus.sfr.set_bit(self.config.request, true);
         }
-        self.sampled = level;
     }
 
     fn interrupts(&self, bus: &Bus) -> u32 {
@@ -152,6 +153,7 @@ mod tests {
     fn the_program_can_pull_the_pin_low_itself() {
         for (mut machine, number, pin, _, edge) in both() {
             machine.program_writes(sfr::TCON, edge);
+            machine.pass_cycles(1);
             machine.bus.pins.set_latch(pin.address, !(1 << pin.bit));
             machine.pass_cycles(1);
             assert_eq!(machine.requests(), 1 << number);
@@ -162,6 +164,7 @@ mod tests {
     fn entering_another_handler_leaves_the_request() {
         for (mut machine, number, pin, _, edge) in both() {
             machine.program_writes(sfr::TCON, edge);
+            machine.pass_cycles(1);
             machine.bus.pins.drive(pin, false);
             machine.pass_cycles(1);
             machine.enter_handler(2 - number);

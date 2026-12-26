@@ -2,9 +2,28 @@
 
 mod external_interrupt;
 mod ports;
+mod timer2;
+mod timers;
 
 pub use external_interrupt::{ExternalInterrupt, ExternalInterruptConfig};
 pub use ports::Ports;
+pub use timer2::{Timer2, Timer2Config};
+pub use timers::{Timers, TimersConfig};
+
+/// The clocks in which the timers and mode 0 of the serial port count.
+const MACHINE_CYCLE: u32 = 12;
+
+/// Divides the pulses of a clock by `by`. `rest` keeps those that are not enough for one more.
+fn divide(rest: &mut u32, by: u32, pulses: u32) -> u32 {
+    let total = *rest + pulses;
+    *rest = total % by;
+    total / by
+}
+
+/// Takes a sample of a pin. True if the pin was high in the sample before, which `sampled` holds, and is low now.
+fn falls(sampled: &mut bool, level: bool) -> bool {
+    std::mem::replace(sampled, level) && !level
+}
 
 /// Plays the processor and lets time pass, for a device alone.
 #[cfg(test)]

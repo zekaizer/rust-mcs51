@@ -200,6 +200,7 @@ impl<D: Device> Machine<D> {
                 clock: 0,
                 pc: 0,
                 pins: Default::default(),
+                overflows: [0; 8],
                 failure: None,
             },
             device,
