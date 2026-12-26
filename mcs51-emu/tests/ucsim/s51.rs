@@ -33,6 +33,8 @@ pub struct Run {
     pub end: State,
     /// The instruction at the program counter at the end, disassembled.
     pub next: String,
+    /// What the program has sent over the serial port.
+    pub sent: Vec<u8>,
 }
 
 /// The version of ucsim, or `None` if there is no `s51`.
@@ -44,16 +46,20 @@ pub fn version() -> Result<Option<String>, String> {
     }
 }
 
-/// An image as a file for `s51`, which goes with the value.
+/// A file for `s51`, which goes with the value.
 pub struct File(PathBuf);
 
 impl File {
-    /// The file is in the format of Intel HEX.
+    /// The program as a file in the format of Intel HEX.
     pub fn of(image: &Image) -> File {
+        File::new("ihx", &hex(image))
+    }
+
+    fn new(extension: &str, contents: &str) -> File {
         static COUNT: AtomicU32 = AtomicU32::new(0);
-        let name = format!("ucsim-{}-{}.ihx", process::id(), COUNT.fetch_add(1, Ordering::Relaxed));
+        let name = format!("ucsim-{}-{}.{extension}", process::id(), COUNT.fetch_add(1, Ordering::Relaxed));
         let path = Path::new(env!("CARGO_TARGET_TMPDIR")).join(name);
-        fs::write(&path, hex(image)).unwrap_or_else(|error| panic!("{}: {error}", path.display()));
+        fs::write(&path, contents).unwrap_or_else(|error| panic!("{}: {error}", path.display()));
         File(path)
     }
 }
@@ -101,8 +107,10 @@ pub fn run(file: &File, seed: u32, levels: Levels, end: End) -> Result<Run, Stri
 fn simulate(file: Option<&File>, seed: u32, commands: &[String]) -> Result<Run, String> {
     // ucsim fills RAM with even numbers only if the seed is even.
     let seed = 2 * (seed % SEEDS) + 1;
+    let sent = File::new("out", "");
     let mut child = Command::new("s51")
         .args(["-q", "-t", CPU, "-R", &seed.to_string()])
+        .args(["-S", &format!("uart=0,in=/dev/null,out={}", sent.0.display())])
         .args(file.map(|file| &file.0))
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
@@ -122,7 +130,8 @@ fn simulate(file: Option<&File>, seed: u32, commands: &[String]) -> Result<Run, 
         .map_err(|error| format!("s51: {error}"))?;
     let output = child.wait_with_output().map_err(|error| format!("s51: {error}"))?;
     let text = String::from_utf8_lossy(&output.stdout);
-    parse(&text).ok_or_else(|| {
+    let sent = fs::read(&sent.0).map_err(|error| format!("s51: {error}"))?;
+    parse(&text, sent).ok_or_else(|| {
         let lines: Vec<_> = text.lines().filter(|line| data_record(line).is_none()).collect();
         let errors = String::from_utf8_lossy(&output.stderr);
         format!("s51 does not print its state ({}):\n{}\n{errors}", output.status, lines.join("\n"))
@@ -140,7 +149,7 @@ pub fn disassemble(file: &File, start: u16, end: u16) -> Result<String, String> 
 }
 
 /// Reads what the commands of [`simulate`] print. `None` if anything is missing.
-fn parse(text: &str) -> Option<Run> {
+fn parse(text: &str, sent: Vec<u8>) -> Option<Run> {
     let line = |start| text.lines().find(|line| line.contains(start));
     let pc = u16::from_str_radix(between(line("CPU state= ")?, "PC= 0x", " ")?, 16).ok()?;
     let clock = between(line("Total time since last reset=")?, "(", " clks)")?.parse().ok()?;
@@ -159,7 +168,7 @@ fn parse(text: &str) -> Option<Run> {
     }
     let here = format!("{pc:#06x} ");
     let next = text.lines().find(|line| line.starts_with(&here)).unwrap_or("").trim().to_string();
-    Some(Run { end: State { pc, clock, sfr, latches, iram, xdata }, next })
+    Some(Run { end: State { pc, clock, sfr, latches, iram, xdata }, next, sent })
 }
 
 fn between<'a>(text: &'a str, before: &str, after: &str) -> Option<&'a str> {

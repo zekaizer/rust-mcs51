@@ -6,6 +6,12 @@
 //! cargo test --release -p mcs51-emu --test ucsim -- --seed 7 --instructions 1000000 --programs 5000
 //! ```
 //!
+//! And whole programs, ELF or Intel HEX files, each until it stops or for `--clocks` clocks:
+//!
+//! ```text
+//! cargo test --release -p mcs51-emu --test ucsim -- --images a.elf b.hex
+//! ```
+//!
 //! A failure names the first instruction after which the machines differ. That does not say which one is right: look
 //! into the manual. If it is the emulator, it needs a fix and a test. If it is ucsim, it needs an entry in `known.rs`.
 //!
@@ -27,6 +33,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::{env, thread};
 
 use compare::Comparison;
+use mcs51_emu::Image;
 use programs::Program;
 use random::Random;
 use s51::{End, Levels};
@@ -40,12 +47,15 @@ struct Options {
     seed: u64,
     instructions: usize,
     programs: usize,
+    images: Vec<String>,
+    clocks: u64,
     /// Parts of the names of the tests to run, as for any other test. All if there are none.
     filters: Vec<String>,
 }
 
 fn options() -> Result<Options, String> {
-    let mut options = Options { seed: 1, instructions: 20_000, programs: 100, filters: Vec::new() };
+    let (images, filters) = (Vec::new(), Vec::new());
+    let mut options = Options { seed: 1, instructions: 20_000, programs: 100, images, clocks: 12_000_000, filters };
     let mut arguments = env::args().skip(1);
     while let Some(argument) = arguments.next() {
         let mut number = || {
@@ -56,6 +66,8 @@ fn options() -> Result<Options, String> {
             "--seed" => options.seed = number()?,
             "--instructions" => options.instructions = number()? as usize,
             "--programs" => options.programs = number()? as usize,
+            "--clocks" => options.clocks = number()?,
+            "--images" => options.images.extend(arguments.by_ref()),
             // `cargo test -- ARGUMENTS` gives these to every test.
             "--nocapture" | "--show-output" | "--quiet" | "-q" => {}
             _ if argument.starts_with('-') => return Err(format!("unknown argument {argument}")),
@@ -84,11 +96,14 @@ fn compare(options: Options) -> Result<bool, String> {
     };
     println!("comparing with ucsim {version}, seed {}", options.seed);
 
-    let Options { seed, instructions, programs, filters } = options;
+    let Options { seed, instructions, programs, images, clocks, filters } = options;
     let test = |name: &str, count, job: &(dyn Fn(usize) -> Result<(), String> + Sync)| {
         let chosen = filters.is_empty() || filters.iter().any(|filter| name.contains(filter));
         !chosen || run(name, count, job)
     };
+    if !images.is_empty() {
+        return Ok(test("images", images.len(), &|number| compare_image(&images[number], clocks)));
+    }
     let random = |number: usize| Random::new(seed << 32 | number as u64);
     let batches = instructions.div_ceil(instructions::CASES);
     let results = [
@@ -133,6 +148,33 @@ fn compare_program(random: &mut Random) -> Result<(), String> {
     let comparison = Comparison::new(&image, seed, levels);
     let (first, last) = program.extent();
     Err(format!("{}\n{}", comparison.first_difference(end)?, comparison.listing(first, last)?))
+}
+
+/// Compares the program in `file` until it stops, or until `limit`.
+fn compare_image(file: &str, limit: u64) -> Result<(), String> {
+    let image = Image::read(file).map_err(|error| format!("{file}: {error}"))?;
+    let comparison = Comparison::new(&image, 0, [0xff; 4]);
+    let end = comparison.end(limit)?;
+    let outcome = comparison.run(end)?;
+    let (clock, sent) = (outcome.emulator.clock, &outcome.sent);
+    let same = outcome.emulator == outcome.ucsim;
+    if same && sent.emulator == sent.ucsim {
+        let sent = sent.ucsim.len();
+        let fault = outcome.fault.map_or(String::new(), |fault| format!(", where mcs51-emu stops: {fault}"));
+        println!("{file}: the same for {clock} clocks, {sent} bytes sent{fault}");
+        return Ok(());
+    }
+    let mut report = format!("{file}: after {clock} clocks\n");
+    if sent.emulator != sent.ucsim {
+        report += &format!("    {sent:x?}\n");
+    }
+    for (place, emulator, ucsim) in outcome.emulator.differences(&outcome.ucsim).iter().take(8) {
+        report += &format!("    {place}: {emulator:#04x} in mcs51-emu, {ucsim:#04x} in ucsim\n");
+    }
+    if !same {
+        report += &comparison.first_difference(end)?.to_string();
+    }
+    Err(report)
 }
 
 /// Does `job` for the numbers below `count` and reports. False if one of them failed.

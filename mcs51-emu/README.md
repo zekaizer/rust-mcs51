@@ -114,6 +114,16 @@ take this from `mcs51.toml`, so the test also notices a mistake there.
 
 The model belongs to the firmware project, or to a crate of its own that several projects use.
 
+## How it is compared with another simulator
+
+`cargo test -p mcs51-emu` runs random instructions and random programs with timers and interrupts here and in `s51` of
+ucsim, and compares all registers, all memory and the clock. Without `s51` this test is ignored. The head of
+`tests/ucsim/main.rs` says how to run more of them, and how to compare a program of your own.
+
+The two differ in some places where the emulator follows the manual of the 8051, for example in the length of an interrupt
+entry and in `push sp`. `tests/ucsim/known.rs` has them all with a program and the page of the manual. A firmware that
+passes in one and not in the other may have met one of these.
+
 ## What an emulator cannot tell
 
 A passing test means that the program and the model agree. It does not mean that the chip agrees:

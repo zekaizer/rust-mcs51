@@ -4,7 +4,7 @@ use std::fmt;
 
 use mcs51_emu::peripherals::Standard8052;
 use mcs51_emu::pins::Pins;
-use mcs51_emu::sfr::{IE, IP, TL0, TL1, TMOD};
+use mcs51_emu::sfr::{IE, IP, PCON, TL0, TL1, TMOD};
 use mcs51_emu::{Bit, Bus, Config, Device, Fault, Image, Machine};
 
 use crate::s51::{self, End, File, Levels};
@@ -40,6 +40,14 @@ pub struct Outcome {
     pub fault: Option<Fault>,
     /// The next instruction, disassembled.
     next: String,
+    pub sent: Sent,
+}
+
+/// What each machine has sent over the serial port.
+#[derive(Debug, PartialEq, Eq)]
+pub struct Sent {
+    pub emulator: Vec<u8>,
+    pub ucsim: Vec<u8>,
 }
 
 impl Outcome {
@@ -69,7 +77,8 @@ impl<'a> Comparison<'a> {
             // An instruction and the entry of an interrupt after it are one step for ucsim, so it goes further.
             return self.run(End::Clock(run.end.clock));
         }
-        Ok(Outcome { emulator: State::of(&mut machine), ucsim: run.end, fault, next: run.next })
+        let sent = Sent { emulator: machine.device.device.uart.sent().to_vec(), ucsim: run.sent };
+        Ok(Outcome { emulator: State::of(&mut machine), ucsim: run.end, fault, next: run.next, sent })
     }
 
     /// Finds the first difference on the way to `end`, where the machines differ.
@@ -121,6 +130,15 @@ impl<'a> Comparison<'a> {
     /// The program from `start` to `end` with the names of the instructions.
     pub fn listing(&self, start: u16, end: u16) -> Result<String, String> {
         s51::disassemble(&self.file, start, end)
+    }
+
+    /// The end of the program: the instruction that it stops at, or `limit` if it does not stop before.
+    pub fn end(&self, limit: u64) -> Result<End, String> {
+        let (run, _) = Emulation::until(self, &s51::start(self.seed)?, limit, Machine::is_halted);
+        let Machine { bus, pc, .. } = &run.machine;
+        // ucsim does not arrive at an instruction that it sleeps in front of.
+        let stops = run.machine.is_halted() && bus.sfr[PCON] & 3 == 0;
+        Ok(if stops { End::Before { address: *pc, limit: 2 * limit } } else { End::Clock(limit) })
     }
 }
 
