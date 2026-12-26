@@ -14,7 +14,8 @@ pub struct Bus {
     pub iram: [u8; 0x100],
     /// The special function registers as the processor wrote them, by address.
     pub sfr: sfr::Registers,
-    /// Clocks of the oscillator since the last reset, up to the end of the current instruction.
+    /// Clocks of the oscillator since the last reset, up to the end of the current instruction. It counts on
+    /// in power-down, for the world outside.
     pub clock: u64,
     /// The address of the current instruction.
     pub pc: u16,
@@ -72,8 +73,8 @@ pub trait Device {
     /// The program reads a special function register. The registers of the processor itself (`ACC`, `B`, `PSW`, `SP`,
     /// `DPL` and `DPH`) never come here.
     ///
-    /// `latch` is true for the read of an instruction that writes the register back, such as `inc` or `setb`. A port
-    /// then gives the value written last and not the state of its pins.
+    /// `latch` is true for the read of an instruction that writes the register back, such as `inc` or `setb`, and for P2
+    /// as the high byte of a `movx` by R0 or R1. A port then gives the value written last and not the state of its pins.
     fn read_sfr(&mut self, address: u8, latch: bool, bus: &mut Bus) -> Option<u8> {
         None
     }
@@ -85,12 +86,12 @@ pub trait Device {
     }
 
     /// Time passes: the length of the next instruction, or a machine cycle while the processor is idle. [`Bus::clock`]
-    /// is already at the end of it. Not called in power-down, where the oscillator stands still; the clock of the bus goes
-    /// on there, for the world outside.
+    /// is already at the end of it. Not called in power-down, where the oscillator stands still.
     fn advance(&mut self, clocks: u32, bus: &mut Bus) {}
 
     /// The interrupts this device asks for, as a mask of their numbers. Asked after each instruction and in power-down.
-    /// Whether they are enabled is the business of the processor.
+    /// Whether they are enabled is the business of the processor. Whatever is asked for in power-down wakes the
+    /// processor, so a device whose interrupt cannot do that does not ask while PCON has the bit.
     fn interrupts(&self, bus: &Bus) -> u32 {
         0
     }

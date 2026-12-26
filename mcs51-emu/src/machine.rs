@@ -5,6 +5,48 @@ use std::time::Duration;
 use crate::{Bus, Device, Image, cpu};
 
 /// An 8051 with a device around it.
+///
+/// A test of a firmware loads the program, lets it run for a time and looks at the device or at the memories. Here the
+/// program switches a fan on at 30 degrees or more, and the thermometer is the model of a chip:
+///
+/// ```
+/// use std::time::Duration;
+///
+/// use mcs51_emu::{Bus, Config, Device, Fault, Image, Machine, sfr};
+///
+/// /// Shows its temperature at address 0x8000 of XDATA.
+/// struct Thermometer {
+///     celsius: u8,
+/// }
+///
+/// impl Device for Thermometer {
+///     fn read_xdata(&mut self, address: u16, _: &mut Bus) -> Option<u8> {
+///         (address == 0x8000).then_some(self.celsius)
+///     }
+/// }
+///
+/// fn main() -> Result<(), Fault> {
+///     let program = Image::from_binary(0, &[
+///         0x90, 0x80, 0x00, //       mov  dptr,#0x8000
+///         0xe0, //             loop: movx a,@dptr
+///         0xc3, //                   clr  c
+///         0x94, 30, //               subb a,#30
+///         0xb3, //                   cpl  c
+///         0x92, 0x90, //             mov  p1.0,c
+///         0x80, 0xf7, //             sjmp loop
+///     ]);
+///     let mut machine = Machine::new(Config::default(), Thermometer { celsius: 20 });
+///     machine.load(&program);
+///
+///     machine.run_for(Duration::from_millis(1))?;
+///     assert_eq!(machine.bus.sfr[sfr::P1] & 1, 0);
+///
+///     machine.device.celsius = 35;
+///     machine.run_for(Duration::from_millis(1))?;
+///     assert_eq!(machine.bus.sfr[sfr::P1] & 1, 1);
+///     Ok(())
+/// }
+/// ```
 #[derive(Debug)]
 pub struct Machine<D> {
     /// The memories.
@@ -15,33 +57,61 @@ pub struct Machine<D> {
     pub config: Config,
     /// The address of the next instruction.
     pub pc: u16,
-    /// The highest value of the stack pointer after a push or a call since the last reset.
+    /// The highest value of the stack pointer after a push, a call or the entry of an interrupt since the last reset. 0
+    /// if there was none.
     pub stack_peak: u8,
     pub(crate) cpu: cpu::State,
 }
 
-/// What differs between one 8051 and another. The default is an 8052 with 64 KiB of XDATA.
+/// What differs between one 8051 and another. The default is an 8052 with 64 KiB of XDATA at 12 MHz.
+///
+/// A chip names what is different. This one has 128 bytes of RAM, 1 KiB of XDATA, a machine cycle of one clock and an
+/// interrupt more:
+///
+/// ```
+/// use mcs51_emu::{Bit, Config, Interrupt, Machine};
+///
+/// let mut config = Config {
+///     iram_size: 128,
+///     xdata: vec![0x0000..=0x03ff],
+///     oscillator_hz: 24_000_000,
+///     clocks_per_cycle: 1,
+///     ..Config::default()
+/// };
+/// config.interrupts.push(Interrupt { number: 8, enable: Bit { address: 0xe8, bit: 0 }, priority: None });
+/// config.cycles[0xa4] = 5; // mul
+/// let machine = Machine::new(config, ());
+/// ```
 #[derive(Clone, Debug)]
 pub struct Config {
     /// Bytes of internal RAM, 128 or 256.
     pub iram_size: usize,
     /// The XDATA that the chip has as plain memory. Registers in XDATA need no entry: a device answers for them.
     pub xdata: Vec<RangeInclusive<u16>>,
-    /// The interrupts, the one served first among equals first.
+    /// The interrupts, the one served first among equals first. Their bits, like PCON, count as [`Bus::sfr`] holds them:
+    /// a device that answers for such a register has to keep the value there.
+    ///
+    /// After `reti`, and after an instruction that reads or writes IE or another register with a bit of this list, one
+    /// more instruction runs before any interrupt.
     pub interrupts: Vec<Interrupt>,
     /// The frequency of the oscillator in hertz. It turns the time of the clock on the wall into clocks for
     /// [`Machine::run_for`] and [`Machine::run_until`].
     pub oscillator_hz: u32,
     /// Clocks of the oscillator in a machine cycle: 12 in the original, 1 in many newer chips.
     pub clocks_per_cycle: u32,
-    /// The length of each instruction in machine cycles, by its first byte.
+    /// The length of each instruction in machine cycles, by its first byte. The default is that of the original.
+    ///
+    /// For a chip that takes other times, put the numbers of its manual here, and with them the `clocks_per_cycle` that
+    /// they count. The entry of an interrupt takes as long as `lcall`, opcode 0x12. The table has one number for each
+    /// opcode. Where a chip takes longer for a jump that it does than for one that it does not, or for a slow
+    /// address, choose the number that the test needs: the time of the emulator is then only near that of the chip.
     pub cycles: [u8; 256],
 }
 
 /// One interrupt of the processor. `IE.7` enables them all together.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Interrupt {
-    /// Its handler is at `8 * number + 3`.
+    /// Its handler is at `8 * number + 3`. At most 31, as [`Device::interrupts`] has 32 bits.
     pub number: u8,
     /// Lets the interrupt through while it is 1.
     pub enable: Bit,
@@ -52,13 +122,30 @@ pub struct Interrupt {
 /// One bit of a special function register.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Bit {
-    /// The address of the register.
+    /// The address of the register, 0x80 or more.
     pub address: u8,
-    /// 0 for the lowest bit.
+    /// 0 for the lowest bit, 7 for the highest.
     pub bit: u8,
 }
 
-/// Why a run cannot go on. `pc` is the address of the instruction that did it.
+/// Why a run cannot go on. `pc` is the address of the instruction that did it, or the one that an interrupt came before.
+///
+/// The instruction has then changed nothing in the processor and its memories, and [`Machine::pc`] still points to it, so
+/// that a look at the machine shows what led to the fault. Only its time has passed. A [`Fault::Device`] comes after the
+/// instruction is done.
+///
+/// ```
+/// use mcs51_emu::{Config, Fault, Image, Machine, sfr};
+///
+/// let mut machine = Machine::new(Config { iram_size: 128, ..Config::default() }, ());
+/// machine.load(&Image::from_binary(0, &[0x78, 0x90, 0x76, 0x01])); // mov r0,#0x90; mov @r0,#1
+/// machine.step()?;
+/// let fault = machine.step().unwrap_err();
+/// assert_eq!(fault, Fault::NoIram { pc: 2, address: 0x90 });
+/// assert_eq!(fault.to_string(), "0x0002: there is no internal RAM at 0x90");
+/// assert_eq!((machine.pc, machine.registers().r[0]), (2, 0x90));
+/// # Ok::<(), Fault>(())
+/// ```
 #[derive(Clone, Debug, PartialEq, Eq)]
 #[non_exhaustive]
 #[expect(missing_docs, reason = "the text above says what `pc` is, each variant what `address` is")]
@@ -67,7 +154,8 @@ pub enum Fault {
     NoCode { pc: u16, address: u16 },
     /// The instruction uses XDATA where the chip has neither memory nor a device.
     NoXdata { pc: u16, address: u16 },
-    /// The instruction uses internal RAM above [`Config::iram_size`], or the stack went past its end.
+    /// The instruction uses internal RAM above [`Config::iram_size`], or the stack went past its end. A stack that grows
+    /// over the end of 256 bytes, where a chip goes on at 0, has the address 0x100.
     NoIram { pc: u16, address: u16 },
     /// The opcode 0xA5, which the 8051 does not define.
     UndefinedInstruction { pc: u16 },
@@ -119,6 +207,11 @@ impl<D: Device> Machine<D> {
     }
 
     /// Does one instruction, or enters an interrupt handler, or lets one machine cycle pass while the processor sleeps.
+    ///
+    /// PCON makes it sleep. In both states the interrupts that it could enter at this moment wake it: they are enabled,
+    /// and no handler of the same or a higher priority runs. The handler returns to the instruction after the one that
+    /// wrote PCON. In idle, time passes for the device. In power-down it does not, so there only what comes from outside
+    /// the chip can wake it. `bus.clock` moves on in both, as the measure of a run.
     pub fn step(&mut self) -> Result<(), Fault> {
         cpu::step(self)
     }
@@ -143,7 +236,25 @@ impl<D: Device> Machine<D> {
         }
     }
 
-    /// Whether the program has come to its end: it jumps to itself or sleeps, and no enabled interrupt can change that.
+    /// Whether the program has come to its end: it jumps to itself or sleeps, and only a reset can change that.
+    ///
+    /// `true` is certain. The processor could enter no interrupt, whatever a device asks for: they are disabled, or a
+    /// handler of the same or a higher priority runs. The one assumption is that no device writes PCON or a register with
+    /// the enable bits by itself.
+    ///
+    /// `false` means that nobody knows. As long as one interrupt is enabled, a device may ask for it at any time, and
+    /// the machine cannot see whether it ever will. A run that waits for the end of such a program needs a limit:
+    ///
+    /// ```
+    /// use std::time::Duration;
+    ///
+    /// use mcs51_emu::{Config, Image, Machine};
+    ///
+    /// let mut machine = Machine::new(Config::default(), ());
+    /// machine.load(&Image::from_binary(0, &[0x04, 0x80, 0xfe])); // inc a; sjmp .
+    /// assert!(machine.run_until(Duration::from_secs(1), Machine::is_halted)?);
+    /// # Ok::<(), mcs51_emu::Fault>(())
+    /// ```
     pub fn is_halted(&self) -> bool {
         cpu::is_halted(self)
     }
