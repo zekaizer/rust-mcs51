@@ -1,0 +1,79 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Luke Lee <zekaizer@gmail.com>
+Date: Sun, 27 Dec 2026 03:27:49 +0900
+Subject: [PATCH] MCS51: Add a carry to a high byte with the accumulator
+ cleared
+
+A word plus an unsigned byte needs only the carry for its high byte.
+MOV A,hi; ADDC A,#0 takes four bytes, CLR A; ADDC A,hi three.
+
+Reference firmware, before and after: 15722 -> 15720, 12363 -> 12361 and
+15318 -> 15312 bytes. Objects of the corpus: 1182905 -> 1182399 bytes, none
+grows.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ llvm/lib/Target/MCS51/MCS51ISelLowering.cpp  | 16 ++++++++++------
+ llvm/test/CodeGen/8051/extend-byte-to-word.c |  6 ++++--
+ 2 files changed, 14 insertions(+), 8 deletions(-)
+
+diff --git a/llvm/lib/Target/MCS51/MCS51ISelLowering.cpp b/llvm/lib/Target/MCS51/MCS51ISelLowering.cpp
+index eb74a595d..70705bef7 100644
+--- a/llvm/lib/Target/MCS51/MCS51ISelLowering.cpp
++++ b/llvm/lib/Target/MCS51/MCS51ISelLowering.cpp
+@@ -4596,8 +4596,9 @@ MachineBasicBlock *MCS51TargetLowering::emitCustomInserter(
+           .addReg(LHS, RegState{}, MCS51::sub_lo);
+     }
+     Lo = saveAToImag(*MBB, MII, DL, TII, MRI);
+-    BuildMI(*MBB, MII, DL, TII.get(TargetOpcode::COPY), MCS51::A)
+-        .addReg(LHS, RegState{}, MCS51::sub_hi);
++    if (IsSigned || IsSubtraction)
++      BuildMI(*MBB, MII, DL, TII.get(TargetOpcode::COPY), MCS51::A)
++          .addReg(LHS, RegState{}, MCS51::sub_hi);
+     if (IsSubtraction) {
+       if (IsSigned)
+         BuildMI(*MBB, MII, DL, TII.get(MCS51::SUBB_A_DIRECT), MCS51::A)
+@@ -4606,12 +4607,15 @@ MachineBasicBlock *MCS51TargetLowering::emitCustomInserter(
+         BuildMI(*MBB, MII, DL, TII.get(MCS51::SUBB_A_IMM), MCS51::A)
+             .addImm(0);
+     } else {
+-      if (IsSigned)
++      if (IsSigned) {
+         BuildMI(*MBB, MII, DL, TII.get(MCS51::ADDC_A_DIRECT), MCS51::A)
+             .addImm(0xF0);
+-      else
+-        BuildMI(*MBB, MII, DL, TII.get(MCS51::ADDC_A_IMM), MCS51::A)
+-            .addImm(0);
++      } else {
++        // Only the carry: 0 + byte + C is a byte shorter than byte + 0 + C.
++        BuildMI(*MBB, MII, DL, TII.get(MCS51::CLR_A));
++        BuildMI(*MBB, MII, DL, TII.get(MCS51::ADDC_A_IM))
++            .addReg(LHS, RegState{}, MCS51::sub_hi);
++      }
+     }
+     Hi = saveAToImag(*MBB, MII, DL, TII, MRI);
+     buildWord(*MBB, MII, DL, TII, Dst, Lo, Hi);
+diff --git a/llvm/test/CodeGen/8051/extend-byte-to-word.c b/llvm/test/CodeGen/8051/extend-byte-to-word.c
+index f2db51b2f..841c607d9 100644
+--- a/llvm/test/CodeGen/8051/extend-byte-to-word.c
++++ b/llvm/test/CodeGen/8051/extend-byte-to-word.c
+@@ -80,7 +80,8 @@ short subtract_volatile_signed_byte(short base) {
+ // CHECK: ret
+ // CHECK-LABEL: add_unsigned_byte:
+ // CHECK: add a, 48
+-// CHECK: addc a, #0
++// CHECK: clr a
++// CHECK-NEXT: addc a, 49
+ // CHECK: ret
+ // CHECK-LABEL: add_signed_byte:
+ // CHECK: mov c, 231
+@@ -144,7 +145,8 @@ short subtract_volatile_signed_byte(short base) {
+ // OPT: ret
+ // OPT-LABEL: add_unsigned_byte:
+ // OPT: add a, 48
+-// OPT: addc a, #0
++// OPT: clr a
++// OPT-NEXT: addc a, 49
+ // OPT: ret
+ // OPT-LABEL: add_signed_byte:
+ // OPT: mov c, 231
