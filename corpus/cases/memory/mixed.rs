@@ -3,9 +3,10 @@
 // RUN: --cfg 't="dynamic"' => f3 e0 f8 15 2c 24 be 82 34 3d 6f bd 90 bc ef bb ef ff
 // RUN: --cfg 't="mutual"' => 7d 1f 8d 16 f7 1f 78 16
 // RUN: --cfg 't="pointer"' => 03 25 7a 16 25 16
-// XFAIL: --cfg 't="behind"' => 05 03 34 04 80 03 ff 04
+// RUN: --cfg 't="behind"' => 05 03 34 04 80 03 ff 04
 // RUN: --cfg 't="empty"' => 0a 77 77 0a 77 77
 // RUN: --cfg 't="returned"' => 6f 6e f0 69 64 6c 65 05 6f 66 66 34 6f 66 66 7f 69 64 6c 65 80 6f 6e ff
+// RUN: --cfg 't="packed"' => fe ff 3b 7b 5e d4 e1 32 00 47 f6 2c 01 a7 00 a7 00 fe ff 80 ab 7e 06 e7 2c fe 07 e8 2c 01 00 00 00 00
 // REJECT: --cfg 't="kept"' => constant 'mixed::c::TABLE'
 // REJECT: --cfg 't="text"' => ("off")
 // REJECT: --cfg 't="written"' => writes to constant
@@ -262,5 +263,45 @@ mod c {
     pub fn run() {
         set(TABLE.as_ptr().cast_mut(), inp(0));
         put(TABLE[inp(1) as usize & 1]);
+    }
+}
+
+#[cfg(t = "packed")] // pointers to a constant and to RAM lie side by side, and an optimizer copies them as one number
+mod c {
+    use io::*;
+    static TABLE: [i16; 4] = [300, -2, 7, 1000];
+    struct Job<'a> {
+        from: &'a [i16; 4],
+        to: &'a mut [u8; 4],
+        last: Option<(&'static i16, &'a u8)>,
+    }
+    #[inline(never)]
+    fn work(jobs: &mut [Option<Job>; 2], k: u8) {
+        for job in jobs.iter_mut().filter_map(Option::take) {
+            for (x, t) in job.to.iter_mut().zip(job.from.iter()) {
+                *x = x.wrapping_add(*t as u8 ^ k);
+            }
+            if let Some((t, x)) = job.last {
+                put16(*t as u16);
+                put(*x);
+            }
+        }
+    }
+    pub fn run() {
+        let k = inp(4);
+        let other = inp(5);
+        let mut v = [inp(0), inp(1), inp(2), inp(3)];
+        let mut w = [k; 4];
+        work(
+            &mut [
+                Some(Job { from: &TABLE, to: &mut v, last: None }),
+                Some(Job { from: &TABLE, to: &mut w, last: Some((&TABLE[1], &other)) }),
+            ],
+            k,
+        );
+        v.iter().chain(&w).for_each(|&x| put(x));
+        for x in TABLE.chunks(3).flat_map(|c| [c[0], k as i16]).filter(|x| x % 3 != 1) {
+            put16(x as u16);
+        }
     }
 }
