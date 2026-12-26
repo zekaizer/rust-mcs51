@@ -9,7 +9,7 @@ numbers; R15 to R18 come from the RTL8188E.
 |---|---|---|
 | Program memory | 16 KiB at `0x4000`; 2 bytes are the checksum | `0x0000` up to at most `0xFC00`, length not `0x8000` |
 | Start | the ROM of the chip calls `0x4000` | reset vector at `0x0000`, four interrupt vectors |
-| Internal RAM | the ROM and its scheduler own it. At most 9 bytes at fixed places, the stack besides | 256 bytes, all ours; stack from `0x4B` in the stock firmware |
+| Internal RAM | the ROM and its scheduler own it. The firmware allows itself 9 bytes at fixed places, R0 to R7 among them, the stack besides | 256 bytes, all ours; stack from `0x4B` in the stock firmware |
 | XDATA | registers of the chip and RAM shared with the ROM, all at fixed addresses. Nothing placed by the compiler | RAM `0x0000`-`0x7FFF` without `0x1FD0`-`0x1FFF`; `0x8000`-`0x8FFF` paged SDRAM; `0xD000`-`0xFFFF` registers |
 | Runs at the same time | two tasks that take turns, three interrupts | main and four interrupts of one priority |
 | Calls | about 20 functions in the ROM, each with its own registers | none outside the image |
@@ -18,16 +18,25 @@ numbers; R15 to R18 come from the RTL8188E.
 
 ## Code size: the gate
 
-Measured with whole programs, the same C source for both columns. Code and constants in bytes:
+Measured with whole programs from the same C source, kept alive from every function the assembly calls. Code and
+constants in bytes, the ratio to SDCC behind it:
 
-| RTL8188E program | SDCC | t51 | Ratio | t51, fixed internal RAM |
+| RTL8188E program | SDCC | t51 | LLVM fork, C with memory spaces | LLVM fork, all pointers XDATA |
 |---|---|---|---|---|
-| normal | 15,265 | 26,145 | 1.71 | 71 |
-| reduced: without Wi-Fi Direct and init offload | 12,307 | 24,225 | 1.97 | 71 |
-| reduced, with waking the host | 15,497 | 30,553 | 1.97 | 71 |
+| normal | 15,265 | 42,449 (2.78) | 15,255 (1.00) | 16,112 (1.06) |
+| reduced: without Wi-Fi Direct and init offload | 12,307 | 33,047 (2.69) | 12,254 (1.00) | 12,711 (1.03) |
+| reduced, with waking the host | 15,497 | 39,361 (2.54) | 15,368 (0.99) | 15,733 (1.02) |
 
-About 229 bytes of the t51 column are stand-ins for the ROM functions. With all frames in XDATA the normal program takes
-about 43 kB. The language is not the reason: one part takes 2247 bytes in C and 2262 in Rust, both with t51.
+- The fork is `devbis/llvm-mcs51` 23.1.6, a backend for the 8051. The last column starts from the same LLVM IR as t51,
+  the way Rust would reach it. Without that change to the pointers the reduced program takes 21,825 bytes, because the
+  backend loads a constant address through two registers in RAM.
+- The columns differ a little in what they hold: about 229 bytes of t51 are stand-ins for the ROM functions, and only
+  SDCC has the code of the critical sections, about 200 bytes.
+- Fixed internal RAM: 71 bytes with t51, 24 with the fork, R0 to R7 not included. t51 needs at least 23; limited to 30,
+  the reduced program takes 57.9 kB. The fork with 8 bytes in place of 24 takes 13,175 (1.07) for the reduced program
+  and 16,700 (1.08) with waking.
+- Nothing here was run. The language is not the reason for the size: one part takes 2247 bytes in C and 2262 in Rust,
+  both with t51.
 
 | Target | Needed |
 |---|---|
@@ -36,8 +45,8 @@ about 43 kB. The language is not the reason: one part takes 2247 bytes in C and 
 
 Seen in the output of t51: `mov dpl` and `mov dph` in place of `mov dptr` (6 bytes, not 3), DPTR and A loaded again with
 the value they hold, `ljmp` to the next line, `ljmp` where `sjmp` reaches, 16-bit arithmetic for 8-bit values. Removing
-the first three from the text of the assembly gave 19,586 in place of 24,208 bytes for the reduced program (an
-experiment, not run). The rest needs values in registers, not in fixed places.
+the first three from the text of the assembly saves about a fifth (an experiment, not run). The rest needs values in
+registers, not in fixed places.
 
 ## Requirements
 
@@ -58,7 +67,7 @@ experiment, not run). The rest needs values in registers, not in fixed places.
 | R12 | Delay loop with a fixed sequence of instructions | the ROM has one | yes |
 | R13 | Inline assembly with one output of up to 4 bytes, and a memory clobber | useful | yes |
 | R15 | Calls to functions outside the module, with the calling convention of SDCC. Assembly wrappers then reach the ROM | yes | no |
-| R16 | Frames on the hardware stack or in registers, so that fixed internal RAM stays within the profile | 9 bytes | useful |
+| R16 | Frames on the hardware stack or in registers, so that fixed internal RAM stays within the profile | 9 bytes with R0 to R7 | useful |
 | R17 | Mix with SDCC: a Rust part becomes a `.rel` file that links with C and assembly, both calling each other | yes, to move one part after the other | no |
 | R18 | Internal RAM by address, below and above `0x80` | yes, it is shared with the ROM | yes |
 
