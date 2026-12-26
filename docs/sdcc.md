@@ -124,10 +124,20 @@ say it:
 - If Rust defines `f` and C calls it, the object refers to the variables, and the linker makes them, in internal RAM for
   the small memory model and in XDATA for the large one.
 
-So the declaration in C has to say `__reentrant` where the definition does. SDCC has no calls through pointers with more
-than one argument unless the type is `__reentrant`. Rust does the same: there, all arguments but the first are on the
-stack. Never take the address of a C function that has more parameters and is not `__reentrant` in C; Rust can, and the
-compiler then makes a second entrance for it.
+So the declaration in C has to say `__reentrant` where the definition does, and only there. `--stack-auto` says it for
+all functions, so objects with and without it can share only those that say it themselves or have one parameter at most.
+`--int-long-reent` says it for the functions of arithmetic. Both need the libraries of SDCC in its folders
+`*-stack-auto`.
+
+SDCC does not compare the declarations of two files, but the link fails if they do not fit:
+
+- C passes arguments on the stack, and the function takes them from variables. No object file says so, but the machine
+  code shows it: the caller pushes bytes before the call and drops them after it.
+- C passes arguments in variables, and the function takes them from the stack. Then the symbol `_f_PARM_2` is missing.
+
+SDCC has no calls through pointers with more than one argument unless the type is `__reentrant`. Rust does the same:
+there, all arguments but the first are on the stack. Never take the address of a C function that has more parameters and
+is not `__reentrant` in C; Rust can, and the compiler then makes a second entrance for it.
 
 A function in Rust with such variables is not reentrant for C: C code that a handler runs and C code that `main` runs
 must not both call it. The link fails if they do, see "Contexts". Direct calls in Rust do not use the variables.
@@ -285,7 +295,7 @@ Nothing warns about these things, as an object file does not say them.
   things that do not fit: it looks for its first argument in the registers of another bank.
 - **The memory of a variable of Rust.** C has to declare a `static mut` as `extern __xdata` with `ram = "xdata"`, and as
   `extern __idata` or `extern __data` with `ram = "idata"`. With another memory C uses the wrong one.
-- **`--stack-auto`.** It makes every function `__reentrant`. Caller and function in C need the same setting.
+- **Calls in assembly.** Assembly has to pass the arguments where the function takes them from.
 - **The interrupt of a handler** in an object without `main`. Add the vector in an assembly file for `sdas8051`: an area
   `.mcs51.vector.N` becomes the section of that name.
 

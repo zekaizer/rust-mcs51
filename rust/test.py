@@ -1878,6 +1878,50 @@ class Sdcc(unittest.TestCase):
         self.assertIn('two contexts can run _part at the same time', message)
         self.assertRegex(message, r'\n *program: .*main.* -> _part\n *interrupt 1: \w+ -> _part\n')
 
+    def called(self, caller, callee, options=((), ()), model='small', libraries=''):
+        """`main.c` calls `add` of `part.c`, which each of them declares in its own way."""
+        p = self.project({}, {'main.c': """__xdata unsigned char seen[2];
+            extern unsigned char add(%s;
+            volatile int three = 3, product;
+            void main(void) { seen[0] = add(3, 4); product = three * three; seen[1] = product; while (1); }""" % caller,
+                              'part.c': 'unsigned char add(%s { return a + b; }' % callee})
+        for name, extra in zip(['main.c', 'part.c'], options):
+            self.compile(p, name, f'--model-{model}', *extra)
+        folder = SDCC_LIBRARIES / (libraries or model)
+        r = self.link(p, 'main.rel', 'part.rel', '-L', folder, '-l', 'int', '-l', 'sdcc')
+        return p, r
+
+    HOW = ('\nThe declaration of a function in C has to say __reentrant where the definition does, and only there. '
+           '--stack-auto says it for all functions, and --int-long-reent for those of arithmetic. Both need the libraries of '
+           'SDCC in its folders *-stack-auto\n')
+
+    def test_arguments_on_the_stack_for_a_c_function_that_has_them_in_variables(self):
+        fixed, reentrant = 'unsigned char a, unsigned char b)', 'unsigned char a, unsigned char b) __reentrant'
+        auto, arithmetic = ['--stack-auto'], ['--int-long-reent']
+        for model in 'small', 'large':
+            for name, caller, callee, options, libraries in [
+                    ('variables', fixed, fixed, ([], []), ''),
+                    ('stack', reentrant, reentrant, ([], []), ''),
+                    ('--stack-auto', fixed, fixed, (auto, auto), '-stack-auto'),
+                    ('--stack-auto and __reentrant', fixed, reentrant, (auto, []), '-stack-auto')]:
+                with self.subTest(name, model=model):
+                    p, r = self.called(caller, callee, options, model, model + libraries)
+                    self.assertEqual((r.returncode, r.stderr), (0, ''))
+                    self.assertEqual(simulate_symbol(p.path / 'app.hex', '_seen', 2), bytes([7, 9]))
+
+            arithmetic_of = rf'  main\.rel calls __mulint in .*/{model}/libint\.lib\(_mulint\.rel\)\n'
+            add = r'  main\.rel calls _add in part\.rel\n'
+            for name, caller, options, calls in [
+                    ('__reentrant', reentrant, ([], []), add),
+                    ('variable arguments', 'unsigned char a, ...)', ([], []), add),
+                    ('--stack-auto', fixed, (auto, []), arithmetic_of + add),
+                    ('--int-long-reent', fixed, (arithmetic, []), arithmetic_of)]:
+                with self.subTest(name, model=model):
+                    p, r = self.called(caller, fixed, options, model)
+                    self.assertRegex(r.stderr, r'^error: C passes arguments on the stack to functions that take them from '
+                                               r'variables:\n' + calls + re.escape(self.HOW[1:]) + '$')
+                    self.assertFalse((p.path / 'app.hex').exists())
+
     # Main and a timer call `mix` through C. Main counts its wrong sums.
     MIXED = """
         use mcs51::reg51::*;
@@ -1940,6 +1984,28 @@ class Sdcc(unittest.TestCase):
                 with self.subTest(name, model=model):
                     p = self.mixed(model, in_main=f'return {name}(x, 3);', in_timer=name, source=self.MIXED + too)
                     self.assertIn(f'two contexts can run _{name} at the same time', p.rejected())
+
+    def test_c_objects_that_call_a_function_of_rust_in_different_ways(self):
+        source = self.MIXED.replace('unsafe extern "C" {', 'unsafe extern "C" { fn other(x: u8) -> u8;')
+        source = source.replace('!= i.wrapping_add(3)', '!= i.wrapping_add(3) || unsafe { other(i) } != i.wrapping_add(7)')
+        profile = '[interrupts]\nprotected = ["_mix"]\n'
+        for how, other in [('', ''), ('__reentrant', '__reentrant'), ('', '__reentrant')]:
+            with self.subTest(how=how, other=other):
+                in_main = 'unsigned char sum; EA = 0; sum = mix(x, 3); EA = 1; return sum;'
+                p = self.mixed('small', how, in_main, profile=profile, source=source)
+                p.write({'other.c': f"""
+                    #include <8052.h>
+                    extern unsigned char mix(unsigned char a, unsigned char b) {other};
+                    unsigned char other(unsigned char x) {{ unsigned char sum; EA = 0; sum = mix(x, 7); EA = 1; return sum; }}
+                    """, 'build.rs': (p.path / 'build.rs').read_text().replace('}\n', """
+                    println!("cargo::rustc-link-arg={}/other.rel", env!("CARGO_MANIFEST_DIR"));
+                }\n""")})
+                self.compile(p, 'other.c')
+                if how == other:
+                    self.assertEqual(self.variable(p.build() / 'app.hex', '_OUT', 2), b'\0\1')
+                else:
+                    self.assertRegex(p.rejected(), r'error: C passes arguments on the stack to functions that take them from '
+                                                   r'variables:\n *.*other\.rel calls _mix, but .*part\.rel uses variables\n')
 
     # Main and the task `blink` call `part`, which gives 4 * seen + 6. `pause` switches from one to the other.
     TASKS = """

@@ -21,6 +21,7 @@ use crate::script;
 use crate::sdcc::Layout;
 use conflicts::Contexts;
 use machine::Machine;
+pub use machine::length;
 use search::{Link, Search, Unknown, Why};
 
 /// Code that has a stack of its own.

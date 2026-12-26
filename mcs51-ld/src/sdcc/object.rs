@@ -1,8 +1,11 @@
 //! An object file of SDCC as an ELF file for `ld.lld`. `docs/sdcc.md` says what becomes of each area.
 
+use super::calls;
 use super::elf::{self, ALLOC, EXECUTE, NOBITS, PROGBITS, WRITE};
+use super::layout::function;
 use super::rel::{Area, Field, Memory, Module, Place, Problem, Relocation, Symbol, Target};
 use crate::profile::Span;
+use std::collections::{BTreeSet, HashSet};
 
 #[derive(Default)]
 pub struct Object {
@@ -33,6 +36,23 @@ pub struct Facts {
     pub is_c: bool,
     /// The sections, in the order of the ELF file.
     pub parts: Vec<Part>,
+    /// The functions of other objects that code in C passes arguments on the stack, and the index of the section with the
+    /// call.
+    pub on_stack: Vec<(usize, String)>,
+}
+
+impl Facts {
+    /// The functions that take arguments from variables, says this object: it defines these variables or uses them.
+    pub fn with_variables(&self) -> BTreeSet<&str> {
+        let symbols = self.parts.iter().flat_map(|part| part.symbols.iter().map(|(_, name)| name));
+        symbols.chain(&self.uses).filter_map(|name| function(name)).collect()
+    }
+
+    /// The functions that other objects can call.
+    pub fn functions(&self) -> impl Iterator<Item = &str> {
+        let code = self.parts.iter().filter(|part| part.memory == Memory::Code);
+        code.flat_map(|part| part.symbols.iter().map(|(_, name)| &**name))
+    }
 }
 
 /// What the file says about the variables in a section and in its code.
@@ -81,6 +101,9 @@ pub fn convert(module: &Module, file: &str, number: usize) -> Result<Object, Pro
     }
     let table = converter.symbols(file)?;
     converter.facts.parts = (0..converter.pieces.len()).map(|index| converter.part(index)).collect();
+    if converter.facts.is_c {
+        converter.facts.on_stack = (0..converter.pieces.len()).flat_map(|index| converter.on_stack(index)).collect();
+    }
     let pieces = converter.pieces.iter();
     let sections = pieces.map(|piece| converter.section(piece, &table)).collect::<Result<Vec<_>, _>>()?;
     Ok(Object { sections, symbols: table.symbols, flags, facts: converter.facts })
@@ -412,6 +435,25 @@ impl Converter<'_> {
         }
     }
 
+    /// The functions of other objects that the code of a section passes arguments on the stack, with its index.
+    fn on_stack(&self, index: usize) -> Vec<(usize, String)> {
+        let piece = &self.pieces[index];
+        if piece.flags & EXECUTE == 0 {
+            return Vec::new();
+        }
+        let range = piece.range.start as usize..piece.range.end as usize;
+        let code = self.module.areas[piece.contents].bytes[range].iter().map(|b| b.unwrap_or(0)).collect::<Vec<_>>();
+        // These two are registers for the compiler, and functions save them as such.
+        let variables = self.relocations(piece).filter(|r| match r.target {
+            Target::Area(area) => self.module.areas[area].name != "BIT_BANK",
+            Target::Symbol(symbol) => self.module.symbols[symbol].name != "_bp",
+        });
+        let variables = variables.map(|r| r.offset - piece.range.start).collect::<HashSet<_>>();
+        let calls = calls::with_arguments_on_the_stack(&code, |at| variables.contains(&at));
+        let outside = &self.facts.parts[index].outside;
+        outside.iter().filter(|(at, _)| calls.contains(at)).map(|(_, name)| (index, name.clone())).collect()
+    }
+
     fn relocations(&self, piece: &Piece) -> impl Iterator<Item = &Relocation> {
         let range = piece.range;
         let all = self.module.areas[piece.contents].relocations.iter();
@@ -701,6 +743,20 @@ mod tests {
         let symbols = object.symbols[7..].iter().map(elf::Symbol::name).collect::<Vec<_>>();
         assert_eq!(symbols, ["__sdcc_program_startup", "_main", "_isr"]);
         assert_eq!(object.facts.uses, <[&str; 0]>::default());
+    }
+
+    #[test]
+    fn code_in_c_shows_which_functions_have_arguments_on_the_stack() {
+        // f(x, 0): `push acc`, `lcall _f`, `dec sp`. Then g(x).
+        let areas = ["A HOME size 1 flags 20 addr 0", "A CSEG size d flags 20 addr 0"];
+        let code = "T 00 00 00 E4 C0 E0 12 00 00 15 81 12 00 00 22 00";
+        let symbols = ["S _f Ref000000", "S _g Ref000000"];
+        let mut module = module(&symbols, &areas, &[code, "R 00 00 00 01 02 07 00 00 02 0C 00 01"]);
+        let on_stack = |module: &Module| convert(module, "a.rel", 7).unwrap().facts.on_stack;
+        assert_eq!(on_stack(&module), [(1, "_f".into())]);
+        // Assembly has its own ways.
+        module.options.1.clear();
+        assert_eq!(on_stack(&module), []);
     }
 
     #[test]

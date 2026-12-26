@@ -73,7 +73,7 @@ pub enum Variable {
 }
 
 /// The function that has this symbol for a parameter. SDCC calls those of `f` after the first one `_f_PARM_2` and so on.
-fn function(parameter: &str) -> Option<&str> {
+pub fn function(parameter: &str) -> Option<&str> {
     let (function, number) = parameter.rsplit_once("_PARM_")?;
     number.parse::<u8>().is_ok().then_some(function)
 }

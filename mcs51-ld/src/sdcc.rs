@@ -5,12 +5,13 @@
 //! uses, so the answer comes from a first linked program.
 
 mod archive;
+mod calls;
 mod elf;
 mod layout;
 mod object;
 mod rel;
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -160,7 +161,7 @@ impl Objects {
                 }
             }
         }
-        Ok(())
+        check_arguments(&linked, elf)
     }
 
     /// The sections of the linked program that objects can have at one place.
@@ -370,6 +371,49 @@ fn library(name: &str, folders: &[PathBuf]) -> Option<PathBuf> {
     folders.iter().flat_map(|folder| names.iter().map(|name| folder.join(name))).find(|file| file.is_file())
 }
 
+/// Rejects calls between the `linked` objects that pass arguments on the stack to a function that takes them from
+/// variables. SDCC compares only the declarations in one file.
+fn check_arguments(linked: &[(&str, &Facts)], elf: &Elf) -> Result<(), String> {
+    let with_variables = linked.iter().map(|(_, facts)| facts.with_variables()).collect::<Vec<_>>();
+    let objects = || linked.iter().zip(&with_variables);
+    // The object that says that a function takes its arguments from variables, and whether it defines the function. If no
+    // object does that, the function is in Rust, and `ld.lld` makes the variables that any object uses.
+    let mut owners = BTreeMap::new();
+    for ((name, _), with_variables) in objects() {
+        owners.extend(with_variables.iter().map(|function| (*function, (name, false))));
+    }
+    for ((name, facts), with_variables) in objects() {
+        for function in facts.functions() {
+            owners.remove(function);
+            if with_variables.contains(function) {
+                owners.insert(function, (name, true));
+            }
+        }
+    }
+
+    let mut calls = BTreeSet::new();
+    for ((name, facts), with_variables) in objects() {
+        for (part, function) in &facts.on_stack {
+            let function = &**function;
+            let is_linked = elf.symbols.contains_key(&facts.parts[*part].mark);
+            let owner = owners.get(function).filter(|_| is_linked && !with_variables.contains(function));
+            calls.extend(owner.map(|(owner, is_definer)| match is_definer {
+                true => format!("  {name} calls {function} in {owner}\n"),
+                false => format!("  {name} calls {function}, but {owner} uses variables\n"),
+            }));
+        }
+    }
+    if calls.is_empty() {
+        return Ok(());
+    }
+    Err(format!(
+        "C passes arguments on the stack to functions that take them from variables:\n{}The declaration of a function in C \
+         has to say __reentrant where the definition does, and only there. --stack-auto says it for all functions, and \
+         --int-long-reent for those of arithmetic. Both need the libraries of SDCC in its folders *-stack-auto",
+        calls.into_iter().collect::<String>()
+    ))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -512,6 +556,47 @@ mod tests {
     fn check(objects: &[(&str, Facts)], sections: &[(&str, u32, u32)]) -> Result<(), String> {
         let (objects, elf) = linked(objects, sections);
         objects.check(&elf, &Profile::parse("[code]\nranges = [[0, 0x7fff]]").unwrap())
+    }
+
+    /// An object that defines the functions and variables `symbols`, uses others, and passes `on_stack` arguments there.
+    fn code(name: &str, symbols: &[&str], uses: &[&str], on_stack: &[&str]) -> Facts {
+        let part = Part { memory: Memory::Code, is_overlay: false, ..overlay(name, 9).parts.remove(0) };
+        let symbols = symbols.iter().map(|name| (0, name.to_string())).collect();
+        Facts {
+            parts: vec![Part { symbols, ..part }],
+            uses: uses.iter().map(|name| name.to_string()).collect(),
+            on_stack: on_stack.iter().map(|name| (0, name.to_string())).collect(),
+            ..Facts::default()
+        }
+    }
+
+    #[test]
+    fn a_function_gets_its_arguments_where_it_takes_them_from() {
+        let check = |objects: &[(&str, Facts)], left_out: &str| {
+            let (objects, mut elf) = linked(objects, &[]);
+            let marks = ["a", "b", "c"].into_iter().filter(|name| *name != left_out);
+            elf.symbols = marks.map(|name| (format!("{MARK}{name}"), 0)).collect();
+            let result = objects.check(&elf, &Profile::default());
+            result.map_err(|message| message.lines().skip(1).filter(|l| l.starts_with(' ')).collect::<String>())
+        };
+        let caller = code("a", &[], &["_f"], &["_f"]);
+        let fixed = code("b", &["_f", "_f_PARM_2"], &[], &[]);
+        let other = code("c", &[], &["_f", "_f_PARM_2"], &[]);
+        assert_eq!(check(&[("a", caller.clone()), ("b", fixed.clone())], ""), Err("  a calls _f in b".into()));
+        assert_eq!(check(&[("a", caller.clone()), ("b", fixed.clone())], "a"), Ok(()));
+        assert_eq!(check(&[("a", caller.clone()), ("b", code("b", &["_f"], &[], &[]))], ""), Ok(()));
+        // The function is in Rust.
+        assert_eq!(check(&[("a", caller.clone())], ""), Ok(()));
+        assert_eq!(
+            check(&[("a", caller.clone()), ("c", other.clone())], ""),
+            Err("  a calls _f, but c uses variables".into())
+        );
+        // `ld.lld` looks for its variables in code that is left out, too. For a function in C they are a missing symbol then.
+        assert!(check(&[("a", caller.clone()), ("c", other.clone())], "c").is_err());
+        assert_eq!(check(&[("a", caller), ("b", code("b", &["_f"], &[], &[])), ("c", other)], "c"), Ok(()));
+        // Another reason for these bytes on the stack.
+        let both = code("a", &[], &["_f", "_f_PARM_2"], &["_f"]);
+        assert_eq!(check(&[("a", both), ("b", fixed)], ""), Ok(()));
     }
 
     #[test]
