@@ -259,6 +259,7 @@ mod tests {
         assert!(refuses(|| Uart::new(UartConfig { control: 0, ..Default::default() })));
         assert!(refuses(|| Uart::new(UartConfig { data: 0, ..Default::default() })));
         assert!(refuses(|| Uart::new(UartConfig { timer: 8, ..Default::default() })));
+        assert!(refuses(|| Uart::new(UartConfig { timer2: 8, ..Default::default() })));
         assert!(refuses(|| ExternalInterrupt::new(ExternalInterruptConfig { interrupt: 32, ..int0 })));
         assert!(refuses(|| Timers::new(TimersConfig { interrupts: [1, 32], ..Default::default() })));
         assert!(refuses(|| Timer2::new(Timer2Config { interrupt: 32, ..Default::default() })));

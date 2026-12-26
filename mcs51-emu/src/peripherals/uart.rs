@@ -98,6 +98,8 @@ pub struct UartConfig {
     pub timer2_receives: Option<Bit>,
     /// `TCLK`: while it is 1, timer 2 gives the baud rate of the transmitter, whatever `SMOD` is.
     pub timer2_sends: Option<Bit>,
+    /// The timer that `timer2_receives` and `timer2_sends` choose: its entry in [`Bus::overflows`], below 8.
+    pub timer2: usize,
     /// The input.
     pub rxd: Bit,
     /// The output.
@@ -115,6 +117,7 @@ impl Default for UartConfig {
             timer: 1,
             timer2_receives: Some(Bit { address: sfr::T2CON, bit: 5 }),
             timer2_sends: Some(Bit { address: sfr::T2CON, bit: 4 }),
+            timer2: 2,
             rxd: pins::RXD,
             txd: pins::TXD,
             interrupt: 4,
@@ -143,10 +146,10 @@ impl Uart {
     ///
     /// If `config` has a register below 0x80, a bit or a timer above 7 or an interrupt above 31.
     pub fn new(config: UartConfig) -> Self {
-        let UartConfig { control, data, double_rate, timer, timer2_receives, timer2_sends, rxd, txd, interrupt } =
-            config;
-        let bits = [Some(double_rate), Some(rxd), Some(txd), timer2_receives, timer2_sends];
-        check(&[control, data], &bits.into_iter().flatten().collect::<Vec<_>>(), &[timer], &[interrupt]);
+        let bits =
+            [Some(config.double_rate), Some(config.rxd), Some(config.txd), config.timer2_receives, config.timer2_sends];
+        let bits: Vec<_> = bits.into_iter().flatten().collect();
+        check(&[config.control, config.data], &bits, &[config.timer, config.timer2], &[config.interrupt]);
         Uart { config, ..Uart::default() }
     }
 
@@ -279,8 +282,8 @@ impl Device for Uart {
             let source = if mode == 2 { states } else { bus.overflows[self.config.timer] };
             let by = if bus.sfr.bit(self.config.double_rate) { 1 } else { 2 };
             let divided = divide(&mut self.half_phase, by, source);
-            let pulses = |timer2: Option<Bit>| match timer2 {
-                Some(bit) if mode != 2 && bus.sfr.bit(bit) => bus.overflows[2],
+            let pulses = |chosen: Option<Bit>| match chosen {
+                Some(bit) if mode != 2 && bus.sfr.bit(bit) => bus.overflows[self.config.timer2],
                 _ => divided,
             };
             let bits = divide(&mut self.bit_phase, BIT, pulses(self.config.timer2_sends));
@@ -310,7 +313,7 @@ impl Device for Uart {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::peripherals::{Bench, Timer2, Timers};
+    use crate::peripherals::{Bench, Timer2, Timer2Config, Timers};
     use crate::sfr::{PCON, RCAP2H, RCAP2L, SBUF, SCON, T2CON, TCON, TH1, TH2, TL2, TMOD};
     use crate::{Config, Machine};
 
@@ -421,6 +424,21 @@ mod tests {
                 (until(&mut machine, 12, TI | RI), until(&mut machine, 12, if sent < received { RI } else { TI }));
             assert_eq!((first, first + second), (sent.min(received), sent.max(received)), "T2CON {t2con:#x}");
         }
+    }
+
+    #[test]
+    fn timer_2_can_have_another_number() {
+        let timer2 = Timer2::new(Timer2Config { number: 5, ..Timer2Config::default() });
+        let uart = Uart::new(UartConfig { timer2: 5, ..UartConfig::default() });
+        let mut machine = Machine::new(Config::default(), (timer2, uart));
+        // An overflow every 12 clocks.
+        for (address, value) in [(SCON, MODES[1] | REN), (RCAP2H, 0xff), (RCAP2L, 0xfa), (TH2, 0xff), (TL2, 0xfa)] {
+            machine.program_writes(address, value);
+        }
+        machine.program_writes(T2CON, 0x34);
+        machine.device.1.receive([1]);
+        machine.program_writes(SBUF, 1);
+        assert_eq!((until(&mut machine, 12, RI), until(&mut machine, 12, TI)), (153, 7));
     }
 
     #[test]
