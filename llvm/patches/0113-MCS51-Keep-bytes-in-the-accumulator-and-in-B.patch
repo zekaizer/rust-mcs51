@@ -1,0 +1,246 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Luke Lee <zekaizer@gmail.com>
+Date: Sun, 27 Dec 2026 03:34:44 +0900
+Subject: [PATCH] MCS51: Keep bytes in the accumulator and in B
+
+Each instruction that selection expands loads its operand into the
+accumulator, also where the one before it left the same byte there or, after
+a move for the high byte, in B. Drop these loads on the SSA form, so that such
+a byte needs no register either.
+
+A step of a register in the accumulator can leave the result in both places
+now. It becomes INC Rn or DEC Rn and MOV A,Rn, a byte less than with a step
+of the accumulator, and DJNZ is still found.
+
+Reference firmware, before and after: 15490 -> 15410, 12200 -> 12150 and
+15064 -> 15014 bytes. Objects of the corpus: 1171237 -> 1169662 bytes; 22 of
+599 grow, by 298 bytes together, where the allocator spills another value in
+functions of 32 to 128-bit operations.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ llvm/lib/Target/MCS51/MCS51AddressFolding.cpp | 78 ++++++++++++++++++-
+ llvm/lib/Target/MCS51/MCS51TargetMachine.cpp  | 26 ++++---
+ llvm/test/CodeGen/8051/byte-in-accumulator.ll | 43 ++++++++++
+ llvm/test/CodeGen/8051/idata-store-compare.ll |  5 +-
+ 4 files changed, 137 insertions(+), 15 deletions(-)
+ create mode 100644 llvm/test/CodeGen/8051/byte-in-accumulator.ll
+
+diff --git a/llvm/lib/Target/MCS51/MCS51AddressFolding.cpp b/llvm/lib/Target/MCS51/MCS51AddressFolding.cpp
+index 61b8b2368..ad190e6a4 100644
+--- a/llvm/lib/Target/MCS51/MCS51AddressFolding.cpp
++++ b/llvm/lib/Target/MCS51/MCS51AddressFolding.cpp
+@@ -10,6 +10,7 @@
+ // keeps the bytes in a pair of direct bytes. This pass takes the bytes past the
+ // pair where that is shorter:
+ //
++//  - A byte that is still in the accumulator or in B is not loaded again.
+ //  - The bytes of a constant word, such as the address of a variable, become
+ //    immediates of the accumulator instructions, which are no larger with an
+ //    immediate than with a direct byte.
+@@ -50,6 +51,8 @@ public:
+     for (MachineBasicBlock &MBB : MF) {
+       for (MachineInstr &MI : make_early_inc_range(MBB))
+         Changed |= foldConstant(MI);
++      while (keepInAccumulator(MBB))
++        Changed = true;
+       for (MachineInstr &MI : make_early_inc_range(MBB))
+         if (MI.isCopy() && MI.getOperand(0).getReg() == MCS51::DPTR &&
+             MI.getOperand(1).getReg().isVirtual() &&
+@@ -149,11 +152,84 @@ private:
+     return true;
+   }
+ 
++  /// Removes loads of the accumulator with the byte that it holds, and takes a
++  /// byte that is still in B from there, so that it needs no register.
++  bool keepInAccumulator(MachineBasicBlock &MBB) {
++    SmallVector<Register, 4> InA, InB; // The registers with the same byte.
++    bool Equal = false;                // A and B hold the same.
++    bool Changed = false;
++    for (MachineInstr &MI : make_early_inc_range(MBB)) {
++      if (MI.isDebugInstr())
++        continue;
++      if (MI.getOpcode() == MCS51::MOV_A_B) {
++        InA = InB;
++        Equal = true;
++        continue;
++      }
++      if (MI.getOpcode() == MCS51::MOV_B_A) {
++        InB = InA;
++        Equal = true;
++        continue;
++      }
++      if (MI.isCopy() && MI.getOperand(1).getReg() == MCS51::A &&
++          MI.getOperand(0).getReg().isVirtual() &&
++          !MI.getOperand(0).getSubReg()) {
++        InA.push_back(MI.getOperand(0).getReg());
++        if (Equal)
++          InB.push_back(MI.getOperand(0).getReg());
++        continue;
++      }
++      const MachineOperand *Loaded = nullptr;
++      if (MI.isCopy() && MI.getOperand(0).getReg() == MCS51::A)
++        Loaded = &MI.getOperand(1);
++      else if (MI.getOpcode() == MCS51::MOV_A_RN)
++        Loaded = &MI.getOperand(0);
++      if (Loaded) {
++        Register Byte = Loaded->getSubReg() ? Register() : Loaded->getReg();
++        if (is_contained(InA, Byte)) {
++          MI.eraseFromParent();
++          Changed = true;
++          continue;
++        }
++        if (is_contained(InB, Byte)) {
++          BuildMI(MBB, MI, MI.getDebugLoc(), TII->get(MCS51::MOV_A_B),
++                  MCS51::A);
++          MI.eraseFromParent();
++          InA = InB;
++          Equal = true;
++          Changed = true;
++          continue;
++        }
++        InA.clear();
++        if (Byte.isVirtual())
++          InA.push_back(Byte);
++        Equal = false;
++        continue;
++      }
++      if (mayWrite(MI, MCS51::A)) {
++        InA.clear();
++        Equal = false;
++      }
++      if (mayWrite(MI, MCS51::B)) {
++        InB.clear();
++        Equal = false;
++      }
++    }
++    if (Changed)
++      eraseUnusedBytes(MBB);
++    return Changed;
++  }
++
+   /// Erases the copies from the accumulator and the words that nothing reads
+-  /// any more.
++  /// any more, and the loads of the accumulator from B for them.
+   void eraseUnusedBytes(MachineBasicBlock &MBB) {
+     for (auto I = MBB.rbegin(); I != MBB.rend();) {
+       MachineInstr &MI = *I++;
++      if (MI.getOpcode() == MCS51::MOV_A_B) {
++        if (!isLive(MCS51::A, std::next(MI.getIterator()), MBB))
++          MI.eraseFromParent();
++        continue;
++      }
+       if (!MI.isRegSequence() &&
+           !(MI.isCopy() && MI.getOperand(1).getReg() == MCS51::A))
+         continue;
+diff --git a/llvm/lib/Target/MCS51/MCS51TargetMachine.cpp b/llvm/lib/Target/MCS51/MCS51TargetMachine.cpp
+index 6c94d5af8..ed6c5b4c1 100644
+--- a/llvm/lib/Target/MCS51/MCS51TargetMachine.cpp
++++ b/llvm/lib/Target/MCS51/MCS51TargetMachine.cpp
+@@ -2400,7 +2400,8 @@ public:
+             continue;
+           }
+         }
+-        // MOV A,Rn; INC/DEC A; MOV Rn,A with A dead afterwards: INC/DEC Rn.
++        // MOV A,Rn; INC/DEC A; MOV Rn,A: INC/DEC Rn, and MOV A,Rn unless A is
++        // dead afterwards.
+         if (MI.getOpcode() == MCS51::MOV_RN_A && Prev &&
+             (Prev->getOpcode() == MCS51::INC_A ||
+              Prev->getOpcode() == MCS51::DEC_A)) {
+@@ -2426,18 +2427,19 @@ public:
+             if (ADead && It == MBB.end())
+               for (MachineBasicBlock *Succ : MBB.successors())
+                 ADead &= !Succ->isLiveIn(MCS51::A);
+-            if (ADead) {
+-              bool IsInc = Prev->getOpcode() == MCS51::INC_A;
+-              BuildMI(MBB, MI, MI.getDebugLoc(),
+-                      TII.get(IsInc ? MCS51::INC_RN : MCS51::DEC_RN), R)
++            bool IsInc = Prev->getOpcode() == MCS51::INC_A;
++            BuildMI(MBB, MI, MI.getDebugLoc(),
++                    TII.get(IsInc ? MCS51::INC_RN : MCS51::DEC_RN), R)
++                .addReg(R);
++            if (!ADead)
++              BuildMI(MBB, MI, MI.getDebugLoc(), TII.get(MCS51::MOV_A_RN))
+                   .addReg(R);
+-              MI.eraseFromParent();
+-              Prev->eraseFromParent();
+-              Load->eraseFromParent();
+-              Changed = true;
+-              Prev = nullptr;
+-              continue;
+-            }
++            MI.eraseFromParent();
++            Prev->eraseFromParent();
++            Load->eraseFromParent();
++            Changed = true;
++            Prev = nullptr;
++            continue;
+           }
+         }
+         // MOV Rn,#imm followed by MOV A,Rn with Rn dead: load A directly.
+diff --git a/llvm/test/CodeGen/8051/byte-in-accumulator.ll b/llvm/test/CodeGen/8051/byte-in-accumulator.ll
+new file mode 100644
+index 000000000..cb23c2cc0
+--- /dev/null
++++ b/llvm/test/CodeGen/8051/byte-in-accumulator.ll
+@@ -0,0 +1,43 @@
++; RUN: llc -mtriple=mcs51 -O2 -mcs51-ram=xdata -verify-machineinstrs -o - %s | FileCheck %s
++
++; A byte that the accumulator still holds is not loaded again.
++
++define void @twice(i8 %v) {
++; CHECK-LABEL: twice:
++; CHECK: mov a, r7
++; CHECK-NEXT: movx @dptr, a
++; CHECK-NEXT: inc dptr
++; CHECK-NEXT: movx @dptr, a
++; CHECK-NEXT: ret
++  store volatile i8 %v, ptr addrspace(4) inttoptr (i16 1280 to ptr addrspace(4))
++  store volatile i8 %v, ptr addrspace(4) inttoptr (i16 1281 to ptr addrspace(4))
++  ret void
++}
++
++; Assembly can change it.
++define void @assembly(i8 %v) {
++; CHECK-LABEL: assembly:
++; CHECK: movx @dptr, a
++; CHECK: cpl a
++; CHECK: mov a, r7
++; CHECK-NEXT: movx @dptr, a
++; CHECK-NEXT: ret
++  store volatile i8 %v, ptr addrspace(4) inttoptr (i16 1280 to ptr addrspace(4))
++  call void asm sideeffect "cpl a", "~{a}"()
++  store volatile i8 %v, ptr addrspace(4) inttoptr (i16 1281 to ptr addrspace(4))
++  ret void
++}
++
++; So can a write to its address, 224.
++define void @address(i8 %v, i8 %w) {
++; CHECK-LABEL: address:
++; CHECK: mov a, r7
++; CHECK-NEXT: movx @dptr, a
++; CHECK: mov {{-32|224}}, a
++; CHECK: mov a, r7
++; CHECK-NEXT: movx @dptr, a
++  store volatile i8 %v, ptr addrspace(4) inttoptr (i16 1280 to ptr addrspace(4))
++  store volatile i8 %w, ptr addrspace(1) inttoptr (i8 224 to ptr addrspace(1))
++  store volatile i8 %v, ptr addrspace(4) inttoptr (i16 1281 to ptr addrspace(4))
++  ret void
++}
+diff --git a/llvm/test/CodeGen/8051/idata-store-compare.ll b/llvm/test/CodeGen/8051/idata-store-compare.ll
+index 11765f8a5..7155bceb0 100644
+--- a/llvm/test/CodeGen/8051/idata-store-compare.ll
++++ b/llvm/test/CodeGen/8051/idata-store-compare.ll
+@@ -5,9 +5,10 @@
+ 
+ define i8 @f(ptr addrspace(2) %p, i8 %v) {
+ ; CHECK-LABEL: f:
+-; CHECK: mov @r0, a
+ ; CHECK: mov a, r6
+-; CHECK-NEXT: xrl a, #128
++; CHECK-NEXT: mov @r0, a
++; CHECK-NOT: {{mov a,|clr a}}
++; CHECK: xrl a, #128
+   store i8 %v, ptr addrspace(2) %p
+   %positive = icmp sgt i8 %v, -1
+   br i1 %positive, label %a, label %b
