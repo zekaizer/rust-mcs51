@@ -155,8 +155,9 @@ def simulate(work, timeout=20):
     start = sym['__stack_start'] & 0xff
     rom = sum(int(m[1]) for m in re.finditer(r'(?m)^\.(?:vectors|vector\d+|text|data|idata) +(\d+)',
                                              tool([BIN / 'llvm-size', '-A', 't.elf'], work)))
-    cmds = [f'break 0x{sym["halt"] & 0xffff:04x}', 'run', 'dump xram 0x7c00 0x7cff', 'dump xram 0x7d00 0x7d0f',
-            'dump iram 0 0xff', 'dump sfr 0x81 0x81', 'state', 'quit']
+    # Erased code is 0xff, `mov r7, a`: a program that jumps there runs on to the last address.
+    cmds = [f'break 0x{sym["halt"] & 0xffff:04x}', 'break 0xffff', 'run',
+            'dump xram 0x7c00 0x7cff', 'dump xram 0x7d00 0x7d0f', 'dump iram 0 0xff', 'dump sfr 0x81 0x81', 'state', 'quit']
     try:
         log = execute(['s51', '-t', '8052', 't.ihx'], work, timeout, '\n'.join(cmds) + '\n').stdout
     except subprocess.TimeoutExpired:
@@ -171,6 +172,8 @@ def simulate(work, timeout=20):
     top = int(top[1], 16) if top else 0
     if top >= 0xff:  # the program goes on with whatever it wrote over
         return Outcome(b'', rom, top - start + 1, 'stack reaches the end of internal RAM')
+    if re.search(r'(?m)^Stop at 0x00ffff:', log):
+        return Outcome(b'', rom, 0, 'runs into erased code')
     if not (sp and re.search(r'(?m)^Stop at .*Breakpoint', log)):
         return Outcome(b'', rom, 0, 'does not reach halt')
     result = Outcome(bytes(xram[0x7c00 + k] for k in range(256)), rom, top - start + 1)
