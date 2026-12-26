@@ -1,7 +1,8 @@
-# Requirements of the firmwares that will use this toolchain
+# Requirements, taken from two reference firmwares
 
-Two chips, each with an 8051 inside, want firmware in Rust. IDs R1 to R14 come from the MS2131 port and keep their
-numbers; R15 to R18 come from the RTL8188E.
+Two chips, each with an 8051 inside, show what real firmware needs. They are reference cases: the toolchain serves any
+8051, and a value of one chip belongs in the profile of that chip. IDs R1 to R14 come from the MS2131 port and keep
+their numbers; R15 to R18 come from the RTL8188E.
 
 ## Targets
 
@@ -9,7 +10,7 @@ numbers; R15 to R18 come from the RTL8188E.
 |---|---|---|
 | Program memory | 16 KiB at `0x4000`; 2 bytes are the checksum | `0x0000` up to at most `0xFC00`, length not `0x8000` |
 | Start | the ROM of the chip calls `0x4000` | reset vector at `0x0000`, four interrupt vectors |
-| Internal RAM | the ROM and its scheduler own it. The firmware allows itself 9 bytes at fixed places, R0 to R7 among them, the stack besides | 256 bytes, all ours; stack from `0x4B` in the stock firmware |
+| Internal RAM | shared with the ROM. The firmware allows itself 9 bytes at fixed places for the compiler, R0 to R7 among them. Nothing uses `0x29`-`0x34` and `0x5B`-`0x7F`. The ROM leaves 62 bytes of stack, `0xC2`-`0xFF` | 256 bytes, all ours; stack from `0x4B` in the stock firmware |
 | XDATA | registers of the chip and RAM shared with the ROM, all at fixed addresses. Nothing placed by the compiler | RAM `0x0000`-`0x7FFF` without `0x1FD0`-`0x1FFF`; `0x8000`-`0x8FFF` paged SDRAM; `0xD000`-`0xFFFF` registers |
 | Runs at the same time | two tasks that take turns, three interrupts | main and four interrupts of one priority |
 | Calls | about 20 functions in the ROM, each with its own registers | none outside the image |
@@ -34,9 +35,11 @@ constants in bytes, the ratio to SDCC behind it:
   SDCC has the code of the critical sections, about 200 bytes.
 - Fixed internal RAM: 71 bytes with t51, 24 with the fork, R0 to R7 not included. t51 needs at least 23; limited to 30,
   the reduced program takes 57.9 kB. The fork with 8 bytes in place of 24 takes 13,175 (1.07) for the reduced program
-  and 16,700 (1.08) with waking.
-- Nothing here was run. The language is not the reason for the size: one part takes 2247 bytes in C and 2262 in Rust,
-  both with t51.
+  and 16,700 (1.08) with waking. With its critical sections the former takes 13,717 (1.115).
+- The reduced program with waking does not fit the budget of 15,271 bytes, not even with SDCC. Something else has to go.
+- Nothing here was run. These are sizes of C code. The receive path was also written in Rust: with t51 it takes 2262
+  bytes against 2247 for the C source. With the fork and references into internal RAM (an experiment) it takes 1114
+  bytes with 24 bytes of registers in RAM, 1131 with 16 and 1335 with 8. SDCC takes 1036 for the C source.
 
 | Target | Needed |
 |---|---|
@@ -47,6 +50,8 @@ Seen in the output of t51: `mov dpl` and `mov dph` in place of `mov dptr` (6 byt
 the value they hold, `ljmp` to the next line, `ljmp` where `sjmp` reaches, 16-bit arithmetic for 8-bit values. Removing
 the first three from the text of the assembly saves about a fifth (an experiment, not run). The rest needs values in
 registers, not in fixed places.
+
+The unused internal RAM comes from following the code of the boot ROM and of the firmware. It is not tested on the chip.
 
 ## Requirements
 
@@ -60,7 +65,7 @@ registers, not in fixed places.
 | R5 | SFR bytes and bits without inline assembly, volatile | `EA`, `0x91`, `0xE8` | many |
 | R6 | Volatile XDATA: ascending order of bytes, no access more or less | yes | yes |
 | R7 | Critical sections that restore `EA` | yes | yes |
-| R8 | Constants stay in CODE, also behind a reference | small tables | several KiB |
+| R8 | Constants stay in CODE, also behind a reference. The memory of a pointer is known when linking, or the link fails; no choice at run time | small tables | several KiB |
 | R9 | Statics at fixed XDATA and IDATA addresses | all state, some of it in IDATA | some |
 | R10 | Start-up without a C file | own entry at `0x4000`, no clearing of RAM | full start-up |
 | R11 | Size of the soft stack from the profile, none if it is not needed | none | yes |

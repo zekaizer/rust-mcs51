@@ -12,12 +12,13 @@ Compiles Rust into firmware images for chips with an 8051 (MCS-51) core.
   the compiler keeps in RAM, XDATA or none, start and banks of the code, interrupt vectors. The compiler holds no value
   that fits only one chip. An image that exceeds its memory does not link.
 - **Small code and little internal RAM come first**, before speed.
-- **Real firmware is the measure.** First the RTL8188E: at most 1.15 times the code size of SDCC, and Rust can replace
-  the C firmware one part at a time. Then the MS2131, with the whole image in Rust. See `docs/requirements.md`.
+- **Works with C from SDCC.** Rust can replace a C firmware one part at a time.
+- **Real firmware is the measure, not the purpose.** The RTL8188E and the MS2131 are reference cases for size, memory
+  and settings. The aim for size is at most 1.15 times SDCC. See `docs/requirements.md`.
 
 ## Non-goals
 
-- **Going upstream.** The changes to `rustc` and LLVM stay here, as small patches on pinned versions.
+- **Going upstream.** The changes to LLVM stay here, as small patches on a pinned version. `rustc` is not changed.
 - **Speed for its own sake.** Timing counts only where it is fixed: interrupt handlers and delay loops.
 - **Firmware.** Code for a chip lives in the project that uses it. This repository has only the toolchain and its tests.
 - **`std`, threads and unwinding.** Programs use `core`, and a panic aborts.
@@ -26,8 +27,8 @@ Compiles Rust into firmware images for chips with an 8051 (MCS-51) core.
 
 ## Status
 
-The `mcs51` target does not exist yet; its structure is under review. What works today is `t51`, a translator that
-borrows the msp430 target of the stock `rustc`. The rest of this file describes it.
+The `mcs51` target does not exist yet; `docs/adr/0002` and `0003` decide its structure. What works today is `t51`, a
+translator that borrows the msp430 target of the stock `rustc`. The rest of this file describes it.
 
 ## t51
 
