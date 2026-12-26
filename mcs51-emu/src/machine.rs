@@ -172,7 +172,18 @@ pub struct Code {
 impl<D: Device> Machine<D> {
     /// A machine without a program. RAM holds a fixed pattern that is not zero, as a chip promises nothing about RAM
     /// after power-on.
+    ///
+    /// # Panics
+    ///
+    /// If `config` has more than 256 bytes of internal RAM, an interrupt above 31 or a [`Bit`] that is none.
     pub fn new(config: Config, device: D) -> Self {
+        assert!(config.iram_size <= 256, "an 8051 has at most 256 bytes of internal RAM");
+        for interrupt in &config.interrupts {
+            assert!(interrupt.number < 32, "the interrupt {} is above 31", interrupt.number);
+            for bit in [Some(interrupt.enable), interrupt.priority].into_iter().flatten() {
+                assert!(bit.address >= 0x80 && bit.bit < 8, "{bit:?} is no bit of a special function register");
+            }
+        }
         let mut machine = Machine {
             bus: Bus {
                 code: Code { bytes: Vec::new() },
@@ -349,6 +360,20 @@ mod tests {
         let mut machine = Machine::new(config, ());
         machine.load(&Image::from_binary(0, &[0x80, 0xfe]));
         machine
+    }
+
+    #[test]
+    fn a_configuration_that_no_8051_has_is_refused() {
+        let interrupt = Interrupt { number: 6, enable: Bit { address: 0xe8, bit: 0 }, priority: None };
+        let refuses = |iram_size, interrupt| {
+            let config = Config { iram_size, interrupts: vec![interrupt], ..Config::default() };
+            std::panic::catch_unwind(|| Machine::new(config, ())).is_err()
+        };
+        assert!(!refuses(256, interrupt));
+        assert!(refuses(257, interrupt));
+        assert!(refuses(256, Interrupt { number: 32, ..interrupt }));
+        assert!(refuses(256, Interrupt { enable: Bit { address: 0x7f, bit: 0 }, ..interrupt }));
+        assert!(refuses(256, Interrupt { priority: Some(Bit { address: 0xf8, bit: 8 }), ..interrupt }));
     }
 
     #[test]
