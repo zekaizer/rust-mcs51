@@ -1,0 +1,386 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Luke Lee <zekaizer@gmail.com>
+Date: Sat, 26 Dec 2026 22:57:18 +0900
+Subject: [PATCH] MCS51: Keep the alignment of locals on the stack
+
+The frame lowering dropped every alignment, after the optimizer had relied
+on it: a program that keeps a flag in the low bit of an address, as
+core::fmt::Arguments does, took one of two such locals for something else.
+
+The frame still has none, and says so from the beginning, so that nothing
+relies on more. An aligned local whose address can be seen gets an object
+that is larger by the alignment less one, and its address is rounded up.
+That takes 2 bytes of code and, for an alignment of two, 1 byte of stack for
+each such local. Aligning the whole frame in the prologue was measured as
+well: 1 byte of code and 2 bytes of stack for each function, and the depth
+of the stack is no longer known exactly.
+
+The copy of a byval argument gets the alignment that the callee relies on.
+
+No program without such a local gets larger. The RTL8188E programs keep
+their 16,063, 12,667 and 15,682 bytes.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ llvm/lib/Target/MCS51/CMakeLists.txt          |   1 +
+ llvm/lib/Target/MCS51/MCS51AlignLocals.cpp    | 108 ++++++++++++++++
+ llvm/lib/Target/MCS51/MCS51FrameLowering.cpp  |   9 +-
+ llvm/lib/Target/MCS51/MCS51MemoryModel.cpp    |   6 +-
+ llvm/lib/Target/MCS51/MCS51TargetMachine.cpp  |   1 +
+ llvm/lib/Target/MCS51/MCS51TargetMachine.h    |   1 +
+ .../CodeGen/8051/generic-pointer-merge.ll     |   8 +-
+ llvm/test/CodeGen/8051/local-alignment.ll     | 117 ++++++++++++++++++
+ 8 files changed, 235 insertions(+), 16 deletions(-)
+ create mode 100644 llvm/lib/Target/MCS51/MCS51AlignLocals.cpp
+ create mode 100644 llvm/test/CodeGen/8051/local-alignment.ll
+
+diff --git a/llvm/lib/Target/MCS51/CMakeLists.txt b/llvm/lib/Target/MCS51/CMakeLists.txt
+index eaf7f0530..8ef72c139 100644
+--- a/llvm/lib/Target/MCS51/CMakeLists.txt
++++ b/llvm/lib/Target/MCS51/CMakeLists.txt
+@@ -28,6 +28,7 @@ add_public_tablegen_target(MCS51CommonTableGen)
+ set_source_files_properties(mcs51-runtime.c PROPERTIES HEADER_FILE_ONLY TRUE)
+ 
+ add_llvm_target(MCS51CodeGen
++  MCS51AlignLocals.cpp
+   MCS51AsmPrinter.cpp
+   MCS51FrameLowering.cpp
+   MCS51CodeConstantEscape.cpp
+diff --git a/llvm/lib/Target/MCS51/MCS51AlignLocals.cpp b/llvm/lib/Target/MCS51/MCS51AlignLocals.cpp
+new file mode 100644
+index 000000000..f3f2844dd
+--- /dev/null
++++ b/llvm/lib/Target/MCS51/MCS51AlignLocals.cpp
+@@ -0,0 +1,108 @@
++//===- MCS51AlignLocals.cpp - aligned locals on the hardware stack --------===//
++//
++// Part of the LLVM Project, under the Apache License v2.0 with LLVM Exceptions.
++// See https://llvm.org/LICENSE.txt for license information.
++// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
++//
++//===----------------------------------------------------------------------===//
++//
++// The hardware stack keeps no alignment: SP is the only frame pointer, and each
++// byte of padding would count. The instructions of the 8051 do not need one
++// either, so a program sees it only in the address, for example when it keeps a
++// flag in the low bit. A local whose address can be seen gets a larger object,
++// and the address is rounded up at run time. Every other function pays nothing.
++//
++//===----------------------------------------------------------------------===//
++
++#include "MCS51.h"
++#include "MCS51TargetMachine.h"
++#include "llvm/ADT/SetVector.h"
++#include "llvm/IR/DiagnosticInfo.h"
++#include "llvm/IR/IRBuilder.h"
++#include "llvm/IR/InstIterator.h"
++#include "llvm/IR/IntrinsicInst.h"
++#include "llvm/Pass.h"
++
++using namespace llvm;
++
++namespace {
++class MCS51AlignLocals final : public FunctionPass {
++public:
++  static char ID;
++  MCS51AlignLocals() : FunctionPass(ID) {}
++
++  StringRef getPassName() const override { return "MCS-51 aligned locals"; }
++
++  bool runOnFunction(Function &F) override {
++    SmallVector<AllocaInst *, 4> Locals;
++    for (Instruction &I : instructions(F))
++      if (auto *Local = dyn_cast<AllocaInst>(&I);
++          Local && Local->getAlign() > 1)
++        Locals.push_back(Local);
++    for (AllocaInst *Local : Locals)
++      if (Local->isStaticAlloca() && isAddressSeen(*Local))
++        alignAddress(*Local);
++      else
++        Local->setAlignment(Align(1));
++    return !Locals.empty();
++  }
++
++private:
++  // Whether anything but a load or a store in this function depends on where
++  // the local is.
++  static bool isAddressSeen(const AllocaInst &Local) {
++    SmallSetVector<const Value *, 8> Pointers;
++    Pointers.insert(&Local);
++    for (unsigned N = 0; N != Pointers.size(); ++N)
++      for (const User *U : Pointers[N]->users()) {
++        if (isa<GetElementPtrInst, PHINode, SelectInst, AddrSpaceCastInst>(U))
++          Pointers.insert(U);
++        else if (auto *Store = dyn_cast<StoreInst>(U);
++                 !isa<LoadInst, LifetimeIntrinsic, MemIntrinsic>(U) &&
++                 (!Store || Store->getValueOperand() == Pointers[N]))
++          return true;
++      }
++    return false;
++  }
++
++  static void alignAddress(AllocaInst &Local) {
++    const DataLayout &DL = Local.getDataLayout();
++    Type *IndexTy = DL.getIndexType(Local.getType());
++    uint64_t Slack = Local.getAlign().value() - 1;
++    // The selection of instructions has to recognize the frame index behind a
++    // pointer of 16 bits, or it takes the local for XDATA. Frontends do not
++    // make such locals.
++    if (Local.getAddressSpace() != MCS51::IData || Slack > 0x7f) {
++      Local.getContext().diagnose(DiagnosticInfoUnsupported(
++          *Local.getFunction(), "a local on the stack cannot have an alignment "
++                                "of " + Twine(Slack + 1)));
++      Local.setAlignment(Align(1));
++      return;
++    }
++    uint64_t Size = Local.getAllocationSize(DL)->getFixedValue();
++    IRBuilder<> B(&Local);
++    AllocaInst *Room = B.CreateAlloca(
++        ArrayType::get(B.getInt8Ty(), Size + Slack), Local.getAddressSpace());
++    Room->setAlignment(Align(1));
++    Room->takeName(&Local);
++    for (User *U : make_early_inc_range(Local.users()))
++      if (auto *Marker = dyn_cast<LifetimeIntrinsic>(U)) {
++        IRBuilder<>(Marker).CreateIntrinsic(Marker->getIntrinsicID(),
++                                            {Room->getType()}, {Room});
++        Marker->eraseFromParent();
++      }
++    Value *Last = B.CreateInBoundsGEP(B.getInt8Ty(), Room,
++                                      ConstantInt::get(IndexTy, Slack));
++    Local.replaceAllUsesWith(B.CreateIntrinsic(
++        Intrinsic::ptrmask, {Local.getType(), IndexTy},
++        {Last, ConstantInt::getSigned(IndexTy, ~int64_t(Slack))}));
++    Local.eraseFromParent();
++  }
++};
++} // namespace
++
++char MCS51AlignLocals::ID = 0;
++
++FunctionPass *llvm::createMCS51AlignLocalsPass() {
++  return new MCS51AlignLocals();
++}
+diff --git a/llvm/lib/Target/MCS51/MCS51FrameLowering.cpp b/llvm/lib/Target/MCS51/MCS51FrameLowering.cpp
+index 243cc1774..cb2be13ef 100644
+--- a/llvm/lib/Target/MCS51/MCS51FrameLowering.cpp
++++ b/llvm/lib/Target/MCS51/MCS51FrameLowering.cpp
+@@ -16,7 +16,8 @@
+ using namespace llvm;
+ 
+ MCS51FrameLowering::MCS51FrameLowering()
+-    : TargetFrameLowering(StackGrowsUp, Align(1), 1) {}
++    : TargetFrameLowering(StackGrowsUp, Align(1), 1, Align(1),
++                          /*StackReal=*/false) {}
+ 
+ // Callee-saved registers fall into two groups that the runtime can save and
+ // restore with shared routines: R2.. and IM8... A group uses the routines
+@@ -96,12 +97,6 @@ getCSRSaveActions(const TargetRegisterInfo *TRI,
+ bool MCS51FrameLowering::assignCalleeSavedSpillSlots(
+     MachineFunction &MF, const TargetRegisterInfo *TRI,
+     std::vector<CalleeSavedInfo> &CSI) const {
+-  // Frame objects are plain bytes on the 8-bit stack. Source alignments of 2
+-  // for 16-bit objects would only add padding to the 255-byte stack window.
+-  MachineFrameInfo &MFI = MF.getFrameInfo();
+-  for (int I = 0, E = MFI.getObjectIndexEnd(); I < E; ++I)
+-    if (!MFI.isDeadObjectIndex(I))
+-      MFI.setObjectAlignment(I, Align(1));
+   // Callee-saved R registers are pushed directly; they do not need frame slots.
+   if (MF.getFunction().hasFnAttribute("interrupt"))
+     return true;
+diff --git a/llvm/lib/Target/MCS51/MCS51MemoryModel.cpp b/llvm/lib/Target/MCS51/MCS51MemoryModel.cpp
+index 01ca1ffb2..c901280fa 100644
+--- a/llvm/lib/Target/MCS51/MCS51MemoryModel.cpp
++++ b/llvm/lib/Target/MCS51/MCS51MemoryModel.cpp
+@@ -245,6 +245,7 @@ void MemoryModel::copyByValArguments() {
+         Type *Ty = Call->getParamByValType(N);
+         IRBuilder<> Entry(&*F.getEntryBlock().getFirstInsertionPt());
+         AllocaInst *Copy = Entry.CreateAlloca(Ty, IData, nullptr, "byval");
++        Copy->setAlignment(Call->getParamAlign(N).valueOrOne());
+         IRBuilder<> B(Call);
+         Value *Pointer = B.CreateAddrSpaceCast(Copy, Plain);
+         B.CreateMemCpy(Pointer, MaybeAlign(), Call->getArgOperand(N),
+@@ -1481,11 +1482,6 @@ void MemoryModel::run() {
+   moveGlobals();
+   moveAliases();
+   forgetLibrary();
+-  // The hardware stack keeps no alignment.
+-  for (Function &F : M)
+-    for (Instruction &I : instructions(F))
+-      if (auto *Local = dyn_cast<AllocaInst>(&I))
+-        Local->setAlignment(Align(1));
+   for (Function &F : M)
+     for (BasicBlock &BB : F) {
+       DeleteDeadPHIs(&BB);
+diff --git a/llvm/lib/Target/MCS51/MCS51TargetMachine.cpp b/llvm/lib/Target/MCS51/MCS51TargetMachine.cpp
+index 59e42a3f1..1ffc80624 100644
+--- a/llvm/lib/Target/MCS51/MCS51TargetMachine.cpp
++++ b/llvm/lib/Target/MCS51/MCS51TargetMachine.cpp
+@@ -3039,6 +3039,7 @@ public:
+     // Keep this after the last CFG simplification: SimplifyCFG would merge
+     // the split accesses back into a select of bit addresses.
+     addPass(new MCS51SplitBitSelectAccess());
++    addPass(createMCS51AlignLocalsPass());
+     return false;
+   }
+ 
+diff --git a/llvm/lib/Target/MCS51/MCS51TargetMachine.h b/llvm/lib/Target/MCS51/MCS51TargetMachine.h
+index 6869bdaa1..9a7b62a91 100644
+--- a/llvm/lib/Target/MCS51/MCS51TargetMachine.h
++++ b/llvm/lib/Target/MCS51/MCS51TargetMachine.h
+@@ -55,6 +55,7 @@ private:
+ };
+ 
+ FunctionPass *createMCS51ISelDag(MCS51TargetMachine &TM, CodeGenOptLevel OL);
++FunctionPass *createMCS51AlignLocalsPass();
+ FunctionPass *createMCS51GenericPointerLoweringPass();
+ FunctionPass *createMCS51StackAddressLoweringPass();
+ FunctionPass *createMCS51ClassicStackEscapeDiagnosticPass(bool HasAlias);
+diff --git a/llvm/test/CodeGen/8051/generic-pointer-merge.ll b/llvm/test/CodeGen/8051/generic-pointer-merge.ll
+index dd46b2b79..87a5e2793 100644
+--- a/llvm/test/CodeGen/8051/generic-pointer-merge.ll
++++ b/llvm/test/CodeGen/8051/generic-pointer-merge.ll
+@@ -3,8 +3,8 @@
+ 
+ define i16 @load_selected_generic(i1 %choose_local, ptr %external) {
+ entry:
+-  %local = alloca i16, align 2
+-  store i16 4660, ptr %local, align 2
++  %local = alloca i16, align 1
++  store i16 4660, ptr %local, align 1
+   %selected = select i1 %choose_local, ptr %local, ptr %external
+   %generic = addrspacecast ptr %selected to ptr addrspace(8)
+   %value = load volatile i16, ptr addrspace(8) %generic, align 2
+@@ -13,8 +13,8 @@ entry:
+ 
+ define i16 @load_phi_generic(i1 %choose_local, ptr %external) {
+ entry:
+-  %local = alloca i16, align 2
+-  store i16 4660, ptr %local, align 2
++  %local = alloca i16, align 1
++  store i16 4660, ptr %local, align 1
+   br i1 %choose_local, label %local.path, label %external.path
+ 
+ local.path:
+diff --git a/llvm/test/CodeGen/8051/local-alignment.ll b/llvm/test/CodeGen/8051/local-alignment.ll
+new file mode 100644
+index 000000000..abc0558be
+--- /dev/null
++++ b/llvm/test/CodeGen/8051/local-alignment.ll
+@@ -0,0 +1,117 @@
++; RUN: split-file %s %t
++; RUN: llc -mtriple=mcs51 -verify-machineinstrs < %t/ok.ll | FileCheck %s --check-prefixes=CHECK,STACK
++; RUN: llc -mtriple=mcs51 -O0 -verify-machineinstrs < %t/ok.ll | FileCheck %s --check-prefixes=CHECK,STACK
++; RUN: llc -mtriple=mcs51 -mcs51-ram=idata -verify-machineinstrs < %t/ok.ll | FileCheck %s --check-prefixes=CHECK,STACK
++; RUN: llc -mtriple=mcs51 -mcs51-ram=xdata -verify-machineinstrs < %t/ok.ll | FileCheck %s --check-prefixes=CHECK,XDATA
++; RUN: llc -mtriple=mcs51 -mcs51-ram=idata -verify-machineinstrs < %t/byval.ll | FileCheck %s --check-prefix=BYVAL
++; RUN: not llc -mtriple=mcs51 -mcs51-ram=idata -filetype=null %t/large.ll 2>&1 | FileCheck %s --check-prefix=LARGE
++; RUN: not llc -mtriple=mcs51 -mcpu=cc2530 -filetype=null %t/plain.ll 2>&1 | FileCheck %s --check-prefix=PLAIN
++
++; The stack keeps no alignment. A local that asks for one gets a byte less than that in addition, and its address is
++; rounded up. Without the address, nobody sees a difference.
++
++; LARGE: error: {{.*}}in function large void (): a local on the stack cannot have an alignment of 256
++; PLAIN: error: {{.*}}in function plain void (): a local on the stack cannot have an alignment of 2
++
++;--- ok.ll
++target triple = "mcs51"
++
++declare void @number(i8)
++
++; Three bytes and one to spare.
++; CHECK-LABEL: two:
++; STACK: add a, #4
++; STACK-NEXT: mov 129, a
++; STACK: mov a, 129
++; STACK-NEXT: add a, #254
++; STACK: anl a, #-2
++; XDATA: (__mcs51_locals)
++; XDATA-NOT: anl
++; CHECK: ret
++define void @two() {
++  %a = alloca [3 x i8], align 2, addrspace(2)
++  %p = addrspacecast ptr addrspace(2) %a to ptr
++  %w = ptrtoint ptr %p to i16
++  %n = trunc i16 %w to i8
++  call void @number(i8 %n)
++  ret void
++}
++
++; Accesses alone do not see where the local is.
++; CHECK-LABEL: unseen:
++; CHECK-NOT: anl a, #-4
++; CHECK: ret
++define i8 @unseen(i8 %v, i8 %n) {
++  %a = alloca [4 x i8], align 4, addrspace(2)
++  %m = and i8 %n, 3
++  %p = getelementptr i8, ptr addrspace(2) %a, i8 %m
++  store volatile i8 %v, ptr addrspace(2) %p
++  %r = load volatile i8, ptr addrspace(2) %a
++  ret i8 %r
++}
++
++; No alignment, no cost.
++; CHECK-LABEL: one:
++; STACK-COUNT-3: inc 129
++; STACK-NOT: inc 129
++; CHECK-NOT: anl
++; CHECK: ret
++define void @one() {
++  %a = alloca [3 x i8], align 1, addrspace(2)
++  %p = addrspacecast ptr addrspace(2) %a to ptr
++  %w = ptrtoint ptr %p to i16
++  %n = trunc i16 %w to i8
++  call void @number(i8 %n)
++  ret void
++}
++
++; In a function that calls itself the locals are on the stack in each mode.
++; CHECK-LABEL: again:
++; CHECK: anl a, #-8
++; CHECK: ret
++define void @again(i8 %left) {
++  %a = alloca [3 x i8], align 8, addrspace(2)
++  %p = addrspacecast ptr addrspace(2) %a to ptr
++  %w = ptrtoint ptr %p to i16
++  %n = trunc i16 %w to i8
++  call void @number(i8 %n)
++  %done = icmp eq i8 %left, 0
++  br i1 %done, label %out, label %more
++more:
++  %next = sub i8 %left, 1
++  call void @again(i8 %next)
++  br label %out
++out:
++  ret void
++}
++
++;--- byval.ll
++declare void @take(ptr byval([3 x i8]) align 2)
++; The copy for the callee.
++; BYVAL-LABEL: pass:
++; BYVAL: anl a, #-2
++; BYVAL: lcall take
++define void @pass(ptr %p) {
++  call void @take(ptr byval([3 x i8]) align 2 %p)
++  ret void
++}
++
++;--- large.ll
++declare void @number(i8)
++define void @large() {
++  %a = alloca [3 x i8], align 256, addrspace(2)
++  %p = addrspacecast ptr addrspace(2) %a to ptr
++  %w = ptrtoint ptr %p to i16
++  %n = trunc i16 %w to i8
++  call void @number(i8 %n)
++  ret void
++}
++
++;--- plain.ll
++declare void @number(i16)
++define void @plain() {
++  %a = alloca [3 x i8], align 2
++  %n = ptrtoint ptr %a to i16
++  call void @number(i16 %n)
++  ret void
++}

@@ -57,6 +57,27 @@ def cargo(folder, *args, toolchain=None, target=None):
     return subprocess.run(['cargo', *args], cwd=folder, env=env, text=True, capture_output=True)
 
 
+# For `program`: the low bits of addresses that an alignment promises to be 0. The bytes in front of the variables would
+# put some of them elsewhere, on the stack at every other depth.
+ALIGNED = ("""
+        low(&PAIR.0, 1); low(&LINE.0[0], 15); recurse(3);
+        out(PAIR.0); out(LINE.0[2]); out(FRONT[0].load(Relaxed));""", """
+        use core::sync::atomic::{AtomicU8, Ordering::Relaxed};
+        #[repr(align(2))] struct Even(u8);
+        #[repr(align(16))] struct Line([u8; 3]);
+        static FRONT: [AtomicU8; 3] = [const { AtomicU8::new(4) }; 3];
+        static PAIR: Even = Even(5);
+        static LINE: Line = Line([9, 8, 7]);
+        #[inline(never)] fn low(at: &u8, mask: u8) { out(core::ptr::from_ref(at).addr() as u8 & mask); }
+        #[inline(never)] fn recurse(n: u8) {
+            let (a, b) = (Even(n), [n; 2]);
+            low(&a.0, 1);
+            if n > 0 { recurse(n - 1); }
+            FRONT[1].store(a.0 + b[1], Relaxed);
+        }""")
+ALIGNED_RESULT = bytes([0] * 6 + [5, 7, 4])
+
+
 class Project:
     """A package in a folder of its own, removed at the end of the test."""
 
@@ -242,6 +263,10 @@ class Rust(unittest.TestCase):
             out(a[44]); out(a[299]);''',
             '#[inline(never)] fn fill(to: &mut [u8], x: u8) { for (i, t) in to.iter_mut().enumerate() { *t = x + (i >> 8) as u8; } }'),
             bytes([7, 9]))
+
+    def test_aligned_variables(self):
+        profile = {'build.rs': PROFILE_HERE, 'mcs51.toml': '[stack]\nsize = 60\n'}
+        self.assertEqual(self.run_program(*ALIGNED, **profile), ALIGNED_RESULT)
 
     def test_c_types_are_those_of_sdcc(self):
         self.assertEqual(self.run_program('''
@@ -1217,6 +1242,9 @@ class InternalRam(unittest.TestCase):
         self.assertRegex(size, r'IRAM +70 +- +128  R0 to R7 8, virtual registers 24, variables 38\n')
         self.assertRegex(size, r'XDATA +0 +- +0 ')
         self.assertIn('initial values 1\n', size)
+
+    def test_aligned_variables(self):
+        self.assertEqual(self.run_program(*ALIGNED, profile='ram = "idata"\n[stack]\nsize = 60\n')[0], ALIGNED_RESULT)
 
     def test_variables_on_both_sides_of_the_registers(self):
         """Neither the values nor the zeros fit in one of the two places."""

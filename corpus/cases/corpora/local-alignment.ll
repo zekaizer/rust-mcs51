@@ -1,7 +1,6 @@
-; XFAIL(idata): => 00 00
-; RUN(xdata): => 00 00
-; Wrong code. The low bits of the address of a local that asks for an alignment, as every #[repr(align(2))] does. On the
-; hardware stack the alignment is dropped without a message. Three bytes each: one of the two is at an odd address.
+; RUN: => 00 00
+; The low bits of the address of a local that asks for an alignment, as every #[repr(align(2))] does. On the hardware
+; stack the alignment was dropped without a message. Three bytes each: one of the two would be at an odd address.
 target datalayout = "e-p:16:8-p1:8:8-p2:8:8-p3:8:8-p4:16:8-p5:16:8-p6:8:8-p7:8:8-p8:32:8-A2-i1:8-i8:8-i16:8-i32:8-i64:8-f32:8-f64:8-n8:16"
 target triple = "mcs51"
 define void @run_tests() {
