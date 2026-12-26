@@ -38,8 +38,6 @@ const POWER_DOWN: u8 = 0x02;
 
 const ENABLE_ALL: Bit = Bit { address: IE, bit: 7 };
 
-const LCALL: u8 = 0x12;
-
 /// What the processor knows besides its registers.
 #[derive(Clone, Debug, Default)]
 pub struct State {
@@ -80,7 +78,7 @@ impl<D: Device> Machine<D> {
     fn turn(&mut self) -> Result<(), Fault> {
         if let Some((interrupt, priority)) = self.next_interrupt() {
             self.bus.pc = self.pc;
-            self.pass(LCALL);
+            self.pass(self.config.interrupt_cycles);
             return self.enter(interrupt, priority);
         }
         match self.sleep() {
@@ -97,9 +95,9 @@ impl<D: Device> Machine<D> {
         }
     }
 
-    /// Lets the time of an instruction pass.
-    fn pass(&mut self, opcode: u8) {
-        let clocks = u32::from(self.config.cycles[usize::from(opcode)]) * self.config.clocks_per_cycle;
+    /// Lets machine cycles pass while the processor works.
+    fn pass(&mut self, cycles: u8) {
+        let clocks = u32::from(cycles) * self.config.clocks_per_cycle;
         self.bus.clock += u64::from(clocks);
         self.device.advance(clocks, &mut self.bus);
     }
@@ -170,7 +168,7 @@ impl<D: Device> Machine<D> {
     fn instruction(&mut self) -> Result<(), Fault> {
         self.bus.pc = self.pc;
         let opcode = self.fetch()?;
-        self.pass(opcode);
+        self.pass(self.config.cycles[usize::from(opcode)]);
         let result = self.execute(opcode);
         match result {
             Ok(()) => {

@@ -102,10 +102,13 @@ pub struct Config {
     /// The length of each instruction in machine cycles, by its first byte. The default is that of the original.
     ///
     /// For a chip that takes other times, put the numbers of its manual here, and with them the `clocks_per_cycle` that
-    /// they count. The entry of an interrupt takes as long as `lcall`, opcode 0x12. The table has one number for each
-    /// opcode. Where a chip takes longer for a jump that it does than for one that it does not, or for a slow
-    /// address, choose the number that the test needs: the time of the emulator is then only near that of the chip.
+    /// they count. The table has one number for each opcode. Where a chip takes longer for a jump that it does than for
+    /// one that it does not, or for a slow address, choose the number that the test needs: the time of the emulator is
+    /// then only near that of the chip.
     pub cycles: [u8; 256],
+    /// The length of the entry of an interrupt in machine cycles, from the end of the last instruction to the start of the
+    /// handler: 2 in the original.
+    pub interrupt_cycles: u8,
 }
 
 /// One interrupt of the processor. `IE.7` enables them all together.
@@ -297,6 +300,7 @@ impl Default for Config {
             oscillator_hz: 12_000_000,
             clocks_per_cycle: 12,
             cycles: cpu::CYCLES,
+            interrupt_cycles: 2,
         }
     }
 }

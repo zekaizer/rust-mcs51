@@ -955,7 +955,7 @@ fn each_instruction_takes_the_time_of_the_configuration() {
     let mut machine = with_interrupts(0x81, 0, &[]);
     machine.config.clocks_per_cycle = 1;
     machine.config.cycles[0x00] = 3;
-    machine.config.cycles[0x12] = 5;
+    machine.config.interrupt_cycles = 5;
     machine.step().unwrap();
     machine.device.requests = 1;
     machine.step().unwrap();
