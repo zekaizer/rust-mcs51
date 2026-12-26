@@ -1078,3 +1078,41 @@ fn a_program_is_halted_if_no_interrupt_can_come() {
         assert_eq!((machine.pc, machine.is_halted()), (0x03, halted), "IE {ie:#x}, IP {ip:#x}");
     }
 }
+
+/// Random contents of all program memory, run from random places with interrupts and registers that answer.
+#[test]
+fn no_program_makes_the_emulator_panic() {
+    let mut state = 0x2545_f491_4f6c_dd1du64;
+    let mut random = || {
+        state ^= state << 13;
+        state ^= state >> 7;
+        state ^= state << 17;
+        state
+    };
+    for iram_size in [128, 256] {
+        let program: Vec<u8> = (0..0x1_0000).map(|_| random() as u8).collect();
+        let config = Config { iram_size, xdata: vec![0..=0x3fff, 0x8000..=0xbfff], ..Config::default() };
+        let mut machine = Machine::new(config, Lines::default());
+        machine.load(&Image::from_binary(0, &program));
+        let mut faults = 0;
+        for _ in 0..300_000 {
+            machine.device.requests |= random() as u32 & random() as u32 & random() as u32 & 0x3f;
+            let pc = machine.pc;
+            if let Err(fault) = machine.step() {
+                assert_eq!((machine.pc, fault.pc()), (pc, pc));
+                machine.pc = random() as u16;
+                machine.bus.sfr[SP] = random() as u8 & 0x7f;
+                faults += 1;
+            }
+            // Random programs soon end in a small loop.
+            if machine.is_halted() || random().is_multiple_of(50) {
+                machine.reset();
+                machine.pc = random() as u16;
+                machine.bus.sfr[IE] = 0xbf;
+            }
+            assert_eq!(machine.registers().psw & 1, (machine.registers().a.count_ones() % 2) as u8);
+        }
+        let entered = machine.device.entered.len();
+        assert!(faults > 500 && entered > 500, "only {faults} faults and {entered} interrupts");
+    }
+}
