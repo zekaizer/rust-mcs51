@@ -18,6 +18,7 @@ mod device;
 mod image;
 mod machine;
 pub mod peripherals;
+pub mod pins;
 mod registers;
 pub mod sfr;
 

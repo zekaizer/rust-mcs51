@@ -199,6 +199,7 @@ impl<D: Device> Machine<D> {
                 sfr: Default::default(),
                 clock: 0,
                 pc: 0,
+                pins: Default::default(),
                 failure: None,
             },
             device,

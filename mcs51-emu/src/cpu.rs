@@ -142,7 +142,7 @@ impl<D: Device> Machine<D> {
     }
 
     fn is_set(&self, bit: Bit) -> bool {
-        self.bus.sfr[bit.address] >> bit.bit & 1 != 0
+        self.bus.sfr.bit(bit)
     }
 
     fn jumps_to_itself(&self) -> bool {

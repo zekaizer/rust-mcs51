@@ -4,6 +4,8 @@
 
 use std::ops::{Index, IndexMut};
 
+use crate::Bit;
+
 macro_rules! addresses {
     ($($name:ident = $address:literal, $text:literal;)*) => { $(#[doc = $text] pub const $name: u8 = $address;)* };
 }
@@ -51,7 +53,31 @@ pub struct Registers([u8; 0x80]);
 
 impl Default for Registers {
     fn default() -> Self {
-        Registers([0; 0x80])
+        Registers::filled(0)
+    }
+}
+
+impl Registers {
+    pub(crate) fn filled(value: u8) -> Self {
+        Registers([value; 0x80])
+    }
+
+    /// Whether one bit is set.
+    ///
+    /// # Panics
+    ///
+    /// If the address of the bit is below 0x80.
+    pub fn bit(&self, bit: Bit) -> bool {
+        self[bit.address] >> bit.bit & 1 != 0
+    }
+
+    /// Changes one bit.
+    ///
+    /// # Panics
+    ///
+    /// If the address of the bit is below 0x80.
+    pub fn set_bit(&mut self, bit: Bit, value: bool) {
+        self[bit.address] = self[bit.address] & !(1 << bit.bit) | u8::from(value) << bit.bit;
     }
 }
 

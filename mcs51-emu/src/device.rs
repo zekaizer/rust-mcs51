@@ -1,6 +1,7 @@
 use std::fmt;
 
 use crate::machine::Code;
+use crate::pins::Pins;
 use crate::sfr;
 
 /// What a device can reach besides itself.
@@ -20,6 +21,8 @@ pub struct Bus {
     pub clock: u64,
     /// The address of the current instruction.
     pub pc: u16,
+    /// The pins of the ports, where the chip and the world outside meet.
+    pub pins: Pins,
     /// The message of the first call of [`Bus::fail`].
     pub(crate) failure: Option<String>,
 }
