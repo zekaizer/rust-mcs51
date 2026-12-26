@@ -1,0 +1,331 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Luke Lee <zekaizer@gmail.com>
+Date: Sat, 26 Dec 2026 22:52:59 +0900
+Subject: [PATCH] MCS51: Do not take a function that comes back from outside
+ for data
+
+What inline assembly returns can be every address that it got. When a function
+was among them, reading through any such pointer was refused, because the
+pointer could mean CODE and RAM, although nothing reads a function as data.
+
+A function whose address comes back from code that the analysis does not see no
+longer counts for an access that can mean something else. It still counts when
+the program itself mixes its address with that of data.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ llvm/lib/Target/MCS51/MCS51MemoryModel.cpp    | 42 +++++---
+ llvm/lib/Target/MCS51/MCS51PointsTo.cpp       | 25 ++++-
+ llvm/lib/Target/MCS51/MCS51PointsTo.h         |  7 ++
+ .../CodeGen/8051/memory-model-functions.ll    | 99 +++++++++++++++++++
+ 4 files changed, 152 insertions(+), 21 deletions(-)
+ create mode 100644 llvm/test/CodeGen/8051/memory-model-functions.ll
+
+diff --git a/llvm/lib/Target/MCS51/MCS51MemoryModel.cpp b/llvm/lib/Target/MCS51/MCS51MemoryModel.cpp
+index b4c098bff..fb7223776 100644
+--- a/llvm/lib/Target/MCS51/MCS51MemoryModel.cpp
++++ b/llvm/lib/Target/MCS51/MCS51MemoryModel.cpp
+@@ -139,6 +139,7 @@ private:
+   void findReentrant();
+   unsigned memoryOf(const GlobalVariable &GV) const;
+   unsigned memoryOf(const Object &O) const;
++  MemoryMask knownMemoriesOf(const PointerSet &Set) const;
+   MemoryMask memoriesOf(const PointerSet &Set) const;
+   void forEachAccess(Function &F, function_ref<void(Access)> Visit) const;
+   bool resolve(ArrayRef<Access> Conflicts);
+@@ -484,11 +485,26 @@ unsigned MemoryModel::memoryOf(const Object &O) const {
+   return memoryOf(*cast<GlobalVariable>(O.V));
+ }
+ 
++// Whether a pointer that can mean other objects too is not used to access O.
++static bool isIncidental(const Object &O) {
++  return isDangling(O) || O.FromOutside;
++}
++
++// The memories of the objects in Set, none when there are no real ones.
++MemoryMask MemoryModel::knownMemoriesOf(const PointerSet &Set) const {
++  MemoryMask Mask = 0, Functions = 0;
++  for (auto [Id, At] : Set) {
++    const Object &O = PT->object(Id);
++    if (!isIncidental(O))
++      Mask |= 1u << memoryOf(O);
++    else if (O.FromOutside)
++      Functions = 1u << Code;
++  }
++  return Mask ? Mask : Functions;
++}
++
+ MemoryMask MemoryModel::memoriesOf(const PointerSet &Set) const {
+-  MemoryMask Mask = 0;
+-  for (auto [Id, At] : Set)
+-    if (!isDangling(PT->object(Id)))
+-      Mask |= 1u << memoryOf(PT->object(Id));
++  MemoryMask Mask = knownMemoriesOf(Set);
+   return Mask ? Mask : 1u << RAM;
+ }
+ 
+@@ -631,13 +647,6 @@ bool MemoryModel::resolve(ArrayRef<Access> Conflicts) {
+ // memory of a pointer is known on each way into the instructions that use it,
+ // each memory gets its own copy of them.
+ bool MemoryModel::separate(Instruction &Merge) {
+-  auto Memories = [&](const Value *V) {
+-    MemoryMask Mask = 0;
+-    for (auto [Id, At] : PT->get(V))
+-      if (!isDangling(PT->object(Id)))
+-        Mask |= 1u << memoryOf(PT->object(Id));
+-    return Mask;
+-  };
+   if (Merge.getType() != Plain)
+     return false;
+   MemoryMask First = 0;
+@@ -645,7 +654,7 @@ bool MemoryModel::separate(Instruction &Merge) {
+   for (const Use &Operand : Merge.operands()) {
+     if (Operand->getType() != Plain)
+       continue;
+-    MemoryMask Mask = Memories(Operand);
++    MemoryMask Mask = knownMemoriesOf(PT->get(Operand));
+     if (Mask && !isPowerOf2_32(Mask))
+       return false;
+     First = First ? First : Mask;
+@@ -722,7 +731,7 @@ bool MemoryModel::separate(Instruction &Merge) {
+ 
+   MapVector<MemoryMask, SmallSetVector<BasicBlock *, 4>> Ways;
+   for (auto [Value, From] : llvm::zip(Phi->incoming_values(), Phi->blocks())) {
+-    MemoryMask Mask = Memories(Value);
++    MemoryMask Mask = knownMemoriesOf(PT->get(Value));
+     Ways[Mask ? Mask : First].insert(From);
+   }
+   for (auto &Way : drop_begin(Ways)) {
+@@ -905,12 +914,12 @@ void MemoryModel::reportConflict(const Access &A) {
+   const Object *First = nullptr, *Second = nullptr;
+   for (auto [Id, At] : Set) {
+     const Object &O = PT->object(Id);
+-    if (!isDangling(O) && (!First || memoryOf(O) == Code))
++    if (!isIncidental(O) && (!First || memoryOf(O) == Code))
+       First = &O;
+   }
+   for (auto [Id, At] : Set) {
+     const Object &O = PT->object(Id);
+-    if (!isDangling(O) && memoryOf(O) != memoryOf(*First))
++    if (!isIncidental(O) && memoryOf(O) != memoryOf(*First))
+       Second = &O;
+   }
+   error(*A.I, "a plain pointer can mean " + describe(*First) + " in " +
+@@ -1315,7 +1324,8 @@ void MemoryModel::rewriteCompares() {
+     const PointerSet &Set = PT->get(V);
+     return !Set.empty() && memoriesOf(Set) == 1u << IData &&
+            llvm::none_of(Set, [&](const auto &E) {
+-             return PT->object(E.first).Kind == Object::Unknown;
++             const Object &O = PT->object(E.first);
++             return O.Kind == Object::Unknown || O.Kind == Object::Code;
+            });
+   };
+   for (Function &F : M)
+diff --git a/llvm/lib/Target/MCS51/MCS51PointsTo.cpp b/llvm/lib/Target/MCS51/MCS51PointsTo.cpp
+index 7ce97b0f0..1b49676c9 100644
+--- a/llvm/lib/Target/MCS51/MCS51PointsTo.cpp
++++ b/llvm/lib/Target/MCS51/MCS51PointsTo.cpp
+@@ -184,6 +184,8 @@ PointsTo::PointsTo(const Module &M) : M(M), DL(M.getDataLayout()) {
+   for (const GlobalVariable &GV : M.globals())
+     addObject({Object::Global, &GV});
+   for (const Function &F : M) {
++    // The function as seen from outside comes first, so that Ids has the other.
++    addObject({Object::Code, &F, 0, 0, /*FromOutside=*/true});
+     addObject({Object::Code, &F});
+     for (const Instruction &I : instructions(F))
+       if (isa<AllocaInst>(I))
+@@ -200,7 +202,7 @@ PointsTo::PointsTo(const Module &M) : M(M), DL(M.getDataLayout()) {
+   }
+   for (const GlobalAlias &Alias : M.aliases())
+     if (!Alias.hasLocalLinkage())
+-      EscapedPointers.merge(get(&Alias), Position::any());
++      EscapedPointers.merge(fromOutside(get(&Alias)), Position::any());
+ 
+   do {
+     do {
+@@ -209,7 +211,8 @@ PointsTo::PointsTo(const Module &M) : M(M), DL(M.getDataLayout()) {
+         if (EscapedPointers.contains(Id)) {
+           Changed |= Escaped.insert(Id).second;
+           for (const Field &F : Contents[Id])
+-            Changed |= EscapedPointers.merge(F.Set, Position::any());
++            Changed |=
++                EscapedPointers.merge(fromOutside(F.Set), Position::any());
+         }
+       for (const Function &F : M) {
+         if (canBeCalledFromOutside(F))
+@@ -242,7 +245,17 @@ ArrayRef<const Function *> PointsTo::callees(const CallBase &Call) const {
+ bool PointsTo::canBeCalledFromOutside(const Function &F) const {
+   // Nothing in the module refers to an interrupt handler.
+   return !F.hasLocalLinkage() || F.hasFnAttribute("interrupt") ||
+-         EscapedPointers.contains(Ids.lookup(&F));
++         EscapedPointers.contains(Ids.lookup(&F) - 1);
++}
++
++// Set after code that the analysis does not see had it.
++PointerSet PointsTo::fromOutside(const PointerSet &Set) const {
++  PointerSet Result;
++  for (auto [Id, At] : Set) {
++    bool Inside = Objects[Id].Kind == Object::Code && !Objects[Id].FromOutside;
++    Result.add(Inside ? Id - 1 : Id, At);
++  }
++  return Result;
+ }
+ 
+ PointerSet PointsTo::evaluate(const Constant *C, unsigned Leaf) {
+@@ -504,7 +517,8 @@ static bool isConstantObject(const Object &O) {
+ }
+ 
+ void PointsTo::write(unsigned Id, Position At, uint64_t Width,
+-                     const PointerSet &Set) {
++                     const PointerSet &Written) {
++  PointerSet Set = isNoObject(Id) ? fromOutside(Written) : Written;
+   if (Set.empty() || Objects[Id].Kind == Object::Code ||
+       isConstantObject(Objects[Id]))
+     return;
+@@ -608,7 +622,8 @@ void PointsTo::leave(const CallBase &Call) {
+   External.insert(&Call);
+   for (const Use &A : Call.args())
+     for (unsigned Leaf = 0; Leaf != leaves(A->getType()).size(); ++Leaf)
+-      Changed |= EscapedPointers.merge(get(A, Leaf), Position::any());
++      Changed |=
++          EscapedPointers.merge(fromOutside(get(A, Leaf)), Position::any());
+   for (auto [Leaf, L] : llvm::enumerate(leaves(Call.getType()))) {
+     addTo(&Call, Leaf, EscapedPointers);
+     if (L.first->isPtrOrPtrVectorTy())
+diff --git a/llvm/lib/Target/MCS51/MCS51PointsTo.h b/llvm/lib/Target/MCS51/MCS51PointsTo.h
+index 34d179c8c..5d2f23f94 100644
+--- a/llvm/lib/Target/MCS51/MCS51PointsTo.h
++++ b/llvm/lib/Target/MCS51/MCS51PointsTo.h
+@@ -14,6 +14,10 @@
+ // integer that is a pointer on one path and a plain number on another counts as
+ // the pointer. Rust enums merge payloads that way, and use them after a test.
+ //
++// Code that the analysis does not see, such as inline assembly, can return every
++// address that it can know. A function that comes back this way is an object of
++// its own: its address is meant for a call, not for reading data.
++//
+ //===----------------------------------------------------------------------===//
+ 
+ #ifndef LLVM_LIB_TARGET_MCS51_MCS51POINTSTO_H
+@@ -67,6 +71,8 @@ struct Object {
+   uint64_t Address = 0;     ///< Fixed
+   /// Fixed and Unknown: the space of the pointer that a cast made plain.
+   unsigned Space = 0;
++  /// Code: the address comes from code that the analysis does not see.
++  bool FromOutside = false;
+ };
+ 
+ /// Objects by number, each with the positions inside it. Sorted by number.
+@@ -152,6 +158,7 @@ private:
+   unsigned addObject(Object O);
+   unsigned fixedObject(uint64_t Address, unsigned Space = 0);
+   bool isNoObject(unsigned Id) const { return Objects[Id].Kind >= Object::Fixed; }
++  PointerSet fromOutside(const PointerSet &Set) const;
+   PointerSet convert(const Value *From, const Type *To);
+   PointerSet evaluate(const Constant *C, unsigned Leaf);
+   Position offsetOf(const GEPOperator &GEP);
+diff --git a/llvm/test/CodeGen/8051/memory-model-functions.ll b/llvm/test/CodeGen/8051/memory-model-functions.ll
+new file mode 100644
+index 000000000..e6ccc29ca
+--- /dev/null
++++ b/llvm/test/CodeGen/8051/memory-model-functions.ll
+@@ -0,0 +1,99 @@
++; RUN: split-file %s %t
++; RUN: llc -mtriple=mcs51 -mcs51-ram=xdata %t/outside.ll -o - | FileCheck %t/outside.ll --check-prefixes=CHECK,XDATA
++; RUN: llc -mtriple=mcs51 -mcs51-ram=idata %t/outside.ll -o - | FileCheck %t/outside.ll --check-prefixes=CHECK,IDATA
++; RUN: llc -mtriple=mcs51 -mcs51-ram=xdata %t/code.ll -o - | FileCheck %t/code.ll
++; RUN: llc -mtriple=mcs51 -mcs51-ram=idata %t/code.ll -o - | FileCheck %t/code.ll
++; RUN: not llc -mtriple=mcs51 -mcs51-ram=xdata %t/inside.ll -o /dev/null 2>&1 | FileCheck %t/inside.ll
++; RUN: not llc -mtriple=mcs51 -mcs51-ram=idata %t/inside.ll -o /dev/null 2>&1 | FileCheck %t/inside.ll
++
++; Inline assembly can return every address that it got before, that of a
++; function too. Nothing reads a function as data through such a pointer, unless
++; it can mean nothing else.
++
++;--- outside.ll
++@ram = internal global [2 x i8] zeroinitializer
++@slot = internal global ptr null
++
++define internal i8 @other(i8 %n) noinline {
++  ret i8 %n
++}
++
++; CHECK-LABEL: value:
++; CHECK-NOT: movc
++; XDATA: movx a, @dptr
++; IDATA-NOT: movx
++; IDATA: mov a, @r{{[01]}}
++; CHECK: ret
++define i8 @value() {
++  call void asm sideeffect "", "r"(ptr @other)
++  %p = call ptr asm sideeffect "", "=r,0"(ptr @ram)
++  %v = load volatile i8, ptr %p
++  ret i8 %v
++}
++
++; The same through memory, as core::hint::black_box does it.
++; CHECK-LABEL: memory:
++; CHECK-NOT: movc
++; CHECK: ret
++define i8 @memory() {
++  store ptr @ram, ptr @slot
++  call void asm sideeffect "", "r,~{memory}"(ptr @slot)
++  %p = load ptr, ptr @slot
++  %v = load volatile i8, ptr %p
++  ret i8 %v
++}
++
++; It can still be called.
++; CHECK-LABEL: called:
++; CHECK: lcall {{.*}}icall
++; CHECK: ret
++define i8 @called() {
++  %f = call ptr asm sideeffect "", "=r,0"(ptr @other)
++  %v = call i8 %f(i8 1)
++  ret i8 %v
++}
++
++; The low byte of the address of a function says nothing about internal RAM.
++; CHECK-LABEL: compare:
++; CHECK: ;NO_APP
++; CHECK-COUNT-2: xrl a
++; CHECK: ret
++define i1 @compare(i16 %i) {
++  %n = call i16 asm sideeffect "", "=r,0"(i16 ptrtoint (ptr @other to i16))
++  %q = inttoptr i16 %n to ptr
++  %r = getelementptr i8, ptr @ram, i16 %i
++  %v = icmp eq ptr %q, %r
++  ret i1 %v
++}
++
++;--- code.ll
++; CHECK-LABEL: read:
++; CHECK-NOT: movx
++; CHECK: movc a, @a+dptr
++; CHECK: ret
++define internal i8 @other(i8 %n) noinline {
++  ret i8 %n
++}
++define i8 @read(i16 %i) {
++  %n = call i16 asm sideeffect "", "=r,0"(i16 ptrtoint (ptr @other to i16))
++  %p = inttoptr i16 %n to ptr
++  %v = load volatile i8, ptr %p
++  ret i8 %v
++}
++
++;--- inside.ll
++; CHECK: error: in 'either': a plain pointer can mean function 'other' in CODE or static 'ram'
++@ram = internal global [2 x i8] zeroinitializer
++@slot = internal global ptr @ram
++define internal i8 @other(i8 %n) noinline {
++  ret i8 %n
++}
++define void @choose() {
++  store ptr @other, ptr @slot
++  ret void
++}
++define i8 @either() {
++  %p = load ptr, ptr @slot
++  %v = load i8, ptr %p
++  ret i8 %v
++}
