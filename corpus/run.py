@@ -28,6 +28,7 @@ RT = os.environ.get('MCS51_RT', str(ROOT / 'rt/mcs51/libmcs51rt.a'))
 INPUT = bytes.fromhex('7f80ffff0080010000 80fdff2103fa09'.replace(' ', ''))  # the second vector of crt0.s
 DATALAYOUT = ('e-p:16:8-p1:8:8-p2:8:8-p3:8:8-p4:16:8-p5:16:8-p6:8:8-p7:8:8-p8:32:8-A2-'
               'i1:8-i8:8-i16:8-i32:8-i64:8-f32:8-f64:8-n8:16')
+RAM = '-mcs51-ram=xdata'  # what plain pointers mean, docs/adr/0003
 LEVELS = {'ll': '02', 'c': '02', 'rs': 'z'}
 
 
@@ -99,9 +100,10 @@ def build(source, work, level, args=(), interrupts=False):
         rustc = [RUSTC, '-Zunstable-options', '--edition=2024', '--target=mcs51-unknown-none', f'-Copt-level={level}',
                  '-Cpanic=abort', '-Awarnings', '-Ccodegen-units=1']
         tool([*rustc, '--crate-type=rlib', HERE / 'support/io.rs', '-o', 'libio.rlib'], work, env=env)
-        flags = [f'-Clink-arg={a}' for a in ['-melf32-mcs51', RT, crt0, 'io.bc', *link]]
-        tool([*rustc, '-Clto=fat', f'-Clinker={BIN / "ld.lld"}', *flags, '--extern=io=libio.rlib', *args, source,
-              '-o', 't.elf'], work, env=env)
+        flags = [f'-Clink-arg={a}' for a in ['-melf32-mcs51', '-mllvm', RAM, crt0, 'io.bc', *link]]
+        # RT comes before the crates: compiler_builtins has a memcpy too, and lld takes the first one.
+        tool([*rustc, '-Clto=fat', f'-Clinker={BIN / "ld.lld"}', f'-Zpre-link-arg={RT}', *flags,
+              '--extern=io=libio.rlib', *args, source, '-o', 't.elf'], work, env=env)
     else:
         ir = source
         if source.suffix == '.c':
@@ -112,7 +114,7 @@ def build(source, work, level, args=(), interrupts=False):
                   '-emit-llvm', source, '-o', 'm.ll'], work)
             ir = work / 't.ll'
             ir.write_text(retarget((work / 'm.ll').read_text()))
-        tool([BIN / 'llc', f'-O{level}', '-filetype=obj', ir, '-o', 't.o'], work)
+        tool([BIN / 'llc', RAM, f'-O{level}', '-filetype=obj', ir, '-o', 't.o'], work)
         tool([BIN / 'ld.lld', '-m', 'elf32-mcs51', *link, 'crt0.o', 't.o', RT, '-o', 't.elf'], work)
     tool([BIN / 'llvm-objcopy', '-O', 'ihex', 't.elf', 't.ihx'], work)
 
