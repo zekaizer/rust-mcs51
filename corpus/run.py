@@ -20,7 +20,7 @@ put, put16; the crate has the panic handler). Both name XDATA, so the case does 
 Tools: MCS51_BIN (llc, ld.lld and others, default llvm/build/bin), CLANG (any clang 23, for the IR of C cases),
 MCS51_RUSTC (a rustc that knows mcs51-unknown-none), MCS51_RT (the runtime library).
 """
-import argparse, concurrent.futures, dataclasses, os, pathlib, re, shlex, subprocess, sys, tempfile
+import argparse, concurrent.futures, dataclasses, os, pathlib, re, shlex, signal, subprocess, sys, tempfile
 
 HERE = pathlib.Path(__file__).resolve().parent
 ROOT = HERE.parent
@@ -32,6 +32,7 @@ INPUT = bytes.fromhex('7f80ffff0080010000 80fdff2103fa09'.replace(' ', ''))  # t
 DATALAYOUT = ('e-p:16:8-p1:8:8-p2:8:8-p3:8:8-p4:16:8-p5:16:8-p6:8:8-p7:8:8-p8:32:8-A2-'
               'i1:8-i8:8-i16:8-i32:8-i64:8-f32:8-f64:8-n8:16')
 LEVELS = {'ll': '02', 'c': '02', 'rs': 'z'}
+groups = set()  # process groups of the tools that run now
 
 
 class BuildError(Exception):
@@ -67,10 +68,30 @@ def cases(path):
             for kind, ram, args, expect in found]
 
 
+def kill(group):
+    try:
+        os.killpg(group, signal.SIGKILL)
+    except ProcessLookupError:
+        pass
+
+
+def execute(cmd, cwd, timeout, input=None, env=None):
+    """subprocess.run, but what `cmd` starts ends with it: rustc leaves its linker behind when it is killed."""
+    with subprocess.Popen(cmd, cwd=cwd, env=env, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                          text=True, errors='replace', process_group=0) as p:
+        groups.add(p.pid)
+        try:
+            out, err = p.communicate(input, timeout)
+        finally:
+            if p.returncode is None:
+                kill(p.pid)
+            groups.discard(p.pid)
+    return subprocess.CompletedProcess(cmd, p.returncode, out, err)
+
+
 def tool(cmd, cwd, timeout=120, env=None):
     try:
-        r = subprocess.run([str(c) for c in cmd], cwd=cwd, capture_output=True, text=True, errors='replace',
-                           timeout=timeout, env=env)
+        r = execute([str(c) for c in cmd], cwd, timeout, env=env)
     except subprocess.TimeoutExpired:
         raise BuildError(f'{pathlib.Path(cmd[0]).name}: no end after {timeout} s')
     if r.returncode:
@@ -137,8 +158,7 @@ def simulate(work, timeout=20):
     cmds = [f'break 0x{sym["halt"] & 0xffff:04x}', 'run', 'dump xram 0x7c00 0x7cff', 'dump xram 0x7d00 0x7d0f',
             'dump iram 0 0xff', 'dump sfr 0x81 0x81', 'state', 'quit']
     try:
-        log = subprocess.run(['s51', '-t', '8052', 't.ihx'], cwd=work, input='\n'.join(cmds) + '\n', text=True,
-                             capture_output=True, errors='replace', timeout=timeout).stdout
+        log = execute(['s51', '-t', '8052', 't.ihx'], work, timeout, '\n'.join(cmds) + '\n').stdout
     except subprocess.TimeoutExpired:
         return Outcome(b'', rom, 0, f'does not halt in {timeout} s')
     (work / 'sim.log').write_text(log)
@@ -197,7 +217,16 @@ def judge(case, level, ram, work, interrupts):
     return wrong, r.rom
 
 
+def stop(number, _):
+    # The tools have groups of their own, so a signal to the group of this program does not reach them.
+    for group in list(groups):
+        kill(group)
+    sys.exit(128 + number)
+
+
 def main():
+    signal.signal(signal.SIGTERM, stop)
+    signal.signal(signal.SIGINT, stop)
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument('-j', type=int, default=8)
     ap.add_argument('-O', help='optimization levels, such as 02 or z; default: 0 and 2 for .ll and .c, z for .rs')
