@@ -1,0 +1,2762 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Luke Lee <zekaizer@gmail.com>
+Date: Sat, 26 Dec 2026 15:34:01 +0900
+Subject: [PATCH] MCS51: Let plain pointers mean the XDATA of the whole program
+
+A plain pointer (address space 0) was read with MOVX, but locals live on the
+hardware stack and constants in CODE. The address of a local or a constant
+that left its function was refused or read from the wrong memory.
+
+With -mcs51-ram=xdata one pass over the whole program follows every pointer
+and gives each object and access its address space: constants CODE, all else
+XDATA. Locals that need an address get fixed places in one global,
+shared by functions that are never active together. Locals of functions that
+recursion or an interrupt can enter again stay on the hardware stack.
+
+A pointer that can mean two memories is an error that names the constant and
+the function. Before that, functions whose callers pass different memories
+are copied (-mcs51-copy-limit), and instructions behind a merge of pointers
+get one copy per memory: optimizers merge calls that differ in a pointer only.
+
+A global in a section .mcs51.data*, .mcs51.xdata.* or .mcs51.code.* lives
+where the section does. Without the option nothing changes.
+
+corpus/cases/ctest: 26211 bytes of code without the option, 25165 with it.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ llvm/lib/Target/MCS51/CMakeLists.txt          |    2 +
+ llvm/lib/Target/MCS51/MCS51AsmPrinter.cpp     |    8 +
+ llvm/lib/Target/MCS51/MCS51MemoryModel.cpp    | 1334 +++++++++++++++++
+ llvm/lib/Target/MCS51/MCS51PointsTo.cpp       |  665 ++++++++
+ llvm/lib/Target/MCS51/MCS51PointsTo.h         |  168 +++
+ llvm/lib/Target/MCS51/MCS51TargetMachine.cpp  |   29 +-
+ llvm/lib/Target/MCS51/MCS51TargetMachine.h    |    9 +
+ llvm/test/CodeGen/8051/memory-model-copies.ll |  102 ++
+ llvm/test/CodeGen/8051/memory-model-errors.ll |  107 ++
+ .../CodeGen/8051/memory-model-interrupt.ll    |   36 +
+ llvm/test/CodeGen/8051/memory-model.ll        |  132 ++
+ 11 files changed, 2587 insertions(+), 5 deletions(-)
+ create mode 100644 llvm/lib/Target/MCS51/MCS51MemoryModel.cpp
+ create mode 100644 llvm/lib/Target/MCS51/MCS51PointsTo.cpp
+ create mode 100644 llvm/lib/Target/MCS51/MCS51PointsTo.h
+ create mode 100644 llvm/test/CodeGen/8051/memory-model-copies.ll
+ create mode 100644 llvm/test/CodeGen/8051/memory-model-errors.ll
+ create mode 100644 llvm/test/CodeGen/8051/memory-model-interrupt.ll
+ create mode 100644 llvm/test/CodeGen/8051/memory-model.ll
+
+diff --git a/llvm/lib/Target/MCS51/CMakeLists.txt b/llvm/lib/Target/MCS51/CMakeLists.txt
+index 69daecafa..eaf7f0530 100644
+--- a/llvm/lib/Target/MCS51/CMakeLists.txt
++++ b/llvm/lib/Target/MCS51/CMakeLists.txt
+@@ -37,6 +37,8 @@ add_llvm_target(MCS51CodeGen
+   MCS51Interrupt.cpp
+   MCS51ISelDAGToDAG.cpp
+   MCS51ISelLowering.cpp
++  MCS51MemoryModel.cpp
++  MCS51PointsTo.cpp
+   MCS51RegisterInfo.cpp
+   MCS51SelectionDAGInfo.cpp
+   MCS51StackAddressLowering.cpp
+diff --git a/llvm/lib/Target/MCS51/MCS51AsmPrinter.cpp b/llvm/lib/Target/MCS51/MCS51AsmPrinter.cpp
+index 0ebe56b16..941df0885 100644
+--- a/llvm/lib/Target/MCS51/MCS51AsmPrinter.cpp
++++ b/llvm/lib/Target/MCS51/MCS51AsmPrinter.cpp
+@@ -15,6 +15,7 @@
+ #include "llvm/MC/MCSectionELF.h"
+ #include "llvm/MC/MCStreamer.h"
+ #include "llvm/MC/TargetRegistry.h"
++#include "llvm/IR/Constants.h"
+ #include "llvm/IR/Module.h"
+ #include "llvm/Pass.h"
+ #include "llvm/Support/Compiler.h"
+@@ -118,6 +119,13 @@ public:
+       if (Bank || AutoBank)
+         return MCSymbolRefExpr::create(getBankThunkSymbol(*F), OutContext);
+     }
++    // An address in internal RAM is a plain pointer whose high byte is zero.
++    if (const auto *CE = dyn_cast<ConstantExpr>(CV);
++        CE && CE->getOpcode() == Instruction::AddrSpaceCast &&
++        CE->getOperand(0)->getType()->getPointerAddressSpace() ==
++            MCS51::IData &&
++        CE->getType()->getPointerAddressSpace() == MCS51::Default)
++      return lowerConstant(CE->getOperand(0), BaseCV, Offset);
+     return AsmPrinter::lowerConstant(CV, BaseCV, Offset);
+   }
+ 
+diff --git a/llvm/lib/Target/MCS51/MCS51MemoryModel.cpp b/llvm/lib/Target/MCS51/MCS51MemoryModel.cpp
+new file mode 100644
+index 000000000..5db775520
+--- /dev/null
++++ b/llvm/lib/Target/MCS51/MCS51MemoryModel.cpp
+@@ -0,0 +1,1334 @@
++//===-- MCS51MemoryModel.cpp - the memory behind a plain pointer ----------===//
++//
++// Part of the LLVM Project, under the Apache License v2.0 with LLVM Exceptions.
++// See https://llvm.org/LICENSE.txt for license information.
++// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
++//
++//===----------------------------------------------------------------------===//
++//
++// -mcs51-ram names the memory that a plain pointer (address space 0) means in
++// the whole program: XDATA, or internal RAM (IDATA). This pass gives every
++// object and every access its address space, so that nothing after it has to
++// guess:
++//
++//   globals in a section       the memory that the section belongs to
++//   constants                  CODE
++//   other globals              the RAM of the option
++//   locals, mode xdata         one place each in XDATA, shared by functions
++//                              that cannot be active at the same time
++//   locals, mode idata         the hardware stack
++//
++// In mode xdata the locals of a function that can be active more than once
++// stay on the hardware stack; one place in XDATA would hold only one of them.
++//
++// An access whose pointer can reach two memories is an error. Before that, a
++// small function is copied when its callers differ in the memory they pass.
++//
++//===----------------------------------------------------------------------===//
++
++#include "MCS51.h"
++#include "MCS51PointsTo.h"
++#include "MCS51TargetMachine.h"
++#include "llvm/ADT/BitVector.h"
++#include "llvm/ADT/DenseMap.h"
++#include "llvm/ADT/MapVector.h"
++#include "llvm/ADT/SetVector.h"
++#include "llvm/ADT/SmallPtrSet.h"
++#include "llvm/ADT/StringExtras.h"
++#include "llvm/ADT/StringSwitch.h"
++#include "llvm/CodeGen/Analysis.h"
++#include "llvm/Demangle/Demangle.h"
++#include "llvm/IR/DebugInfoMetadata.h"
++#include "llvm/IR/IRBuilder.h"
++#include "llvm/IR/InstIterator.h"
++#include "llvm/IR/IntrinsicInst.h"
++#include "llvm/IR/Module.h"
++#include "llvm/IR/Operator.h"
++#include "llvm/Pass.h"
++#include "llvm/Support/CommandLine.h"
++#include "llvm/Transforms/Utils/BasicBlockUtils.h"
++#include "llvm/Transforms/Utils/Cloning.h"
++#include "llvm/Transforms/Utils/Local.h"
++#include "llvm/Transforms/Utils/ValueMapper.h"
++#include <map>
++#include <memory>
++
++using namespace llvm;
++using namespace llvm::MCS51;
++
++static cl::opt<AddressSpace> PlainRAM(
++    "mcs51-ram", cl::init(Default),
++    cl::desc("memory that plain pointers mean in the whole program"),
++    cl::values(clEnumValN(XData, "xdata", "XDATA")));
++
++static cl::opt<unsigned> CopyLimit(
++    "mcs51-copy-limit", cl::init(100),
++    cl::desc("largest function, in IR instructions, that is copied when its "
++             "callers pass pointers into different memories"));
++
++unsigned MCS51::getPlainMemory() { return PlainRAM; }
++
++namespace {
++
++// Levels of pointers behind an argument that tell two callers apart.
++constexpr unsigned SignatureDepth = 2;
++
++// Copying ends by itself, as there are finitely many signatures. This bounds
++// the time for programs that would take unreasonably long.
++constexpr unsigned MaxRounds = 1000;
++
++// Block operations up to this many bytes are cheaper in place than as a call.
++constexpr uint64_t InlineBytes = 2;
++
++using MemoryMask = unsigned; // bit N: address space N
++
++struct Access {
++  Instruction *I;
++  unsigned Operand;
++  bool Writes;
++};
++
++class MemoryModel {
++  Module &M;
++  LLVMContext &C;
++  const DataLayout &DL;
++  const unsigned RAM = PlainRAM;
++  PointerType *const Plain = PointerType::get(C, Default);
++  std::unique_ptr<PointsTo> PT;
++  bool Failed = false;
++
++  // Defined functions and which of them each one can lead to.
++  MapVector<const Function *, unsigned> Numbers;
++  SmallVector<SmallSetVector<unsigned, 8>, 0> Calls;
++  SmallVector<BitVector, 0> Reaches;
++  // Functions that can be active more than once, with the reason.
++  DenseMap<const Function *, std::string> Reentrant;
++
++  // The copies of a function by its number and by what their callers pass.
++  // All copies of one function have the same number.
++  using Signature = SmallVector<int64_t, 16>;
++  DenseMap<Function *, unsigned> Origins;
++  std::map<std::pair<unsigned, Signature>, Function *> Copies;
++  unsigned NextOrigin = 0;
++
++  DenseMap<Value *, Value *> Narrow;
++
++public:
++  explicit MemoryModel(Module &M)
++      : M(M), C(M.getContext()), DL(M.getDataLayout()) {}
++
++  void run();
++
++private:
++  // Normal form
++  void copyByValArguments();
++  void dropAlignment();
++  void castLocals();
++
++  // Which memory
++  void buildCallGraph();
++  void findReentrant();
++  unsigned memoryOf(const GlobalVariable &GV) const;
++  unsigned memoryOf(const Object &O) const;
++  MemoryMask memoriesOf(const PointerSet &Set) const;
++  void forEachAccess(Function &F, function_ref<void(Access)> Visit) const;
++  bool resolve(ArrayRef<Access> Conflicts);
++  bool separate(Instruction &Merge);
++  bool copyFunction(Function &F, ArrayRef<unsigned> Arguments);
++  void signature(const PointerSet &Set, unsigned Depth, bool &Mixed,
++                 Signature &Out) const;
++  void check();
++
++  // Messages
++  static std::string nameOf(const Value *V);
++  std::string describe(const Object &O) const;
++  std::string whyOnStack(const PointerSet &Set) const;
++  void error(const Instruction &I, const Twine &Message);
++  void reportConflict(const Access &A);
++
++  // Rewriting
++  void placeLocals();
++  void rewriteAccesses();
++  void rewriteCompares();
++  void rewriteBlockOperation(CallBase &Call, unsigned DstMemory,
++                             unsigned SrcMemory);
++  void moveGlobals();
++  Value *inMemory(Value *Pointer, unsigned Memory, Instruction &At);
++  Value *narrow(Value *Pointer);
++  Function *getHelper(MemoryFunction Kind, unsigned Dst, unsigned Src,
++                      Type *LengthTy, bool Volatile);
++};
++
++} // namespace
++
++static StringRef memoryName(unsigned Memory) {
++  switch (Memory) {
++  case Code:
++    return "CODE";
++  case XData:
++    return "XDATA";
++  case IData:
++    return "internal RAM";
++  default:
++    return "another memory";
++  }
++}
++
++// Rust gives references to nothing the alignment of the type as address. They
++// are never read, but meet real pointers in phis and selects.
++static bool isDangling(const Object &O) {
++  return O.Kind == Object::Fixed && O.Address <= 16 && isPowerOf2_64(O.Address);
++}
++
++//===----------------------------------------------------------------------===//
++// Normal form: every local is an alloca on the stack, used through one plain
++// pointer.
++//===----------------------------------------------------------------------===//
++
++// The callee owns a byval argument. Nothing in the backend copies it.
++void MemoryModel::copyByValArguments() {
++  for (Function &F : M) {
++    for (Instruction &I : instructions(F)) {
++      auto *Call = dyn_cast<CallBase>(&I);
++      if (!Call)
++        continue;
++      for (unsigned N = 0; N != Call->arg_size(); ++N) {
++        if (!Call->isByValArgument(N))
++          continue;
++        Type *Ty = Call->getParamByValType(N);
++        IRBuilder<> Entry(&*F.getEntryBlock().getFirstInsertionPt());
++        AllocaInst *Copy = Entry.CreateAlloca(Ty, IData, nullptr, "byval");
++        IRBuilder<> B(Call);
++        Value *Pointer = B.CreateAddrSpaceCast(Copy, Plain);
++        B.CreateMemCpy(Pointer, MaybeAlign(), Call->getArgOperand(N),
++                       MaybeAlign(), DL.getTypeAllocSize(Ty));
++        Call->setArgOperand(N, Pointer);
++        Call->removeParamAttr(N, Attribute::ByVal);
++      }
++    }
++    for (Argument &A : F.args())
++      if (A.hasByValAttr())
++        F.removeParamAttr(A.getArgNo(), Attribute::ByVal);
++  }
++}
++
++// The hardware stack keeps no alignment, and a pointer does not say whether it
++// leads there.
++void MemoryModel::dropAlignment() {
++  for (Function &F : M) {
++    F.removeRetAttr(Attribute::Alignment);
++    for (Argument &A : F.args())
++      F.removeParamAttr(A.getArgNo(), Attribute::Alignment);
++    for (Instruction &I : make_early_inc_range(instructions(F))) {
++      // An atomic access is one instruction or none, whatever its address.
++      if (auto *Load = dyn_cast<LoadInst>(&I); Load && !Load->isAtomic()) {
++        Load->setAlignment(Align(1));
++      } else if (auto *Store = dyn_cast<StoreInst>(&I);
++                 Store && !Store->isAtomic()) {
++        Store->setAlignment(Align(1));
++      } else if (isa<AssumeInst>(I)) {
++        I.eraseFromParent();
++      } else if (auto *Call = dyn_cast<CallBase>(&I)) {
++        Call->removeRetAttr(Attribute::Alignment);
++        for (unsigned N = 0; N != Call->arg_size(); ++N)
++          Call->removeParamAttr(N, Attribute::Alignment);
++      }
++    }
++  }
++}
++
++// Replaces the uses of Old, an address in the space of the stack, by the plain
++// pointer New.
++static bool usePlainPointer(Value *Old, Value *New) {
++  for (Use &U : make_early_inc_range(Old->uses())) {
++    auto *I = cast<Instruction>(U.getUser());
++    if (I == New || isa<LifetimeIntrinsic>(I))
++      continue;
++    IRBuilder<> B(I);
++    if (isa<AddrSpaceCastInst>(I)) {
++      if (I->getType() != New->getType())
++        return false;
++      I->replaceAllUsesWith(New);
++      I->eraseFromParent();
++    } else if (auto *GEP = dyn_cast<GetElementPtrInst>(I)) {
++      SmallVector<Value *, 4> Indices(GEP->indices());
++      Value *Moved = B.CreateGEP(GEP->getSourceElementType(), New, Indices,
++                                 GEP->getName(), GEP->getNoWrapFlags());
++      if (!usePlainPointer(GEP, Moved))
++        return false;
++      GEP->eraseFromParent();
++    } else if (auto *Load = dyn_cast<LoadInst>(I)) {
++      Load->setOperand(0, New);
++    } else if (isa<StoreInst>(I) && U.getOperandNo() == 1) {
++      U.set(New);
++    } else if (auto *Memory = dyn_cast<MemIntrinsic>(I)) {
++      Value *Operands[] = {Memory->getArgOperand(0), Memory->getArgOperand(1),
++                           Memory->getArgOperand(2), Memory->getArgOperand(3)};
++      Operands[U.getOperandNo()] = New;
++      SmallVector<Type *, 3> Types{Operands[0]->getType()};
++      if (isa<MemTransferInst>(Memory))
++        Types.push_back(Operands[1]->getType());
++      Types.push_back(Operands[2]->getType());
++      B.CreateIntrinsic(Memory->getIntrinsicID(), Types, Operands);
++      Memory->eraseFromParent();
++    } else {
++      return false;
++    }
++  }
++  return true;
++}
++
++void MemoryModel::castLocals() {
++  for (Function &F : M) {
++    SmallVector<AllocaInst *, 8> Locals;
++    for (Instruction &I : instructions(F)) {
++      if (auto *Local = dyn_cast<AllocaInst>(&I))
++        Locals.push_back(Local);
++      if (isa<VAStartInst, VAArgInst>(I))
++        error(I, "variable arguments are not supported with -mcs51-ram");
++    }
++    for (AllocaInst *Local : Locals) {
++      if (!Local->isStaticAlloca()) {
++        error(*Local, "a local of variable size is not supported");
++        continue;
++      }
++      if (Local->getAddressSpace() != IData) {
++        auto *Moved = new AllocaInst(Local->getAllocatedType(), IData,
++                                     Local->getArraySize(), Local->getAlign(),
++                                     "", Local->getIterator());
++        Moved->takeName(Local);
++        IRBuilder<> B(Local);
++        for (User *U : make_early_inc_range(Local->users()))
++          if (auto *Marker = dyn_cast<LifetimeIntrinsic>(U)) {
++            IRBuilder<> At(Marker);
++            At.CreateIntrinsic(Marker->getIntrinsicID(), {Moved->getType()},
++                               {Moved});
++            Marker->eraseFromParent();
++          }
++        Local->replaceAllUsesWith(B.CreateAddrSpaceCast(Moved, Plain));
++        Local->eraseFromParent();
++        continue;
++      }
++      auto *Cast = new AddrSpaceCastInst(
++          Local, Plain, "", std::next(Local->getIterator()));
++      if (!usePlainPointer(Local, Cast))
++        error(*Local, "a pointer to local '" + Local->getName() +
++                          "' is used in a way that is not supported");
++    }
++  }
++}
++
++//===----------------------------------------------------------------------===//
++// Which memory a pointer means
++//===----------------------------------------------------------------------===//
++
++void MemoryModel::buildCallGraph() {
++  Numbers.clear();
++  for (const Function &F : M)
++    if (!F.isDeclaration())
++      Numbers.insert({&F, Numbers.size()});
++  unsigned N = Numbers.size();
++  Calls.assign(N, {});
++  SmallVector<unsigned, 8> Leaving;
++  for (auto [F, From] : Numbers)
++    for (const Instruction &I : instructions(*F)) {
++      auto *Call = dyn_cast<CallBase>(&I);
++      if (!Call)
++        continue;
++      for (const Function *Callee : PT->callees(*Call))
++        if (auto It = Numbers.find(Callee); It != Numbers.end())
++          Calls[From].insert(It->second);
++      if (PT->leavesModule(*Call))
++        Leaving.push_back(From);
++    }
++
++  auto Close = [&] {
++    Reaches.assign(N, BitVector(N));
++    for (unsigned Root = 0; Root != N; ++Root) {
++      SmallVector<unsigned, 16> Work(Calls[Root].begin(), Calls[Root].end());
++      while (!Work.empty()) {
++        unsigned F = Work.pop_back_val();
++        if (Reaches[Root].test(F))
++          continue;
++        Reaches[Root].set(F);
++        Work.append(Calls[F].begin(), Calls[F].end());
++      }
++    }
++  };
++  Close();
++  // Code outside the module can call back what it can name. It does not enter
++  // a function again that is active already.
++  for (unsigned From : Leaving)
++    for (auto [F, To] : Numbers)
++      if (To != From && !F->hasFnAttribute("interrupt") &&
++          PT->canBeCalledFromOutside(*F) && !Reaches[To].test(From) &&
++          Calls[From].insert(To))
++        Close();
++}
++
++void MemoryModel::findReentrant() {
++  Reentrant.clear();
++  for (auto [F, N] : Numbers)
++    if (Reaches[N].test(N))
++      Reentrant[F] = "it can call itself";
++  // Main and every interrupt can be active at the same time.
++  DenseMap<const Function *, const Function *> Interrupts;
++  BitVector FromMain(Numbers.size());
++  for (auto [F, N] : Numbers)
++    if (!F->hasFnAttribute("interrupt") && PT->canBeCalledFromOutside(*F)) {
++      FromMain.set(N);
++      FromMain |= Reaches[N];
++    }
++  for (auto [Handler, H] : Numbers) {
++    if (!Handler->hasFnAttribute("interrupt"))
++      continue;
++    for (auto [F, N] : Numbers) {
++      if (N != H && !Reaches[H].test(N))
++        continue;
++      const Function *&Other = Interrupts[F];
++      if (FromMain.test(N) || Other)
++        Reentrant.try_emplace(
++            F, "interrupt '" + nameOf(Handler) + "' and " +
++                   (Other ? "interrupt '" + nameOf(Other) + "'" : "main") +
++                   " both reach it");
++      Other = Handler;
++    }
++  }
++}
++
++unsigned MemoryModel::memoryOf(const GlobalVariable &GV) const {
++  if (GV.getAddressSpace() != Default)
++    return GV.getAddressSpace() == Data ? IData : GV.getAddressSpace();
++  // The sections that the linker scripts put into a certain memory.
++  unsigned Memory = StringSwitch<unsigned>(GV.getSection())
++                        .StartsWith(".mcs51.data", IData)
++                        .StartsWith(".mcs51.xdata.", XData)
++                        .StartsWith(".mcs51.code.", Code)
++                        .Default(Default);
++  if (Memory != Default)
++    return Memory;
++  return GV.isConstant() ? unsigned(Code) : RAM;
++}
++
++unsigned MemoryModel::memoryOf(const Object &O) const {
++  switch (O.Kind) {
++  case Object::Code:
++    return Code;
++  case Object::Fixed:
++  case Object::Unknown:
++    return RAM;
++  case Object::Local:
++    return Reentrant.contains(cast<Instruction>(O.V)->getFunction()) ? IData
++                                                                     : RAM;
++  case Object::Global:
++    break;
++  }
++  return memoryOf(*cast<GlobalVariable>(O.V));
++}
++
++MemoryMask MemoryModel::memoriesOf(const PointerSet &Set) const {
++  MemoryMask Mask = 0;
++  for (auto [Id, At] : Set)
++    if (!isDangling(PT->object(Id)))
++      Mask |= 1u << memoryOf(PT->object(Id));
++  return Mask ? Mask : 1u << RAM;
++}
++
++void MemoryModel::forEachAccess(Function &F,
++                                function_ref<void(Access)> Visit) const {
++  auto Add = [&](Instruction &I, unsigned Operand, bool Writes) {
++    if (I.getOperand(Operand)->getType()->getPointerAddressSpace() == Default)
++      Visit({&I, Operand, Writes});
++  };
++  for (Instruction &I : instructions(F)) {
++    if (isa<LoadInst>(I))
++      Add(I, 0, false);
++    else if (isa<StoreInst>(I))
++      Add(I, 1, true);
++    else if (isa<AtomicRMWInst, AtomicCmpXchgInst>(I))
++      Add(I, 0, true);
++    else if (isa<MemIntrinsic>(I)) {
++      Add(I, 0, true);
++      if (isa<MemTransferInst>(I))
++        Add(I, 1, false);
++    } else if (auto *Call = dyn_cast<CallBase>(&I)) {
++      MemoryFunction Kind = getMemoryFunction(*Call);
++      if (Kind == MemoryFunction::None)
++        continue;
++      Add(I, 0, Kind != MemoryFunction::Compare);
++      if (Kind != MemoryFunction::Set)
++        Add(I, 1, false);
++    }
++  }
++}
++
++// What a callee can tell apart in the pointer it gets: the memories it can
++// mean and, relative to it, those of the pointers stored behind it.
++void MemoryModel::signature(const PointerSet &Set, unsigned Depth, bool &Mixed,
++                            Signature &Out) const {
++  MemoryMask Mask = Set.empty() ? 0 : memoriesOf(Set);
++  Mixed |= !isPowerOf2_32(Mask) && Mask;
++  Out.push_back(Mask);
++  if (!Depth)
++    return;
++  std::map<std::pair<int64_t, uint64_t>, PointerSet> Behind;
++  for (auto [Id, At] : Set)
++    PT->forEachField(Id, [&, At = At](Position Field, const PointerSet &Held) {
++      Position Relative = Field - At;
++      Behind[{Relative.Base, Relative.Stride}].merge(Held);
++    });
++  for (auto &[Where, Held] : Behind) {
++    Out.push_back(Where.first);
++    Out.push_back(Where.second);
++    signature(Held, Depth - 1, Mixed, Out);
++  }
++  Out.push_back(-1);
++}
++
++// Finds where the memories of the conflicting pointers come together, and takes
++// one such place apart. Returns whether it changed the program.
++bool MemoryModel::resolve(ArrayRef<Access> Conflicts) {
++  using Node = std::pair<const Value *, unsigned>;
++  SmallVector<Node, 32> Work;
++  DenseSet<Node> Seen;
++  SmallSetVector<Instruction *, 4> Merges;
++  MapVector<Function *, SmallSetVector<unsigned, 4>> Candidates;
++  auto Push = [&](const Value *V, unsigned Leaf) {
++    bool Mixed = false;
++    Signature Ignored;
++    signature(PT->get(V, Leaf), SignatureDepth, Mixed, Ignored);
++    if (Mixed && Seen.insert({V, Leaf}).second)
++      Work.push_back({V, Leaf});
++  };
++  auto PushAll = [&](const Value *V) {
++    SmallVector<Type *, 4> Types;
++    if (V->getType()->isSized())
++      ComputeValueTypes(DL, V->getType(), Types);
++    for (unsigned Leaf = 0; Leaf != Types.size(); ++Leaf)
++      Push(V, Leaf);
++  };
++  DenseMap<const Function *, SmallVector<const CallBase *, 4>> Sites;
++  for (const Function &F : M)
++    for (const Instruction &I : instructions(F))
++      if (auto *Call = dyn_cast<CallBase>(&I))
++        for (const Function *Callee : PT->callees(*Call))
++          Sites[Callee].push_back(Call);
++
++  // Back from the accesses to everything that hands on more than one memory.
++  for (const Access &A : Conflicts)
++    Push(A.I->getOperand(A.Operand), 0);
++  while (!Work.empty()) {
++    auto [V, Leaf] = Work.pop_back_val();
++    if (auto *A = dyn_cast<Argument>(V)) {
++      auto *F = const_cast<Function *>(A->getParent());
++      Candidates[F].insert(A->getArgNo());
++      for (const CallBase *Call : Sites[F])
++        Push(Call->getArgOperand(A->getArgNo()), Leaf);
++    } else if (auto *Load = dyn_cast<LoadInst>(V)) {
++      Push(Load->getPointerOperand(), 0);
++      PointerSet From = PT->get(Load->getPointerOperand());
++      for (const Function &F : M)
++        for (const Instruction &I : instructions(F)) {
++          auto *Store = dyn_cast<StoreInst>(&I);
++          auto *Transfer = dyn_cast<MemTransferInst>(&I);
++          if (!Store && !Transfer)
++            continue;
++          const Value *Target =
++              Store ? Store->getPointerOperand() : Transfer->getRawDest();
++          if (llvm::none_of(PT->get(Target), [&](const auto &E) {
++                return From.contains(E.first);
++              }))
++            continue;
++          if (Store)
++            PushAll(Store->getValueOperand());
++          else
++            Push(Transfer->getRawSource(), 0);
++        }
++    } else if (auto *Call = dyn_cast<CallBase>(V)) {
++      ArrayRef<const Function *> Callees = PT->callees(*Call);
++      for (const Function *Callee : Callees)
++        for (const BasicBlock &BB : *Callee)
++          if (auto *Return = dyn_cast<ReturnInst>(BB.getTerminator()))
++            Push(Return->getReturnValue(), Leaf);
++      if (Callees.empty())
++        for (const Use &A : Call->args())
++          PushAll(A);
++    } else if (auto *U = dyn_cast<User>(V)) {
++      if (isa<PHINode, SelectInst>(U))
++        Merges.insert(const_cast<Instruction *>(cast<Instruction>(U)));
++      for (const Use &Operand : U->operands())
++        PushAll(Operand);
++    }
++  }
++
++  // Each change makes values that the analysis does not know.
++  for (Instruction *Merge : Merges)
++    if (separate(*Merge))
++      return true;
++  for (auto &[F, Arguments] : Candidates)
++    if (copyFunction(*F, Arguments.getArrayRef()))
++      return true;
++  return false;
++}
++
++// Optimizers merge calls and accesses that differ in a pointer only. When the
++// memory of a pointer is known on each way into the instructions that use it,
++// each memory gets its own copy of them.
++bool MemoryModel::separate(Instruction &Merge) {
++  auto Memories = [&](const Value *V) {
++    MemoryMask Mask = 0;
++    for (auto [Id, At] : PT->get(V))
++      if (!isDangling(PT->object(Id)))
++        Mask |= 1u << memoryOf(PT->object(Id));
++    return Mask;
++  };
++  if (Merge.getType() != Plain)
++    return false;
++  MemoryMask First = 0;
++  bool Differ = false;
++  for (const Use &Operand : Merge.operands()) {
++    if (Operand->getType() != Plain)
++      continue;
++    MemoryMask Mask = Memories(Operand);
++    if (Mask && !isPowerOf2_32(Mask))
++      return false;
++    First = First ? First : Mask;
++    Differ |= Mask && Mask != First;
++  }
++  if (!Differ)
++    return false;
++
++  // The instructions from Merge to the last one that depends on its memory.
++  SmallPtrSet<const Instruction *, 8> Mixed;
++  Instruction *Last = &Merge;
++  unsigned Count = 0, Length = 0;
++  for (Instruction &I :
++       make_range(Merge.getIterator(), Merge.getParent()->end())) {
++    ++Count;
++    if (auto *Call = dyn_cast<CallBase>(&I); Call && Call->cannotDuplicate())
++      break;
++    if (&I != &Merge && llvm::none_of(I.operands(), [&](const Use &U) {
++          auto *Operand = dyn_cast<Instruction>(U);
++          return Operand && Mixed.contains(Operand);
++        }))
++      continue;
++    Last = &I;
++    Length = Count;
++    if (!isPowerOf2_32(memoriesOf(PT->get(&I))))
++      Mixed.insert(&I);
++  }
++  if (Last->isTerminator() || Length > CopyLimit)
++    return false;
++  for (const Instruction *I : Mixed)
++    for (const User *U : I->users()) {
++      auto *Next = cast<Instruction>(U);
++      if (Next->getParent() != Merge.getParent() || isa<PHINode>(Next) ||
++          Last->comesBefore(Next))
++        return false;
++    }
++
++  auto *Phi = dyn_cast<PHINode>(&Merge);
++  if (auto *Select = dyn_cast<SelectInst>(&Merge)) {
++    BasicBlock *True = nullptr, *False = nullptr;
++    SplitBlockAndInsertIfThenElse(Select->getCondition(), Select, &True,
++                                  &False);
++    Phi = PHINode::Create(Plain, 2, Select->getName(),
++                          Select->getParent()->begin());
++    Phi->addIncoming(Select->getTrueValue(), True);
++    Phi->addIncoming(Select->getFalseValue(), False);
++    if (Last == Select)
++      Last = Phi;
++    Select->replaceAllUsesWith(Phi);
++    Select->eraseFromParent();
++  }
++
++  // What the copied instructions define for the rest of the function.
++  BasicBlock *Block = Phi->getParent();
++  BasicBlock *Rest = SplitBlock(Block, Last->getNextNode());
++  SmallVector<std::pair<PHINode *, Instruction *>, 4> Results;
++  for (Instruction &I : *Block) {
++    SmallVector<Use *, 4> Outside;
++    for (Use &U : I.uses()) {
++      auto *User = cast<Instruction>(U.getUser());
++      if (User->getParent() != Block || isa<PHINode>(User))
++        Outside.push_back(&U);
++    }
++    if (Outside.empty())
++      continue;
++    auto *Result = PHINode::Create(I.getType(), 2, "", Rest->begin());
++    Result->addIncoming(&I, Block);
++    for (Use *U : Outside)
++      U->set(Result);
++    Results.push_back({Result, &I});
++  }
++
++  MapVector<MemoryMask, SmallSetVector<BasicBlock *, 4>> Ways;
++  for (auto [Value, From] : llvm::zip(Phi->incoming_values(), Phi->blocks())) {
++    MemoryMask Mask = Memories(Value);
++    Ways[Mask ? Mask : First].insert(From);
++  }
++  for (auto &Way : drop_begin(Ways)) {
++    const SmallSetVector<BasicBlock *, 4> &Froms = Way.second;
++    ValueToValueMapTy Map;
++    BasicBlock *Copy = CloneBasicBlock(Block, Map, "", Block->getParent());
++    Copy->moveAfter(Block);
++    const RemapFlags Flags =
++        RF_NoModuleLevelChanges | RF_IgnoreMissingLocals;
++    for (Instruction &I : *Copy) {
++      RemapInstruction(&I, Map, Flags);
++      RemapDbgRecordRange(&M, I.getDbgRecordRange(), Map, Flags);
++    }
++    for (BasicBlock *From : Froms)
++      From->getTerminator()->replaceSuccessorWith(Block, Copy);
++    auto KeepWays = [&](BasicBlock *BB, bool Moved) {
++      for (PHINode &P : BB->phis())
++        for (unsigned N = P.getNumIncomingValues(); N--;)
++          if (Froms.contains(P.getIncomingBlock(N)) != Moved)
++            P.removeIncomingValue(N, /*DeletePHIIfEmpty=*/false);
++    };
++    KeepWays(Copy, true);
++    KeepWays(Block, false);
++    for (auto [Result, I] : Results)
++      Result->addIncoming(cast<Instruction>(Map.lookup(I)), Copy);
++  }
++  return true;
++}
++
++// Gives the callers of F that pass different memories their own copies of it.
++bool MemoryModel::copyFunction(Function &F, ArrayRef<unsigned> Arguments) {
++  if (!F.hasLocalLinkage() || F.getInstructionCount() > CopyLimit)
++    return false;
++  std::map<Signature, SmallVector<CallBase *, 4>> Groups;
++  // Callers through a pointer stay with F.
++  bool Kept = false;
++  for (Use &U : F.uses()) {
++    auto *Call = dyn_cast<CallBase>(U.getUser());
++    if (!Call || !Call->isCallee(&U)) {
++      Kept = true;
++      continue;
++    }
++    if (Call->getFunction() == &F)
++      continue; // goes with the copy it is in
++    Signature Key;
++    bool Mixed = false;
++    for (unsigned N : Arguments) {
++      SmallVector<Type *, 4> Types;
++      ComputeValueTypes(DL, F.getArg(N)->getType(), Types);
++      for (unsigned Leaf = 0; Leaf != Types.size(); ++Leaf)
++        signature(PT->get(Call->getArgOperand(N), Leaf), SignatureDepth, Mixed,
++                  Key);
++    }
++    Groups[Key].push_back(Call);
++  }
++  if (Groups.size() + Kept < 2)
++    return false;
++
++  auto [Origin, New] = Origins.try_emplace(&F, NextOrigin);
++  NextOrigin += New;
++  unsigned Number = Origin->second;
++  const Signature *Own = nullptr;
++  for (auto It = Copies.begin(); It != Copies.end();) {
++    if (It->second != &F) {
++      ++It;
++      continue;
++    }
++    if (auto Group = Groups.find(It->first.second); Group != Groups.end())
++      Own = &Group->first;
++    It = Copies.erase(It);
++  }
++  if (!Kept && !Own)
++    for (auto &[Key, Callers] : Groups)
++      if (!Own && !Copies.count({Number, Key}))
++        Own = &Key;
++  for (auto &[Key, Callers] : Groups) {
++    Function *&Copy = Copies[{Number, Key}];
++    if (!Kept && &Key == Own) {
++      Copy = &F;
++      continue;
++    }
++    if (!Copy) {
++      ValueToValueMapTy Map;
++      Copy = CloneFunction(&F, Map);
++      Origins[Copy] = Number;
++      for (Instruction &I : instructions(*Copy))
++        if (auto *Call = dyn_cast<CallBase>(&I);
++            Call && Call->getCalledOperand() == &F)
++          Call->setCalledFunction(Copy);
++    }
++    for (CallBase *Call : Callers)
++      Call->setCalledFunction(Copy);
++  }
++  if (!Kept && !Own) {
++    Origins.erase(&F);
++    F.replaceAllUsesWith(PoisonValue::get(F.getType())); // calls of itself
++    F.eraseFromParent();
++  }
++  return true;
++}
++
++//===----------------------------------------------------------------------===//
++// Messages
++//===----------------------------------------------------------------------===//
++
++std::string MemoryModel::nameOf(const Value *V) {
++  return demangle(V->getName());
++}
++
++std::string MemoryModel::describe(const Object &O) const {
++  switch (O.Kind) {
++  case Object::Unknown:
++    return "an address that is not known when linking";
++  case Object::Fixed:
++    return "address 0x" + utohexstr(O.Address, /*LowerCase=*/true);
++  case Object::Code:
++    return "function '" + nameOf(O.V) + "'";
++  case Object::Local: {
++    auto *Local = cast<AllocaInst>(O.V);
++    return (Local->hasName() ? "local '" + nameOf(Local) + "'" : "a local") +
++           " of '" + nameOf(Local->getFunction()) + "'";
++  }
++  case Object::Global:
++    break;
++  }
++  auto *GV = cast<GlobalVariable>(O.V);
++  if (!GV->isConstant())
++    return "static '" + nameOf(GV) + "'";
++  std::string Result = "constant '" + nameOf(GV) + "'";
++  // rustc names string literals by a hash. Show what they say.
++  const Constant *Init = GV->hasInitializer() ? GV->getInitializer() : nullptr;
++  while (Init && isa<ConstantStruct>(Init) && Init->getNumOperands() == 1)
++    Init = cast<Constant>(Init->getOperand(0));
++  if (auto *Bytes = dyn_cast_or_null<ConstantDataSequential>(Init);
++      Bytes && Bytes->isString()) {
++    StringRef Text = Bytes->getAsString();
++    if (llvm::all_of(Text, [](char Ch) {
++          return isPrint(Ch) || Ch == '\n' || !Ch;
++        })) {
++      std::string Shown;
++      raw_string_ostream OS(Shown);
++      printEscapedString(Text.take_front(24), OS);
++      Result += " (\"" + Shown + (Text.size() > 24 ? "...\")" : "\")");
++    }
++  }
++  return Result;
++}
++
++std::string MemoryModel::whyOnStack(const PointerSet &Set) const {
++  for (auto [Id, At] : Set) {
++    const Object &O = PT->object(Id);
++    if (O.Kind != Object::Local)
++      continue;
++    const Function *F = cast<Instruction>(O.V)->getFunction();
++    if (auto It = Reentrant.find(F); RAM == XData && It != Reentrant.end())
++      return "; '" + nameOf(F) + "' can be active more than once (" +
++             It->second + "), so its locals have no fixed place in XDATA";
++  }
++  return "";
++}
++
++void MemoryModel::error(const Instruction &I, const Twine &Message) {
++  Failed = true;
++  std::string Place;
++  if (const DebugLoc &Loc = I.getDebugLoc())
++    Place =
++        (" (" + Loc->getFilename() + ":" + Twine(Loc.getLine()) + ")").str();
++  C.emitError("in '" + nameOf(I.getFunction()) + "'" + Place + ": " + Message);
++}
++
++void MemoryModel::reportConflict(const Access &A) {
++  const PointerSet &Set = PT->get(A.I->getOperand(A.Operand));
++  // Name one object of each of two memories, a constant first.
++  const Object *First = nullptr, *Second = nullptr;
++  for (auto [Id, At] : Set) {
++    const Object &O = PT->object(Id);
++    if (!isDangling(O) && (!First || memoryOf(O) == Code))
++      First = &O;
++  }
++  for (auto [Id, At] : Set) {
++    const Object &O = PT->object(Id);
++    if (!isDangling(O) && memoryOf(O) != memoryOf(*First))
++      Second = &O;
++  }
++  error(*A.I, "a plain pointer can mean " + describe(*First) + " in " +
++                  memoryName(memoryOf(*First)) + " or " + describe(*Second) +
++                  " in " + memoryName(memoryOf(*Second)) +
++                  "; it must have one memory" + whyOnStack(Set));
++}
++
++//===----------------------------------------------------------------------===//
++// Rewriting
++//===----------------------------------------------------------------------===//
++
++void MemoryModel::check() {
++  for (Function &F : M) {
++    forEachAccess(F, [&](Access A) {
++      const PointerSet &Set = PT->get(A.I->getOperand(A.Operand));
++      MemoryMask Mask = memoriesOf(Set);
++      if (!isPowerOf2_32(Mask)) {
++        reportConflict(A);
++        return;
++      }
++      for (auto [Id, At] : Set) {
++        const Object &O = PT->object(Id);
++        if (O.Kind == Object::Fixed && RAM == IData && O.Address > 0xff) {
++          error(*A.I, describe(O) + " is outside of internal RAM, which plain "
++                                    "pointers mean in this program");
++          return;
++        }
++        if (A.Writes && Mask == 1u << Code && !isDangling(O)) {
++          error(*A.I, "writes to " + describe(O) + " in CODE");
++          return;
++        }
++      }
++    });
++    for (Instruction &I : instructions(F)) {
++      auto *Call = dyn_cast<CallBase>(&I);
++      if (!Call || !PT->leavesModule(*Call))
++        continue;
++      for (const Use &Actual : Call->args()) {
++        if (Actual->getType() != Plain)
++          continue;
++        const PointerSet &Set = PT->get(Actual);
++        for (auto [Id, At] : Set) {
++          const Object &O = PT->object(Id);
++          if (O.Kind == Object::Code || isDangling(O) || memoryOf(O) == RAM)
++            continue;
++          error(I, "passes a plain pointer to " + describe(O) + " in " +
++                       memoryName(memoryOf(O)) +
++                       " to code outside the program, which expects " +
++                       memoryName(RAM) + whyOnStack(Set));
++          break;
++        }
++      }
++    }
++  }
++}
++
++// Mode xdata: gives each local its place in one global. A frame begins behind
++// the frames of all functions that can be active below it.
++void MemoryModel::placeLocals() {
++  struct Frame {
++    SmallVector<std::pair<AllocaInst *, uint64_t>, 8> Locals;
++    uint64_t Size = 0, Start = 0;
++    Align Alignment;
++  };
++  SmallVector<Frame, 0> Frames(Numbers.size());
++  Align Alignment;
++  bool Any = false;
++  for (auto [F, N] : Numbers) {
++    if (Reentrant.contains(F))
++      continue;
++    for (Instruction &I : instructions(*const_cast<Function *>(F)))
++      if (auto *Local = dyn_cast<AllocaInst>(&I)) {
++        Frame &Own = Frames[N];
++        Own.Size = alignTo(Own.Size, Local->getAlign());
++        Own.Locals.push_back({Local, Own.Size});
++        Own.Size += Local->getAllocationSize(DL)->getFixedValue();
++        Own.Alignment = std::max(Own.Alignment, Local->getAlign());
++        Alignment = std::max(Alignment, Own.Alignment);
++        Any = true;
++      }
++  }
++  if (!Any)
++    return;
++
++  auto Settle = [&] {
++    for (bool Moved = true; Moved;) {
++      Moved = false;
++      for (unsigned From = 0; From != Frames.size(); ++From)
++        for (unsigned To : Calls[From]) {
++          uint64_t Start = alignTo(Frames[From].Start + Frames[From].Size,
++                                   Frames[To].Alignment);
++          // Around a cycle every frame is empty, so this ends.
++          if (Frames[To].Start < Start) {
++            Frames[To].Start = Start;
++            Moved = true;
++          }
++        }
++    }
++  };
++  // Interrupts can come at any time, so what they reach begins behind all that
++  // was placed before. The same holds for every function that code outside the
++  // module can call, as it is not known when it does.
++  BitVector Placed(Frames.size());
++  uint64_t End = 0;
++  for (auto [F, N] : Numbers) {
++    if (!PT->canBeCalledFromOutside(*F))
++      continue;
++    Frames[N].Start =
++        std::max(Frames[N].Start, alignTo(End, Frames[N].Alignment));
++    Settle();
++    Placed.set(N);
++    Placed |= Reaches[N];
++    for (unsigned Other : Placed.set_bits())
++      End = std::max(End, Frames[Other].Start + Frames[Other].Size);
++  }
++  // The rest is never called.
++  for (const Frame &Other : Frames)
++    End = std::max(End, Other.Start + Other.Size);
++
++  auto *Ty = ArrayType::get(Type::getInt8Ty(C), End);
++  auto *Arena = new GlobalVariable(
++      M, Ty, /*isConstant=*/false, GlobalValue::InternalLinkage,
++      ConstantAggregateZero::get(Ty), "__mcs51_locals", nullptr,
++      GlobalValue::NotThreadLocal, XData);
++  Arena->setAlignment(Alignment);
++  for (Frame &Own : Frames)
++    for (auto [Local, Offset] : Own.Locals) {
++      Constant *Place = ConstantExpr::getInBoundsGetElementPtr(
++          Type::getInt8Ty(C), Arena,
++          ConstantInt::get(Type::getInt16Ty(C), Own.Start + Offset));
++      Place = ConstantExpr::getAddrSpaceCast(Place, Plain);
++      for (User *U : make_early_inc_range(Local->users())) {
++        if (isa<AddrSpaceCastInst>(U))
++          U->replaceAllUsesWith(Place);
++        cast<Instruction>(U)->eraseFromParent();
++      }
++      Local->eraseFromParent();
++    }
++}
++
++// The address of Pointer in internal RAM. Its arithmetic is repeated in eight
++// bits, back to the values that only exist as plain pointers.
++Value *MemoryModel::narrow(Value *Pointer) {
++  if (Value *Known = Narrow.lookup(Pointer))
++    return Known;
++  auto *Target = PointerType::get(C, IData);
++  if (auto *Constant = dyn_cast<llvm::Constant>(Pointer)) {
++    if (Constant->isNullValue())
++      return ConstantPointerNull::get(Target);
++    return ConstantExpr::getAddrSpaceCast(Constant, Target);
++  }
++  if (auto *Cast = dyn_cast<AddrSpaceCastInst>(Pointer);
++      Cast && Cast->getSrcAddressSpace() == IData)
++    return Cast->getPointerOperand();
++  if (auto *Phi = dyn_cast<PHINode>(Pointer)) {
++    auto *Result = PHINode::Create(Target, Phi->getNumIncomingValues(),
++                                   Phi->getName(), Phi->getIterator());
++    Narrow[Pointer] = Result;
++    for (unsigned N = 0; N != Phi->getNumIncomingValues(); ++N)
++      Result->addIncoming(narrow(Phi->getIncomingValue(N)),
++                          Phi->getIncomingBlock(N));
++    return Result;
++  }
++  Value *Result = nullptr;
++  if (auto *GEP = dyn_cast<GetElementPtrInst>(Pointer)) {
++    Value *Base = narrow(GEP->getPointerOperand());
++    SmallVector<Value *, 4> Indices(GEP->indices());
++    Result = IRBuilder<>(GEP).CreateGEP(GEP->getSourceElementType(), Base,
++                                        Indices, GEP->getName());
++  } else if (auto *Select = dyn_cast<SelectInst>(Pointer)) {
++    Value *True = narrow(Select->getTrueValue());
++    Value *False = narrow(Select->getFalseValue());
++    Result = IRBuilder<>(Select).CreateSelect(Select->getCondition(), True,
++                                              False, Select->getName());
++  } else {
++    BasicBlock::iterator At;
++    if (auto *A = dyn_cast<Argument>(Pointer))
++      At = A->getParent()->getEntryBlock().getFirstInsertionPt();
++    else
++      At = *cast<Instruction>(Pointer)->getInsertionPointAfterDef();
++    Result = new AddrSpaceCastInst(Pointer, Target, Pointer->getName(), At);
++  }
++  Narrow[Pointer] = Result;
++  return Result;
++}
++
++Value *MemoryModel::inMemory(Value *Pointer, unsigned Memory, Instruction &At) {
++  if (Memory == IData)
++    return narrow(Pointer);
++  return IRBuilder<>(&At).CreateAddrSpaceCast(Pointer,
++                                              PointerType::get(C, Memory));
++}
++
++// The block functions of the runtime library take XDATA. For every other pair
++// of memories the program gets a function of its own.
++Function *MemoryModel::getHelper(MemoryFunction Kind, unsigned Dst,
++                                 unsigned Src, Type *LengthTy, bool Volatile) {
++  StringRef Names[] = {"", "copy", "move", "set", "compare"};
++  std::string Name = ("__mcs51_" + Names[unsigned(Kind)] + "_" + Twine(Dst) +
++                      "_" + Twine(Src) + "_" +
++                      Twine(LengthTy->getIntegerBitWidth()) +
++                      (Volatile ? "_volatile" : ""))
++                         .str();
++  if (Function *Known = M.getFunction(Name))
++    return Known;
++  Type *I8 = Type::getInt8Ty(C);
++  Type *DstTy = PointerType::get(C, Dst);
++  Type *SrcTy = Kind == MemoryFunction::Set ? I8 : PointerType::get(C, Src);
++  bool Compares = Kind == MemoryFunction::Compare;
++  auto *F = Function::Create(
++      FunctionType::get(Compares ? I8 : Type::getVoidTy(C),
++                        {DstTy, SrcTy, LengthTy}, false),
++      GlobalValue::InternalLinkage, Name, M);
++  F->addFnAttrs(AttrBuilder(C)
++                    .addAttribute(Attribute::NoInline)
++                    .addAttribute(Attribute::NoUnwind)
++                    .addAttribute(Attribute::MinSize)
++                    .addAttribute(Attribute::OptimizeForSize));
++  auto *Entry = BasicBlock::Create(C, "", F);
++  auto *Exit = BasicBlock::Create(C, "", F);
++  IRBuilder<> B(Exit);
++  if (Compares)
++    B.CreateRet(ConstantInt::get(I8, 0));
++  else
++    B.CreateRetVoid();
++
++  Constant *Zero = ConstantInt::get(LengthTy, 0);
++  Constant *One = ConstantInt::get(LengthTy, 1);
++  // Walks from First by Step until Length bytes are done.
++  auto Loop = [&](BasicBlock *Before, Value *DstFirst, Value *SrcFirst,
++                  int Step) {
++    auto *Head = BasicBlock::Create(C, "", F, Exit);
++    auto *Body = BasicBlock::Create(C, "", F, Exit);
++    B.SetInsertPoint(Head);
++    PHINode *Left = B.CreatePHI(LengthTy, 2);
++    PHINode *To = B.CreatePHI(DstTy, 2);
++    PHINode *From = B.CreatePHI(SrcTy, 2);
++    B.CreateCondBr(B.CreateICmpEQ(Left, Zero), Exit, Body);
++    B.SetInsertPoint(Body);
++    Value *Byte = From;
++    if (Kind != MemoryFunction::Set)
++      Byte = B.CreateLoad(I8, From, Volatile);
++    BasicBlock *Latch = Body;
++    if (Compares) {
++      Value *Other = B.CreateLoad(I8, To, Volatile);
++      Latch = BasicBlock::Create(C, "", F, Exit);
++      auto *Differ = BasicBlock::Create(C, "", F, Exit);
++      B.CreateCondBr(B.CreateICmpEQ(Other, Byte), Latch, Differ);
++      B.SetInsertPoint(Differ);
++      B.CreateRet(B.CreateSelect(B.CreateICmpULT(Other, Byte),
++                                 ConstantInt::getSigned(I8, -1),
++                                 ConstantInt::get(I8, 1)));
++      B.SetInsertPoint(Latch);
++    } else {
++      B.CreateStore(Byte, To, Volatile);
++    }
++    Constant *Next = ConstantInt::getSigned(I8, Step);
++    Value *NextTo = B.CreateGEP(I8, To, Next);
++    Value *NextFrom =
++        Kind == MemoryFunction::Set ? From : B.CreateGEP(I8, From, Next);
++    Value *NextLeft = B.CreateSub(Left, One);
++    B.CreateBr(Head);
++    Left->addIncoming(F->getArg(2), Before);
++    Left->addIncoming(NextLeft, Latch);
++    To->addIncoming(DstFirst, Before);
++    To->addIncoming(NextTo, Latch);
++    From->addIncoming(SrcFirst, Before);
++    From->addIncoming(NextFrom, Latch);
++    return Head;
++  };
++  BasicBlock *Forward = Loop(Entry, F->getArg(0), F->getArg(1), 1);
++  B.SetInsertPoint(Entry);
++  if (Kind != MemoryFunction::Move) {
++    B.CreateBr(Forward);
++    return F;
++  }
++  auto *Back = BasicBlock::Create(C, "", F, Exit);
++  B.CreateCondBr(B.CreateICmpULE(F->getArg(0), F->getArg(1)), Forward, Back);
++  B.SetInsertPoint(Back);
++  Value *Last = B.CreateSub(F->getArg(2), One);
++  Value *DstLast = B.CreateGEP(I8, F->getArg(0), Last);
++  Value *SrcLast = B.CreateGEP(I8, F->getArg(1), Last);
++  BasicBlock *Backward = Loop(Back, DstLast, SrcLast, -1);
++  B.SetInsertPoint(Back);
++  B.CreateBr(Backward);
++  return F;
++}
++
++void MemoryModel::rewriteBlockOperation(CallBase &Call, unsigned DstMemory,
++                                        unsigned SrcMemory) {
++  auto *Intrinsic = dyn_cast<MemIntrinsic>(&Call);
++  MemoryFunction Kind = isa<MemSetInst>(Call)    ? MemoryFunction::Set
++                        : isa<MemMoveInst>(Call) ? MemoryFunction::Move
++                        : Intrinsic              ? MemoryFunction::Copy
++                                                 : getMemoryFunction(Call);
++  bool Set = Kind == MemoryFunction::Set;
++  bool Volatile = Intrinsic && Intrinsic->isVolatile();
++  if (DstMemory == XData && (Set || SrcMemory == XData) && !Volatile)
++    return; // the runtime library
++  if (Set)
++    SrcMemory = 0;
++  if (Kind == MemoryFunction::Move && DstMemory != SrcMemory)
++    Kind = MemoryFunction::Copy;
++
++  IRBuilder<> B(&Call);
++  Value *Dst = inMemory(Call.getArgOperand(0), DstMemory, Call);
++  Value *Src = Call.getArgOperand(1);
++  Value *Length = Call.getArgOperand(2);
++  auto *Known = dyn_cast<ConstantInt>(Length);
++  Src = Set ? B.CreateIntCast(Src, B.getInt8Ty(), false)
++            : inMemory(Src, SrcMemory, Call);
++  if (Known && Known->getValue().ule(InlineBytes) &&
++      Kind != MemoryFunction::Compare) {
++    SmallVector<Value *, InlineBytes> Bytes;
++    auto At = [&](Value *Pointer, unsigned N) {
++      return B.CreateGEP(B.getInt8Ty(), Pointer, B.getInt8(N));
++    };
++    for (unsigned N = 0; N != Known->getZExtValue(); ++N)
++      Bytes.push_back(Set ? Src
++                          : B.CreateLoad(B.getInt8Ty(), At(Src, N), Volatile));
++    for (auto [N, Byte] : llvm::enumerate(Bytes))
++      B.CreateStore(Byte, At(Dst, N), Volatile);
++  } else {
++    // Internal RAM has 256 bytes, none of which is part of an object as large.
++    bool Short = DstMemory == IData || SrcMemory == IData ||
++                 (Known && Known->getValue().ule(255));
++    Type *LengthTy = Short ? B.getInt8Ty() : B.getInt16Ty();
++    CallInst *New = B.CreateCall(
++        getHelper(Kind, DstMemory, SrcMemory, LengthTy, Volatile),
++        {Dst, Src, B.CreateZExtOrTrunc(Length, LengthTy)});
++    if (Kind == MemoryFunction::Compare)
++      Call.replaceAllUsesWith(B.CreateSExtOrTrunc(New, Call.getType()));
++  }
++  if (!Call.getType()->isVoidTy() && Kind != MemoryFunction::Compare)
++    Call.replaceAllUsesWith(Call.getArgOperand(0));
++  Call.eraseFromParent();
++}
++
++void MemoryModel::rewriteAccesses() {
++  // Decide first: the rewriting makes values that the analysis has not seen.
++  SmallVector<std::pair<Access, unsigned>, 0> Accesses;
++  for (Function &F : M)
++    forEachAccess(F, [&](Access A) {
++      MemoryMask Mask = memoriesOf(PT->get(A.I->getOperand(A.Operand)));
++      Accesses.push_back({A, Log2_32(Mask)});
++    });
++  SmallMapVector<CallBase *, std::pair<unsigned, unsigned>, 8> Blocks;
++  for (auto [A, Memory] : Accesses) {
++    if (auto *Call = dyn_cast<CallBase>(A.I)) {
++      auto &[Dst, Src] = Blocks[Call];
++      (A.Operand ? Src : Dst) = Memory;
++      continue;
++    }
++    A.I->setOperand(A.Operand,
++                    inMemory(A.I->getOperand(A.Operand), Memory, *A.I));
++  }
++  for (auto &[Call, Memories] : Blocks)
++    rewriteBlockOperation(*Call, Memories.first, Memories.second);
++}
++
++// Two pointers into internal RAM are equal when their low bytes are.
++void MemoryModel::rewriteCompares() {
++  SmallVector<ICmpInst *, 8> Compares;
++  auto IsInternal = [&](Value *V) {
++    if (isa<ConstantPointerNull>(V))
++      return true;
++    const PointerSet &Set = PT->get(V);
++    return !Set.empty() && memoriesOf(Set) == 1u << IData &&
++           llvm::none_of(Set, [&](const auto &E) {
++             return PT->object(E.first).Kind == Object::Unknown;
++           });
++  };
++  for (Function &F : M)
++    for (Instruction &I : instructions(F))
++      if (auto *Compare = dyn_cast<ICmpInst>(&I);
++          Compare && Compare->getOperand(0)->getType() == Plain &&
++          IsInternal(Compare->getOperand(0)) &&
++          IsInternal(Compare->getOperand(1)))
++        Compares.push_back(Compare);
++  for (ICmpInst *Compare : Compares) {
++    Value *L = narrow(Compare->getOperand(0));
++    Value *R = narrow(Compare->getOperand(1));
++    Compare->replaceAllUsesWith(
++        IRBuilder<>(Compare).CreateICmp(Compare->getPredicate(), L, R));
++    Compare->eraseFromParent();
++  }
++}
++
++void MemoryModel::moveGlobals() {
++  for (GlobalVariable &GV : make_early_inc_range(M.globals())) {
++    if (GV.getAddressSpace() != Default || GV.getName().starts_with("llvm."))
++      continue;
++    auto *Moved = new GlobalVariable(
++        M, GV.getValueType(), GV.isConstant(), GV.getLinkage(), nullptr, "",
++        &GV, GV.getThreadLocalMode(), memoryOf(GV),
++        GV.isExternallyInitialized());
++    Moved->copyAttributesFrom(&GV);
++    // The preferred alignment of a type is for faster accesses. Here it would
++    // only cost memory.
++    if (!GV.getAlign())
++      Moved->setAlignment(DL.getABITypeAlign(GV.getValueType()));
++    Moved->copyMetadata(&GV, 0);
++    Moved->setComdat(GV.getComdat());
++    if (GV.hasInitializer()) {
++      Constant *Init = GV.getInitializer();
++      Moved->setInitializer(isa<UndefValue>(Init)
++                                ? Constant::getNullValue(Init->getType())
++                                : Init);
++    }
++    Moved->takeName(&GV);
++    GV.replaceAllUsesWith(ConstantExpr::getAddrSpaceCast(Moved, Plain));
++    GV.eraseFromParent();
++  }
++}
++
++void MemoryModel::run() {
++  copyByValArguments();
++  dropAlignment();
++  castLocals();
++  for (unsigned Round = 0; !Failed; ++Round) {
++    PT = std::make_unique<PointsTo>(M);
++    buildCallGraph();
++    findReentrant();
++    if (RAM == IData)
++      Reentrant.clear();
++    SmallVector<Access, 8> Conflicts;
++    for (Function &F : M)
++      forEachAccess(F, [&](Access A) {
++        if (!isPowerOf2_32(memoriesOf(PT->get(A.I->getOperand(A.Operand)))))
++          Conflicts.push_back(A);
++      });
++    if (Conflicts.empty() || Round == MaxRounds || !resolve(Conflicts)) {
++      check();
++      break;
++    }
++  }
++  if (Failed) {
++    // Nothing is written after an error. Selecting instructions for these
++    // functions would stop with a message that hides the ones above.
++    for (Function &F : M)
++      if (!F.isDeclaration())
++        F.deleteBody();
++    return;
++  }
++  rewriteAccesses();
++  if (RAM == IData)
++    rewriteCompares();
++  else
++    placeLocals();
++  moveGlobals();
++  // The hardware stack keeps no alignment.
++  for (Function &F : M)
++    for (Instruction &I : instructions(F))
++      if (auto *Local = dyn_cast<AllocaInst>(&I))
++        Local->setAlignment(Align(1));
++  for (Function &F : M)
++    for (BasicBlock &BB : F) {
++      DeleteDeadPHIs(&BB);
++      SimplifyInstructionsInBlock(&BB);
++    }
++}
++
++namespace {
++class MCS51MemoryModel final : public ModulePass {
++public:
++  static char ID;
++  MCS51MemoryModel() : ModulePass(ID) {}
++
++  StringRef getPassName() const override {
++    return "MCS-51 memory of plain pointers";
++  }
++
++  bool runOnModule(Module &M) override {
++    MemoryModel(M).run();
++    return true;
++  }
++};
++} // namespace
++
++char MCS51MemoryModel::ID = 0;
++
++ModulePass *llvm::createMCS51MemoryModelPass() {
++  return new MCS51MemoryModel();
++}
+diff --git a/llvm/lib/Target/MCS51/MCS51PointsTo.cpp b/llvm/lib/Target/MCS51/MCS51PointsTo.cpp
+new file mode 100644
+index 000000000..cb4eff28f
+--- /dev/null
++++ b/llvm/lib/Target/MCS51/MCS51PointsTo.cpp
+@@ -0,0 +1,665 @@
++//===-- MCS51PointsTo.cpp - objects a plain pointer can reach -------------===//
++//
++// Part of the LLVM Project, under the Apache License v2.0 with LLVM Exceptions.
++// See https://llvm.org/LICENSE.txt for license information.
++// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
++//
++//===----------------------------------------------------------------------===//
++
++#include "MCS51PointsTo.h"
++#include "llvm/ADT/SmallPtrSet.h"
++#include "llvm/ADT/StringSwitch.h"
++#include "llvm/Analysis/ValueTracking.h"
++#include "llvm/CodeGen/Analysis.h"
++#include "llvm/IR/Constants.h"
++#include "llvm/IR/InstIterator.h"
++#include "llvm/IR/Instructions.h"
++#include "llvm/IR/IntrinsicInst.h"
++#include "llvm/IR/Module.h"
++#include "llvm/IR/Operator.h"
++#include "llvm/Support/KnownBits.h"
++#include <numeric>
++
++using namespace llvm;
++using namespace llvm::MCS51;
++
++// Fields recorded for one object before their positions are given up.
++static constexpr unsigned MaxFields = 256;
++
++Position Position::get(int64_t Base, uint64_t Stride) {
++  if (Stride) {
++    Base %= static_cast<int64_t>(Stride);
++    if (Base < 0)
++      Base += Stride;
++  }
++  return {Base, Stride};
++}
++
++Position Position::operator+(Position O) const {
++  return get(Base + O.Base, std::gcd(Stride, O.Stride));
++}
++
++Position Position::operator-(Position O) const {
++  return get(Base - O.Base, std::gcd(Stride, O.Stride));
++}
++
++Position Position::join(Position O) const {
++  uint64_t Distance = Base > O.Base ? Base - O.Base : O.Base - Base;
++  return get(Base, std::gcd(std::gcd(Stride, O.Stride), Distance));
++}
++
++bool Position::overlaps(uint64_t Width, Position O, uint64_t OWidth) const {
++  uint64_t Common = std::gcd(Stride, O.Stride);
++  int64_t Distance = O.Base - Base;
++  if (!Common)
++    return Distance < static_cast<int64_t>(Width) &&
++           -Distance < static_cast<int64_t>(OWidth);
++  uint64_t Ahead = get(Distance, Common).Base;
++  return Ahead < Width || Common - Ahead < OWidth;
++}
++
++bool PointerSet::contains(unsigned Id) const {
++  return llvm::any_of(Elements, [&](const auto &E) { return E.first == Id; });
++}
++
++bool PointerSet::add(unsigned Id, Position P) {
++  auto It = llvm::lower_bound(
++      Elements, Id, [](const auto &E, unsigned I) { return E.first < I; });
++  if (It == Elements.end() || It->first != Id) {
++    Elements.insert(It, {Id, P});
++    return true;
++  }
++  Position Joined = It->second.join(P);
++  if (Joined == It->second)
++    return false;
++  It->second = Joined;
++  return true;
++}
++
++bool PointerSet::merge(const PointerSet &O, Position Shift) {
++  bool Changed = false;
++  for (auto [Id, P] : O)
++    Changed |= add(Id, P + Shift);
++  return Changed;
++}
++
++MemoryFunction MCS51::getMemoryFunction(const CallBase &Call) {
++  const auto *F = dyn_cast<Function>(Call.getCalledOperand());
++  if (!F || F->hasLocalLinkage() || Call.arg_size() != 3 ||
++      !Call.getArgOperand(0)->getType()->isPointerTy() ||
++      !Call.getArgOperand(2)->getType()->isIntegerTy())
++    return MemoryFunction::None;
++  auto Kind = StringSwitch<MemoryFunction>(F->getName())
++                  .Case("memcpy", MemoryFunction::Copy)
++                  .Case("memmove", MemoryFunction::Move)
++                  .Case("memset", MemoryFunction::Set)
++                  .Cases({"memcmp", "bcmp"}, MemoryFunction::Compare)
++                  .Default(MemoryFunction::None);
++  bool TwoPointers = Call.getArgOperand(1)->getType()->isPointerTy();
++  return TwoPointers == (Kind != MemoryFunction::Set) ? Kind
++                                                      : MemoryFunction::None;
++}
++
++ArrayRef<std::pair<Type *, uint64_t>> PointsTo::leaves(Type *Ty) {
++  auto [It, New] = Leaves.try_emplace(Ty);
++  if (New && Ty->isSized() && !Ty->isVoidTy()) {
++    SmallVector<Type *, 4> Types;
++    SmallVector<TypeSize, 4> Offsets;
++    ComputeValueTypes(DL, Ty, Types, &Offsets);
++    for (auto [T, O] : llvm::zip(Types, Offsets))
++      It->second.push_back({T, O.getFixedValue()});
++  }
++  return It->second;
++}
++
++unsigned PointsTo::addObject(Object O) {
++  Objects.push_back(O);
++  Contents.emplace_back();
++  if (O.V)
++    Ids[O.V] = Objects.size() - 1;
++  return Objects.size() - 1;
++}
++
++unsigned PointsTo::fixedObject(uint64_t Address) {
++  auto [It, New] = FixedIds.try_emplace(Address);
++  if (New)
++    It->second = addObject({Object::Fixed, nullptr, Address});
++  return It->second;
++}
++
++PointsTo::PointsTo(const Module &M) : M(M), DL(M.getDataLayout()) {
++  addObject({Object::Unknown}); // number 0 means none
++  addObject({Object::Unknown});
++  for (const GlobalVariable &GV : M.globals())
++    addObject({Object::Global, &GV});
++  for (const Function &F : M) {
++    addObject({Object::Code, &F});
++    for (const Instruction &I : instructions(F))
++      if (isa<AllocaInst>(I))
++        addObject({Object::Local, &I});
++  }
++  for (const GlobalVariable &GV : M.globals()) {
++    // The lists of kept symbols hold addresses that nothing loads.
++    if (GV.getName().starts_with("llvm."))
++      continue;
++    if (GV.hasInitializer())
++      initialize(Ids[&GV], GV.getInitializer(), 0);
++    if (!GV.hasLocalLinkage())
++      EscapedPointers.add(Ids[&GV], Position::any());
++  }
++  for (const GlobalAlias &Alias : M.aliases())
++    if (!Alias.hasLocalLinkage())
++      EscapedPointers.merge(get(&Alias), Position::any());
++
++  do {
++    do {
++      Changed = false;
++      for (unsigned Id = 1; Id != Objects.size(); ++Id)
++        if (EscapedPointers.contains(Id)) {
++          Changed |= Escaped.insert(Id).second;
++          for (const Field &F : Contents[Id])
++            Changed |= EscapedPointers.merge(F.Set, Position::any());
++        }
++      for (const Function &F : M) {
++        if (canBeCalledFromOutside(F))
++          enter(F);
++        for (const Instruction &I : instructions(F))
++          visit(I);
++      }
++    } while (Changed);
++    seedNumbers();
++  } while (Changed);
++}
++
++const PointerSet &PointsTo::get(const Value *V, unsigned Leaf) {
++  auto *C = dyn_cast<Constant>(V);
++  if (!C)
++    return Values[{V, Leaf}];
++  auto It = Constants.find({V, Leaf});
++  if (It == Constants.end())
++    It = Constants.try_emplace({V, Leaf}, evaluate(C, Leaf)).first;
++  return It->second;
++}
++
++ArrayRef<const Function *> PointsTo::callees(const CallBase &Call) const {
++  auto It = Callees.find(&Call);
++  if (It == Callees.end())
++    return {};
++  return It->second;
++}
++
++bool PointsTo::canBeCalledFromOutside(const Function &F) const {
++  // Nothing in the module refers to an interrupt handler.
++  return !F.hasLocalLinkage() || F.hasFnAttribute("interrupt") ||
++         EscapedPointers.contains(Ids.lookup(&F));
++}
++
++PointerSet PointsTo::evaluate(const Constant *C, unsigned Leaf) {
++  PointerSet Result;
++  if (C->getType()->isAggregateType()) {
++    if (!isa<ConstantAggregate>(C))
++      return Result; // null, undef or plain numbers
++    for (const Use &Element : C->operands()) {
++      unsigned Count = leaves(Element->getType()).size();
++      if (Leaf < Count)
++        return evaluate(cast<Constant>(Element), Leaf);
++      Leaf -= Count;
++    }
++    return Result;
++  }
++  if (auto *Alias = dyn_cast<GlobalAlias>(C)) {
++    Result.merge(evaluate(Alias->getAliasee(), 0));
++    return Result;
++  }
++  if (isa<GlobalObject>(C)) {
++    if (unsigned Id = Ids.lookup(C))
++      Result.add(Id, Position());
++    return Result;
++  }
++  auto *CE = dyn_cast<ConstantExpr>(C);
++  if (!CE)
++    return Result;
++  if (auto *GEP = dyn_cast<GEPOperator>(CE)) {
++    Position Offset = offsetOf(*GEP);
++    if (isa<ConstantPointerNull>(GEP->getPointerOperand()) && Offset.Base)
++      Result.add(fixedObject(Offset.Base & 0xffff), Position());
++    else
++      Result.merge(evaluate(cast<Constant>(GEP->getPointerOperand()), 0),
++                   Offset);
++    return Result;
++  }
++  if (CE->getOpcode() == Instruction::IntToPtr)
++    if (auto *Number = dyn_cast<ConstantInt>(CE->getOperand(0))) {
++      Result.add(fixedObject(Number->getZExtValue()), Position());
++      return Result;
++    }
++  if (CE->isCast()) {
++    Result.merge(evaluate(CE->getOperand(0), 0));
++    return Result;
++  }
++  auto *Number = CE->getOpcode() == Instruction::Add
++                     ? dyn_cast<ConstantInt>(CE->getOperand(1))
++                     : nullptr;
++  if (Number) {
++    Result.merge(evaluate(CE->getOperand(0), 0), {Number->getSExtValue(), 0});
++    return Result;
++  }
++  for (const Use &Operand : CE->operands())
++    Result.merge(evaluate(cast<Constant>(Operand), 0), Position::any());
++  return Result;
++}
++
++// A number that divides V, 0 when V is 0. A product that leaves its type is
++// not a multiple of its factors, unless they are powers of two. In the type of
++// an index such a product cannot address an object, so only narrower ones have
++// to say that they do not wrap.
++static uint64_t getDivisor(const Value *V,
++                           SmallPtrSetImpl<const Value *> &Seen) {
++  if (auto *C = dyn_cast<ConstantInt>(V))
++    return C->getValue().abs().getZExtValue();
++  auto *I = dyn_cast<Operator>(V);
++  if (!I || Seen.size() > 16)
++    return 1;
++  if (isa<PHINode>(I) || isa<SelectInst>(I)) {
++    if (!Seen.insert(V).second)
++      return 0;
++    uint64_t Result = 0;
++    for (const Use &Operand : I->operands())
++      if (Operand->getType() == I->getType())
++        Result = std::gcd(Result, getDivisor(Operand, Seen));
++    return Result;
++  }
++  auto Exact = [&](uint64_t Divisor) {
++    auto *Op = dyn_cast<OverflowingBinaryOperator>(I);
++    bool Wraps = I->getType()->getScalarSizeInBits() < 16 && Op &&
++                 !Op->hasNoUnsignedWrap() && !Op->hasNoSignedWrap();
++    return Wraps ? Divisor & -Divisor : Divisor;
++  };
++  switch (I->getOpcode()) {
++  case Instruction::ZExt:
++  case Instruction::SExt:
++    return getDivisor(I->getOperand(0), Seen);
++  case Instruction::Mul:
++    return Exact(getDivisor(I->getOperand(0), Seen) *
++                 getDivisor(I->getOperand(1), Seen));
++  case Instruction::Shl:
++    if (auto *C = dyn_cast<ConstantInt>(I->getOperand(1));
++        C && C->getValue().ult(16))
++      return Exact(getDivisor(I->getOperand(0), Seen) << C->getZExtValue());
++    return 1;
++  case Instruction::Add:
++  case Instruction::Sub:
++    return Exact(std::gcd(getDivisor(I->getOperand(0), Seen),
++                          getDivisor(I->getOperand(1), Seen)));
++  default:
++    return 1;
++  }
++}
++
++Position PointsTo::offsetOf(const GEPOperator &GEP) {
++  unsigned Width = DL.getIndexTypeSizeInBits(GEP.getType());
++  SmallMapVector<Value *, APInt, 4> Variables;
++  APInt Constant(Width, 0);
++  if (!GEP.collectOffset(DL, Width, Variables, Constant))
++    return Position::any();
++  uint64_t Stride = 0;
++  for (auto &[Index, Scale] : Variables) {
++    SmallPtrSet<const Value *, 8> Seen;
++    Stride = std::gcd(Stride, Scale.abs().getZExtValue() *
++                                  getDivisor(Index, Seen));
++  }
++  return Position::get(Constant.getSExtValue(), Stride);
++}
++
++void PointsTo::addTo(const Value *V, unsigned Leaf, const PointerSet &Set,
++                     Position Shift) {
++  if (Set.empty())
++    return;
++  PointerSet Copy = Set; // Set can live in the table that grows here
++  Changed |= Values[{V, Leaf}].merge(Copy, Shift);
++}
++
++void PointsTo::addTo(const Value *V, unsigned Leaf, unsigned Id) {
++  Changed |= Values[{V, Leaf}].add(Id, Position::any());
++}
++
++void PointsTo::initialize(unsigned Id, const Constant *Init, uint64_t Offset) {
++  if (auto *Aggregate = dyn_cast<ConstantAggregate>(Init)) {
++    auto *Struct = dyn_cast<StructType>(Init->getType());
++    uint64_t Element = 0;
++    for (auto [I, Operand] : llvm::enumerate(Aggregate->operands())) {
++      if (Struct)
++        Element = DL.getStructLayout(Struct)->getElementOffset(I);
++      initialize(Id, cast<Constant>(Operand), Offset + Element);
++      if (!Struct)
++        Element += DL.getTypeAllocSize(Operand->getType());
++    }
++    return;
++  }
++  if (Init->getType()->isAggregateType())
++    return;
++  PointerSet Set = evaluate(Init, 0);
++  if (!Set.empty())
++    Contents[Id].push_back({{static_cast<int64_t>(Offset), 0},
++                            DL.getTypeStoreSize(Init->getType()),
++                            std::move(Set)});
++}
++
++static bool isConstantObject(const Object &O) {
++  auto *GV = dyn_cast_or_null<GlobalVariable>(O.V);
++  return GV && GV->isConstant();
++}
++
++void PointsTo::write(unsigned Id, Position At, uint64_t Width,
++                     const PointerSet &Set) {
++  if (Set.empty() || Objects[Id].Kind == Object::Code ||
++      isConstantObject(Objects[Id]))
++    return;
++  if (Objects[Id].Kind == Object::Fixed) {
++    Id = UnknownId;
++    At = Position::any();
++  }
++  SmallVectorImpl<Field> &Fields = Contents[Id];
++  for (Field &F : Fields)
++    if (F.At == At && F.Width == Width) {
++      Changed |= F.Set.merge(Set);
++      return;
++    }
++  Changed = true;
++  Fields.push_back({At, Width, Set});
++  if (Fields.size() <= MaxFields)
++    return;
++  Field All{Position::any(), 1, {}};
++  for (const Field &F : Fields)
++    All.Set.merge(F.Set);
++  Fields.assign(1, All);
++}
++
++PointerSet PointsTo::read(unsigned Id, Position At, uint64_t Width,
++                          bool IsPointer) {
++  PointerSet Result;
++  if (Objects[Id].Kind == Object::Code)
++    return Result;
++  if (Objects[Id].Kind == Object::Fixed) {
++    Id = UnknownId;
++    At = Position::any();
++  }
++  for (const Field &F : Contents[Id])
++    if (At.overlaps(Width, F.At, F.Width))
++      Result.merge(F.Set);
++  if (isConstantObject(Objects[Id]) &&
++      cast<GlobalVariable>(Objects[Id].V)->hasDefinitiveInitializer())
++    return Result;
++  if (Id == UnknownId || Escaped.contains(Id)) {
++    Result.merge(EscapedPointers);
++    if (IsPointer)
++      Result.add(UnknownId, Position::any());
++  }
++  return Result;
++}
++
++void PointsTo::store(const Value *V, const Value *Pointer) {
++  PointerSet Targets = get(Pointer);
++  for (auto [Leaf, L] : llvm::enumerate(leaves(V->getType()))) {
++    PointerSet Set = get(V, Leaf);
++    if (Set.empty())
++      continue;
++    for (auto [Id, At] : Targets)
++      write(Id, At + Position{static_cast<int64_t>(L.second), 0},
++            DL.getTypeStoreSize(L.first), Set);
++  }
++}
++
++void PointsTo::load(const Value *V, const Value *Pointer) {
++  PointerSet Targets = get(Pointer);
++  for (auto [Leaf, L] : llvm::enumerate(leaves(V->getType())))
++    for (auto [Id, At] : Targets)
++      addTo(V, Leaf,
++            read(Id, At + Position{static_cast<int64_t>(L.second), 0},
++                 DL.getTypeStoreSize(L.first), L.first->isPointerTy()));
++}
++
++void PointsTo::copy(const Value *Dst, const Value *Src, const Value *Length) {
++  auto *Known = dyn_cast<ConstantInt>(Length);
++  PointerSet To = get(Dst), From = get(Src);
++  for (auto [SrcId, SrcAt] : From) {
++    if (Objects[SrcId].Kind == Object::Code)
++      continue;
++    SmallVector<Field, 0> Fields;
++    if (Objects[SrcId].Kind == Object::Fixed || SrcId == UnknownId ||
++        Escaped.contains(SrcId)) {
++      PointerSet Set = read(SrcId, SrcAt, 1, /*IsPointer=*/true);
++      Fields.push_back({Position::any(), 2, Set});
++    } else {
++      Fields = Contents[SrcId];
++    }
++    for (const Field &F : Fields) {
++      if (Known && !SrcAt.overlaps(Known->getZExtValue(), F.At, F.Width))
++        continue;
++      for (auto [DstId, DstAt] : To)
++        write(DstId, F.At - SrcAt + DstAt, F.Width, F.Set);
++    }
++  }
++}
++
++void PointsTo::enter(const Function &F) {
++  for (const Argument &A : F.args())
++    for (auto [Leaf, L] : llvm::enumerate(leaves(A.getType())))
++      if (L.first->isPointerTy()) {
++        addTo(&A, Leaf, EscapedPointers);
++        addTo(&A, Leaf, UnknownId);
++      }
++}
++
++void PointsTo::leave(const CallBase &Call) {
++  External.insert(&Call);
++  for (const Use &A : Call.args())
++    for (unsigned Leaf = 0; Leaf != leaves(A->getType()).size(); ++Leaf)
++      Changed |= EscapedPointers.merge(get(A, Leaf), Position::any());
++  for (auto [Leaf, L] : llvm::enumerate(leaves(Call.getType()))) {
++    addTo(&Call, Leaf, EscapedPointers);
++    if (L.first->isPointerTy())
++      addTo(&Call, Leaf, UnknownId);
++  }
++}
++
++void PointsTo::bind(const CallBase &Call, const Function &F) {
++  if (Call.getCalledFunction() != &F) {
++    // A call through a pointer only reaches functions of its own shape.
++    auto SameShape = [&](Type *A, Type *B) {
++      return A == B || (A->isSized() && B->isSized() && !A->isVoidTy() &&
++                        !B->isVoidTy() &&
++                        DL.getTypeSizeInBits(A) == DL.getTypeSizeInBits(B));
++    };
++    if (Call.arg_size() < F.arg_size() ||
++        (!F.isVarArg() && Call.arg_size() != F.arg_size()) ||
++        !(Call.getType()->isVoidTy() ||
++          SameShape(Call.getType(), F.getReturnType())))
++      return;
++    for (const Argument &A : F.args())
++      if (!SameShape(A.getType(),
++                     Call.getArgOperand(A.getArgNo())->getType()))
++        return;
++  }
++  auto &Known = Callees[&Call];
++  if (!is_contained(Known, &F)) {
++    Known.push_back(&F);
++    Changed = true;
++  }
++  if (F.isDeclaration()) {
++    leave(Call);
++    return;
++  }
++  for (const Argument &A : F.args()) {
++    const Value *Actual = Call.getArgOperand(A.getArgNo());
++    for (unsigned Leaf = 0, E = leaves(A.getType()).size(); Leaf != E; ++Leaf)
++      addTo(&A, Leaf, get(Actual, Leaf));
++  }
++  for (unsigned Leaf = 0, E = leaves(Call.getType()).size(); Leaf != E; ++Leaf)
++    addTo(&Call, Leaf, Returns[{&F, Leaf}]);
++}
++
++void PointsTo::call(const CallBase &Call) {
++  auto All = [&] {
++    for (const Use &A : Call.args())
++      for (unsigned From = 0; From != leaves(A->getType()).size(); ++From)
++        for (unsigned To = 0; To != leaves(Call.getType()).size(); ++To)
++          addTo(&Call, To, get(A, From), Position::any());
++  };
++  if (auto *II = dyn_cast<IntrinsicInst>(&Call)) {
++    if (auto *Transfer = dyn_cast<AnyMemTransferInst>(II))
++      copy(Transfer->getRawDest(), Transfer->getRawSource(),
++           Transfer->getLength());
++    else if (II->getType()->isPointerTy() && II->arg_size() == 1)
++      addTo(&Call, 0, get(II->getArgOperand(0))); // launder, strip
++    else
++      All();
++    return;
++  }
++  switch (getMemoryFunction(Call)) {
++  case MemoryFunction::Copy:
++  case MemoryFunction::Move:
++    copy(Call.getArgOperand(0), Call.getArgOperand(1), Call.getArgOperand(2));
++    [[fallthrough]];
++  case MemoryFunction::Set:
++    if (!Call.getType()->isVoidTy())
++      addTo(&Call, 0, get(Call.getArgOperand(0)));
++    return;
++  case MemoryFunction::Compare:
++    return;
++  case MemoryFunction::None:
++    break;
++  }
++  if (Call.isInlineAsm()) {
++    leave(Call);
++    return;
++  }
++  PointerSet Targets = get(Call.getCalledOperand());
++  for (auto [Id, At] : Targets) {
++    if (Objects[Id].Kind == Object::Code) {
++      bind(Call, *cast<Function>(Objects[Id].V));
++      continue;
++    }
++    leave(Call);
++    if (Id != UnknownId)
++      continue;
++    PointerSet Reachable = read(UnknownId, Position::any(), 2, false);
++    for (auto [Known, KnownAt] : Reachable)
++      if (Objects[Known].Kind == Object::Code)
++        bind(Call, *cast<Function>(Objects[Known].V));
++  }
++}
++
++void PointsTo::visit(const Instruction &I) {
++  if (auto *Load = dyn_cast<LoadInst>(&I)) {
++    load(&I, Load->getPointerOperand());
++    return;
++  }
++  if (auto *Store = dyn_cast<StoreInst>(&I)) {
++    store(Store->getValueOperand(), Store->getPointerOperand());
++    return;
++  }
++  if (auto *RMW = dyn_cast<AtomicRMWInst>(&I)) {
++    load(&I, RMW->getPointerOperand());
++    store(RMW->getValOperand(), RMW->getPointerOperand());
++    return;
++  }
++  if (auto *Exchange = dyn_cast<AtomicCmpXchgInst>(&I)) {
++    load(&I, Exchange->getPointerOperand());
++    store(Exchange->getNewValOperand(), Exchange->getPointerOperand());
++    return;
++  }
++  if (auto *Call = dyn_cast<CallBase>(&I)) {
++    call(*Call);
++    return;
++  }
++  if (auto *Return = dyn_cast<ReturnInst>(&I)) {
++    if (const Value *V = Return->getReturnValue())
++      for (unsigned Leaf = 0; Leaf != leaves(V->getType()).size(); ++Leaf) {
++        PointerSet Set = get(V, Leaf);
++        if (!Set.empty())
++          Changed |= Returns[{I.getFunction(), Leaf}].merge(Set);
++      }
++    return;
++  }
++  if (isa<AllocaInst>(I)) {
++    Changed |= Values[{&I, 0}].add(Ids[&I], Position());
++    return;
++  }
++  if (auto *GEP = dyn_cast<GetElementPtrInst>(&I)) {
++    addTo(&I, 0, get(GEP->getPointerOperand()),
++          offsetOf(cast<GEPOperator>(*GEP)));
++    if (isa<ConstantPointerNull>(GEP->getPointerOperand()))
++      for (const Use &Index : GEP->indices())
++        addTo(&I, 0, get(Index));
++    return;
++  }
++  unsigned Count = leaves(I.getType()).size();
++  if (!Count || isa<CmpInst>(I))
++    return;
++  if (isa<PHINode, SelectInst, FreezeInst, CastInst>(I)) {
++    for (const Use &Operand : I.operands())
++      if (leaves(Operand->getType()).size() == Count &&
++          (isa<CastInst>(I) || Operand->getType() == I.getType()))
++        for (unsigned Leaf = 0; Leaf != Count; ++Leaf)
++          addTo(&I, Leaf, get(Operand, Leaf));
++    return;
++  }
++  if (auto *Extract = dyn_cast<ExtractValueInst>(&I)) {
++    const Value *From = Extract->getAggregateOperand();
++    unsigned First = ComputeLinearIndex(From->getType(), Extract->getIndices());
++    for (unsigned Leaf = 0; Leaf != Count; ++Leaf)
++      addTo(&I, Leaf, get(From, First + Leaf));
++    return;
++  }
++  if (auto *Insert = dyn_cast<InsertValueInst>(&I)) {
++    const Value *Part = Insert->getInsertedValueOperand();
++    unsigned First = ComputeLinearIndex(I.getType(), Insert->getIndices());
++    unsigned Parts = leaves(Part->getType()).size();
++    for (unsigned Leaf = 0; Leaf != Count; ++Leaf)
++      addTo(&I, Leaf,
++            Leaf >= First && Leaf < First + Parts
++                ? get(Part, Leaf - First)
++                : get(Insert->getAggregateOperand(), Leaf));
++    return;
++  }
++  if (auto *Op = dyn_cast<BinaryOperator>(&I))
++    if (auto *C = dyn_cast<ConstantInt>(Op->getOperand(1)))
++      if (Op->getOpcode() == Instruction::Add ||
++          (Op->getOpcode() == Instruction::Or &&
++           cast<PossiblyDisjointInst>(Op)->isDisjoint())) {
++        addTo(&I, 0, get(Op->getOperand(0)), {C->getSExtValue(), 0});
++        return;
++      }
++  // Everything else mixes its operands.
++  for (const Use &Operand : I.operands())
++    if (Operand->getType()->isSized())
++      for (unsigned From = 0, E = leaves(Operand->getType()).size(); From != E;
++           ++From)
++        for (unsigned Leaf = 0; Leaf != Count; ++Leaf)
++          addTo(&I, Leaf, get(Operand, From), Position::any());
++}
++
++// Gives an address to the numbers that become pointers without having been one.
++void PointsTo::seedNumbers() {
++  for (const Function &F : M)
++    for (const Instruction &I : instructions(F)) {
++      const Value *Number = nullptr;
++      if (auto *Cast = dyn_cast<IntToPtrInst>(&I))
++        Number = Cast->getOperand(0);
++      else if (auto *GEP = dyn_cast<GetElementPtrInst>(&I);
++               GEP && GEP->getNumIndices() == 1 &&
++               isa<ConstantPointerNull>(GEP->getPointerOperand()))
++        Number = GEP->getOperand(1);
++      if (Number && get(&I).empty()) {
++        uint64_t Least =
++            computeKnownBits(Number, DL).getMinValue().getZExtValue();
++        addTo(&I, 0, Least > 0xff ? fixedObject(Least) : UnknownId);
++      }
++      if (auto *Call = dyn_cast<CallBase>(&I))
++        if (const Value *Callee = Call->getCalledOperand();
++            !isa<Constant>(Callee) && !Call->isInlineAsm() &&
++            get(Callee).empty())
++          addTo(Callee, 0, UnknownId);
++    }
++}
+diff --git a/llvm/lib/Target/MCS51/MCS51PointsTo.h b/llvm/lib/Target/MCS51/MCS51PointsTo.h
+new file mode 100644
+index 000000000..5bb3780c7
+--- /dev/null
++++ b/llvm/lib/Target/MCS51/MCS51PointsTo.h
+@@ -0,0 +1,168 @@
++//===-- MCS51PointsTo.h - objects a plain pointer can reach -----*- C++ -*-===//
++//
++// Part of the LLVM Project, under the Apache License v2.0 with LLVM Exceptions.
++// See https://llvm.org/LICENSE.txt for license information.
++// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
++//
++//===----------------------------------------------------------------------===//
++//
++// Whole-program points-to analysis. It follows pointers through arithmetic,
++// integers, calls and memory, and keeps the fields of an object apart, so that
++// a constant and a buffer referenced from one struct do not mix.
++//
++// The answer covers every object a value can point to, with one exception: an
++// integer that is a pointer on one path and a plain number on another counts as
++// the pointer. Rust enums merge payloads that way, and use them after a test.
++//
++//===----------------------------------------------------------------------===//
++
++#ifndef LLVM_LIB_TARGET_MCS51_MCS51POINTSTO_H
++#define LLVM_LIB_TARGET_MCS51_MCS51POINTSTO_H
++
++#include "llvm/ADT/DenseMap.h"
++#include "llvm/ADT/DenseSet.h"
++#include "llvm/ADT/STLFunctionalExtras.h"
++#include "llvm/ADT/SmallVector.h"
++#include "llvm/ADT/StringRef.h"
++#include <map>
++#include <vector>
++
++namespace llvm {
++class CallBase;
++class Constant;
++class DataLayout;
++class Function;
++class GEPOperator;
++class Instruction;
++class Module;
++class Type;
++class Value;
++
++namespace MCS51 {
++
++/// The positions Base + k * Stride inside an object. Stride 0 is one position.
++struct Position {
++  int64_t Base = 0;
++  uint64_t Stride = 0;
++
++  static Position any() { return {0, 1}; }
++  static Position get(int64_t Base, uint64_t Stride);
++  Position operator+(Position O) const;
++  Position operator-(Position O) const;
++  bool operator==(const Position &O) const {
++    return Base == O.Base && Stride == O.Stride;
++  }
++  /// The smallest set of positions that contains both.
++  Position join(Position O) const;
++  /// Whether [this, Width) can share a byte with [O, OWidth).
++  bool overlaps(uint64_t Width, Position O, uint64_t OWidth) const;
++};
++
++/// Something a pointer can point to.
++struct Object {
++  enum KindTy { Global, Local, Code, Fixed, Unknown };
++  KindTy Kind;
++  const Value *V = nullptr; ///< Global, Local and Code
++  uint64_t Address = 0;     ///< Fixed
++};
++
++/// Objects by number, each with the positions inside it. Sorted by number.
++class PointerSet {
++  SmallVector<std::pair<unsigned, Position>, 2> Elements;
++
++public:
++  auto begin() const { return Elements.begin(); }
++  auto end() const { return Elements.end(); }
++  bool empty() const { return Elements.empty(); }
++  bool contains(unsigned Id) const;
++  /// Both return whether the set changed.
++  bool add(unsigned Id, Position P);
++  bool merge(const PointerSet &O, Position Shift = Position());
++};
++
++/// The memory functions of the C library that compilers call on their own.
++/// Calls to them behave like the intrinsics, whatever defines them.
++enum class MemoryFunction { None, Copy, Move, Set, Compare };
++MemoryFunction getMemoryFunction(const CallBase &Call);
++
++class PointsTo {
++public:
++  explicit PointsTo(const Module &M);
++
++  /// What element Leaf of V can point to. The elements of an aggregate are
++  /// numbered as in ComputeValueTypes.
++  const PointerSet &get(const Value *V, unsigned Leaf = 0);
++  const Object &object(unsigned Id) const { return Objects[Id]; }
++  unsigned objectOf(const Value *V) const { return Ids.lookup(V); }
++
++  /// The functions of the module that Call can enter, itself or through code
++  /// outside the module.
++  ArrayRef<const Function *> callees(const CallBase &Call) const;
++  /// Whether Call can enter code outside the module.
++  bool leavesModule(const CallBase &Call) const {
++    return External.contains(&Call);
++  }
++  /// Whether code outside the module can call F.
++  bool canBeCalledFromOutside(const Function &F) const;
++
++  /// Visits the pointers that object Id holds, with their positions in it.
++  void forEachField(unsigned Id,
++                    function_ref<void(Position, const PointerSet &)> Visit)
++      const {
++    for (const Field &F : Contents[Id])
++      Visit(F.At, F.Set);
++  }
++
++private:
++  struct Field {
++    Position At;
++    uint64_t Width;
++    PointerSet Set;
++  };
++  using Key = std::pair<const Value *, unsigned>;
++  static constexpr unsigned UnknownId = 1;
++
++  const Module &M;
++  const DataLayout &DL;
++  std::vector<Object> Objects;
++  std::vector<SmallVector<Field, 0>> Contents;
++  DenseMap<const Value *, unsigned> Ids;
++  std::map<uint64_t, unsigned> FixedIds;
++  DenseMap<Key, PointerSet> Values;
++  DenseMap<Key, PointerSet> Returns;
++  DenseMap<Key, PointerSet> Constants;
++  DenseSet<unsigned> Escaped;
++  PointerSet EscapedPointers;
++  DenseMap<const CallBase *, SmallVector<const Function *, 4>> Callees;
++  DenseSet<const CallBase *> External;
++  // A map whose elements stay where they are: leaves() returns references.
++  std::map<Type *, SmallVector<std::pair<Type *, uint64_t>, 1>> Leaves;
++  bool Changed = false;
++
++  ArrayRef<std::pair<Type *, uint64_t>> leaves(Type *Ty);
++  unsigned addObject(Object O);
++  unsigned fixedObject(uint64_t Address);
++  PointerSet evaluate(const Constant *C, unsigned Leaf);
++  Position offsetOf(const GEPOperator &GEP);
++  void addTo(const Value *V, unsigned Leaf, const PointerSet &Set,
++             Position Shift = Position());
++  void addTo(const Value *V, unsigned Leaf, unsigned Id);
++  void initialize(unsigned Id, const Constant *Init, uint64_t Offset);
++  void write(unsigned Id, Position At, uint64_t Width, const PointerSet &Set);
++  PointerSet read(unsigned Id, Position At, uint64_t Width, bool IsPointer);
++  void store(const Value *V, const Value *Pointer);
++  void load(const Value *V, const Value *Pointer);
++  void copy(const Value *Dst, const Value *Src, const Value *Length);
++  void escape(const PointerSet &Set);
++  void enter(const Function &F);
++  void call(const CallBase &Call);
++  void bind(const CallBase &Call, const Function &F);
++  void leave(const CallBase &Call);
++  void visit(const Instruction &I);
++  void seedNumbers();
++};
++
++} // namespace MCS51
++} // namespace llvm
++
++#endif
+diff --git a/llvm/lib/Target/MCS51/MCS51TargetMachine.cpp b/llvm/lib/Target/MCS51/MCS51TargetMachine.cpp
+index 9079652dc..92b9b0284 100644
+--- a/llvm/lib/Target/MCS51/MCS51TargetMachine.cpp
++++ b/llvm/lib/Target/MCS51/MCS51TargetMachine.cpp
+@@ -2901,11 +2901,20 @@ public:
+   }
+ 
+   void addIRPasses() override {
++    // The places of locals depend on what is an interrupt handler.
+     addPass(createMCS51InterruptVectorsPass());
+     addPass(createAtomicExpandLegacyPass());
+-    addPass(createMCS51CodeConstantEscapePass());
+-    addPass(createMCS51OverlayPass());
+-    addPass(createMCS51StackAddressLoweringPass());
++    if (MCS51::getPlainMemory() != MCS51::Default) {
++      // Locals that need no address must be gone before the rest get places.
++      if (getOptLevel() == CodeGenOptLevel::None)
++        addPass(new MCS51RemoveOptNone());
++      addPass(createSROAPass());
++      addPass(createMCS51MemoryModelPass());
++    } else {
++      addPass(createMCS51CodeConstantEscapePass());
++      addPass(createMCS51OverlayPass());
++      addPass(createMCS51StackAddressLoweringPass());
++    }
+     addPass(new MCS51SinkIdataConstantStore());
+     TargetPassConfig::addIRPasses();
+     if (getOptLevel() == CodeGenOptLevel::None) {
+@@ -2920,8 +2929,9 @@ public:
+   }
+ 
+   bool addPreISel() override {
+-    addPass(createMCS51ClassicStackEscapeDiagnosticPass(
+-        getMCS51TargetMachine().getTargetCPU().equals_insensitive("cc2530")));
++    if (MCS51::getPlainMemory() == MCS51::Default)
++      addPass(createMCS51ClassicStackEscapeDiagnosticPass(
++          getMCS51TargetMachine().getTargetCPU().equals_insensitive("cc2530")));
+     addPass(createMCS51GenericPointerLoweringPass());
+     addPass(new MCS51OutlineXDataI32Compare());
+     addPass(new MCS51NarrowByteMaskTests());
+@@ -3007,6 +3017,15 @@ void MCS51TargetMachine::registerPassBuilderCallbacks(PassBuilder &PB) {
+       });
+ }
+ 
++bool MCS51TargetMachine::isNoopAddrSpaceCast(unsigned SrcAS,
++                                             unsigned DestAS) const {
++  auto IsWide = [](unsigned Space) {
++    return Space == MCS51::Default || Space == MCS51::XData ||
++           Space == MCS51::Code;
++  };
++  return IsWide(SrcAS) && IsWide(DestAS);
++}
++
+ TargetTransformInfo
+ MCS51TargetMachine::getTargetTransformInfo(const Function &F) const {
+   return TargetTransformInfo(std::make_unique<MCS51TTIImpl>(this, F));
+diff --git a/llvm/lib/Target/MCS51/MCS51TargetMachine.h b/llvm/lib/Target/MCS51/MCS51TargetMachine.h
+index b71923030..6869bdaa1 100644
+--- a/llvm/lib/Target/MCS51/MCS51TargetMachine.h
++++ b/llvm/lib/Target/MCS51/MCS51TargetMachine.h
+@@ -9,6 +9,13 @@
+ 
+ namespace llvm {
+ 
++namespace MCS51 {
++/// The memory that plain pointers mean in the whole program (-mcs51-ram).
++/// Default: the option is not given, and every function keeps to the rules of
++/// classic C compilers for the 8051.
++unsigned getPlainMemory();
++} // namespace MCS51
++
+ class MCS51TargetMachine final : public CodeGenTargetMachineImpl {
+ public:
+   MCS51TargetMachine(const Target &T, const Triple &TT, StringRef CPU,
+@@ -34,6 +41,7 @@ public:
+                             const TargetSubtargetInfo *STI) const override;
+ 
+   void registerPassBuilderCallbacks(PassBuilder &PB) override;
++  bool isNoopAddrSpaceCast(unsigned SrcAS, unsigned DestAS) const override;
+ 
+   bool addPassesToEmitFile(PassManagerBase &PM, raw_pwrite_stream &Out,
+                           raw_pwrite_stream *DwoOut, CodeGenFileType FileType,
+@@ -54,6 +62,7 @@ ModulePass *createMCS51OverlayPass();
+ ModulePass *createMCS51CodeConstantEscapePass();
+ ModulePass *createMCS51InterruptVectorsPass();
+ FunctionPass *createMCS51InterruptSavesPass();
++ModulePass *createMCS51MemoryModelPass();
+ void initializeMCS51AsmPrinterPass(PassRegistry &PR);
+ void initializeMCS51DAGToDAGISelLegacyPass(PassRegistry &PR);
+ 
+diff --git a/llvm/test/CodeGen/8051/memory-model-copies.ll b/llvm/test/CodeGen/8051/memory-model-copies.ll
+new file mode 100644
+index 000000000..e89cb1fa9
+--- /dev/null
++++ b/llvm/test/CodeGen/8051/memory-model-copies.ll
+@@ -0,0 +1,102 @@
++; RUN: llc -mtriple=mcs51 -mcs51-ram=xdata -stop-before=codegenprepare < %s | FileCheck %s
++; RUN: not llc -mtriple=mcs51 -mcs51-ram=xdata -mcs51-copy-limit=1 < %s 2>&1 | FileCheck %s --check-prefix=LIMIT
++
++; A function whose callers pass different memories is copied, and so are
++; instructions behind a merge of pointers into different memories.
++
++; LIMIT: a plain pointer can mean constant 'table' in CODE or static 'buffer' in XDATA; it must have one memory
++
++@table = internal constant [4 x i8] c"\01\02\03\04"
++@text = internal constant [4 x i8] c"abcd"
++@buffer = internal global [4 x i8] zeroinitializer
++
++; CHECK-LABEL: define internal i8 @last(
++; CHECK: load i8, ptr addrspace([[A:[45]]])
++define internal i8 @last(ptr %p) noinline {
++  %q = getelementptr i8, ptr %p, i16 3
++  %v = load i8, ptr %q
++  ret i8 %v
++}
++
++; Three callers, two memories: two copies.
++; CHECK-LABEL: define i8 @three(
++; CHECK: call i8 @[[CODE:last[.0-9]*]](ptr addrspacecast (ptr addrspace(5) @table to ptr))
++; CHECK: call i8 @[[XDATA:last[.0-9]*]](ptr addrspacecast (ptr addrspace(4) @buffer to ptr))
++; CHECK: call i8 @[[CODE]](ptr addrspacecast (ptr addrspace(5) @text to ptr))
++define i8 @three() {
++  %a = call i8 @last(ptr @table)
++  store volatile i8 %a, ptr @buffer
++  %b = call i8 @last(ptr @buffer)
++  %c = call i8 @last(ptr @text)
++  %d = add i8 %b, %c
++  ret i8 %d
++}
++
++; Copies of functions that call each other come to an end.
++; CHECK-LABEL: define internal i8 @even(
++define internal i8 @even(ptr %p, i8 %n) noinline {
++  %v = load i8, ptr %p
++  %end = icmp eq i8 %n, 0
++  br i1 %end, label %out, label %more
++more:
++  %q = getelementptr i8, ptr %p, i16 1
++  %m = sub i8 %n, 1
++  %r = call i8 @odd(ptr %q, i8 %m)
++  br label %out
++out:
++  %x = phi i8 [ %v, %0 ], [ %r, %more ]
++  ret i8 %x
++}
++
++define internal i8 @odd(ptr %p, i8 %n) noinline {
++  %v = load i8, ptr %p
++  %m = sub i8 %n, 1
++  %r = call i8 @even(ptr %p, i8 %m)
++  %x = xor i8 %r, %v
++  ret i8 %x
++}
++
++define i8 @both(i8 %n) {
++  %a = call i8 @even(ptr @table, i8 %n)
++  %b = call i8 @even(ptr @buffer, i8 %n)
++  %c = add i8 %a, %b
++  ret i8 %c
++}
++
++; CHECK-LABEL: define i8 @merged(
++; CHECK-DAG: load i8, ptr addrspace(5) %
++; CHECK-DAG: load i8, ptr addrspace(4) %
++; CHECK: phi i8
++define i8 @merged(i1 %c, i16 %i) {
++  br i1 %c, label %a, label %b
++a:
++  br label %use
++b:
++  br label %use
++use:
++  %p = phi ptr [ @table, %a ], [ @buffer, %b ]
++  %q = getelementptr i8, ptr %p, i16 %i
++  %v = load i8, ptr %q
++  ret i8 %v
++}
++
++; CHECK-LABEL: define i8 @selected(
++; CHECK-NOT: select
++; CHECK: br i1 %c
++; CHECK: phi i8
++define i8 @selected(i1 %c) {
++  %p = select i1 %c, ptr @table, ptr @buffer
++  %v = load i8, ptr %p
++  ret i8 %v
++}
++
++; The address that Rust gives to an empty slice is not a memory.
++; CHECK-LABEL: define i8 @empty(
++; CHECK: select i1 %c, ptr {{.*}}@table
++; CHECK: load i8, ptr addrspace(5)
++define i8 @empty(i1 %c, i16 %i) {
++  %p = select i1 %c, ptr @table, ptr inttoptr (i16 1 to ptr)
++  %q = getelementptr i8, ptr %p, i16 %i
++  %v = load i8, ptr %q
++  ret i8 %v
++}
+diff --git a/llvm/test/CodeGen/8051/memory-model-errors.ll b/llvm/test/CodeGen/8051/memory-model-errors.ll
+new file mode 100644
+index 000000000..7d4c7b67c
+--- /dev/null
++++ b/llvm/test/CodeGen/8051/memory-model-errors.ll
+@@ -0,0 +1,107 @@
++; RUN: split-file %s %t
++; RUN: not llc -mtriple=mcs51 -mcs51-ram=xdata %t/either.ll -o /dev/null 2>&1 | FileCheck %t/either.ll
++; RUN: not llc -mtriple=mcs51 -mcs51-ram=xdata %t/written.ll -o /dev/null 2>&1 | FileCheck %t/written.ll
++; RUN: not llc -mtriple=mcs51 -mcs51-ram=xdata %t/outside.ll -o /dev/null 2>&1 | FileCheck %t/outside.ll
++; RUN: not llc -mtriple=mcs51 -mcs51-ram=xdata %t/recursive.ll -o /dev/null 2>&1 | FileCheck %t/recursive.ll
++; RUN: not llc -mtriple=mcs51 -mcs51-ram=xdata %t/interrupt.ll -o /dev/null 2>&1 | FileCheck %t/interrupt.ll
++; RUN: not llc -mtriple=mcs51 -mcs51-ram=xdata %t/dynamic.ll -o /dev/null 2>&1 | FileCheck %t/dynamic.ll
++; RUN: not llc -mtriple=mcs51 -mcs51-ram=xdata %t/variadic.ll -o /dev/null 2>&1 | FileCheck %t/variadic.ll
++
++; Nothing is written, and the message names the object and the function.
++
++;--- either.ll
++; CHECK: error: in 'read': a plain pointer can mean constant 'text' ("off") in CODE or static 'buffer' in XDATA; it must have one memory
++@text = internal constant [3 x i8] c"off"
++@buffer = internal global [3 x i8] zeroinitializer
++@current = internal global ptr @text
++define i8 @read() {
++  %p = load ptr, ptr @current
++  %v = load i8, ptr %p
++  ret i8 %v
++}
++define void @choose() {
++  store i8 1, ptr @buffer
++  store ptr @buffer, ptr @current
++  ret void
++}
++
++;--- written.ll
++; CHECK: error: in 'write': writes to constant 'table' in CODE
++@table = internal constant [3 x i8] c"\01\02\03"
++define void @write(i8 %v, i16 %i) {
++  %p = getelementptr i8, ptr @table, i16 %i
++  store i8 %v, ptr %p
++  ret void
++}
++
++;--- outside.ll
++; CHECK: error: in 'pass': passes a plain pointer to constant 'table' in CODE to code outside the program, which expects XDATA
++@table = internal constant [3 x i8] c"\01\02\03"
++declare void @print(ptr)
++define void @pass() {
++  call void @print(ptr @table)
++  ret void
++}
++
++;--- recursive.ll
++; CHECK: error: in 'set': a plain pointer can mean {{.*}}local 'x' of 'walk'{{.*}} it must have one memory; 'walk' can be active more than once (it can call itself), so its locals have no fixed place in XDATA
++@slot = internal global i8 0
++@table = internal global [2 x ptr] zeroinitializer
++define internal void @set(ptr %list, i8 %v) noinline {
++  %p = load ptr, ptr @table
++  store i8 %v, ptr %p
++  ret void
++}
++define void @walk(i8 %n) {
++  %x = alloca i8, addrspace(2)
++  %p = addrspacecast ptr addrspace(2) %x to ptr
++  store ptr %p, ptr @table
++  call void @set(ptr %p, i8 1)
++  store ptr @slot, ptr @table
++  call void @set(ptr @slot, i8 1)
++  %end = icmp eq i8 %n, 0
++  br i1 %end, label %out, label %more
++more:
++  %m = sub i8 %n, 1
++  call void @walk(i8 %m)
++  br label %out
++out:
++  ret void
++}
++
++;--- interrupt.ll
++; CHECK: error: in 'shared': {{.*}}'shared' can be active more than once (interrupt 'tick' and main both reach it)
++@slot = internal global ptr null
++@byte = internal global i8 0
++define internal i8 @shared(i8 %n) noinline {
++  %x = alloca i8, addrspace(2)
++  %p = addrspacecast ptr addrspace(2) %x to ptr
++  store ptr %p, ptr @slot
++  %q = load ptr, ptr @slot
++  store volatile i8 %n, ptr %q
++  ret i8 %n
++}
++define void @main() {
++  store ptr @byte, ptr @slot
++  %a = call i8 @shared(i8 1)
++  ret void
++}
++define void @tick() "interrupt"="1" {
++  %a = call i8 @shared(i8 2)
++  ret void
++}
++
++;--- dynamic.ll
++; CHECK: error: in 'dynamic': a local of variable size is not supported
++define void @dynamic(i16 %n) {
++  %a = alloca i8, i16 %n, addrspace(2)
++  store volatile i8 1, ptr addrspace(2) %a
++  ret void
++}
++
++;--- variadic.ll
++; CHECK: error: in 'variadic': variable arguments are not supported with -mcs51-ram
++define void @variadic(ptr %list, ...) {
++  call void @llvm.va_start.p0(ptr %list)
++  ret void
++}
+diff --git a/llvm/test/CodeGen/8051/memory-model-interrupt.ll b/llvm/test/CodeGen/8051/memory-model-interrupt.ll
+new file mode 100644
+index 000000000..d5eaff7e6
+--- /dev/null
++++ b/llvm/test/CodeGen/8051/memory-model-interrupt.ll
+@@ -0,0 +1,36 @@
++; RUN: llc -mtriple=mcs51 -mcs51-ram=xdata < %s | FileCheck %s
++
++; What a table of interrupt vectors points to is a handler. Its locals share no
++; place with those of the program that it interrupts.
++
++@vector = constant ptr @tick, section ".mcs51.vector.1", align 1
++@llvm.used = appending global [1 x ptr] [ptr @vector], section "llvm.metadata"
++@port = external addrspace(4) global i8
++
++; CHECK-LABEL: main:
++; CHECK: xlo8(__mcs51_locals)
++; CHECK-LABEL: tick:
++; CHECK: xlo8(__mcs51_locals+{{[1-9]}})
++; CHECK: reti
++define internal void @tick() {
++  %a = alloca [3 x i8], align 1, addrspace(2)
++  %p = addrspacecast ptr addrspace(2) %a to ptr
++  %i = load volatile i8, ptr addrspace(4) @port
++  %e = getelementptr i8, ptr %p, i8 %i
++  store volatile i8 1, ptr %e
++  ret void
++}
++
++define void @main() {
++  %a = alloca [4 x i8], align 1, addrspace(2)
++  %p = addrspacecast ptr addrspace(2) %a to ptr
++  %i = load volatile i8, ptr addrspace(4) @port
++  %e = getelementptr i8, ptr %p, i8 %i
++  store volatile i8 2, ptr %e
++  %x = load volatile i8, ptr %e
++  store volatile i8 %x, ptr addrspace(4) @port
++  ret void
++}
++
++; CHECK-LABEL: __mcs51_locals:
++; CHECK-NEXT: .zero 7
+diff --git a/llvm/test/CodeGen/8051/memory-model.ll b/llvm/test/CodeGen/8051/memory-model.ll
+new file mode 100644
+index 000000000..e0389e763
+--- /dev/null
++++ b/llvm/test/CodeGen/8051/memory-model.ll
+@@ -0,0 +1,132 @@
++; RUN: llc -mtriple=mcs51 -mcs51-ram=xdata < %s | FileCheck %s
++; RUN: llc -mtriple=mcs51 -mcs51-ram=xdata -O0 < %s | FileCheck %s --check-prefix=PLACE
++
++; Constants are read from CODE, everything else that a plain pointer means is
++; in XDATA, and locals have fixed places there.
++
++@table = internal constant [4 x i8] c"\01\02\03\04"
++@count = internal global i8 0
++@names = internal constant [2 x ptr] [ptr @table, ptr getelementptr (i8, ptr @table, i16 2)]
++@slot = internal global ptr null
++@partly = internal global { i8, i8, i8 } { i8 5, i8 undef, i8 6 }
++
++; The name of a section says where a global lives.
++@inner = internal global i8 0, section ".mcs51.data2.bss"
++@outer = internal constant i8 5, section ".mcs51.xdata.init"
++@where = internal constant [2 x ptr] [ptr @inner, ptr @outer]
++
++define i8 @constant(i16 %i) {
++; CHECK-LABEL: constant:
++; CHECK: movc a, @a+dptr
++; CHECK-NOT: movx
++; CHECK: ret
++  %p = getelementptr i8, ptr @table, i16 %i
++  %v = load i8, ptr %p
++  ret i8 %v
++}
++
++; The pointer comes out of a constant and leads to a constant.
++define i8 @second(i16 %i) {
++; CHECK-LABEL: second:
++; CHECK-NOT: movx
++; CHECK: ret
++  %p = getelementptr ptr, ptr @names, i16 %i
++  %q = load ptr, ptr %p
++  %v = load i8, ptr %q
++  ret i8 %v
++}
++
++define void @global() {
++; CHECK-LABEL: global:
++; CHECK: mov dptr, #xdata16(count)
++; CHECK: movx @dptr, a
++  store i8 7, ptr @count
++  ret void
++}
++
++; A fixed address is an address in XDATA.
++define i8 @fixed() {
++; CHECK-LABEL: fixed:
++; CHECK: mov dptr, #xdata16(4660)
++; CHECK: movx a, @dptr
++  %v = load volatile i8, ptr inttoptr (i16 4660 to ptr)
++  ret i8 %v
++}
++
++define i8 @sections() {
++; CHECK-LABEL: sections:
++; CHECK-DAG: mov r0, #inner
++; CHECK-DAG: mov dptr, #xdata16(outer)
++; CHECK: movx a, @dptr
++; CHECK: mov a, @r0
++; CHECK: ret
++  %a = load volatile i8, ptr @outer
++  %p = inttoptr i8 trunc (i16 ptrtoint (ptr @inner to i16) to i8) to ptr addrspace(2)
++  %b = load volatile i8, ptr addrspace(2) %p
++  %c = add i8 %a, %b
++  ret i8 %c
++}
++
++define i16 @addresses(i16 %i) {
++; CHECK-LABEL: addresses:
++  %p = getelementptr ptr, ptr @where, i16 %i
++  %v = load i16, ptr %p
++  ret i16 %v
++}
++
++define internal void @fill(ptr align 2 %p, i8 %n) noinline {
++; CHECK-LABEL: fill:
++; CHECK: movx @dptr, a
++  %a = alloca i8, addrspace(2)
++  %q = addrspacecast ptr addrspace(2) %a to ptr
++  store volatile i8 %n, ptr %q
++  store volatile i8 %n, ptr %p
++  ret void
++}
++
++define internal void @other(i8 %n) noinline {
++  %a = alloca [7 x i8], align 1, addrspace(2)
++  %q = addrspacecast ptr addrspace(2) %a to ptr
++  call void @fill(ptr %q, i8 %n)
++  ret void
++}
++
++; Ten bytes here, seven in @other, and one in @fill below both.
++define void @main(i8 %n) {
++; CHECK-LABEL: main:
++; CHECK: mov {{[0-9]+}}, #xlo8(__mcs51_locals)
++; CHECK: lcall fill
++; CHECK: ret
++  %a = alloca [10 x i8], align 1, addrspace(2)
++  %q = addrspacecast ptr addrspace(2) %a to ptr
++  store ptr %q, ptr @slot
++  call void @fill(ptr %q, i8 %n)
++  call void @other(i8 %n)
++  ret void
++}
++
++; An interrupt can come at any time, so its locals share nothing with main.
++define void @tick() "interrupt"="1" {
++  %a = alloca i8, addrspace(2)
++  %q = addrspacecast ptr addrspace(2) %a to ptr
++  store volatile i8 1, ptr %q
++  ret void
++}
++
++; CHECK-LABEL: names:
++; CHECK-NEXT: .{{short|2byte}} table
++; CHECK-NEXT: .{{short|2byte}} table+2
++
++; A field without a value keeps its place.
++; CHECK-LABEL: partly:
++; CHECK-NEXT: .byte 5
++; CHECK-NEXT: {{\.zero|\.byte}}
++; CHECK-NEXT: .byte 6
++
++; An address in internal RAM is a plain pointer below 256.
++; CHECK-LABEL: where:
++; CHECK-NEXT: .{{short|2byte}} inner
++; CHECK-NEXT: .{{short|2byte}} outer
++
++; PLACE-LABEL: __mcs51_locals:
++; PLACE-NEXT: .zero 19

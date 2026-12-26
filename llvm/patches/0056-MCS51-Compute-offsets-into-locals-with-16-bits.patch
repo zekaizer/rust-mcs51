@@ -1,0 +1,253 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Luke Lee <zekaizer@gmail.com>
+Date: Sat, 26 Dec 2026 16:47:09 +0900
+Subject: [PATCH] MCS51: Compute offsets into locals with 16 bits
+
+The data layout puts locals into the space of the hardware stack, whose
+addresses have eight bits. The optimizer computes offsets with the width of
+the space of the object, so a write to byte 300 of a local went to byte 44.
+Programs reach their locals through plain pointers, and with XDATA behind
+these a local can have any size.
+
+With -mcs51-ram, the first pass of the pipeline now turns each local that is
+only used as a plain pointer into one that begins as such. The data layout
+stays: machine code needs the space of the stack for frame addresses. rustc
+optimizes with an LLVM of its own, and the target that it loads has to add
+the same pass; the header has no other dependency for that reason. In mode
+xdata, llc and lld refuse a local of more than 128 bytes that an optimizer
+without this pass has seen.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ llvm/lib/Target/MCS51/MCS51MemoryModel.cpp    | 17 +++--
+ llvm/lib/Target/MCS51/MCS51PlainLocals.h      | 75 +++++++++++++++++++
+ llvm/lib/Target/MCS51/MCS51TargetMachine.cpp  | 10 ++-
+ llvm/test/CodeGen/8051/memory-model-errors.ll |  5 +-
+ llvm/test/CodeGen/8051/plain-locals.ll        | 38 ++++++++++
+ 5 files changed, 135 insertions(+), 10 deletions(-)
+ create mode 100644 llvm/lib/Target/MCS51/MCS51PlainLocals.h
+ create mode 100644 llvm/test/CodeGen/8051/plain-locals.ll
+
+diff --git a/llvm/lib/Target/MCS51/MCS51MemoryModel.cpp b/llvm/lib/Target/MCS51/MCS51MemoryModel.cpp
+index abe524363..2929f9875 100644
+--- a/llvm/lib/Target/MCS51/MCS51MemoryModel.cpp
++++ b/llvm/lib/Target/MCS51/MCS51MemoryModel.cpp
+@@ -72,6 +72,9 @@ unsigned MCS51::getPlainMemory() { return PlainRAM; }
+ 
+ namespace {
+ 
++// Offsets are signed, so those of eight bits do not reach behind these bytes.
++constexpr uint64_t MaxInternalObject = 128;
++
+ // Levels of pointers behind an argument that tell two callers apart.
+ constexpr unsigned SignatureDepth = 2;
+ 
+@@ -326,6 +329,11 @@ void MemoryModel::castLocals() {
+         Local->eraseFromParent();
+         continue;
+       }
++      if (uint64_t Size = Local->getAllocationSize(DL)->getFixedValue();
++          RAM == XData && Size > MaxInternalObject)
++        error(*Local, describe({Object::Local, Local}) + " has " + Twine(Size) +
++                          " bytes, but the optimizer took offsets into it for "
++                          "numbers of eight bits (see MCS51PlainLocals.h)");
+       OnStack.insert(Local);
+     }
+     usePlainPointers(OnStack);
+@@ -884,16 +892,15 @@ void MemoryModel::reportConflict(const Access &A) {
+ //===----------------------------------------------------------------------===//
+ 
+ void MemoryModel::check() {
+-  // Offsets are signed, so eight bits do not reach behind these bytes.
+-  constexpr uint64_t Most = 128;
+   auto TooLarge = [&](uint64_t Size) {
+     return (" has " + Twine(Size) +
+-            " bytes; an object in internal RAM can have " + Twine(Most))
++            " bytes; an object in internal RAM can have " +
++            Twine(MaxInternalObject))
+         .str();
+   };
+   for (GlobalVariable &GV : M.globals()) {
+     uint64_t Size = DL.getTypeAllocSize(GV.getValueType());
+-    if (memoryOf(GV) == IData && Size > Most &&
++    if (memoryOf(GV) == IData && Size > MaxInternalObject &&
+         !GV.getName().starts_with("llvm.")) {
+       Failed = true;
+       C.emitError(describe({Object::Global, &GV}) + TooLarge(Size));
+@@ -924,7 +931,7 @@ void MemoryModel::check() {
+       if (auto *Local = dyn_cast<AllocaInst>(&I);
+           Local && (RAM == IData || Reentrant.contains(&F)))
+         if (uint64_t Size = Local->getAllocationSize(DL)->getFixedValue();
+-            Size > Most)
++            Size > MaxInternalObject)
+           error(I, describe({Object::Local, Local}) + TooLarge(Size) +
+                        whyOnStack(&F));
+       auto *Call = dyn_cast<CallBase>(&I);
+diff --git a/llvm/lib/Target/MCS51/MCS51PlainLocals.h b/llvm/lib/Target/MCS51/MCS51PlainLocals.h
+new file mode 100644
+index 000000000..ce68229f5
+--- /dev/null
++++ b/llvm/lib/Target/MCS51/MCS51PlainLocals.h
+@@ -0,0 +1,75 @@
++//===- MCS51PlainLocals.h - offsets into locals -----------------*- C++ -*-===//
++//
++// Part of the LLVM Project, under the Apache License v2.0 with LLVM Exceptions.
++// See https://llvm.org/LICENSE.txt for license information.
++// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
++//
++//===----------------------------------------------------------------------===//
++//
++// The data layout puts locals into the space of the hardware stack, where an
++// address has eight bits. LLVM computes offsets into an object with the width
++// of its space, so byte 300 of a local became byte 44. But a program uses its
++// locals through plain pointers, and with XDATA behind these, a local can have
++// any size.
++//
++// This pass has to be the first one of the optimizer. It lets each local that
++// is only used as a plain pointer begin as one. The memory model decides later
++// where the local lives.
++//
++// Header only: the target that rustc loads uses it too.
++//
++//===----------------------------------------------------------------------===//
++
++#ifndef LLVM_LIB_TARGET_MCS51_MCS51PLAINLOCALS_H
++#define LLVM_LIB_TARGET_MCS51_MCS51PLAINLOCALS_H
++
++#include "llvm/ADT/STLExtras.h"
++#include "llvm/IR/IRBuilder.h"
++#include "llvm/IR/InstIterator.h"
++#include "llvm/IR/IntrinsicInst.h"
++#include "llvm/IR/PassManager.h"
++
++namespace llvm {
++
++class MCS51PlainLocalsPass : public PassInfoMixin<MCS51PlainLocalsPass> {
++  static bool isPlainCast(const User *U) {
++    return isa<AddrSpaceCastInst>(U) &&
++           U->getType()->getPointerAddressSpace() == 0;
++  }
++
++public:
++  static bool isRequired() { return true; }
++
++  PreservedAnalyses run(Function &F, FunctionAnalysisManager &) {
++    SmallVector<AllocaInst *, 8> Locals;
++    for (Instruction &I : instructions(F))
++      if (auto *Local = dyn_cast<AllocaInst>(&I);
++          Local && Local->getAddressSpace() != 0 &&
++          all_of(Local->users(), [](const User *U) {
++            return isPlainCast(U) || isa<LifetimeIntrinsic>(U);
++          }))
++        Locals.push_back(Local);
++    for (AllocaInst *Local : Locals) {
++      auto *Plain = new AllocaInst(Local->getAllocatedType(), 0,
++                                   Local->getArraySize(), Local->getAlign(), "",
++                                   Local->getIterator());
++      for (User *U : make_early_inc_range(Local->users())) {
++        auto *I = cast<Instruction>(U);
++        if (isPlainCast(I))
++          I->replaceAllUsesWith(Plain);
++        else
++          IRBuilder<>(I).CreateIntrinsic(
++              cast<IntrinsicInst>(I)->getIntrinsicID(), {Plain->getType()},
++              {Plain});
++        I->eraseFromParent();
++      }
++      Plain->takeName(Local);
++      Local->eraseFromParent();
++    }
++    return Locals.empty() ? PreservedAnalyses::all() : PreservedAnalyses::none();
++  }
++};
++
++} // namespace llvm
++
++#endif
+diff --git a/llvm/lib/Target/MCS51/MCS51TargetMachine.cpp b/llvm/lib/Target/MCS51/MCS51TargetMachine.cpp
+index 92b9b0284..5690776b3 100644
+--- a/llvm/lib/Target/MCS51/MCS51TargetMachine.cpp
++++ b/llvm/lib/Target/MCS51/MCS51TargetMachine.cpp
+@@ -1,4 +1,5 @@
+ #include "MCS51TargetMachine.h"
++#include "MCS51PlainLocals.h"
+ #include "MCS51TargetTransformInfo.h"
+ #include "MCS51MachineFunctionInfo.h"
+ #include "MCS51DebugInstrLift.h"
+@@ -3007,9 +3008,14 @@ bool MCS51TargetMachine::addPassesToEmitFile(
+       PM, Out, DwoOut, FileType, DisableVerify, MMIWP);
+ }
+ 
+-// At -O0, LTO keeps the functions that nothing calls. Drop them: a library may
+-// hold code that this target cannot compile and the program does not use.
+ void MCS51TargetMachine::registerPassBuilderCallbacks(PassBuilder &PB) {
++  if (MCS51::getPlainMemory() != MCS51::Default)
++    PB.registerPipelineStartEPCallback([](ModulePassManager &MPM,
++                                          OptimizationLevel) {
++      MPM.addPass(createModuleToFunctionPassAdaptor(MCS51PlainLocalsPass()));
++    });
++  // At -O0, LTO keeps the functions that nothing calls. Drop them: a library may
++  // hold code that this target cannot compile and the program does not use.
+   PB.registerFullLinkTimeOptimizationLastEPCallback(
+       [](ModulePassManager &MPM, OptimizationLevel Level) {
+         if (Level == OptimizationLevel::O0)
+diff --git a/llvm/test/CodeGen/8051/memory-model-errors.ll b/llvm/test/CodeGen/8051/memory-model-errors.ll
+index 3e249bece..297d771f5 100644
+--- a/llvm/test/CodeGen/8051/memory-model-errors.ll
++++ b/llvm/test/CodeGen/8051/memory-model-errors.ll
+@@ -156,9 +156,8 @@ define i8 @large(i16 %i, i8 %v) {
+ ;--- large-recursive.ll
+ ; CHECK: error: in 'again': local 'a' of 'again' has 200 bytes; an object in internal RAM can have 128; 'again' can be active more than once (it can call itself), so its locals have no fixed place in XDATA
+ define void @again(i8 %n) {
+-  %a = alloca [200 x i8], addrspace(2)
+-  %q = addrspacecast ptr addrspace(2) %a to ptr
+-  %e = getelementptr i8, ptr %q, i8 %n
++  %a = alloca [200 x i8]
++  %e = getelementptr i8, ptr %a, i8 %n
+   store volatile i8 %n, ptr %e
+   %m = sub i8 %n, 1
+   call void @again(i8 %m)
+diff --git a/llvm/test/CodeGen/8051/plain-locals.ll b/llvm/test/CodeGen/8051/plain-locals.ll
+new file mode 100644
+index 000000000..32a3ffa94
+--- /dev/null
++++ b/llvm/test/CodeGen/8051/plain-locals.ll
+@@ -0,0 +1,38 @@
++; RUN: opt -mtriple=mcs51 -mcs51-ram=xdata -passes='default<O2>' -S < %s | FileCheck %s
++; RUN: opt -mtriple=mcs51 -mcs51-ram=xdata -passes='default<O0>' -S < %s | FileCheck %s --check-prefix=O0
++; RUN: not llc -mtriple=mcs51 -mcs51-ram=xdata < %s -o /dev/null 2>&1 | FileCheck %s --check-prefix=LATE
++
++; Offsets into a local have 16 bits, whatever address the stack has.
++
++target datalayout = "e-p:16:8-p1:8:8-p2:8:8-p3:8:8-p4:16:8-p5:16:8-p6:8:8-p7:8:8-p8:32:8-A2-i1:8-i8:8-i16:8-i32:8-i64:8-f32:8-f64:8-n8:16"
++
++declare void @fill(ptr)
++declare void @use(ptr)
++
++; Code whose optimizer did not run this pass cannot be trusted.
++; LATE: error: in 'far': local 'a' of 'far' has 400 bytes, but the optimizer took offsets into it for numbers of eight bits
++define void @far(i8 %v) {
++; CHECK-LABEL: @far(
++; CHECK: alloca [400 x i8], align 1
++; CHECK-NOT: i16 44
++; CHECK: getelementptr inbounds nuw i8, ptr %{{.*}}, i16 300
++; CHECK: ret void
++; O0-LABEL: @far(
++; O0-NOT: addrspace
++; O0: ret void
++  %a = alloca [400 x i8], align 1, addrspace(2)
++  %b = alloca [400 x i8], align 1, addrspace(2)
++  %p = addrspacecast ptr addrspace(2) %a to ptr
++  %q = addrspacecast ptr addrspace(2) %b to ptr
++  call void @llvm.lifetime.start.p2(ptr addrspace(2) %a)
++  call void @fill(ptr %p)
++  call void @llvm.lifetime.start.p2(ptr addrspace(2) %b)
++  call void @llvm.memcpy.p0.p0.i16(ptr %q, ptr %p, i16 400, i1 false)
++  %e = getelementptr inbounds nuw i8, ptr %q, i16 300
++  store i8 %v, ptr %e
++  call void @llvm.memcpy.p0.p0.i16(ptr %p, ptr %q, i16 400, i1 false)
++  call void @llvm.lifetime.end.p2(ptr addrspace(2) %b)
++  call void @use(ptr %p)
++  call void @llvm.lifetime.end.p2(ptr addrspace(2) %a)
++  ret void
++}

@@ -1,0 +1,345 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Luke Lee <zekaizer@gmail.com>
+Date: Sat, 26 Dec 2026 17:20:52 +0900
+Subject: [PATCH] MCS51: Find pointers inside wide numbers
+
+Optimizers copy neighbouring pointers as one number of 32 or 64 bits, and
+make such a number out of two pointers with shifts and or. The search for
+what a pointer means took the number for one value, so a constant and a
+buffer in it were one pointer that could be both, and the program was
+rejected: TABLE.iter().zip(buf.iter_mut()), or a table read in chunks and
+mapped. Now each byte of a wide number has its own set.
+
+This also passes arguments and results by their bytes, because an indirect
+call can pass one number for a pair of pointers.
+
+Found by fuzzing: five of 901 random Rust programs were rejected for this.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ llvm/lib/Target/MCS51/MCS51MemoryModel.cpp    |  18 ++-
+ llvm/lib/Target/MCS51/MCS51PointsTo.cpp       | 108 +++++++++++++++---
+ llvm/lib/Target/MCS51/MCS51PointsTo.h         |  13 ++-
+ llvm/test/CodeGen/8051/memory-model-packed.ll |  50 ++++++++
+ 4 files changed, 160 insertions(+), 29 deletions(-)
+ create mode 100644 llvm/test/CodeGen/8051/memory-model-packed.ll
+
+diff --git a/llvm/lib/Target/MCS51/MCS51MemoryModel.cpp b/llvm/lib/Target/MCS51/MCS51MemoryModel.cpp
+index 2929f9875..1cfc6e1b7 100644
+--- a/llvm/lib/Target/MCS51/MCS51MemoryModel.cpp
++++ b/llvm/lib/Target/MCS51/MCS51MemoryModel.cpp
+@@ -37,7 +37,6 @@
+ #include "llvm/ADT/StringExtras.h"
+ #include "llvm/ADT/StringSwitch.h"
+ #include "llvm/Analysis/ConstantFolding.h"
+-#include "llvm/CodeGen/Analysis.h"
+ #include "llvm/Demangle/Demangle.h"
+ #include "llvm/IR/DebugInfoMetadata.h"
+ #include "llvm/IR/IRBuilder.h"
+@@ -526,10 +525,8 @@ bool MemoryModel::resolve(ArrayRef<Access> Conflicts) {
+       Work.push_back({V, Leaf});
+   };
+   auto PushAll = [&](const Value *V) {
+-    SmallVector<Type *, 4> Types;
+-    if (V->getType()->isSized())
+-      ComputeValueTypes(DL, V->getType(), Types);
+-    for (unsigned Leaf = 0; Leaf != Types.size(); ++Leaf)
++    for (unsigned Leaf = 0, E = PT->leaves(V->getType()).size(); Leaf != E;
++         ++Leaf)
+       Push(V, Leaf);
+   };
+   DenseMap<const Function *, SmallVector<const CallBase *, 4>> Sites;
+@@ -639,8 +636,10 @@ bool MemoryModel::separate(Instruction &Merge) {
+       continue;
+     Last = &I;
+     Length = Count;
+-    if (!isPowerOf2_32(memoriesOf(PT->get(&I))))
+-      Mixed.insert(&I);
++    for (unsigned Leaf = 0, E = PT->leaves(I.getType()).size(); Leaf != E;
++         ++Leaf)
++      if (!isPowerOf2_32(memoriesOf(PT->get(&I, Leaf))))
++        Mixed.insert(&I);
+   }
+   if (Last->isTerminator() || Length > CopyLimit)
+     return false;
+@@ -737,9 +736,8 @@ bool MemoryModel::copyFunction(Function &F, ArrayRef<unsigned> Arguments) {
+     Signature Key;
+     bool Mixed = false;
+     for (unsigned N : Arguments) {
+-      SmallVector<Type *, 4> Types;
+-      ComputeValueTypes(DL, F.getArg(N)->getType(), Types);
+-      for (unsigned Leaf = 0; Leaf != Types.size(); ++Leaf)
++      unsigned Leaves = PT->leaves(F.getArg(N)->getType()).size();
++      for (unsigned Leaf = 0; Leaf != Leaves; ++Leaf)
+         signature(PT->get(Call->getArgOperand(N), Leaf), SignatureDepth, Mixed,
+                   Key);
+     }
+diff --git a/llvm/lib/Target/MCS51/MCS51PointsTo.cpp b/llvm/lib/Target/MCS51/MCS51PointsTo.cpp
+index 57c2a812b..a29edb9b0 100644
+--- a/llvm/lib/Target/MCS51/MCS51PointsTo.cpp
++++ b/llvm/lib/Target/MCS51/MCS51PointsTo.cpp
+@@ -115,12 +115,30 @@ ArrayRef<std::pair<Type *, uint64_t>> PointsTo::leaves(Type *Ty) {
+     SmallVector<Type *, 4> Types;
+     SmallVector<TypeSize, 4> Offsets;
+     ComputeValueTypes(DL, Ty, Types, &Offsets);
+-    for (auto [T, O] : llvm::zip(Types, Offsets))
+-      It->second.push_back({T, O.getFixedValue()});
++    for (auto [T, O] : llvm::zip(Types, Offsets)) {
++      if (!T->isIntegerTy() || T->getIntegerBitWidth() <= 16) {
++        It->second.push_back({T, O.getFixedValue()});
++        continue;
++      }
++      for (unsigned Byte = 0; Byte != DL.getTypeStoreSize(T); ++Byte)
++        It->second.push_back(
++            {Type::getInt8Ty(Ty->getContext()), O.getFixedValue() + Byte});
++    }
+   }
+   return It->second;
+ }
+ 
++// The number of the first element of the part of Ty that Indices name.
++unsigned PointsTo::firstLeaf(Type *Ty, ArrayRef<unsigned> Indices) {
++  unsigned First = 0;
++  for (unsigned Index : Indices) {
++    for (unsigned Before = 0; Before != Index; ++Before)
++      First += leaves(ExtractValueInst::getIndexedType(Ty, Before)).size();
++    Ty = ExtractValueInst::getIndexedType(Ty, Index);
++  }
++  return First;
++}
++
+ unsigned PointsTo::addObject(Object O) {
+   Objects.push_back(O);
+   Contents.emplace_back();
+@@ -266,6 +284,8 @@ PointerSet PointsTo::evaluate(const Constant *C, unsigned Leaf) {
+       Result.add(fixedObject(address(Number->getValue())), Position());
+       return Result;
+     }
++  if (CE->getOpcode() == Instruction::PtrToInt && Leaf > 1)
++    return Result;
+   if (CE->isCast())
+     return convert(CE->getOperand(0), CE->getType());
+   auto *Number = CE->getOpcode() == Instruction::Add
+@@ -355,6 +375,65 @@ void PointsTo::addTo(const Value *V, unsigned Leaf, unsigned Id) {
+   Changed |= Values[{V, Leaf}].add(Id, Position::any());
+ }
+ 
++// To gets the bytes of From, Shift bytes further up.
++void PointsTo::move(const Value *To, Type *FromTy,
++                    function_ref<PointerSet(unsigned)> From, int64_t Shift) {
++  for (auto [ToLeaf, T] : llvm::enumerate(leaves(To->getType())))
++    for (auto [FromLeaf, F] : llvm::enumerate(leaves(FromTy))) {
++      int64_t Start = F.second + Shift, At = T.second;
++      if (Start < At + int64_t(DL.getTypeStoreSize(T.first)) &&
++          At < Start + int64_t(DL.getTypeStoreSize(F.first)))
++        addTo(To, ToLeaf, From(FromLeaf));
++    }
++}
++
++void PointsTo::move(const Value *To, const Value *From, int64_t Shift) {
++  move(To, From->getType(), [&](unsigned Leaf) { return get(From, Leaf); },
++       Shift);
++}
++
++// And, or and shifts of whole bytes take numbers apart and put them together.
++// Returns false for everything else.
++bool PointsTo::visitBytes(const BinaryOperator &I) {
++  const Value *L = I.getOperand(0), *R = I.getOperand(1);
++  unsigned Count = leaves(I.getType()).size();
++  if (Count == 1)
++    return false;
++  auto *C = dyn_cast<ConstantInt>(R);
++  switch (I.getOpcode()) {
++  case Instruction::Shl:
++  case Instruction::LShr:
++    if (!C || C->getValue().uge(Count * 8) || C->getZExtValue() % 8)
++      return false;
++    move(&I, L,
++         I.getOpcode() == Instruction::Shl ? C->getSExtValue() / 8
++                                           : -(C->getSExtValue() / 8));
++    return true;
++  case Instruction::And:
++    if (!C)
++      return false;
++    for (unsigned Byte = 0; Byte != Count; ++Byte) {
++      APInt Mask = C->getValue().lshr(Byte * 8).zextOrTrunc(8);
++      if (!Mask.isZero())
++        addTo(&I, Byte, get(L, Byte),
++              Mask.isAllOnes() ? Position() : Position::any());
++    }
++    return true;
++  case Instruction::Or: {
++    KnownBits Bits[] = {computeKnownBits(L, DL), computeKnownBits(R, DL)};
++    for (unsigned Byte = 0; Byte != Count; ++Byte)
++      for (unsigned Side : {0, 1}) {
++        APInt Other = Bits[1 - Side].getMaxValue().lshr(Byte * 8);
++        addTo(&I, Byte, get(I.getOperand(Side), Byte),
++              Other.zextOrTrunc(8).isZero() ? Position() : Position::any());
++      }
++    return true;
++  }
++  default:
++    return false;
++  }
++}
++
+ void PointsTo::initialize(unsigned Id, const Constant *Init, uint64_t Offset) {
+   if (auto *Aggregate = dyn_cast<ConstantAggregate>(Init)) {
+     auto *Struct = dyn_cast<StructType>(Init->getType());
+@@ -521,13 +600,10 @@ void PointsTo::bind(const CallBase &Call, const Function &F) {
+     leave(Call);
+     return;
+   }
+-  for (const Argument &A : F.args()) {
+-    const Value *Actual = Call.getArgOperand(A.getArgNo());
+-    for (unsigned Leaf = 0, E = leaves(A.getType()).size(); Leaf != E; ++Leaf)
+-      addTo(&A, Leaf, get(Actual, Leaf));
+-  }
+-  for (unsigned Leaf = 0, E = leaves(Call.getType()).size(); Leaf != E; ++Leaf)
+-    addTo(&Call, Leaf, Returns[{&F, Leaf}]);
++  for (const Argument &A : F.args())
++    move(&A, Call.getArgOperand(A.getArgNo()));
++  move(&Call, F.getReturnType(),
++       [&](unsigned Leaf) { return Returns[{&F, Leaf}]; });
+ }
+ 
+ void PointsTo::call(const CallBase &Call) {
+@@ -634,22 +710,20 @@ void PointsTo::visit(const Instruction &I) {
+   }
+   if (isa<PHINode, SelectInst, FreezeInst, CastInst>(I)) {
+     for (const Use &Operand : I.operands())
+-      if (leaves(Operand->getType()).size() == Count &&
+-          (isa<CastInst>(I) || Operand->getType() == I.getType()))
+-        for (unsigned Leaf = 0; Leaf != Count; ++Leaf)
+-          addTo(&I, Leaf, get(Operand, Leaf));
++      if (isa<CastInst>(I) || Operand->getType() == I.getType())
++        move(&I, Operand);
+     return;
+   }
+   if (auto *Extract = dyn_cast<ExtractValueInst>(&I)) {
+     const Value *From = Extract->getAggregateOperand();
+-    unsigned First = ComputeLinearIndex(From->getType(), Extract->getIndices());
++    unsigned First = firstLeaf(From->getType(), Extract->getIndices());
+     for (unsigned Leaf = 0; Leaf != Count; ++Leaf)
+       addTo(&I, Leaf, get(From, First + Leaf));
+     return;
+   }
+   if (auto *Insert = dyn_cast<InsertValueInst>(&I)) {
+     const Value *Part = Insert->getInsertedValueOperand();
+-    unsigned First = ComputeLinearIndex(I.getType(), Insert->getIndices());
++    unsigned First = firstLeaf(I.getType(), Insert->getIndices());
+     unsigned Parts = leaves(Part->getType()).size();
+     for (unsigned Leaf = 0; Leaf != Count; ++Leaf)
+       addTo(&I, Leaf,
+@@ -658,7 +732,9 @@ void PointsTo::visit(const Instruction &I) {
+                 : get(Insert->getAggregateOperand(), Leaf));
+     return;
+   }
+-  if (auto *Op = dyn_cast<BinaryOperator>(&I))
++  if (auto *Op = dyn_cast<BinaryOperator>(&I); Op && visitBytes(*Op))
++    return;
++  if (auto *Op = dyn_cast<BinaryOperator>(&I); Op && Count == 1)
+     if (auto *C = dyn_cast<ConstantInt>(Op->getOperand(1)))
+       if (Op->getOpcode() == Instruction::Add ||
+           (Op->getOpcode() == Instruction::Or &&
+diff --git a/llvm/lib/Target/MCS51/MCS51PointsTo.h b/llvm/lib/Target/MCS51/MCS51PointsTo.h
+index d8cb34262..9b83bdbf7 100644
+--- a/llvm/lib/Target/MCS51/MCS51PointsTo.h
++++ b/llvm/lib/Target/MCS51/MCS51PointsTo.h
+@@ -28,6 +28,7 @@
+ #include <vector>
+ 
+ namespace llvm {
++class BinaryOperator;
+ class CallBase;
+ class Constant;
+ class DataLayout;
+@@ -91,8 +92,10 @@ class PointsTo {
+ public:
+   explicit PointsTo(const Module &M);
+ 
+-  /// What element Leaf of V can point to. The elements of an aggregate are
+-  /// numbered as in ComputeValueTypes.
++  /// The elements of Ty with their offsets. A number of more than 16 bits
++  /// counts as its bytes: optimizers copy neighbouring pointers as one number.
++  ArrayRef<std::pair<Type *, uint64_t>> leaves(Type *Ty);
++  /// What element Leaf of V can point to.
+   const PointerSet &get(const Value *V, unsigned Leaf = 0);
+   const Object &object(unsigned Id) const { return Objects[Id]; }
+   unsigned objectOf(const Value *V) const { return Ids.lookup(V); }
+@@ -142,7 +145,7 @@ private:
+   std::map<Type *, SmallVector<std::pair<Type *, uint64_t>, 1>> Leaves;
+   bool Changed = false;
+ 
+-  ArrayRef<std::pair<Type *, uint64_t>> leaves(Type *Ty);
++  unsigned firstLeaf(Type *Ty, ArrayRef<unsigned> Indices);
+   unsigned addObject(Object O);
+   unsigned fixedObject(uint64_t Address, unsigned Space = 0);
+   bool isNoObject(unsigned Id) const { return Objects[Id].Kind >= Object::Fixed; }
+@@ -152,6 +155,10 @@ private:
+   void addTo(const Value *V, unsigned Leaf, const PointerSet &Set,
+              Position Shift = Position());
+   void addTo(const Value *V, unsigned Leaf, unsigned Id);
++  void move(const Value *To, Type *FromTy,
++            function_ref<PointerSet(unsigned)> From, int64_t Shift = 0);
++  void move(const Value *To, const Value *From, int64_t Shift = 0);
++  bool visitBytes(const BinaryOperator &I);
+   void initialize(unsigned Id, const Constant *Init, uint64_t Offset);
+   void write(unsigned Id, Position At, uint64_t Width, const PointerSet &Set);
+   PointerSet read(unsigned Id, Position At, uint64_t Width, bool IsPointer);
+diff --git a/llvm/test/CodeGen/8051/memory-model-packed.ll b/llvm/test/CodeGen/8051/memory-model-packed.ll
+new file mode 100644
+index 000000000..4af706d53
+--- /dev/null
++++ b/llvm/test/CodeGen/8051/memory-model-packed.ll
+@@ -0,0 +1,50 @@
++; RUN: llc -mtriple=mcs51 -mcs51-ram=xdata < %s | FileCheck %s
++
++; Optimizers copy neighbouring pointers as one number. Each byte of it still
++; says which memory it leads to.
++
++@table = internal constant [4 x i8] c"\01\02\03\04"
++@slot = internal global [9 x i8] zeroinitializer
++declare void @use(ptr)
++
++define internal void @make(ptr %to, ptr %a, ptr %b) noinline {
++  %n = ptrtoint ptr %a to i16
++  %m = ptrtoint ptr %b to i16
++  %nw = zext i16 %n to i64
++  %mw = zext i16 %m to i64
++  %ms = shl nuw i64 %mw, 40
++  %t = or disjoint i64 %nw, 262144
++  %x = or disjoint i64 %ms, %t
++  store i64 %x, ptr %to, align 1
++  ret void
++}
++
++define internal i64 @mask(i64 %x) noinline {
++  %y = and i64 %x, 72057589742960640
++  ret i64 %y
++}
++
++define i8 @main(i16 %i) {
++; CHECK-LABEL: main:
++; CHECK: movc a, @a+dptr
++; CHECK: ret
++  %l = alloca [4 x i8]
++  call void @use(ptr %l)
++  %at = getelementptr i8, ptr @slot, i16 1
++  call void @make(ptr %at, ptr @table, ptr %l)
++  %x = load i64, ptr %at, align 1
++  %y = call i64 @mask(i64 %x)
++  %h = lshr i64 %y, 40
++  %b = trunc i64 %h to i16
++  %q = inttoptr i16 %b to ptr
++  store i8 7, ptr %q
++  %a = trunc i64 %x to i16
++  %r = inttoptr i16 %a to ptr
++  %e = getelementptr i8, ptr %r, i16 %i
++  %v = load i8, ptr %e
++  %f = getelementptr i8, ptr @slot, i16 6
++  %s = load ptr, ptr %f
++  %w = load i8, ptr %s
++  %z = add i8 %v, %w
++  ret i8 %z
++}

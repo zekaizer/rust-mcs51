@@ -1,0 +1,244 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Luke Lee <zekaizer@gmail.com>
+Date: Sat, 26 Dec 2026 16:44:28 +0900
+Subject: [PATCH] MCS51: Remember the space of an address that a cast makes
+ plain
+
+A number that becomes a pointer into internal RAM or CODE and then a plain
+pointer was taken for an address in the RAM of plain pointers. In mode
+xdata, a read of IDATA 0x90 through such a pointer read XDATA 0x90, without
+a message. The analysis now keeps the space of the first pointer, so the
+access goes to that memory, or is an error where it can also be another.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ llvm/lib/Target/MCS51/MCS51MemoryModel.cpp    |  9 ++--
+ llvm/lib/Target/MCS51/MCS51PointsTo.cpp       | 50 ++++++++++++++-----
+ llvm/lib/Target/MCS51/MCS51PointsTo.h         |  9 +++-
+ llvm/test/CodeGen/8051/memory-model-spaces.ll | 35 +++++++++++++
+ 4 files changed, 86 insertions(+), 17 deletions(-)
+ create mode 100644 llvm/test/CodeGen/8051/memory-model-spaces.ll
+
+diff --git a/llvm/lib/Target/MCS51/MCS51MemoryModel.cpp b/llvm/lib/Target/MCS51/MCS51MemoryModel.cpp
+index bcf086394..8340dbbeb 100644
+--- a/llvm/lib/Target/MCS51/MCS51MemoryModel.cpp
++++ b/llvm/lib/Target/MCS51/MCS51MemoryModel.cpp
+@@ -179,7 +179,8 @@ static StringRef memoryName(unsigned Memory) {
+ // Rust gives references to nothing the alignment of the type as address. They
+ // are never read, but meet real pointers in phis and selects.
+ static bool isDangling(const Object &O) {
+-  return O.Kind == Object::Fixed && O.Address <= 16 && isPowerOf2_64(O.Address);
++  return O.Kind == Object::Fixed && O.Space == Default && O.Address <= 16 &&
++         isPowerOf2_64(O.Address);
+ }
+ 
+ //===----------------------------------------------------------------------===//
+@@ -418,7 +419,9 @@ unsigned MemoryModel::memoryOf(const Object &O) const {
+     return Code;
+   case Object::Fixed:
+   case Object::Unknown:
+-    return RAM;
++    if (O.Space == Default)
++      return RAM;
++    return O.Space == Data ? unsigned(IData) : O.Space;
+   case Object::Local:
+     return Reentrant.contains(cast<Instruction>(O.V)->getFunction()) ? IData
+                                                                      : RAM;
+@@ -872,7 +875,7 @@ void MemoryModel::check() {
+       }
+       for (auto [Id, At] : Set) {
+         const Object &O = PT->object(Id);
+-        if (O.Kind == Object::Fixed && RAM == IData && O.Address > 0xff) {
++        if (O.Kind == Object::Fixed && memoryOf(O) == IData && O.Address > 0xff) {
+           error(*A.I, describe(O) + " is outside of internal RAM, which plain "
+                                     "pointers mean in this program");
+           return;
+diff --git a/llvm/lib/Target/MCS51/MCS51PointsTo.cpp b/llvm/lib/Target/MCS51/MCS51PointsTo.cpp
+index 1f496b543..57c2a812b 100644
+--- a/llvm/lib/Target/MCS51/MCS51PointsTo.cpp
++++ b/llvm/lib/Target/MCS51/MCS51PointsTo.cpp
+@@ -7,6 +7,7 @@
+ //===----------------------------------------------------------------------===//
+ 
+ #include "MCS51PointsTo.h"
++#include "MCS51.h"
+ #include "llvm/ADT/SmallPtrSet.h"
+ #include "llvm/ADT/StringSwitch.h"
+ #include "llvm/Analysis/ValueTracking.h"
+@@ -128,13 +129,37 @@ unsigned PointsTo::addObject(Object O) {
+   return Objects.size() - 1;
+ }
+ 
+-unsigned PointsTo::fixedObject(uint64_t Address) {
+-  auto [It, New] = FixedIds.try_emplace(Address);
++unsigned PointsTo::fixedObject(uint64_t Address, unsigned Space) {
++  auto [It, New] = FixedIds.try_emplace({Space, Address});
+   if (New)
+-    It->second = addObject({Object::Fixed, nullptr, Address});
++    It->second = addObject({Object::Fixed, nullptr, Address, Space});
+   return It->second;
+ }
+ 
++// What From can point to after a cast to To. An address that belongs to no
++// object only says by its space which memory it means.
++PointerSet PointsTo::convert(const Value *From, const Type *To) {
++  PointerSet Set = get(From);
++  unsigned Space = From->getType()->isPointerTy()
++                       ? From->getType()->getPointerAddressSpace()
++                       : unsigned(Default);
++  if (Space == Default || !To->isPointerTy() || To->getPointerAddressSpace())
++    return Set;
++  PointerSet Result;
++  for (auto [Id, At] : Set) {
++    if (Objects[Id].Kind == Object::Fixed) {
++      Id = fixedObject(Objects[Id].Address, Space);
++    } else if (Objects[Id].Kind == Object::Unknown) {
++      auto [It, New] = UnknownIds.try_emplace(Space);
++      if (New)
++        It->second = addObject({Object::Unknown, nullptr, 0, Space});
++      Id = It->second;
++    }
++    Result.add(Id, At);
++  }
++  return Result;
++}
++
+ PointsTo::PointsTo(const Module &M) : M(M), DL(M.getDataLayout()) {
+   addObject({Object::Unknown}); // number 0 means none
+   addObject({Object::Unknown});
+@@ -241,10 +266,8 @@ PointerSet PointsTo::evaluate(const Constant *C, unsigned Leaf) {
+       Result.add(fixedObject(address(Number->getValue())), Position());
+       return Result;
+     }
+-  if (CE->isCast()) {
+-    Result.merge(evaluate(CE->getOperand(0), 0));
+-    return Result;
+-  }
++  if (CE->isCast())
++    return convert(CE->getOperand(0), CE->getType());
+   auto *Number = CE->getOpcode() == Instruction::Add
+                      ? dyn_cast<ConstantInt>(CE->getOperand(1))
+                      : nullptr;
+@@ -364,7 +387,7 @@ void PointsTo::write(unsigned Id, Position At, uint64_t Width,
+   if (Set.empty() || Objects[Id].Kind == Object::Code ||
+       isConstantObject(Objects[Id]))
+     return;
+-  if (Objects[Id].Kind == Object::Fixed) {
++  if (isNoObject(Id)) {
+     Id = UnknownId;
+     At = Position::any();
+   }
+@@ -389,7 +412,7 @@ PointerSet PointsTo::read(unsigned Id, Position At, uint64_t Width,
+   PointerSet Result;
+   if (Objects[Id].Kind == Object::Code)
+     return Result;
+-  if (Objects[Id].Kind == Object::Fixed) {
++  if (isNoObject(Id)) {
+     Id = UnknownId;
+     At = Position::any();
+   }
+@@ -435,8 +458,7 @@ void PointsTo::copy(const Value *Dst, const Value *Src, const Value *Length) {
+     if (Objects[SrcId].Kind == Object::Code)
+       continue;
+     SmallVector<Field, 0> Fields;
+-    if (Objects[SrcId].Kind == Object::Fixed || SrcId == UnknownId ||
+-        Escaped.contains(SrcId)) {
++    if (isNoObject(SrcId) || Escaped.contains(SrcId)) {
+       PointerSet Set = read(SrcId, SrcAt, 1, /*IsPointer=*/true);
+       Fields.push_back({Position::any(), 2, Set});
+     } else {
+@@ -550,7 +572,7 @@ void PointsTo::call(const CallBase &Call) {
+       continue;
+     }
+     leave(Call);
+-    if (Id != UnknownId)
++    if (Objects[Id].Kind != Object::Unknown)
+       continue;
+     PointerSet Reachable = read(UnknownId, Position::any(), 2, false);
+     for (auto [Known, KnownAt] : Reachable)
+@@ -606,6 +628,10 @@ void PointsTo::visit(const Instruction &I) {
+   unsigned Count = leaves(I.getType()).size();
+   if (!Count || isa<CmpInst>(I))
+     return;
++  if (isa<AddrSpaceCastInst>(I)) {
++    addTo(&I, 0, convert(I.getOperand(0), I.getType()));
++    return;
++  }
+   if (isa<PHINode, SelectInst, FreezeInst, CastInst>(I)) {
+     for (const Use &Operand : I.operands())
+       if (leaves(Operand->getType()).size() == Count &&
+diff --git a/llvm/lib/Target/MCS51/MCS51PointsTo.h b/llvm/lib/Target/MCS51/MCS51PointsTo.h
+index 5bb3780c7..d8cb34262 100644
+--- a/llvm/lib/Target/MCS51/MCS51PointsTo.h
++++ b/llvm/lib/Target/MCS51/MCS51PointsTo.h
+@@ -64,6 +64,8 @@ struct Object {
+   KindTy Kind;
+   const Value *V = nullptr; ///< Global, Local and Code
+   uint64_t Address = 0;     ///< Fixed
++  /// Fixed and Unknown: the space of the pointer that a cast made plain.
++  unsigned Space = 0;
+ };
+ 
+ /// Objects by number, each with the positions inside it. Sorted by number.
+@@ -127,7 +129,8 @@ private:
+   std::vector<Object> Objects;
+   std::vector<SmallVector<Field, 0>> Contents;
+   DenseMap<const Value *, unsigned> Ids;
+-  std::map<uint64_t, unsigned> FixedIds;
++  std::map<std::pair<unsigned, uint64_t>, unsigned> FixedIds;
++  DenseMap<unsigned, unsigned> UnknownIds;
+   DenseMap<Key, PointerSet> Values;
+   DenseMap<Key, PointerSet> Returns;
+   DenseMap<Key, PointerSet> Constants;
+@@ -141,7 +144,9 @@ private:
+ 
+   ArrayRef<std::pair<Type *, uint64_t>> leaves(Type *Ty);
+   unsigned addObject(Object O);
+-  unsigned fixedObject(uint64_t Address);
++  unsigned fixedObject(uint64_t Address, unsigned Space = 0);
++  bool isNoObject(unsigned Id) const { return Objects[Id].Kind >= Object::Fixed; }
++  PointerSet convert(const Value *From, const Type *To);
+   PointerSet evaluate(const Constant *C, unsigned Leaf);
+   Position offsetOf(const GEPOperator &GEP);
+   void addTo(const Value *V, unsigned Leaf, const PointerSet &Set,
+diff --git a/llvm/test/CodeGen/8051/memory-model-spaces.ll b/llvm/test/CodeGen/8051/memory-model-spaces.ll
+new file mode 100644
+index 000000000..88f302adb
+--- /dev/null
++++ b/llvm/test/CodeGen/8051/memory-model-spaces.ll
+@@ -0,0 +1,35 @@
++; RUN: llc -mtriple=mcs51 -mcs51-ram=xdata < %s | FileCheck %s
++; RUN: llc -mtriple=mcs51 -mcs51-ram=idata < %s | FileCheck %s
++
++declare i8 @used(ptr)
++
++; The space of an explicit pointer says which memory it means.
++define i8 @explicit(i8 %n, i16 %m) {
++; CHECK-LABEL: explicit:
++; CHECK-NOT: movx
++; CHECK: movc a, @a+dptr
++; CHECK-NOT: movx
++; CHECK: ret
++  %p = inttoptr i8 %n to ptr addrspace(2)
++  %q = addrspacecast ptr addrspace(2) %p to ptr
++  %x = load volatile i8, ptr %q
++  %y = load volatile i8, ptr addrspacecast (ptr addrspace(2) inttoptr (i8 144 to ptr addrspace(2)) to ptr)
++  %code = inttoptr i16 %m to ptr addrspace(5)
++  %c = addrspacecast ptr addrspace(5) %code to ptr
++  %z = load i8, ptr %c
++  %s = add i8 %x, %y
++  %t = add i8 %s, %z
++  ret i8 %t
++}
++
++; A copy between a local and a fixed place in internal RAM.
++define i8 @copied() {
++; CHECK-LABEL: copied:
++; CHECK: #-112
++; CHECK: ret
++  %a = alloca [20 x i8], align 1, addrspace(2)
++  %q = addrspacecast ptr addrspace(2) %a to ptr
++  call void @llvm.memcpy.p2.p2.i16(ptr addrspace(2) %a, ptr addrspace(2) inttoptr (i8 144 to ptr addrspace(2)), i16 20, i1 false)
++  %x = call i8 @used(ptr %q)
++  ret i8 %x
++}

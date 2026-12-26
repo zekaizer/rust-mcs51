@@ -1,0 +1,96 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Luke Lee <zekaizer@gmail.com>
+Date: Sat, 26 Dec 2026 18:52:59 +0900
+Subject: [PATCH] MCS51: End the search for pointers in an object that holds
+ many
+
+The analysis of the memory model gives up the positions in an object with more
+than 256 pointers and keeps one field for all. The next round did not know that
+and added the positions again, so a table that a program fills with more
+pointers than that kept the compiler busy forever.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ llvm/lib/Target/MCS51/MCS51PointsTo.cpp       |  3 +-
+ llvm/lib/Target/MCS51/MCS51PointsTo.h         |  2 +
+ .../8051/memory-model-many-pointers.ll        | 37 +++++++++++++++++++
+ 3 files changed, 41 insertions(+), 1 deletion(-)
+ create mode 100644 llvm/test/CodeGen/8051/memory-model-many-pointers.ll
+
+diff --git a/llvm/lib/Target/MCS51/MCS51PointsTo.cpp b/llvm/lib/Target/MCS51/MCS51PointsTo.cpp
+index a29edb9b0..1eab235c9 100644
+--- a/llvm/lib/Target/MCS51/MCS51PointsTo.cpp
++++ b/llvm/lib/Target/MCS51/MCS51PointsTo.cpp
+@@ -472,7 +472,7 @@ void PointsTo::write(unsigned Id, Position At, uint64_t Width,
+   }
+   SmallVectorImpl<Field> &Fields = Contents[Id];
+   for (Field &F : Fields)
+-    if (F.At == At && F.Width == Width) {
++    if (OneField.contains(Id) || (F.At == At && F.Width == Width)) {
+       Changed |= F.Set.merge(Set);
+       return;
+     }
+@@ -484,6 +484,7 @@ void PointsTo::write(unsigned Id, Position At, uint64_t Width,
+   for (const Field &F : Fields)
+     All.Set.merge(F.Set);
+   Fields.assign(1, All);
++  OneField.insert(Id);
+ }
+ 
+ PointerSet PointsTo::read(unsigned Id, Position At, uint64_t Width,
+diff --git a/llvm/lib/Target/MCS51/MCS51PointsTo.h b/llvm/lib/Target/MCS51/MCS51PointsTo.h
+index 9b83bdbf7..00becf2be 100644
+--- a/llvm/lib/Target/MCS51/MCS51PointsTo.h
++++ b/llvm/lib/Target/MCS51/MCS51PointsTo.h
+@@ -131,6 +131,8 @@ private:
+   const DataLayout &DL;
+   std::vector<Object> Objects;
+   std::vector<SmallVector<Field, 0>> Contents;
++  /// Objects with one field for all positions, which takes every later write.
++  DenseSet<unsigned> OneField;
+   DenseMap<const Value *, unsigned> Ids;
+   std::map<std::pair<unsigned, uint64_t>, unsigned> FixedIds;
+   DenseMap<unsigned, unsigned> UnknownIds;
+diff --git a/llvm/test/CodeGen/8051/memory-model-many-pointers.ll b/llvm/test/CodeGen/8051/memory-model-many-pointers.ll
+new file mode 100644
+index 000000000..a5b69394e
+--- /dev/null
++++ b/llvm/test/CodeGen/8051/memory-model-many-pointers.ll
+@@ -0,0 +1,37 @@
++; RUN: llc -mtriple=mcs51 -mcs51-ram=xdata < %s | FileCheck %s
++
++; The analysis gives up the positions of an object that holds more than 256
++; pointers. It has to end nevertheless: here each round found new positions.
++
++@v = internal global i8 0
++
++@row = internal constant [16 x ptr] [ptr @v, ptr @v, ptr @v, ptr @v, ptr @v, ptr @v, ptr @v, ptr @v, ptr @v, ptr @v, ptr @v, ptr @v, ptr @v, ptr @v, ptr @v, ptr @v]
++@table = internal global [17 x [16 x ptr]] zeroinitializer
++
++declare void @llvm.memcpy.p0.p0.i16(ptr, ptr, i16, i1)
++
++; CHECK-LABEL: fill:
++; CHECK: movx @dptr, a
++define void @fill(i16 %row, i16 %column) {
++  call void @llvm.memcpy.p0.p0.i16(ptr @table, ptr @row, i16 32, i1 false)
++  call void @llvm.memcpy.p0.p0.i16(ptr getelementptr (i8, ptr @table, i16 32), ptr @row, i16 32, i1 false)
++  call void @llvm.memcpy.p0.p0.i16(ptr getelementptr (i8, ptr @table, i16 64), ptr @row, i16 32, i1 false)
++  call void @llvm.memcpy.p0.p0.i16(ptr getelementptr (i8, ptr @table, i16 96), ptr @row, i16 32, i1 false)
++  call void @llvm.memcpy.p0.p0.i16(ptr getelementptr (i8, ptr @table, i16 128), ptr @row, i16 32, i1 false)
++  call void @llvm.memcpy.p0.p0.i16(ptr getelementptr (i8, ptr @table, i16 160), ptr @row, i16 32, i1 false)
++  call void @llvm.memcpy.p0.p0.i16(ptr getelementptr (i8, ptr @table, i16 192), ptr @row, i16 32, i1 false)
++  call void @llvm.memcpy.p0.p0.i16(ptr getelementptr (i8, ptr @table, i16 224), ptr @row, i16 32, i1 false)
++  call void @llvm.memcpy.p0.p0.i16(ptr getelementptr (i8, ptr @table, i16 256), ptr @row, i16 32, i1 false)
++  call void @llvm.memcpy.p0.p0.i16(ptr getelementptr (i8, ptr @table, i16 288), ptr @row, i16 32, i1 false)
++  call void @llvm.memcpy.p0.p0.i16(ptr getelementptr (i8, ptr @table, i16 320), ptr @row, i16 32, i1 false)
++  call void @llvm.memcpy.p0.p0.i16(ptr getelementptr (i8, ptr @table, i16 352), ptr @row, i16 32, i1 false)
++  call void @llvm.memcpy.p0.p0.i16(ptr getelementptr (i8, ptr @table, i16 384), ptr @row, i16 32, i1 false)
++  call void @llvm.memcpy.p0.p0.i16(ptr getelementptr (i8, ptr @table, i16 416), ptr @row, i16 32, i1 false)
++  call void @llvm.memcpy.p0.p0.i16(ptr getelementptr (i8, ptr @table, i16 448), ptr @row, i16 32, i1 false)
++  call void @llvm.memcpy.p0.p0.i16(ptr getelementptr (i8, ptr @table, i16 480), ptr @row, i16 32, i1 false)
++  call void @llvm.memcpy.p0.p0.i16(ptr getelementptr (i8, ptr @table, i16 512), ptr @row, i16 32, i1 false)
++  %place = getelementptr [17 x [16 x ptr]], ptr @table, i16 0, i16 %row, i16 %column
++  %found = load ptr, ptr %place
++  store i8 1, ptr %found
++  ret void
++}
