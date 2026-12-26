@@ -1,7 +1,7 @@
-; XFAIL: => 61 62 63 64 65 66 00
-; Wrong code. A C library in the same module, called with a constant: the memory model makes strcpy read CODE. InstCombine
-; runs later, still knows the function by its name and replaces the call by a memcpy between its plain pointers: with
-; -mcs51-ram=xdata the constant is read from XDATA, with idata the program does not link.
+; RUN: => 61 62 63 64 65 66 00
+; A C library in the same module, called with a constant: the memory model makes strcpy read CODE. InstCombine runs later,
+; knew the function by its name and replaced the call by a memcpy between its plain pointers: with -mcs51-ram=xdata the
+; constant was read from XDATA, with idata the program did not link.
 target datalayout = "e-p:16:8-p1:8:8-p2:8:8-p3:8:8-p4:16:8-p5:16:8-p6:8:8-p7:8:8-p8:32:8-A2-i1:8-i8:8-i16:8-i32:8-i64:8-f32:8-f64:8-n8:16"
 target triple = "mcs51"
 @s = private constant [7 x i8] c"abcdef\00"

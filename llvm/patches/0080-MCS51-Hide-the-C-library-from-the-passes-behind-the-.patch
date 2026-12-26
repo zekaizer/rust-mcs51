@@ -1,0 +1,145 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Luke Lee <zekaizer@gmail.com>
+Date: Sat, 26 Dec 2026 22:44:00 +0900
+Subject: [PATCH] MCS51: Hide the C library from the passes behind the memory
+ model
+
+InstCombine knew a function of the program by its name, such as an internal
+strcpy, strlen or strncmp, and replaced a call by accesses through the plain
+pointers of the caller. The memory model had already given the function itself
+the memories of these pointers, so a constant was read from XDATA, and with
+-mcs51-ram=idata every RAM object too. The same held for functions of other
+modules, whose pointers mean the RAM of the option.
+
+The functions now carry "no-builtins" once the memory model is done. No pass
+behind it can then derive an access from a name.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ llvm/lib/Target/MCS51/MCS51MemoryModel.cpp    | 11 +++
+ .../test/CodeGen/8051/memory-model-library.ll | 80 +++++++++++++++++++
+ 2 files changed, 91 insertions(+)
+ create mode 100644 llvm/test/CodeGen/8051/memory-model-library.ll
+
+diff --git a/llvm/lib/Target/MCS51/MCS51MemoryModel.cpp b/llvm/lib/Target/MCS51/MCS51MemoryModel.cpp
+index 4b43f040a..261af77ae 100644
+--- a/llvm/lib/Target/MCS51/MCS51MemoryModel.cpp
++++ b/llvm/lib/Target/MCS51/MCS51MemoryModel.cpp
+@@ -163,6 +163,7 @@ private:
+   void rewriteBlockOperation(CallBase &Call, unsigned DstMemory,
+                              unsigned SrcMemory);
+   void moveGlobals();
++  void forgetLibrary();
+   Value *inMemory(Value *Pointer, unsigned Memory, Instruction &At);
+   Value *convert(Value *Pointer, unsigned Space);
+   Function *getHelper(MemoryFunction Kind, unsigned Dst, unsigned Src,
+@@ -1326,6 +1327,15 @@ void MemoryModel::moveGlobals() {
+   }
+ }
+ 
++// From here on a function decides itself which memory its pointers mean. A pass
++// that takes one for a function of the C library, by its name, would replace a
++// call by accesses through the plain pointers of the caller.
++void MemoryModel::forgetLibrary() {
++  for (Function &F : M)
++    if (!F.isDeclaration())
++      F.addFnAttr("no-builtins");
++}
++
+ void MemoryModel::run() {
+   copyByValArguments();
+   dropAlignment();
+@@ -1361,6 +1371,7 @@ void MemoryModel::run() {
+   else
+     placeLocals();
+   moveGlobals();
++  forgetLibrary();
+   // The hardware stack keeps no alignment.
+   for (Function &F : M)
+     for (Instruction &I : instructions(F))
+diff --git a/llvm/test/CodeGen/8051/memory-model-library.ll b/llvm/test/CodeGen/8051/memory-model-library.ll
+new file mode 100644
+index 000000000..e0bce5b50
+--- /dev/null
++++ b/llvm/test/CodeGen/8051/memory-model-library.ll
+@@ -0,0 +1,80 @@
++; RUN: llc -mtriple=mcs51 -mcs51-ram=xdata < %s | FileCheck %s --check-prefixes=CHECK,XDATA
++; RUN: llc -mtriple=mcs51 -mcs51-ram=idata < %s | FileCheck %s --check-prefixes=CHECK,IDATA
++; RUN: llc -mtriple=mcs51 -mcs51-ram=xdata -O0 < %s | FileCheck %s --check-prefixes=CHECK,XDATA
++; RUN: llc -mtriple=mcs51 -mcs51-ram=idata -O0 < %s | FileCheck %s --check-prefixes=CHECK,IDATA
++
++; The memory model gives each function the memory of its pointers. After that no
++; optimizer may take a function for one of the C library by its name and access
++; the memory itself: its plain pointers do not say which memory they mean.
++
++@text = internal constant [7 x i8] c"abcdef\00"
++@to = internal global [7 x i8] zeroinitializer
++
++define internal ptr @strcpy(ptr %to, ptr %from) noinline {
++  br label %loop
++loop:
++  %k = phi i16 [ 0, %0 ], [ %n, %loop ]
++  %p = getelementptr i8, ptr %from, i16 %k
++  %q = getelementptr i8, ptr %to, i16 %k
++  %v = load i8, ptr %p
++  store i8 %v, ptr %q
++  %n = add i16 %k, 1
++  %c = icmp eq i8 %v, 0
++  br i1 %c, label %end, label %loop
++end:
++  ret ptr %to
++}
++
++; CHECK-LABEL: copy:
++; CHECK-NOT: mov{{[xc]}} a
++; CHECK: lcall strcpy
++; CHECK: ret
++define void @copy() {
++  call ptr @strcpy(ptr @to, ptr @text)
++  ret void
++}
++
++define internal i16 @strncmp(ptr %a, ptr %b, i16 %n) noinline {
++  %x = load volatile i8, ptr %a
++  %y = load volatile i8, ptr %b
++  %d = sub i8 %x, %y
++  %r = sext i8 %d to i16
++  ret i16 %r
++}
++
++; CHECK-LABEL: compare:
++; CHECK-NOT: mov{{[xc]}} a
++; CHECK: lcall strncmp
++; CHECK: ret
++define i16 @compare(i16 %i) {
++  %p = getelementptr i8, ptr @text, i16 %i
++  %r = call i16 @strncmp(ptr @to, ptr %p, i16 1)
++  ret i16 %r
++}
++
++; A function of another module takes pointers into the RAM of the option.
++declare i16 @strlen(ptr)
++
++; CHECK-LABEL: outside:
++; IDATA-NOT: movx a, @dptr
++; CHECK: ret
++define i1 @outside(i16 %i) {
++  %p = getelementptr i8, ptr @to, i16 %i
++  %n = call i16 @strlen(ptr %p)
++  %r = icmp eq i16 %n, 0
++  ret i1 %r
++}
++
++; The memory model itself knows the functions that compilers call on their own.
++declare i16 @memcmp(ptr, ptr, i16)
++
++; CHECK-LABEL: known:
++; XDATA: lcall memcmp
++; IDATA: lcall __mcs51_compare_2_2_8
++; CHECK: ret
++define i1 @known(i16 %i) {
++  %p = getelementptr i8, ptr @to, i16 %i
++  %d = call i16 @memcmp(ptr %p, ptr @to, i16 2)
++  %r = icmp eq i16 %d, 0
++  ret i1 %r
++}
