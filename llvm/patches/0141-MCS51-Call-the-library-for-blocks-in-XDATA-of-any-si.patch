@@ -1,0 +1,56 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Luke Lee <zekaizer@gmail.com>
+Date: Sun, 27 Dec 2026 05:53:07 +0900
+Subject: [PATCH] MCS51: Call the library for blocks in XDATA of any size
+
+A memcpy or memmove in XDATA whose size is only known at run time became a loop
+in place, 17 or 45 instructions, although the memory model had left it for the
+runtime library, as it does with a constant size. Blocks between a plain pointer
+and `__xdata` are among these now.
+
+Corpus of the toolchain, -mcs51-ram=xdata: stack-wrap.rs 1651 to 1510 bytes,
+library.rs 2623 to 2536, and 1859 to 1869 where the only copy of its kind now
+adds memcpy. No other program changes, nor does the reference firmware.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ llvm/lib/Target/MCS51/MCS51GenericPointerLowering.cpp | 5 +++++
+ llvm/test/CodeGen/8051/memory-model-blocks.ll         | 2 +-
+ 2 files changed, 6 insertions(+), 1 deletion(-)
+
+diff --git a/llvm/lib/Target/MCS51/MCS51GenericPointerLowering.cpp b/llvm/lib/Target/MCS51/MCS51GenericPointerLowering.cpp
+index 69f233f2c..f41f242f7 100644
+--- a/llvm/lib/Target/MCS51/MCS51GenericPointerLowering.cpp
++++ b/llvm/lib/Target/MCS51/MCS51GenericPointerLowering.cpp
+@@ -8,6 +8,7 @@
+ 
+ #include "MCS51.h"
+ #include "MCS51PointsTo.h"
++#include "MCS51TargetMachine.h"
+ #include "llvm/ADT/DenseMap.h"
+ #include "llvm/ADT/SetVector.h"
+ #include "llvm/ADT/SmallPtrSet.h"
+@@ -144,6 +145,10 @@ public:
+     for (Instruction &I : make_early_inc_range(instructions(F))) {
+       if (auto *Block = dyn_cast<MemIntrinsic>(&I); Block && reject(*Block)) {
+         Changed = true;
++      } else if (Block && isa<MemTransferInst>(Block) &&
++                 MCS51::getPlainMemory() != MCS51::Default) {
++        // The memory model leaves only blocks in XDATA, for the library.
++        XDataTransfers.push_back(cast<MemTransferInst>(Block));
+       } else if (auto *Copy = dyn_cast<MemCpyInst>(&I)) {
+         if (!isa<ConstantInt>(Copy->getLength()))
+           DynamicCopies.push_back(Copy);
+diff --git a/llvm/test/CodeGen/8051/memory-model-blocks.ll b/llvm/test/CodeGen/8051/memory-model-blocks.ll
+index 174d5df0d..69f041fce 100644
+--- a/llvm/test/CodeGen/8051/memory-model-blocks.ll
++++ b/llvm/test/CodeGen/8051/memory-model-blocks.ll
+@@ -65,7 +65,7 @@ define void @move(ptr addrspace(1) %d, ptr addrspace(2) %i, ptr addrspace(3) %p,
+   call void @llvm.memmove.p4.p2.i16(ptr addrspace(4) %x, ptr addrspace(2) %i, i16 %n, i1 false)
+   call void @llvm.memmove.p4.p5.i16(ptr addrspace(4) %x, ptr addrspace(5) %c, i16 %n, i1 false)
+   call void @llvm.memmove.p3.p3.i16(ptr addrspace(3) %p, ptr addrspace(3) %q, i16 %n, i1 false)
+-  call void @llvm.memmove.p4.p4.i16(ptr addrspace(4) %x, ptr addrspace(4) %y, i16 20, i1 false)
++  call void @llvm.memmove.p4.p4.i16(ptr addrspace(4) %x, ptr addrspace(4) %y, i16 %n, i1 false)
+   ret void
+ }
+ 
