@@ -173,6 +173,22 @@ mod tests {
         assert_eq!(machine.requests(), 0b11_0101, "hardware clears the flags of the timers");
     }
 
+    #[test]
+    fn it_answers_for_its_registers_and_no_others() {
+        use sfr::*;
+        let own = [P0, TCON, TMOD, TL0, TL1, TH0, TH1, P1, SCON, SBUF, P2, P3, T2CON, RCAP2L, RCAP2H, TL2, TH2];
+        let mut machine = machine(&[]);
+        let Machine { bus, device, .. } = &mut machine;
+        for address in 0x80..=0xff {
+            let owned = own.contains(&address);
+            assert_eq!(device.write_sfr(address, 0x55, bus), owned, "write {address:#x}");
+            for latch in [false, true] {
+                let value = if address == SBUF { 0 } else { 0x55 };
+                assert_eq!(device.read_sfr(address, latch, bus), owned.then_some(value), "read {address:#x}");
+            }
+        }
+    }
+
     /// The oscillator that they need stands still.
     #[test]
     fn only_an_external_interrupt_ends_power_down() {

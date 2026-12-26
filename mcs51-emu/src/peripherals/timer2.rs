@@ -85,11 +85,28 @@ impl Timer2 {
     pub fn new(config: Timer2Config) -> Self {
         Timer2 { config, ..Timer2::default() }
     }
+
+    /// Whether the register at `address` is one of this part.
+    fn owns(&self, address: u8) -> bool {
+        let Timer2Config { control, low, high, capture_low, capture_high, .. } = self.config;
+        [control, low, high, capture_low, capture_high].contains(&address)
+    }
 }
 
 impl Device for Timer2 {
     fn reset(&mut self, _: &mut Bus) {
         *self = Timer2::new(self.config);
+    }
+
+    fn read_sfr(&mut self, address: u8, _: bool, bus: &mut Bus) -> Option<u8> {
+        self.owns(address).then(|| bus.sfr[address])
+    }
+
+    fn write_sfr(&mut self, address: u8, value: u8, bus: &mut Bus) -> bool {
+        if self.owns(address) {
+            bus.sfr[address] = value;
+        }
+        self.owns(address)
     }
 
     fn advance(&mut self, clocks: u32, bus: &mut Bus) {

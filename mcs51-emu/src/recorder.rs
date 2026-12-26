@@ -72,11 +72,8 @@ impl<D> Recorder<D> {
         Recorder { inner, accesses: Vec::new() }
     }
 
-    /// All accesses since the recorder was made.
-    ///
-    /// Special function registers are all in here, except those of the processor itself. Of XDATA only the addresses are,
-    /// for which the device answers: the rest is memory. An instruction that writes a register back, such as `setb`,
-    /// counts as a write.
+    /// All accesses since the recorder was made, at the addresses for which the device answers. An instruction that writes
+    /// a register back, such as `setb`, counts as a write.
     pub fn accesses(&self) -> &[Access] {
         &self.accesses
     }
@@ -139,16 +136,19 @@ impl<D: Device> Device for Recorder<D> {
     }
 
     fn read_sfr(&mut self, address: u8, latch: bool, bus: &mut Bus) -> Option<u8> {
-        let value = self.inner.read_sfr(address, latch, bus);
+        let value = self.inner.read_sfr(address, latch, bus)?;
         if !latch {
-            self.note(Effect::Read(Address::Sfr(address), value.unwrap_or(bus.sfr[address])), bus);
+            self.note(Effect::Read(Address::Sfr(address), value), bus);
         }
-        value
+        Some(value)
     }
 
     fn write_sfr(&mut self, address: u8, value: u8, bus: &mut Bus) -> bool {
-        self.note(Effect::Write(Address::Sfr(address), value), bus);
-        self.inner.write_sfr(address, value, bus)
+        let done = self.inner.write_sfr(address, value, bus);
+        if done {
+            self.note(Effect::Write(Address::Sfr(address), value), bus);
+        }
+        done
     }
 
     fn advance(&mut self, clocks: u32, bus: &mut Bus) {
@@ -242,10 +242,11 @@ mod tests {
     }
 
     #[test]
-    fn special_function_registers_count_whoever_keeps_them() {
+    fn special_function_registers_count_where_the_device_answers() {
         let recorder = run(
             Standard8052::default(),
             &[
+                0x75, 0xa8, 0x00, // mov IE, #0
                 0x75, 0x89, 0x01, // mov TMOD, #1
                 0x75, 0x89, 0x01, // mov TMOD, #1
                 0xd2, 0x91, //       setb P1.1

@@ -64,11 +64,27 @@ impl ExternalInterrupt {
             interrupt: 2,
         })
     }
+
+    /// Whether the register at `address` is one of this part.
+    fn owns(&self, address: u8) -> bool {
+        [self.config.request.address, self.config.edge.address].contains(&address)
+    }
 }
 
 impl Device for ExternalInterrupt {
     fn reset(&mut self, _: &mut Bus) {
         self.sampled = false;
+    }
+
+    fn read_sfr(&mut self, address: u8, _: bool, bus: &mut Bus) -> Option<u8> {
+        self.owns(address).then(|| bus.sfr[address])
+    }
+
+    fn write_sfr(&mut self, address: u8, value: u8, bus: &mut Bus) -> bool {
+        if self.owns(address) {
+            bus.sfr[address] = value;
+        }
+        self.owns(address)
     }
 
     fn advance(&mut self, _: u32, bus: &mut Bus) {

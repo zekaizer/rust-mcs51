@@ -82,6 +82,12 @@ impl Timers {
         Timers { config, ..Timers::default() }
     }
 
+    /// Whether the register at `address` is one of this part.
+    fn owns(&self, address: u8) -> bool {
+        let TimersConfig { control, mode, low, high, .. } = self.config;
+        [control, mode].contains(&address) || low.contains(&address) || high.contains(&address)
+    }
+
     fn machine_cycle(&mut self, bus: &mut Bus) {
         let TimersConfig { control, mode, inputs, gates, numbers, .. } = self.config;
         let (run, modes) = (bus.sfr[control], bus.sfr[mode]);
@@ -137,6 +143,17 @@ fn increment(register: &mut u8) -> bool {
 impl Device for Timers {
     fn reset(&mut self, _: &mut Bus) {
         *self = Timers::new(self.config);
+    }
+
+    fn read_sfr(&mut self, address: u8, _: bool, bus: &mut Bus) -> Option<u8> {
+        self.owns(address).then(|| bus.sfr[address])
+    }
+
+    fn write_sfr(&mut self, address: u8, value: u8, bus: &mut Bus) -> bool {
+        if self.owns(address) {
+            bus.sfr[address] = value;
+        }
+        self.owns(address)
     }
 
     fn advance(&mut self, clocks: u32, bus: &mut Bus) {

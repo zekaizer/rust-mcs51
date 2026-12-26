@@ -236,7 +236,15 @@ impl Device for Uart {
         };
     }
 
+    fn read_sfr(&mut self, address: u8, _: bool, bus: &mut Bus) -> Option<u8> {
+        [self.config.control, self.config.data].contains(&address).then(|| bus.sfr[address])
+    }
+
     fn write_sfr(&mut self, address: u8, value: u8, bus: &mut Bus) -> bool {
+        if address == self.config.control {
+            bus.sfr[address] = value;
+            return true;
+        }
         if address != self.config.data {
             return false;
         }

@@ -45,15 +45,17 @@ impl Device for Ports {
     }
 
     fn read_sfr(&mut self, address: u8, latch: bool, bus: &mut Bus) -> Option<u8> {
-        (self.addresses.contains(&address) && !latch).then(|| bus.pins.levels(address))
+        let value = if latch { bus.pins.latch(address) } else { bus.pins.levels(address) };
+        self.addresses.contains(&address).then_some(value)
     }
 
     fn write_sfr(&mut self, address: u8, value: u8, bus: &mut Bus) -> bool {
-        if self.addresses.contains(&address) {
+        let owned = self.addresses.contains(&address);
+        if owned {
             bus.pins.set_latch(address, value);
+            bus.sfr[address] = value;
         }
-        // The value also has to reach `Bus::sfr`: the processor looks there for P2 when it does `movx @r0`.
-        false
+        owned
     }
 }
 
@@ -83,7 +85,7 @@ mod tests {
         machine.program_writes(sfr::P1, 0xf0);
         machine.bus.pins.drive(Bit { address: sfr::P1, bit: 7 }, false);
         let value = machine.device.read_sfr(sfr::P1, true, &mut machine.bus);
-        assert_eq!(value.unwrap_or(machine.bus.sfr[sfr::P1]), 0xf0);
+        assert_eq!(value, Some(0xf0));
     }
 
     #[test]
@@ -96,7 +98,6 @@ mod tests {
         assert_eq!(machine.bus.sfr[sfr::P2], 0xff);
     }
 
-    /// The processor takes the upper half of the address from there when it does `movx @r0`.
     #[test]
     fn the_latch_is_among_the_registers() {
         let mut machine = Machine::new(Config::default(), Ports::default());

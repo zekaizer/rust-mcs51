@@ -14,7 +14,8 @@ pub struct Bus {
     pub xdata: Box<[u8; 0x1_0000]>,
     /// Internal RAM. The upper half is what indirect addresses reach.
     pub iram: [u8; 0x100],
-    /// The special function registers as the processor wrote them, by address.
+    /// The special function registers by address: those of the processor, those that no device answers for, and those that
+    /// a device keeps here to let other devices see them.
     pub sfr: sfr::Registers,
     /// Clocks of the oscillator since the last reset, up to the end of the current instruction. It counts on
     /// in power-down, for the world outside.
