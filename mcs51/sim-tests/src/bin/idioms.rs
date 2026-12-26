@@ -3,7 +3,6 @@
 //! The backend refuses the address of a local that leaves its function, until it places locals as ADR 0003 says.
 #![no_std]
 #![no_main]
-// XFAIL: IDATA stack pointer escapes
 // AT 20 ms: xdata 7c00 = 02 04 06 08  14  03  01
 
 use core::cell::{Cell, RefCell};

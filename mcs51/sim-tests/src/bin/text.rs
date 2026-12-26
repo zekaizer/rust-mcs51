@@ -1,7 +1,6 @@
 //! `uwrite!` at the ends of the ranges of the integers.
 #![no_std]
 #![no_main]
-// XFAIL: CODE and XDATA are separate address spaces
 // AT 200 ms: uart = 0 7 10 255|-128 127|0 65535 10000|-32768|0 4294967295 1000000000|-2147483648|true false|a\n{x}\r\n0 0a FF|0abc 100|0000BEEF 12345678|ff\r\n
 // AT 200 ms: xdata 7c00 = 01
 

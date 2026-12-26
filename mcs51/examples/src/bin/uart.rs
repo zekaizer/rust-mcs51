@@ -1,7 +1,6 @@
 //! Writes to the serial port: 9600 baud with an 11.0592 MHz crystal.
 #![no_std]
 #![no_main]
-// XFAIL: CODE and XDATA are separate address spaces
 // AT 100 ms: uart = 8051 says hello\r\n1 = 0x0001\r\n3 = 0x0003\r\n9 = 0x0009\r\n27 = 0x001b\r\n
 
 use mcs51::{fmt::Write, reg51::*, uwriteln};

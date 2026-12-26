@@ -3,7 +3,6 @@
 //! The backend addresses a static in CODE with a relocation for XDATA, which the linker refuses.
 #![no_std]
 #![no_main]
-// XFAIL: CODE and XDATA are separate address spaces
 // AT 5 ms: xdata 7c00 = 2C  E803 1027  05 07  44332211
 
 use mcs51::Code;

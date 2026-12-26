@@ -39,7 +39,8 @@ def tool(*cmd, **kw):
 def cargo(name, support):
     """Builds the program `name`. Returns the messages of a build that failed."""
     link = ['-melf32-mcs51', RT, support / 'crt0.o', support / 'intrinsics.bc', f'-T{HERE}/support/sim.ld',
-            '--gc-sections', '--no-check-sections', '--orphan-handling=error', *os.environ.get('LINK_ARGS', '').split()]
+            '--gc-sections', '--no-check-sections', '--orphan-handling=error', '-mllvm', '-mcs51-ram=xdata',
+            *os.environ.get('LINK_ARGS', '').split()]
     env = {**os.environ, 'RUSTC': str(RUSTC), 'RUSTC_BOOTSTRAP': '1', 'RUSTC_ICE': '0',
            'CARGO_TARGET_DIR': str(TARGET), 'CARGO_TARGET_MCS51_UNKNOWN_NONE_LINKER': str(BIN / 'ld.lld'),
            'CARGO_TARGET_MCS51_UNKNOWN_NONE_RUSTFLAGS':
