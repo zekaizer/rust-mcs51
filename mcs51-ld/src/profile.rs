@@ -179,7 +179,7 @@ impl Profile {
 
     fn check(&self) -> Result<(), String> {
         if self.ram == Ram::Idata {
-            return Err("ram = \"idata\": the compiler cannot do this yet".into());
+            return Err("ram = \"idata\": the startup code cannot do this yet".into());
         }
 
         ascending("code", &self.code.ranges)?;

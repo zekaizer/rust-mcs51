@@ -181,6 +181,17 @@ class Rust(unittest.TestCase):
             '#[unsafe(no_mangle)] static mut SET: u8 = 0xa5; #[unsafe(no_mangle)] static mut CLEAR: u8 = 0;'),
             b'\xa5\0')
 
+    def test_references_to_locals(self):
+        """A plain reference means the RAM of the profile, and locals live there, at any size."""
+        self.assertEqual(self.run_program(
+            '''let mut a = [1u8; 300];
+            fill(&mut a, 7);
+            let last = if a[0] == 7 { a.iter_mut().last() } else { None };
+            if let Some(x) = last { *x += 1; }
+            out(a[44]); out(a[299]);''',
+            '#[inline(never)] fn fill(to: &mut [u8], x: u8) { for (i, t) in to.iter_mut().enumerate() { *t = x + (i >> 8) as u8; } }'),
+            bytes([7, 9]))
+
     def test_c_types_are_those_of_sdcc(self):
         self.assertEqual(self.run_program('''
             use core::ffi::*;
@@ -259,7 +270,6 @@ class Crate(unittest.TestCase):
         self.assertEqual(self.place('static A: Xdata<[u8; 9]>; static B: Xdata<u8> = 0x5a;',
                                     ['A.at(0).read()', 'A.at(8).read()', 'B.read()']), b'\0\0\x5a')
 
-    @unittest.expectedFailure  # The backend takes the address of a static in another memory for one in XDATA.
     def test_place_in_internal_ram_and_code(self):
         self.assertEqual(self.place('static A: Idata<[u8; 9]>; static B: Code<[u8; 2]> = [3, 4];',
                                     ['A.at(0).read()', 'A.at(8).read()', 'B.at(1).read()']), b'\0\0\4')
@@ -398,7 +408,7 @@ class Linking(unittest.TestCase):
                 ('[budget]\ncode = 50', 'more than its budget'),
                 ('[budget]\nxdata = 32', 'the program takes 33 bytes of XDATA, 1 more than its budget'),
                 ('[budget]\niram = 31', 'the program takes 32 bytes of IRAM, 1 more than its budget'),
-                ('ram = "idata"', 'the compiler cannot do this yet'),
+                ('ram = "idata"', 'the startup code cannot do this yet'),
                 ('[code]\nstart = 0', 'unknown field `start`')]:
             with self.subTest(profile):
                 self.assertIn(message, self.project(profile).rejected())

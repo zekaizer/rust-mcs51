@@ -48,6 +48,8 @@ fn link(args: Vec<String>) -> Result<(), String> {
     let mut lld = Command::new(root.join("llvm/bin/ld.lld"));
     lld.args(&args)
         .args(["-m", "elf32-mcs51", "--gc-sections"])
+        // What a plain reference means and where locals live. `Profile::check` rejects the other RAM.
+        .args(["-mllvm", "-mcs51-ram=xdata"])
         .arg("-T")
         .arg(part("ld"))
         .arg(format!("-Map={}", part("map").display()))
