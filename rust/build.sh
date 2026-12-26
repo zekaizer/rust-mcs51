@@ -61,7 +61,8 @@ mkdir -p "$work/include/llvm/Config"
 sed 's/\(define LLVM_ENABLE_ABI_BREAKING_CHECKS\) 1/\1 0/' "$BUILD/include/llvm/Config/abi-breaking.h" \
   > "$work/include/llvm/Config/abi-breaking.h"
 clang++ -c -O2 -std=c++17 -fPIC -fno-rtti -fno-exceptions -Wall -Werror -DNDEBUG "-DMCS51_DATA_LAYOUT=\"$layout\"" \
-  -I"$work/include" -isystem "$SRC/llvm/include" -isystem "$BUILD/include" "$rust/backend/target.cpp" -o "$work/target.o"
+  -I"$work/include" -isystem "$SRC/llvm/include" -isystem "$BUILD/include" -isystem "$SRC/llvm/lib/Target/MCS51" \
+  "$rust/backend/target.cpp" -o "$work/target.o"
 ar rcs "$work/libmcs51target.a" "$work/target.o"
 libllvm=$(basename "$(echo "$stage"/rust/lib/libLLVM.so.*)")
 backend=librustc_codegen_mcs51-$RUST_VERSION.so

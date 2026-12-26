@@ -1,16 +1,18 @@
 // A target for the triple `mcs51`, for the LLVM inside rustc.
 //
 // rustc needs the target of a crate to be registered: it compares the data layout, and the optimizer asks what an
-// operation costs. That is all this file provides. A request for assembly or an object file fails; both come from
-// `ld.lld`, which has the complete backend.
+// operation costs and which passes to add. That is all this file provides. A request for assembly or an object file
+// fails; both come from `ld.lld`, which has the complete backend.
 //
 // That LLVM does not know the name mcs51 and calls the architecture unknown.
+#include "MCS51PlainLocals.h"
 #include "llvm-c/Core.h"
 #include "llvm/Analysis/TargetTransformInfoImpl.h"
 #include "llvm/Config/llvm-config.h"
 #include "llvm/IR/Function.h"
 #include "llvm/MC/MCSubtargetInfo.h"
 #include "llvm/MC/TargetRegistry.h"
+#include "llvm/Passes/PassBuilder.h"
 #include "llvm/Target/TargetMachine.h"
 
 using namespace llvm;
@@ -72,6 +74,13 @@ public:
 
   TargetTransformInfo getTargetTransformInfo(const Function &F) const override {
     return TargetTransformInfo(std::make_unique<MCS51Costs>(F));
+  }
+
+  // Without this pass, a write to byte 300 of a local goes to byte 44. The header, from our LLVM, says why.
+  void registerPassBuilderCallbacks(PassBuilder &PB) override {
+    PB.registerPipelineStartEPCallback([](ModulePassManager &MPM, OptimizationLevel) {
+      MPM.addPass(createModuleToFunctionPassAdaptor(MCS51PlainLocalsPass()));
+    });
   }
 };
 
