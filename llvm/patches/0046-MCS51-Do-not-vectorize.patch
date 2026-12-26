@@ -1,0 +1,97 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Luke Lee <zekaizer@gmail.com>
+Date: Sat, 26 Dec 2026 16:39:15 +0900
+Subject: [PATCH] MCS51: Do not vectorize
+
+The cost model had the default of 8 vector registers, so the SLP vectorizer
+joined scalar operations to vectors that the legalizer has to split again. A
+division of <4 x i8> stopped the compiler, because there was no type for the
+result of a vector compare.
+
+There are no vector registers now, and with none the vectorizers do not run. A
+vector compare has a type, for vectors in the source.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ llvm/lib/Target/MCS51/MCS51ISelLowering.cpp   |  3 +-
+ .../Target/MCS51/MCS51TargetTransformInfo.h   |  7 ++++
+ llvm/test/CodeGen/8051/vectors.ll             | 38 +++++++++++++++++++
+ 3 files changed, 46 insertions(+), 2 deletions(-)
+ create mode 100644 llvm/test/CodeGen/8051/vectors.ll
+
+diff --git a/llvm/lib/Target/MCS51/MCS51ISelLowering.cpp b/llvm/lib/Target/MCS51/MCS51ISelLowering.cpp
+index be4be6a5c..1c4a39eee 100644
+--- a/llvm/lib/Target/MCS51/MCS51ISelLowering.cpp
++++ b/llvm/lib/Target/MCS51/MCS51ISelLowering.cpp
+@@ -461,8 +461,7 @@ bool MCS51TargetLowering::isIntDivCheap(EVT VT, AttributeList) const {
+ 
+ EVT MCS51TargetLowering::getSetCCResultType(const DataLayout &, LLVMContext &,
+                                             EVT VT) const {
+-  assert(!VT.isVector() && "MCS-51 does not support vector comparisons");
+-  return MVT::i8;
++  return VT.isVector() ? VT.changeVectorElementTypeToInteger() : EVT(MVT::i8);
+ }
+ 
+ std::pair<unsigned, const TargetRegisterClass *>
+diff --git a/llvm/lib/Target/MCS51/MCS51TargetTransformInfo.h b/llvm/lib/Target/MCS51/MCS51TargetTransformInfo.h
+index b253d5792..929e44c5c 100644
+--- a/llvm/lib/Target/MCS51/MCS51TargetTransformInfo.h
++++ b/llvm/lib/Target/MCS51/MCS51TargetTransformInfo.h
+@@ -31,6 +31,13 @@ public:
+       : BaseT(TM, F.getDataLayout()), ST(TM->getSubtargetImpl(F)),
+         TLI(ST->getTargetLowering()), MinSize(F.hasMinSize()) {}
+ 
++  // Without vector registers the vectorizers do not run. All they could do here
++  // is to make the legalizer split what they joined.
++  unsigned getNumberOfRegisters(unsigned ClassID) const override {
++    bool IsVector = ClassID == 1;
++    return IsVector ? 0 : 8;
++  }
++
+   unsigned getInliningThresholdMultiplier() const override {
+     // At -Oz, outlined calls are especially cheap compared with duplicated
+     // code on MCS-51. Keep only calls LLVM considers unconditionally
+diff --git a/llvm/test/CodeGen/8051/vectors.ll b/llvm/test/CodeGen/8051/vectors.ll
+new file mode 100644
+index 000000000..7b07f2f39
+--- /dev/null
++++ b/llvm/test/CodeGen/8051/vectors.ll
+@@ -0,0 +1,38 @@
++; RUN: opt -mtriple=mcs51 -passes=slp-vectorizer -S -o - %s | FileCheck %s --check-prefix=SLP
++; RUN: llc -mtriple=mcs51 -O2 -verify-machineinstrs -o - %s | FileCheck %s
++
++; The 8051 has no vector registers, so nothing pays off as a vector.
++; SLP-LABEL: @four
++; SLP-NOT: <4 x i8>
++; SLP: ret void
++define void @four(ptr addrspace(4) %p) {
++  %p1 = getelementptr i8, ptr addrspace(4) %p, i16 1
++  %p2 = getelementptr i8, ptr addrspace(4) %p, i16 2
++  %p3 = getelementptr i8, ptr addrspace(4) %p, i16 3
++  %a0 = load i8, ptr addrspace(4) %p
++  %a1 = load i8, ptr addrspace(4) %p1
++  %a2 = load i8, ptr addrspace(4) %p2
++  %a3 = load i8, ptr addrspace(4) %p3
++  %b0 = udiv i8 %a0, 100
++  %b1 = udiv i8 %a1, 100
++  %b2 = udiv i8 %a2, 100
++  %b3 = udiv i8 %a3, 100
++  store i8 %b0, ptr addrspace(4) %p
++  store i8 %b1, ptr addrspace(4) %p1
++  store i8 %b2, ptr addrspace(4) %p2
++  store i8 %b3, ptr addrspace(4) %p3
++  ret void
++}
++
++; A vector in the source is split into its elements.
++; CHECK-LABEL: written:
++; CHECK-COUNT-4: div ab
++; CHECK: ret
++define void @written(ptr addrspace(4) %p) {
++  %a = load <4 x i8>, ptr addrspace(4) %p, align 1
++  %b = udiv <4 x i8> %a, splat (i8 100)
++  %c = icmp ult <4 x i8> %b, splat (i8 2)
++  %d = select <4 x i1> %c, <4 x i8> %b, <4 x i8> zeroinitializer
++  store <4 x i8> %d, ptr addrspace(4) %p, align 1
++  ret void
++}

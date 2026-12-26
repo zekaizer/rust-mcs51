@@ -1,0 +1,69 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Luke Lee <zekaizer@gmail.com>
+Date: Sat, 26 Dec 2026 15:12:52 +0900
+Subject: [PATCH] MCS51: Sign-extend the low byte of a word
+
+SIGN_EXTEND_INREG from i8 had no action, so instruction selection stopped with
+"Cannot select: i16 = sign_extend_inreg" whenever a truncation and a sign
+extension met in one word. Extend the truncated byte.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ llvm/lib/Target/MCS51/MCS51ISelLowering.cpp   |  6 ++++-
+ .../test/CodeGen/8051/sign-extend-inreg-i8.ll | 23 +++++++++++++++++++
+ 2 files changed, 28 insertions(+), 1 deletion(-)
+ create mode 100644 llvm/test/CodeGen/8051/sign-extend-inreg-i8.ll
+
+diff --git a/llvm/lib/Target/MCS51/MCS51ISelLowering.cpp b/llvm/lib/Target/MCS51/MCS51ISelLowering.cpp
+index fbbcfd84f..7643b811a 100644
+--- a/llvm/lib/Target/MCS51/MCS51ISelLowering.cpp
++++ b/llvm/lib/Target/MCS51/MCS51ISelLowering.cpp
+@@ -364,7 +364,7 @@ MCS51TargetLowering::MCS51TargetLowering(const TargetMachine &TM,
+   setOperationAction(ISD::VACOPY, MVT::Other, Expand);
+   setOperationAction(ISD::VAEND, MVT::Other, Expand);
+   setOperationAction(ISD::ANY_EXTEND, MVT::i16, Custom);
+-  setOperationAction(ISD::SIGN_EXTEND_INREG, MVT::i1, Custom);
++  setOperationAction(ISD::SIGN_EXTEND_INREG, {MVT::i1, MVT::i8}, Custom);
+   setOperationAction(ISD::BSWAP, MVT::i16, Legal);
+   for (MVT VT : {MVT::i8, MVT::i16}) {
+     setLoadExtAction({ISD::EXTLOAD, ISD::ZEXTLOAD, ISD::SEXTLOAD}, VT, MVT::i1,
+@@ -623,6 +623,10 @@ SDValue MCS51TargetLowering::LowerOperation(SDValue Op,
+     EVT FromVT = cast<VTSDNode>(Op.getOperand(1))->getVT();
+     if (FromVT == MVT::i16)
+       return Op.getOperand(0);
++    if (FromVT == MVT::i8)
++      return DAG.getNode(ISD::SIGN_EXTEND, DL, MVT::i16,
++                         DAG.getNode(ISD::TRUNCATE, DL, MVT::i8,
++                                     Op.getOperand(0)));
+     unsigned Shift = 16 - FromVT.getSizeInBits();
+     SDValue Amount = DAG.getConstant(Shift, DL, MVT::i16);
+     SDValue Shifted = DAG.getNode(ISD::SHL, DL, MVT::i16, Op.getOperand(0),
+diff --git a/llvm/test/CodeGen/8051/sign-extend-inreg-i8.ll b/llvm/test/CodeGen/8051/sign-extend-inreg-i8.ll
+new file mode 100644
+index 000000000..5b1142bb1
+--- /dev/null
++++ b/llvm/test/CodeGen/8051/sign-extend-inreg-i8.ll
+@@ -0,0 +1,23 @@
++; RUN: llc -mtriple=mcs51 -O2 -verify-machineinstrs -o - %s | FileCheck %s
++; RUN: llc -mtriple=mcs51 -O0 -verify-machineinstrs -filetype=null %s
++
++; Only the low byte of the word is read; the high byte is its sign.
++; CHECK-LABEL: low_byte:
++; CHECK: mov r0, 48
++; CHECK-NEXT: mov a, r0
++; CHECK-NEXT: mov c, 231
++; CHECK-NEXT: clr a
++; CHECK-NEXT: subb a, #0
++; CHECK-NEXT: mov 49, a
++; CHECK-NEXT: ret
++define i16 @low_byte(i16 %x) {
++  %t = trunc i16 %x to i8
++  %s = sext i8 %t to i16
++  ret i16 %s
++}
++
++define i32 @low_byte_of_long(i32 %x) {
++  %l = shl i32 %x, 24
++  %s = ashr i32 %l, 24
++  ret i32 %s
++}

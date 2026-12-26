@@ -1,0 +1,401 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Luke Lee <zekaizer@gmail.com>
+Date: Sat, 26 Dec 2026 16:29:09 +0900
+Subject: [PATCH] MCS51: Add the other functions of f32 that LLVM calls
+
+f32::min, max and clamp of Rust stopped the compiler with "unsupported library
+call operation", because they are llvm.minimumnum and llvm.maximumnum. The
+runtime now has these and the other operations on f32 that LLVM IR knows and
+that need no table: minimum and maximum in all variants (83 bytes together),
+rounding to a whole number in all variants (92), sqrtf, fmaf and __powisf2. The
+last three are C. A program gets only what it calls.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ llvm/include/llvm/IR/RuntimeLibcalls.td   |   4 +-
+ llvm/lib/Target/MCS51/mcs51-runtime.c     | 287 ++++++++++++++++++++++
+ llvm/test/CodeGen/8051/float-functions.ll |  59 +++++
+ 3 files changed, 349 insertions(+), 1 deletion(-)
+ create mode 100644 llvm/test/CodeGen/8051/float-functions.ll
+
+diff --git a/llvm/include/llvm/IR/RuntimeLibcalls.td b/llvm/include/llvm/IR/RuntimeLibcalls.td
+index bb9d8b09e..4ad0a7b21 100644
+--- a/llvm/include/llvm/IR/RuntimeLibcalls.td
++++ b/llvm/include/llvm/IR/RuntimeLibcalls.td
+@@ -2603,7 +2603,9 @@ def MCS51SystemLibrary
+                __eqsf2, __nesf2, __ltsf2, __lesf2, __gesf2, __gtsf2,
+                __unordsf2,
+                __floatsisf, __floatunsisf, __floatdisf, __floatundisf,
+-               fmodf)>;
++               fmodf, fminf, fmaxf, fminimum_numf, fmaximum_numf, fminimumf,
++               fmaximumf, floorf, ceilf, truncf, roundf, roundevenf, rintf,
++               nearbyintf, sqrtf, fmaf, __powisf2)>;
+ 
+ //===----------------------------------------------------------------------===//
+ // DXIL Runtime Libcalls
+diff --git a/llvm/lib/Target/MCS51/mcs51-runtime.c b/llvm/lib/Target/MCS51/mcs51-runtime.c
+index 3f5c66bd1..ec8f0b6b2 100644
+--- a/llvm/lib/Target/MCS51/mcs51-runtime.c
++++ b/llvm/lib/Target/MCS51/mcs51-runtime.c
+@@ -2538,9 +2538,296 @@ __mcs51_fixsf:
+ .Lfix_done:
+   ret
+ .size __mcs51_fixsf, .-__mcs51_fixsf
++
++; float fminf(float, float) and so on. A number wins over no number, except for
++; fminimumf and fmaximumf; -0 is below 0.
++.section .text.__mcs51_minmax,"ax",@progbits
++.globl fminf
++.type fminf,@function
++fminf:
++.globl fminimum_numf
++.type fminimum_numf,@function
++fminimum_numf:
++  mov 240, #0
++  sjmp .Lminmax
++.globl fmaxf
++.type fmaxf,@function
++fmaxf:
++.globl fmaximum_numf
++.type fmaximum_numf,@function
++fmaximum_numf:
++  mov 240, #1
++  sjmp .Lminmax
++.globl fminimumf
++.type fminimumf,@function
++fminimumf:
++  mov 240, #2
++  sjmp .Lminmax
++.globl fmaximumf
++.type fmaximumf,@function
++fmaximumf:
++  mov 240, #3
++; Bit 0 of B asks for the larger one, bit 1 for no number if there is one.
++.Lminmax:
++  lcall .Lunordered
++  jnb 231, .Lminmax_ordered
++  jb 241, .Lminmax_no_number
++  cjne r0, #51, .Lminmax_done
++  sjmp .Lminmax_second
++.Lminmax_no_number:
++  mov 50, #192
++  mov 51, #127
++  ret
++; The order of the bits is that of the numbers unless one is negative.
++.Lminmax_ordered:
++  clr c
++  mov a, 48
++  subb a, 52
++  mov a, 49
++  subb a, 53
++  mov a, 50
++  subb a, 54
++  mov a, 51
++  subb a, 55
++  mov a, 51
++  orl a, 55
++  jnb 231, .Lminmax_smaller
++  cpl c
++.Lminmax_smaller:
++  jnb 240, .Lminmax_choose
++  cpl c
++.Lminmax_choose:
++  jc .Lminmax_done
++.Lminmax_second:
++  mov 48, 52
++  mov 49, 53
++  mov 50, 54
++  mov 51, 55
++.Lminmax_done:
++  ret
++.size fminf, .-fminf
++
++; float floorf(float) and so on: the amount that is added to the fraction, in
++; units of 1/256, decides about the rounding.
++.section .text.__mcs51_round,"ax",@progbits
++.globl floorf
++.type floorf,@function
++floorf:
++  mov a, 51
++  rlc a
++  sjmp .Lround_by_sign
++.globl ceilf
++.type ceilf,@function
++ceilf:
++  mov a, 51
++  rlc a
++  cpl c
++.Lround_by_sign:
++  subb a, 224
++  sjmp .Lround
++.globl truncf
++.type truncf,@function
++truncf:
++  clr a
++  sjmp .Lround
++.globl roundf
++.type roundf,@function
++roundf:
++  mov a, #128
++  sjmp .Lround
++.globl rintf
++.type rintf,@function
++rintf:
++.globl nearbyintf
++.type nearbyintf,@function
++nearbyintf:
++.globl roundevenf
++.type roundevenf,@function
++roundevenf:
++  mov a, #127
++.Lround:
++  mov 131, a
++  mov a, 50
++  rlc a
++  mov a, 51
++  rlc a
++  mov 213, c
++; From an exponent of 150 on there is no fraction.
++  add a, #106
++  jc .Lround_done
++  mov r0, #48
++  lcall .Lunpack
++  clr c
++  mov a, #150
++  subb a, r1
++  mov 240, a
++.Lround_shift:
++  mov r0, #51
++  lcall .Lshift_right
++  djnz 240, .Lround_shift
++  mov a, 131
++  cjne a, #127, .Lround_add
++; A half goes to the even neighbour.
++  mov a, 49
++  anl a, #1
++  add a, #127
++.Lround_add:
++  add a, 48
++  clr a
++  mov 48, a
++  addc a, 49
++  mov 49, a
++  clr a
++  addc a, 50
++  mov 50, a
++  clr a
++  addc a, 51
++  mov 51, a
++  mov dptr, #150
++  ljmp .Lpack
++.Lround_done:
++  ret
++.size floorf, .-floorf
+ )");
+ #endif
+ 
++typedef union {
++  float Float;
++  uint32_t Bits;
++} MCS51Float32;
++
++float sqrtf(float Value) {
++  MCS51Float32 X = {Value};
++  if (Value == 0.0f || X.Bits == UINT32_C(0x7f800000) || Value != Value)
++    return Value;
++  if (X.Bits >> 31) {
++    X.Bits = UINT32_C(0x7fc00000);
++    return X.Float;
++  }
++  int16_t Exponent = (int16_t)(X.Bits >> 23);
++  uint32_t Rest = X.Bits & UINT32_C(0x007fffff);
++  if (Exponent)
++    Rest |= UINT32_C(0x00800000);
++  else
++    ++Exponent;
++  while (!(Rest & UINT32_C(0x00800000))) {
++    Rest <<= 1;
++    --Exponent;
++  }
++  Exponent -= 127;
++  if (Exponent & 1)
++    Rest <<= 1;
++  Rest <<= 1;
++  /* One bit of the root after the other: Twice is twice the root so far, Rest
++     the scaled difference between the operand and the square of the root. */
++  uint32_t Root = 0, Twice = 0;
++  for (uint32_t Bit = UINT32_C(0x01000000); Bit; Bit >>= 1) {
++    uint32_t Next = Twice + Bit;
++    if (Next <= Rest) {
++      Twice = Next + Bit;
++      Rest -= Next;
++      Root += Bit;
++    }
++    Rest <<= 1;
++  }
++  if (Rest)
++    ++Root;
++  X.Bits = (Root >> 1) + ((uint32_t)(uint16_t)((Exponent >> 1) + 126) << 23);
++  return X.Float;
++}
++
++static uint64_t shift_right_sticky64(uint64_t Value, uint16_t Count) {
++  while (Count--) {
++    Value = (Value >> 1) | (Value & 1);
++    if (Value <= 1)
++      break;
++  }
++  return Value;
++}
++
++float fmaf(float LHS, float RHS, float Addend) {
++  MCS51Float32 Operands[3] = {{LHS}, {RHS}, {Addend}};
++  uint32_t Significands[3];
++  int16_t Exponents[3];
++  for (uint8_t I = 0; I != 3; ++I) {
++    uint32_t Bits = Operands[I].Bits & UINT32_C(0x7fffffff);
++    if (Bits >= UINT32_C(0x7f800000) || !Bits) {
++      /* The sum is exact, or the product is all there is to round. */
++      if (I != 2)
++        return LHS * RHS + Addend;
++      return Bits ? Addend : LHS * RHS;
++    }
++    int16_t Exponent = (int16_t)(Bits >> 23);
++    Bits &= UINT32_C(0x007fffff);
++    if (Exponent)
++      Bits |= UINT32_C(0x00800000);
++    else
++      ++Exponent;
++    while (!(Bits & UINT32_C(0x00800000))) {
++      Bits <<= 1;
++      --Exponent;
++    }
++    Significands[I] = Bits;
++    Exponents[I] = Exponent;
++  }
++  /* Both terms as Significand * 2^(Exponent - 314), with 2 bits to spare. */
++  uint64_t Product = ((uint64_t)Significands[0] * Significands[1]) << 14;
++  uint64_t Term = (uint64_t)Significands[2] << 38;
++  int16_t Exponent = Exponents[0] + Exponents[1];
++  int16_t Distance = Exponent - (Exponents[2] + 126);
++  if (Distance >= 0) {
++    Term = shift_right_sticky64(Term, (uint16_t)Distance);
++  } else {
++    Product = shift_right_sticky64(Product, (uint16_t)-Distance);
++    Exponent -= Distance;
++  }
++  uint32_t Sign = (Operands[0].Bits ^ Operands[1].Bits) & UINT32_C(0x80000000);
++  if (!((Sign ^ Operands[2].Bits) >> 31)) {
++    Product += Term;
++  } else if (Product >= Term) {
++    Product -= Term;
++  } else {
++    Product = Term - Product;
++    Sign ^= UINT32_C(0x80000000);
++  }
++  if (!Product)
++    return 0.0f;
++  while (!(Product >> 63)) {
++    Product <<= 1;
++    --Exponent;
++  }
++  /* Exponent becomes that of a float with the upper 24 bits of Product. */
++  Exponent -= 314 - 190;
++  if (Exponent >= 255) {
++    Operands[0].Bits = Sign | UINT32_C(0x7f800000);
++    return Operands[0].Float;
++  }
++  if (Exponent < 1) {
++    Product = shift_right_sticky64(Product, (uint16_t)(1 - Exponent));
++    Exponent = 1;
++  }
++  uint32_t Bits = (uint32_t)(Product >> 40);
++  uint64_t Fraction = Product & UINT64_C(0xffffffffff);
++  if (Fraction + (Bits & 1) > UINT64_C(0x8000000000))
++    ++Bits;
++  Operands[0].Bits = Sign | (Bits + ((uint32_t)(uint16_t)(Exponent - 1) << 23));
++  return Operands[0].Float;
++}
++
++float __powisf2(float Base, int Exponent) {
++  unsigned Rest = Exponent < 0 ? 0u - (unsigned)Exponent : (unsigned)Exponent;
++  float Result = 1.0f;
++  for (;;) {
++    if (Rest & 1)
++      Result *= Base;
++    Rest >>= 1;
++    if (!Rest)
++      break;
++    Base *= Base;
++  }
++  return Exponent < 0 ? 1.0f / Result : Result;
++}
++
+ void *memcpy(void *Destination, const void *Source, uint16_t Count) {
+   uint8_t *D = (uint8_t *)Destination;
+   const uint8_t *S = (const uint8_t *)Source;
+diff --git a/llvm/test/CodeGen/8051/float-functions.ll b/llvm/test/CodeGen/8051/float-functions.ll
+new file mode 100644
+index 000000000..9699a2b2a
+--- /dev/null
++++ b/llvm/test/CodeGen/8051/float-functions.ll
+@@ -0,0 +1,59 @@
++; RUN: llc -mtriple=mcs51 -O2 -verify-machineinstrs -o - %s | FileCheck %s
++; RUN: llc -mtriple=mcs51 -O0 -verify-machineinstrs -o - %s | FileCheck %s
++
++; f32::min and f32::max of Rust.
++; CHECK-LABEL: extremes:
++; CHECK: lcall fminimum_numf
++; CHECK: lcall fmaximum_numf
++; CHECK: lcall fminf
++; CHECK: lcall fmaxf
++; CHECK: lcall fminimumf
++; CHECK: lcall fmaximumf
++define float @extremes(float %a, float %b) {
++  %1 = call float @llvm.minimumnum.f32(float %a, float %b)
++  %2 = call float @llvm.maximumnum.f32(float %1, float %b)
++  %3 = call float @llvm.minnum.f32(float %2, float %b)
++  %4 = call float @llvm.maxnum.f32(float %3, float %b)
++  %5 = call float @llvm.minimum.f32(float %4, float %b)
++  %6 = call float @llvm.maximum.f32(float %5, float %b)
++  ret float %6
++}
++
++; CHECK-LABEL: whole:
++; CHECK: lcall floorf
++; CHECK: lcall ceilf
++; CHECK: lcall truncf
++; CHECK: lcall roundf
++; CHECK: lcall roundevenf
++; CHECK: lcall rintf
++; CHECK: lcall nearbyintf
++define float @whole(float %a) {
++  %floor = call float @llvm.floor.f32(float %a)
++  %from.floor = fadd float %floor, 0.5
++  %ceil = call float @llvm.ceil.f32(float %from.floor)
++  %from.ceil = fadd float %ceil, 0.5
++  %trunc = call float @llvm.trunc.f32(float %from.ceil)
++  %from.trunc = fadd float %trunc, 0.5
++  %round = call float @llvm.round.f32(float %from.trunc)
++  %from.round = fadd float %round, 0.5
++  %roundeven = call float @llvm.roundeven.f32(float %from.round)
++  %from.roundeven = fadd float %roundeven, 0.5
++  %rint = call float @llvm.rint.f32(float %from.roundeven)
++  %from.rint = fadd float %rint, 0.5
++  %nearbyint = call float @llvm.nearbyint.f32(float %from.rint)
++  %from.nearbyint = fadd float %nearbyint, 0.5
++  ret float %from.nearbyint
++}
++
++; CHECK-LABEL: others:
++; CHECK: lcall sqrtf
++; CHECK: lcall fmaf
++; CHECK: lcall fmodf
++; CHECK: lcall __powisf2
++define float @others(float %a, float %b, i16 %n) {
++  %1 = call float @llvm.sqrt.f32(float %a)
++  %2 = call float @llvm.fma.f32(float %1, float %b, float %a)
++  %3 = frem float %2, %b
++  %4 = call float @llvm.powi.f32.i16(float %3, i16 %n)
++  ret float %4
++}

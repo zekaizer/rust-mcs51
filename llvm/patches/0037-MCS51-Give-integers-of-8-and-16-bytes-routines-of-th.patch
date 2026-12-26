@@ -1,0 +1,1110 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Luke Lee <zekaizer@gmail.com>
+Date: Sat, 26 Dec 2026 15:38:07 +0900
+Subject: [PATCH] MCS51: Give integers of 8 and 16 bytes routines of their own
+
+Products, quotients, remainders and shifts of i128 stopped with "unsupported
+library call operation" or overflowed the stack: they were either expanded inline
+or needed a function of libgcc whose result goes through a pointer. For i64 the
+product took 1272 bytes at every use, a shift by a constant 212, and the
+functions compiled from C took 1115 to 2018 bytes each. compiler_builtins of Rust
+also defines their names, but returns i64 through a pointer, so the caller would
+have read registers that nobody set.
+
+The routines take their operands off the stack and return the result in IP0
+upwards, so the caller only pushes and calls. All widths and signs share their
+loops: 58 bytes common to all, 85 for products, 179 for divisions, 83 for shifts.
+With that the runtime shrinks from 21941 to 13940 bytes, and a use of a product
+or a shift by a constant takes 84 bytes with its operands on the stack.
+
+corpus/cases/ctest: 26167 -> 22163 bytes of code, with the runtime of this
+commit.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ lld/test/ELF/lto/mcs51-late-runtime.ll        |  27 +
+ llvm/include/llvm/IR/RuntimeLibcalls.td       |   7 +-
+ llvm/lib/Target/MCS51/MCS51ISelLowering.cpp   |  91 +++
+ llvm/lib/Target/MCS51/MCS51InstrInfo.cpp      |   8 +
+ llvm/lib/Target/MCS51/MCS51InstrInfo.td       |  29 +
+ llvm/lib/Target/MCS51/mcs51-runtime.c         | 548 ++++++++++--------
+ llvm/test/CodeGen/8051/division-runtime.c     |  31 +-
+ .../CodeGen/8051/libcall-stack-arg-pops.c     |  10 +-
+ .../8051/runtime-int64-shift-correctness.c    |  59 --
+ llvm/test/CodeGen/8051/wide-arithmetic.ll     |  66 +++
+ llvm/test/CodeGen/8051/wide-int64.c           |   2 +-
+ 11 files changed, 562 insertions(+), 316 deletions(-)
+ delete mode 100644 llvm/test/CodeGen/8051/runtime-int64-shift-correctness.c
+ create mode 100644 llvm/test/CodeGen/8051/wide-arithmetic.ll
+
+diff --git a/lld/test/ELF/lto/mcs51-late-runtime.ll b/lld/test/ELF/lto/mcs51-late-runtime.ll
+index 137dcb7b2..0c0732fcf 100644
+--- a/lld/test/ELF/lto/mcs51-late-runtime.ll
++++ b/lld/test/ELF/lto/mcs51-late-runtime.ll
+@@ -24,6 +24,20 @@
+ ; BC: <__udivsi3>:
+ ; BC-NOT: lcall 0{{$}}
+ 
++;; The list does not have __mcs51_udiv8, and bitcode cannot be compiled any more
++;; when the code generator calls it. The link fails, it does not call address 0.
++; RUN: llvm-as main64.ll -o main64.bc
++; RUN: llvm-as wide.ll -o wide.bc
++; RUN: llvm-ar rcs wide.a wide.bc
++; RUN: not ld.lld -m elf32-mcs51 main64.bc wide.a -o d 2>&1 | FileCheck %s --check-prefix=ERR
++; ERR: error: undefined symbol: __mcs51_udiv8
++; ERR-NEXT: >>> referenced by code that LTO generated
++; ERR-NEXT: >>> defined in the bitcode wide.a(wide.bc), which was not part of LTO; '-u __mcs51_udiv8' adds it
++; RUN: ld.lld -m elf32-mcs51 -u __mcs51_udiv8 main64.bc wide.a -o e
++; RUN: llvm-objdump -d e | FileCheck %s --check-prefix=ADDED
++; ADDED: <__mcs51_udiv8>:
++; ADDED-NOT: lcall 0{{$}}
++
+ ;--- main.ll
+ target datalayout = "e-p:16:8-p1:8:8-p2:8:8-p3:8:8-p4:16:8-p5:16:8-p6:8:8-p7:8:8-p8:32:8-A2-i1:8-i8:8-i16:8-i32:8-i64:8-f32:8-f64:8-n8:16"
+ target triple = "mcs51"
+@@ -31,6 +45,19 @@ define i32 @_start(i32 %x) {
+   %r = udiv i32 %x, 10
+   ret i32 %r
+ }
++;--- main64.ll
++target datalayout = "e-p:16:8-p1:8:8-p2:8:8-p3:8:8-p4:16:8-p5:16:8-p6:8:8-p7:8:8-p8:32:8-A2-i1:8-i8:8-i16:8-i32:8-i64:8-f32:8-f64:8-n8:16"
++target triple = "mcs51"
++define i64 @_start(i64 %x) {
++  %r = udiv i64 %x, 10
++  ret i64 %r
++}
++;--- wide.ll
++target datalayout = "e-p:16:8-p1:8:8-p2:8:8-p3:8:8-p4:16:8-p5:16:8-p6:8:8-p7:8:8-p8:32:8-A2-i1:8-i8:8-i16:8-i32:8-i64:8-f32:8-f64:8-n8:16"
++target triple = "mcs51"
++define weak hidden void @__mcs51_udiv8() {
++  ret void
++}
+ ;--- builtins.ll
+ target datalayout = "e-p:16:8-p1:8:8-p2:8:8-p3:8:8-p4:16:8-p5:16:8-p6:8:8-p7:8:8-p8:32:8-A2-i1:8-i8:8-i16:8-i32:8-i64:8-f32:8-f64:8-n8:16"
+ target triple = "mcs51"
+diff --git a/llvm/include/llvm/IR/RuntimeLibcalls.td b/llvm/include/llvm/IR/RuntimeLibcalls.td
+index d8519410a..b60a46a05 100644
+--- a/llvm/include/llvm/IR/RuntimeLibcalls.td
++++ b/llvm/include/llvm/IR/RuntimeLibcalls.td
+@@ -2570,7 +2570,7 @@ def AVRSystemLibrary
+ 
+                // Modulus rtlib functions (not supported), use divmod functions
+                // instead
+-               __modqi3, __modhi3, __modsi3, __umodqi3, __umodhi3, __umodsi3, __mulsi3,
++               __modqi3, __modhi3, __modsi3, __umodqi3, __umodhi3, __umodsi3,
+ 
+                // Standard f64 names are replaced
+                sin, cos, sinf, cosf),
+@@ -2590,7 +2590,8 @@ def AVRSystemLibrary
+ 
+ def isMCS51 : RuntimeLibcallPredicate<"TT.getArch() == Triple::mcs51">;
+ 
+-// The functions that mcs51-runtime.c defines.
++// The functions that mcs51-runtime.c defines. Integers of 8 and 16 bytes use
++// routines with a convention of their own, see MCS51ISelLowering.cpp.
+ def MCS51SystemLibrary
+     : SystemRuntimeLibrary<isMCS51,
+           (add memcpy, memmove, memset,
+@@ -2602,8 +2603,6 @@ def MCS51SystemLibrary
+                __eqsf2, __nesf2, __ltsf2, __lesf2, __gesf2, __gtsf2,
+                __unordsf2,
+                __fixsfsi, __fixunssfsi, __floatsisf, __floatunsisf,
+-               __divdi3, __moddi3, __udivdi3, __umoddi3,
+-               __ashldi3, __lshrdi3, __ashrdi3,
+                __fixsfdi, __fixunssfdi, __floatdisf, __floatundisf)>;
+ 
+ //===----------------------------------------------------------------------===//
+diff --git a/llvm/lib/Target/MCS51/MCS51ISelLowering.cpp b/llvm/lib/Target/MCS51/MCS51ISelLowering.cpp
+index 5eb6fc1d9..94edd86a2 100644
+--- a/llvm/lib/Target/MCS51/MCS51ISelLowering.cpp
++++ b/llvm/lib/Target/MCS51/MCS51ISelLowering.cpp
+@@ -414,6 +414,10 @@ MCS51TargetLowering::MCS51TargetLowering(const TargetMachine &TM,
+   setOperationAction(ISD::BR_JT, MVT::Other, Expand);
+   setOperationAction(ISD::TRAP, MVT::Other, Legal);
+   setOperationAction(ISD::MUL, MVT::i16, Custom);
++  for (MVT VT : {MVT::i64, MVT::i128})
++    setOperationAction({ISD::MUL, ISD::UDIV, ISD::UREM, ISD::SDIV, ISD::SREM,
++                        ISD::SHL, ISD::SRL, ISD::SRA},
++                       VT, Custom);
+   // Variable 32-bit shifts use the runtime helpers.
+   setOperationAction(ISD::SHL_PARTS, MVT::i16, Expand);
+   setOperationAction(ISD::SRA_PARTS, MVT::i16, Expand);
+@@ -549,6 +553,84 @@ static SDValue splitVolatile(LSBaseSDNode *Access, SelectionDAG &DAG) {
+                              Chain}, DL);
+ }
+ 
++static const char *getWideRoutine(unsigned Opcode, bool Is16) {
++  switch (Opcode) {
++  case ISD::MUL:
++    return Is16 ? "__mcs51_mul16" : "__mcs51_mul8";
++  case ISD::UDIV:
++    return Is16 ? "__mcs51_udiv16" : "__mcs51_udiv8";
++  case ISD::UREM:
++    return Is16 ? "__mcs51_umod16" : "__mcs51_umod8";
++  case ISD::SDIV:
++    return Is16 ? "__mcs51_div16" : "__mcs51_div8";
++  case ISD::SREM:
++    return Is16 ? "__mcs51_mod16" : "__mcs51_mod8";
++  case ISD::SHL:
++    return Is16 ? "__mcs51_shl16" : "__mcs51_shl8";
++  case ISD::SRL:
++    return Is16 ? "__mcs51_shr16" : "__mcs51_shr8";
++  case ISD::SRA:
++    return Is16 ? "__mcs51_sar16" : "__mcs51_sar8";
++  }
++  llvm_unreachable("no MCS-51 routine for this operation");
++}
++
++// Call a routine of mcs51-runtime.c for an integer of 8 or 16 bytes. The
++// operands are pushed like stack arguments, the routine takes them off the
++// stack and returns the result in IP0 upwards. These are not the functions of
++// libgcc: a result of 16 bytes would need a pointer there, and compiler_builtins
++// of Rust defines the names with a return convention of its own.
++static SDValue lowerWideArithmetic(SDNode *N, SelectionDAG &DAG) {
++  SDLoc DL(N);
++  EVT VT = N->getValueType(0);
++  unsigned Words = VT.getSizeInBits() / 16;
++  bool IsShift = N->getOpcode() == ISD::SHL || N->getOpcode() == ISD::SRL ||
++                 N->getOpcode() == ISD::SRA;
++  unsigned Popped = IsShift ? 2 * Words : 4 * Words;
++  SDValue Chain = DAG.getCALLSEQ_START(DAG.getEntryNode(), Popped, 0, DL);
++  for (unsigned Operand = IsShift ? 1 : 2; Operand-- != 0;)
++    for (unsigned Word = Words; Word-- != 0;) {
++      SDValue Shifted =
++          DAG.getNode(ISD::SRL, DL, VT, N->getOperand(Operand),
++                      DAG.getShiftAmountConstant(16 * Word, VT, DL));
++      Chain = DAG.getNode(MCS51ISD::PUSH_ARG16, DL, MVT::Other, Chain,
++                          DAG.getNode(ISD::TRUNCATE, DL, MVT::i16, Shifted));
++    }
++  SmallVector<SDValue, 5> Ops = {
++      Chain,
++      DAG.getTargetExternalSymbol(getWideRoutine(N->getOpcode(), Words == 8),
++                                  MVT::i16),
++      DAG.getTargetConstant(Popped, DL, MVT::i16)};
++  if (IsShift) {
++    SDValue Count = DAG.getZExtOrTrunc(N->getOperand(1), DL, MVT::i8);
++    Chain = DAG.getCopyToReg(Chain, DL, MCS51::IM0, Count, SDValue());
++    Ops[0] = Chain;
++    Ops.append({DAG.getRegister(MCS51::IM0, MVT::i8), Chain.getValue(1)});
++  }
++  Chain = DAG.getNode(Words == 8 ? MCS51ISD::WIDE_CALL16 : MCS51ISD::WIDE_CALL8,
++                      DL, DAG.getVTList(MVT::Other, MVT::Glue), Ops);
++  Chain = DAG.getCALLSEQ_END(Chain, Popped, 0, Chain.getValue(1), DL);
++  static constexpr MCRegister WordRegs[] = {
++      MCS51::IP0, MCS51::IP1, MCS51::IP2, MCS51::IP3,
++      MCS51::IP4, MCS51::IP5, MCS51::IP6, MCS51::IP7};
++  SmallVector<SDValue, 8> Parts;
++  for (unsigned Word = 0; Word != Words; ++Word) {
++    SDValue Copy = DAG.getCopyFromReg(Chain, DL, WordRegs[Word], MVT::i16,
++                                      Chain.getValue(Word ? 2 : 1));
++    Chain = Copy.getValue(1);
++    Parts.push_back(Copy);
++  }
++  while (Parts.size() != 1) {
++    EVT PairVT = EVT::getIntegerVT(*DAG.getContext(),
++                                   2 * Parts[0].getValueSizeInBits());
++    for (unsigned I = 0; I != Parts.size() / 2; ++I)
++      Parts[I] = DAG.getNode(ISD::BUILD_PAIR, DL, PairVT, Parts[2 * I],
++                             Parts[2 * I + 1]);
++    Parts.truncate(Parts.size() / 2);
++  }
++  return Parts[0];
++}
++
+ void MCS51TargetLowering::ReplaceNodeResults(
+     SDNode *N, SmallVectorImpl<SDValue> &Results, SelectionDAG &DAG) const {
+   if (N->getOpcode() == ISD::LOAD) {
+@@ -585,6 +667,15 @@ void MCS51TargetLowering::ReplaceNodeResults(
+     }
+     return;
+   }
++  if (EVT VT = N->getValueType(0); VT == MVT::i64 || VT == MVT::i128) {
++    // The default expansion of a shift by whole words only moves them.
++    bool IsShift = N->getOpcode() == ISD::SHL || N->getOpcode() == ISD::SRL ||
++                   N->getOpcode() == ISD::SRA;
++    auto *Count = dyn_cast<ConstantSDNode>(N->getOperand(1));
++    if (!IsShift || !Count || Count->getZExtValue() % 16)
++      Results.push_back(lowerWideArithmetic(N, DAG));
++    return;
++  }
+   llvm_unreachable("unexpected MCS-51 operation with illegal result type");
+ }
+ 
+diff --git a/llvm/lib/Target/MCS51/MCS51InstrInfo.cpp b/llvm/lib/Target/MCS51/MCS51InstrInfo.cpp
+index bff9a00d1..3a68c7ccf 100644
+--- a/llvm/lib/Target/MCS51/MCS51InstrInfo.cpp
++++ b/llvm/lib/Target/MCS51/MCS51InstrInfo.cpp
+@@ -316,6 +316,9 @@ int MCS51InstrInfo::getSPAdjust(const MachineInstr &MI) const {
+   case MCS51::POP_PSW:
+   case MCS51::POP_ARG_SP:
+     return 1;
++  case MCS51::WIDE_CALL8:
++  case MCS51::WIDE_CALL16:
++    return MI.getOperand(1).getImm();
+   case MCS51::INC_DIRECT:
+   case MCS51::DEC_DIRECT:
+     if (MI.getOperand(0).isImm() && MI.getOperand(0).getImm() == 0x81)
+@@ -328,6 +331,11 @@ int MCS51InstrInfo::getSPAdjust(const MachineInstr &MI) const {
+ 
+ bool MCS51InstrInfo::expandPostRAPseudo(MachineInstr &MI) const {
+   unsigned Opcode = MI.getOpcode();
++  if (Opcode == MCS51::WIDE_CALL8 || Opcode == MCS51::WIDE_CALL16) {
++    MI.removeOperand(1);
++    MI.setDesc(get(MCS51::LCALL));
++    return true;
++  }
+   if (Opcode == MCS51::LDI16) {
+     MachineBasicBlock &MBB = *MI.getParent();
+     const DebugLoc &DL = MI.getDebugLoc();
+diff --git a/llvm/lib/Target/MCS51/MCS51InstrInfo.td b/llvm/lib/Target/MCS51/MCS51InstrInfo.td
+index ff3f2d39a..58b685a09 100644
+--- a/llvm/lib/Target/MCS51/MCS51InstrInfo.td
++++ b/llvm/lib/Target/MCS51/MCS51InstrInfo.td
+@@ -179,6 +179,16 @@ def MCS51pusharg16 : SDNode<"MCS51ISD::PUSH_ARG16", SDT_MCS51PushArg16,
+ def MCS51poparg8 : SDNode<"MCS51ISD::POP_ARG8", SDTNone,
+                           [SDNPHasChain, SDNPOptInGlue, SDNPOutGlue]>;
+ def MCS51pushpad8 : SDNode<"MCS51ISD::PUSH_PAD8", SDTNone, [SDNPHasChain]>;
++// Calls of the runtime for 8- and 16-byte integers: the routine, and the number
++// of stack bytes it takes off the stack itself.
++def SDT_MCS51WideCall : SDTypeProfile<0, -1, [SDTCisVT<0, i16>,
++                                              SDTCisVT<1, i16>]>;
++def MCS51widecall8 : SDNode<"MCS51ISD::WIDE_CALL8", SDT_MCS51WideCall,
++                            [SDNPHasChain, SDNPOutGlue, SDNPOptInGlue,
++                             SDNPVariadic]>;
++def MCS51widecall16 : SDNode<"MCS51ISD::WIDE_CALL16", SDT_MCS51WideCall,
++                             [SDNPHasChain, SDNPOutGlue, SDNPOptInGlue,
++                              SDNPVariadic]>;
+ 
+ // Brackets the pushes of stack arguments, so frame lowering knows how far SP
+ // has moved when it resolves a frame index inside the sequence.
+@@ -1498,6 +1508,25 @@ def LCALL : MCS51Abs16Inst<0x12, "lcall", MCS51Imm16BE> {
+ def : Pat<(MCS51call (i16 texternalsym:$addr)),
+           (LCALL texternalsym:$addr)>;
+ 
++class MCS51WideCall<SDPatternOperator Call> : Instruction {
++  let Namespace = "MCS51";
++  let OutOperandList = (outs);
++  let InOperandList = (ins MCS51Imm16BE:$addr, i16imm:$popped);
++  let AsmString = "";
++  let Size = 3;
++  let isPseudo = 1;
++  let isCodeGenOnly = 1;
++  let Pattern = [(Call (i16 texternalsym:$addr), timm:$popped)];
++}
++let Defs = !listconcat([A, B, C, DPTR, SP, R0, R1], ImagRegs), Uses = [SP],
++    isCall = 1 in
++def WIDE_CALL8 : MCS51WideCall<MCS51widecall8>;
++// The upper half of the result is in IM8-IM15.
++let Defs = !listconcat([A, B, C, DPTR, SP, R0, R1], ImagRegs,
++                       !foreach(i, !range(8, 16), !cast<Register>("IM" # i))),
++    Uses = [SP], isCall = 1 in
++def WIDE_CALL16 : MCS51WideCall<MCS51widecall16>;
++
+ // The 8051 has no indirect CALL instruction. The custom inserter expands this
+ // pseudo to an LCALL of a local dispatch block and a continuation jump when
+ // needed. The dispatcher clears A, then uses JMP @A+DPTR to tail-transfer to
+diff --git a/llvm/lib/Target/MCS51/mcs51-runtime.c b/llvm/lib/Target/MCS51/mcs51-runtime.c
+index 0e3293715..cbcc0d5d4 100644
+--- a/llvm/lib/Target/MCS51/mcs51-runtime.c
++++ b/llvm/lib/Target/MCS51/mcs51-runtime.c
+@@ -1,11 +1,6 @@
+ /* Minimal arithmetic runtime for targets without a system libgcc. */
+ #include <stdint.h>
+ 
+-typedef union {
+-  uint64_t Value;
+-  uint8_t Bytes[8];
+-} Word64Bytes;
+-
+ typedef union {
+   float Float;
+   uint32_t Bits;
+@@ -1945,231 +1940,328 @@ __modsi3:
+   lcall __umodsi3
+   sjmp .Lsign_long
+ .size __modsi3, .-__modsi3
+-)");
+-#endif
+-
+-uint64_t __muldi3(uint64_t LHS, uint64_t RHS) {
+-  Word64Bytes Left = {.Value = LHS};
+-  Word64Bytes Right = {.Value = RHS};
+-  Word64Bytes Product = {.Value = 0};
+-  for (unsigned I = 0; I != 8; ++I) {
+-    uint16_t Carry = 0;
+-    for (unsigned J = 0; J != 8 - I; ++J) {
+-      uint16_t Partial = (uint16_t)Left.Bytes[I] * Right.Bytes[J];
+-      uint16_t Sum = Partial + Product.Bytes[I + J] + Carry;
+-      Product.Bytes[I + J] = (uint8_t)Sum;
+-      Carry = Sum >> 8;
+-    }
+-  }
+-  return Product.Value;
+-}
+-
+-uint64_t __ashldi3(uint64_t Value, int Count) {
+-  Word64Bytes Result = {.Value = Value};
+-  if (Count >= 64)
+-    return 0;
+-  if (Count <= 0)
+-    return Result.Value;
+-
+-  unsigned BitShift = (unsigned)Count & 7;
+-  if (Count & 32) {
+-    Result.Bytes[7] = Result.Bytes[3];
+-    Result.Bytes[6] = Result.Bytes[2];
+-    Result.Bytes[5] = Result.Bytes[1];
+-    Result.Bytes[4] = Result.Bytes[0];
+-    Result.Bytes[3] = Result.Bytes[2] = Result.Bytes[1] = Result.Bytes[0] = 0;
+-  }
+-  if (Count & 16) {
+-    Result.Bytes[7] = Result.Bytes[5];
+-    Result.Bytes[6] = Result.Bytes[4];
+-    Result.Bytes[5] = Result.Bytes[3];
+-    Result.Bytes[4] = Result.Bytes[2];
+-    Result.Bytes[3] = Result.Bytes[1];
+-    Result.Bytes[2] = Result.Bytes[0];
+-    Result.Bytes[1] = Result.Bytes[0] = 0;
+-  }
+-  if (Count & 8) {
+-    Result.Bytes[7] = Result.Bytes[6];
+-    Result.Bytes[6] = Result.Bytes[5];
+-    Result.Bytes[5] = Result.Bytes[4];
+-    Result.Bytes[4] = Result.Bytes[3];
+-    Result.Bytes[3] = Result.Bytes[2];
+-    Result.Bytes[2] = Result.Bytes[1];
+-    Result.Bytes[1] = Result.Bytes[0];
+-    Result.Bytes[0] = 0;
+-  }
+-  for (unsigned I = 0; I != BitShift; ++I) {
+-    uint8_t Carry = 0;
+-    for (unsigned Byte = 0; Byte != 8; ++Byte) {
+-      uint8_t NextCarry = Result.Bytes[Byte] >> 7;
+-      Result.Bytes[Byte] = (uint8_t)((Result.Bytes[Byte] << 1) | Carry);
+-      Carry = NextCarry;
+-    }
+-  }
+-  return Result.Value;
+-}
+ 
+-uint64_t __lshrdi3(uint64_t Value, int Count) {
+-  Word64Bytes Result = {.Value = Value};
+-  if (Count >= 64)
+-    return 0;
+-  if (Count <= 0)
+-    return Result.Value;
+-
+-  unsigned BitShift = (unsigned)Count & 7;
+-  if (Count & 32) {
+-    Result.Bytes[0] = Result.Bytes[4];
+-    Result.Bytes[1] = Result.Bytes[5];
+-    Result.Bytes[2] = Result.Bytes[6];
+-    Result.Bytes[3] = Result.Bytes[7];
+-    Result.Bytes[4] = Result.Bytes[5] = Result.Bytes[6] = Result.Bytes[7] = 0;
+-  }
+-  if (Count & 16) {
+-    Result.Bytes[0] = Result.Bytes[2];
+-    Result.Bytes[1] = Result.Bytes[3];
+-    Result.Bytes[2] = Result.Bytes[4];
+-    Result.Bytes[3] = Result.Bytes[5];
+-    Result.Bytes[4] = Result.Bytes[6];
+-    Result.Bytes[5] = Result.Bytes[7];
+-    Result.Bytes[6] = Result.Bytes[7] = 0;
+-  }
+-  if (Count & 8) {
+-    Result.Bytes[0] = Result.Bytes[1];
+-    Result.Bytes[1] = Result.Bytes[2];
+-    Result.Bytes[2] = Result.Bytes[3];
+-    Result.Bytes[3] = Result.Bytes[4];
+-    Result.Bytes[4] = Result.Bytes[5];
+-    Result.Bytes[5] = Result.Bytes[6];
+-    Result.Bytes[6] = Result.Bytes[7];
+-    Result.Bytes[7] = 0;
+-  }
+-  for (unsigned I = 0; I != BitShift; ++I) {
+-    uint8_t Carry = 0;
+-    for (int Byte = 7; Byte >= 0; --Byte) {
+-      uint8_t NextCarry = Result.Bytes[Byte] & 1;
+-      Result.Bytes[Byte] = (uint8_t)((Result.Bytes[Byte] >> 1) | (Carry << 7));
+-      Carry = NextCarry;
+-    }
+-  }
+-  return Result.Value;
+-}
+-
+-int64_t __ashrdi3(int64_t Value, int Count) {
+-  Word64Bytes Result = {.Value = (uint64_t)Value};
+-  if (Count >= 64)
+-    return Value < 0 ? -1 : 0;
+-  if (Count <= 0)
+-    return (int64_t)Result.Value;
+-
+-  unsigned BitShift = (unsigned)Count & 7;
+-  uint8_t Sign = Result.Bytes[7] & 0x80 ? 0xff : 0;
+-  if (Count & 32) {
+-    Result.Bytes[0] = Result.Bytes[4];
+-    Result.Bytes[1] = Result.Bytes[5];
+-    Result.Bytes[2] = Result.Bytes[6];
+-    Result.Bytes[3] = Result.Bytes[7];
+-    Result.Bytes[4] = Result.Bytes[5] = Result.Bytes[6] = Result.Bytes[7] = Sign;
+-  }
+-  if (Count & 16) {
+-    Result.Bytes[0] = Result.Bytes[2];
+-    Result.Bytes[1] = Result.Bytes[3];
+-    Result.Bytes[2] = Result.Bytes[4];
+-    Result.Bytes[3] = Result.Bytes[5];
+-    Result.Bytes[4] = Result.Bytes[6];
+-    Result.Bytes[5] = Result.Bytes[7];
+-    Result.Bytes[6] = Result.Bytes[7] = Sign;
+-  }
+-  if (Count & 8) {
+-    Result.Bytes[0] = Result.Bytes[1];
+-    Result.Bytes[1] = Result.Bytes[2];
+-    Result.Bytes[2] = Result.Bytes[3];
+-    Result.Bytes[3] = Result.Bytes[4];
+-    Result.Bytes[4] = Result.Bytes[5];
+-    Result.Bytes[5] = Result.Bytes[6];
+-    Result.Bytes[6] = Result.Bytes[7];
+-    Result.Bytes[7] = Sign;
+-  }
+-  for (unsigned I = 0; I != BitShift; ++I) {
+-    uint8_t Carry = Result.Bytes[7] & 0x80;
+-    for (int Byte = 7; Byte >= 0; --Byte) {
+-      uint8_t NextCarry = (uint8_t)((Result.Bytes[Byte] & 1) << 7);
+-      Result.Bytes[Byte] = (uint8_t)((Result.Bytes[Byte] >> 1) | Carry);
+-      Carry = NextCarry;
+-    }
+-  }
+-  return (int64_t)Result.Value;
+-}
+-
+-// Return the quotient or the remainder. A remainder out-pointer would name a
+-// caller stack local, which a plain (XDATA) pointer cannot address.
+-static inline __attribute__((always_inline)) uint64_t
+-udivmod64(uint64_t Numerator, uint64_t Denominator, unsigned ReturnRemainder) {
+-  uint64_t Quotient = 0;
+-  uint64_t Rest = 0;
+-
+-  for (unsigned I = 0; I != 64; ++I) {
+-    unsigned RemainderCarry = Rest >> 63;
+-    unsigned InputBit = Numerator >> 63;
+-    Numerator <<= 1;
+-    Rest = (Rest << 1) | InputBit;
+-    Word64Bytes RestBytes = {.Value = Rest};
+-    Word64Bytes DenominatorBytes = {.Value = Denominator};
+-    unsigned GreaterOrEqual = 1;
+-    for (int Byte = 7; Byte >= 0; --Byte) {
+-      unsigned Difference = (unsigned)RestBytes.Bytes[Byte] -
+-                           (unsigned)DenominatorBytes.Bytes[Byte];
+-      if (Difference != 0) {
+-        GreaterOrEqual = Difference < 256;
+-        break;
+-      }
+-    }
+-    if (RemainderCarry || GreaterOrEqual) {
+-      Rest -= Denominator;
+-      Numerator |= 1;
+-    }
+-  }
+-
+-  return ReturnRemainder ? Rest : Numerator;
+-}
+-
+-uint64_t __udivdi3(uint64_t Numerator, uint64_t Denominator) {
+-  return udivmod64(Numerator, Denominator, 0);
+-}
+-
+-uint64_t __umoddi3(uint64_t Numerator, uint64_t Denominator) {
+-  return udivmod64(Numerator, Denominator, 1);
+-}
+-
+-int64_t __divdi3(int64_t Numerator, int64_t Denominator) {
+-  uint64_t UnsignedNumerator = (uint64_t)Numerator;
+-  uint64_t UnsignedDenominator = (uint64_t)Denominator;
+-  unsigned NumeratorNegative = UnsignedNumerator >> 63;
+-  unsigned DenominatorNegative = UnsignedDenominator >> 63;
+-
+-  if (NumeratorNegative)
+-    UnsignedNumerator = 0 - UnsignedNumerator;
+-  if (DenominatorNegative)
+-    UnsignedDenominator = 0 - UnsignedDenominator;
+-  uint64_t Quotient = udivmod64(UnsignedNumerator, UnsignedDenominator, 0);
+-  if (NumeratorNegative ^ DenominatorNegative)
+-    Quotient = 0 - Quotient;
+-  return (int64_t)Quotient;
+-}
++; Values of 8 and 16 bytes. The caller pushes the second operand, then the first,
++; each with its high byte first, so that the low byte of the first operand is on
++; top; the count of a shift is in 48 instead. The routine takes both operands off
++; the stack and returns the result in 48 upwards. The return address waits in
++; DPTR meanwhile.
++;
++; Shared state: 48 the size N; 50 the address of the low byte of the second
++; operand, where results end up; R0 or R1 a low byte. Significance grows
++; downwards in memory.
++.section .text.__mcs51_wide,"ax",@progbits
++; Copies the N bytes at R1 to 50, negates them if F0 is set, returns them.
++.Lwide_result:
++  mov r0, 50
++  mov 240, 48
++.Lwide_copy:
++  mov a, @r1
++  mov @r0, a
++  dec r0
++  dec r1
++  djnz 240, .Lwide_copy
++  jnb 213, .Lwide_return
++  mov r0, 50
++  lcall .Lwide_negate
++.Lwide_return:
++  mov 129, 50
++; Returns the N bytes on top of the stack.
++.Lwide_pop:
++  mov 240, 48
++  mov r0, #48
++.Lwide_pop_byte:
++  pop 224
++  mov @r0, a
++  inc r0
++  djnz 240, .Lwide_pop_byte
++  clr a
++  jmp @a+dptr
++; Shifts the N bytes at R0 left, the carry in and out.
++.Lwide_shift_left:
++  mov r1, 48
++.Lwide_shift_left_byte:
++  mov a, @r0
++  rlc a
++  mov @r0, a
++  dec r0
++  djnz r1, .Lwide_shift_left_byte
++  ret
++.Lwide_negate:
++  mov r1, 48
++  setb c
++.Lwide_negate_byte:
++  mov a, @r0
++  cpl a
++  addc a, #0
++  mov @r0, a
++  dec r0
++  djnz r1, .Lwide_negate_byte
++  ret
+ 
+-int64_t __moddi3(int64_t Numerator, int64_t Denominator) {
+-  uint64_t UnsignedNumerator = (uint64_t)Numerator;
+-  uint64_t UnsignedDenominator = (uint64_t)Denominator;
+-  unsigned NumeratorNegative = UnsignedNumerator >> 63;
+-  unsigned DenominatorNegative = UnsignedDenominator >> 63;
+-  if (NumeratorNegative)
+-    UnsignedNumerator = 0 - UnsignedNumerator;
+-  if (DenominatorNegative)
+-    UnsignedDenominator = 0 - UnsignedDenominator;
+-  uint64_t Remainder = udivmod64(UnsignedNumerator, UnsignedDenominator, 1);
+-  if (NumeratorNegative)
+-    Remainder = 0 - Remainder;
+-  return (int64_t)Remainder;
+-}
++.section .text.__mcs51_wide_mul,"ax",@progbits
++.globl __mcs51_mul8
++.type __mcs51_mul8,@function
++__mcs51_mul8:
++  mov 240, #8
++  sjmp .Lwide_mul
++.size __mcs51_mul8, .-__mcs51_mul8
++.globl __mcs51_mul16
++.type __mcs51_mul16,@function
++__mcs51_mul16:
++  mov 240, #16
++; The bytes of the product replace those of the first factor from the top down.
++; 49 is the address of the byte of the first factor, 53 its value, 51 the number
++; of product bytes it reaches, 54 the carry.
++.Lwide_mul:
++  pop 131
++  pop 130
++  mov 48, 240
++  mov a, 129
++  clr c
++  subb a, 48
++  mov 50, a
++  inc a
++  mov 49, a
++  mov 51, #1
++.Lwide_mul_row:
++  mov r0, 49
++  mov r1, 50
++  mov 53, @r0
++  clr a
++  mov @r0, a
++  mov 54, a
++  mov 55, 51
++.Lwide_mul_byte:
++  mov a, @r1
++  mov 240, 53
++  mul ab
++  add a, @r0
++  xch a, 240
++  addc a, #0
++  xch a, 240
++  add a, 54
++  mov @r0, a
++  clr a
++  addc a, 240
++  mov 54, a
++  dec r1
++  dec r0
++  djnz 55, .Lwide_mul_byte
++  mov a, 51
++  xrl a, 48
++  jz .Lwide_mul_done
++  inc 51
++  inc 49
++  sjmp .Lwide_mul_row
++.Lwide_mul_done:
++  clr 213
++  mov r1, 49
++  ljmp .Lwide_result
++.size __mcs51_mul16, .-__mcs51_mul16
++
++; Division. B holds N in its low bits, bit 6 asks for the remainder, bit 7 is set
++; for signed operands.
++.section .text.__mcs51_wide_div,"ax",@progbits
++.globl __mcs51_udiv8
++.type __mcs51_udiv8,@function
++__mcs51_udiv8:
++  mov 240, #0x08
++  sjmp .Lwide_div
++.globl __mcs51_umod8
++.type __mcs51_umod8,@function
++__mcs51_umod8:
++  mov 240, #0x48
++  sjmp .Lwide_div
++.globl __mcs51_div8
++.type __mcs51_div8,@function
++__mcs51_div8:
++  mov 240, #0x88
++  sjmp .Lwide_div
++.globl __mcs51_mod8
++.type __mcs51_mod8,@function
++__mcs51_mod8:
++  mov 240, #0xc8
++  sjmp .Lwide_div
++.globl __mcs51_udiv16
++.type __mcs51_udiv16,@function
++__mcs51_udiv16:
++  mov 240, #0x10
++  sjmp .Lwide_div
++.globl __mcs51_umod16
++.type __mcs51_umod16,@function
++__mcs51_umod16:
++  mov 240, #0x50
++  sjmp .Lwide_div
++.globl __mcs51_div16
++.type __mcs51_div16,@function
++__mcs51_div16:
++  mov 240, #0x90
++  sjmp .Lwide_div
++.globl __mcs51_mod16
++.type __mcs51_mod16,@function
++__mcs51_mod16:
++  mov 240, #0xd0
++; 49 is the address of the low byte of the dividend, which turns into the
++; quotient; the remainder grows on top of the stack. 51 counts bits, 52 bytes.
++.Lwide_div:
++  pop 131
++  pop 130
++  mov a, 240
++  anl a, #31
++  mov 48, a
++  mov 49, 129
++  mov a, 129
++  clr c
++  subb a, 48
++  mov 50, a
++  clr 213
++  jnb 247, .Lwide_div_unsigned
++  mov r0, a
++  inc r0
++  mov a, @r0
++  jnb 231, .Lwide_div_dividend
++  cpl 213
++  mov r0, 49
++  lcall .Lwide_negate
++.Lwide_div_dividend:
++  mov a, 50
++  clr c
++  subb a, 48
++  inc a
++  mov r0, a
++  mov a, @r0
++  jnb 231, .Lwide_div_unsigned
++  jb 246, .Lwide_div_divisor
++  cpl 213
++.Lwide_div_divisor:
++  mov r0, 50
++  lcall .Lwide_negate
++.Lwide_div_unsigned:
++  mov r1, 48
++  clr a
++.Lwide_div_clear:
++  push 224
++  djnz r1, .Lwide_div_clear
++  mov a, 48
++  rl a
++  rl a
++  rl a
++  mov 51, a
++.Lwide_div_bit:
++  mov r0, 49
++  clr c
++  lcall .Lwide_shift_left
++  mov r0, 129
++  lcall .Lwide_shift_left
++  mov 245, c
++  mov r0, 129
++  mov r1, 50
++  mov 52, 48
++  clr c
++.Lwide_div_subtract:
++  mov a, @r0
++  subb a, @r1
++  mov @r0, a
++  dec r0
++  dec r1
++  djnz 52, .Lwide_div_subtract
++  jnc .Lwide_div_fits
++  jb 245, .Lwide_div_fits
++  mov r0, 129
++  mov r1, 50
++  mov 52, 48
++  clr c
++.Lwide_div_add:
++  mov a, @r0
++  addc a, @r1
++  mov @r0, a
++  dec r0
++  dec r1
++  djnz 52, .Lwide_div_add
++  sjmp .Lwide_div_next
++.Lwide_div_fits:
++  mov r0, 49
++  inc @r0
++.Lwide_div_next:
++  djnz 51, .Lwide_div_bit
++  mov r1, 49
++  jnb 246, .Lwide_div_quotient
++  mov r1, 129
++.Lwide_div_quotient:
++  ljmp .Lwide_result
++.size __mcs51_mod16, .-__mcs51_mod16
++
++; Shifts. B holds N in its low bits, bit 6 is set for a shift to the right, bit 7
++; for one that repeats the sign. 49 is the count.
++.section .text.__mcs51_wide_shift,"ax",@progbits
++.globl __mcs51_shl8
++.type __mcs51_shl8,@function
++__mcs51_shl8:
++  mov 240, #0x08
++  sjmp .Lwide_shift
++.globl __mcs51_shr8
++.type __mcs51_shr8,@function
++__mcs51_shr8:
++  mov 240, #0x48
++  sjmp .Lwide_shift
++.globl __mcs51_sar8
++.type __mcs51_sar8,@function
++__mcs51_sar8:
++  mov 240, #0xc8
++  sjmp .Lwide_shift
++.globl __mcs51_shl16
++.type __mcs51_shl16,@function
++__mcs51_shl16:
++  mov 240, #0x10
++  sjmp .Lwide_shift
++.globl __mcs51_shr16
++.type __mcs51_shr16,@function
++__mcs51_shr16:
++  mov 240, #0x50
++  sjmp .Lwide_shift
++.globl __mcs51_sar16
++.type __mcs51_sar16,@function
++__mcs51_sar16:
++  mov 240, #0xd0
++.Lwide_shift:
++  pop 131
++  pop 130
++  mov 49, 48
++  mov a, 240
++  anl a, #31
++  mov 48, a
++  sjmp .Lwide_shift_check
++.Lwide_shift_bit:
++  dec 49
++  jb 246, .Lwide_shift_right
++  mov r0, 129
++  clr c
++  lcall .Lwide_shift_left
++.Lwide_shift_check:
++  mov a, 49
++  jnz .Lwide_shift_bit
++  ljmp .Lwide_pop
++.Lwide_shift_right:
++  mov a, 129
++  clr c
++  subb a, 48
++  inc a
++  mov r0, a
++  mov a, @r0
++  mov c, 231
++  anl c, 247
++  mov r1, 48
++.Lwide_shift_right_byte:
++  mov a, @r0
++  rrc a
++  mov @r0, a
++  inc r0
++  djnz r1, .Lwide_shift_right_byte
++  sjmp .Lwide_shift_check
++.size __mcs51_sar16, .-__mcs51_sar16
++)");
++#endif
+ 
+ void *memcpy(void *Destination, const void *Source, uint16_t Count) {
+   uint8_t *D = (uint8_t *)Destination;
+diff --git a/llvm/test/CodeGen/8051/division-runtime.c b/llvm/test/CodeGen/8051/division-runtime.c
+index 5274155a6..a3647d7a0 100644
+--- a/llvm/test/CodeGen/8051/division-runtime.c
++++ b/llvm/test/CodeGen/8051/division-runtime.c
+@@ -74,12 +74,9 @@ long long remainder_signed_long_long(long long Numerator,
+   return Numerator % Denominator;
+ }
+ 
+-unsigned long long __muldi3(unsigned long long LHS,
+-                            unsigned long long RHS);
+-
+-unsigned long long multiply_runtime_long_long(unsigned long long LHS,
+-                                              unsigned long long RHS) {
+-  return __muldi3(LHS, RHS);
++unsigned long long multiply_long_long(unsigned long long LHS,
++                                      unsigned long long RHS) {
++  return LHS * RHS;
+ }
+ 
+ int main(void) {
+@@ -94,8 +91,7 @@ int main(void) {
+          (int)divide_unsigned_long(Numerator, Denominator) +
+          (int)divide_signed_long((long)Numerator, (long)Denominator) +
+          (int)remainder_unsigned_long(Numerator, Denominator) +
+-         (int)remainder_signed_long((long)Numerator, (long)Denominator) +
+-         (int)multiply_runtime_long_long(Numerator, Denominator);
++         (int)remainder_signed_long((long)Numerator, (long)Denominator);
+ }
+ 
+ // CALL-LABEL: divide_unsigned_word:
+@@ -115,27 +111,26 @@ int main(void) {
+ // CALL-LABEL: remainder_signed_long:
+ // CALL: lcall __modsi3
+ // CALL-LABEL: shift_left_long_long:
+-// CALL: lcall __ashldi3
++// CALL: lcall __mcs51_shl8
+ // CALL-LABEL: shift_right_unsigned_long_long:
+-// CALL: lcall __lshrdi3
++// CALL: lcall __mcs51_shr8
+ // CALL-LABEL: shift_right_signed_long_long:
+-// CALL: lcall __ashrdi3
++// CALL: lcall __mcs51_sar8
+ // CALL-LABEL: divide_unsigned_long_long:
+-// CALL: lcall __udivdi3
++// CALL: lcall __mcs51_udiv8
+ // CALL-LABEL: divide_signed_long_long:
+-// CALL: lcall __divdi3
++// CALL: lcall __mcs51_div8
+ // CALL-LABEL: remainder_unsigned_long_long:
+-// CALL: lcall __umoddi3
++// CALL: lcall __mcs51_umod8
+ // CALL-LABEL: remainder_signed_long_long:
+-// CALL: lcall __moddi3
+-// CALL-LABEL: multiply_runtime_long_long:
+-// CALL: lcall __muldi3
++// CALL: lcall __mcs51_mod8
++// CALL-LABEL: multiply_long_long:
++// CALL: lcall __mcs51_mul8
+ 
+ // LINK-DAG: Name: __udivhi3
+ // LINK-DAG: Name: __divhi3
+ // LINK-DAG: Name: __umodhi3
+ // LINK-DAG: Name: __modhi3
+-// LINK-DAG: Name: __muldi3
+ // LINK-DAG: Name: __udivsi3
+ // LINK-DAG: Name: __divsi3
+ // LINK-DAG: Name: __umodsi3
+diff --git a/llvm/test/CodeGen/8051/libcall-stack-arg-pops.c b/llvm/test/CodeGen/8051/libcall-stack-arg-pops.c
+index 11d4002e4..4352304dc 100644
+--- a/llvm/test/CodeGen/8051/libcall-stack-arg-pops.c
++++ b/llvm/test/CodeGen/8051/libcall-stack-arg-pops.c
+@@ -5,11 +5,9 @@
+ // must be glued to the call or they vanish and leak the arguments on every
+ // call. 64-bit operands are passed on the stack.
+ 
+-unsigned long long divide(unsigned long long a, unsigned long long b) {
+-  return a / b;
+-}
++float convert(unsigned long long a) { return a; }
+ 
+-// CHECK-LABEL: divide:
+-// CHECK: lcall __udivdi3
+-// CHECK-COUNT-16: dec 129
++// CHECK-LABEL: convert:
++// CHECK: lcall __floatundisf
++// CHECK-COUNT-8: dec 129
+ // CHECK: ret
+diff --git a/llvm/test/CodeGen/8051/runtime-int64-shift-correctness.c b/llvm/test/CodeGen/8051/runtime-int64-shift-correctness.c
+deleted file mode 100644
+index 1dda305b7..000000000
+--- a/llvm/test/CodeGen/8051/runtime-int64-shift-correctness.c
++++ /dev/null
+@@ -1,59 +0,0 @@
+-// RUN: cc -O2 -fno-builtin %s -o %t
+-// RUN: %t
+-
+-#include <stdint.h>
+-#include <stdio.h>
+-
+-#include "../../../lib/Target/MCS51/mcs51-runtime.c"
+-
+-static int check(uint64_t Value, int Count) {
+-  uint64_t ExpectedLeft = Count >= 64 ? 0 : Value << Count;
+-  uint64_t ExpectedLogicalRight = Count >= 64 ? 0 : Value >> Count;
+-  uint64_t ExpectedArithmeticRight;
+-  if (Count >= 64)
+-    ExpectedArithmeticRight = (Value >> 63) ? UINT64_MAX : 0;
+-  else if (Count == 0)
+-    ExpectedArithmeticRight = Value;
+-  else {
+-    ExpectedArithmeticRight = Value >> Count;
+-    if (Value >> 63)
+-      ExpectedArithmeticRight |= UINT64_MAX << (64 - Count);
+-  }
+-
+-  uint64_t ActualLeft = __ashldi3(Value, Count);
+-  uint64_t ActualLogicalRight = __lshrdi3(Value, Count);
+-  uint64_t ActualArithmeticRight = (uint64_t)__ashrdi3((int64_t)Value, Count);
+-  if (ActualLeft != ExpectedLeft || ActualLogicalRight != ExpectedLogicalRight ||
+-      ActualArithmeticRight != ExpectedArithmeticRight) {
+-    fprintf(stderr, "shift mismatch: %016llx by %d: %016llx/%016llx, "
+-                    "%016llx/%016llx, %016llx/%016llx\n",
+-            (unsigned long long)Value, Count, (unsigned long long)ActualLeft,
+-            (unsigned long long)ExpectedLeft,
+-            (unsigned long long)ActualLogicalRight,
+-            (unsigned long long)ExpectedLogicalRight,
+-            (unsigned long long)ActualArithmeticRight,
+-            (unsigned long long)ExpectedArithmeticRight);
+-    return 0;
+-  }
+-  return 1;
+-}
+-
+-int main(void) {
+-  static const uint64_t Edges[] = {
+-      0, 1, UINT64_C(0x7fffffffffffffff), UINT64_C(0x8000000000000000),
+-      UINT64_MAX, UINT64_C(0x0123456789abcdef),
+-      UINT64_C(0xfedcba9876543210)};
+-  static const int Counts[] = {0, 1, 7, 8, 15, 16, 31, 32, 47, 63, 64, 65, 127};
+-  for (unsigned I = 0; I != sizeof(Edges) / sizeof(Edges[0]); ++I)
+-    for (unsigned J = 0; J != sizeof(Counts) / sizeof(Counts[0]); ++J)
+-      if (!check(Edges[I], Counts[J]))
+-        return 1;
+-
+-  uint64_t State = UINT64_C(0x123456789abcdef0);
+-  for (unsigned I = 0; I != 20000; ++I) {
+-    State = State * UINT64_C(6364136223846793005) + 1;
+-    if (!check(State, I % 80))
+-      return 2;
+-  }
+-  return 0;
+-}
+diff --git a/llvm/test/CodeGen/8051/wide-arithmetic.ll b/llvm/test/CodeGen/8051/wide-arithmetic.ll
+new file mode 100644
+index 000000000..eabd1899d
+--- /dev/null
++++ b/llvm/test/CodeGen/8051/wide-arithmetic.ll
+@@ -0,0 +1,66 @@
++; RUN: llc -mtriple=mcs51 -O2 -verify-machineinstrs -o - %s | FileCheck %s
++; RUN: llc -mtriple=mcs51 -O0 -verify-machineinstrs -filetype=null %s
++
++; The routine takes its operands off the stack: nothing follows the call but the
++; use of the result in IP0-IP3, which is where this function returns it.
++; CHECK-LABEL: udiv64:
++; CHECK: lcall __mcs51_udiv8
++; CHECK-NOT: 129
++; CHECK: ret
++define i64 @udiv64(i64 %a, i64 %b) {
++  %r = udiv i64 %a, %b
++  ret i64 %r
++}
++
++; The count goes in IM0.
++; CHECK-LABEL: ashr64:
++; CHECK: mov 48, {{r?7}}
++; CHECK-NEXT: lcall __mcs51_sar8
++; CHECK-NOT: 129
++; CHECK: ret
++define i64 @ashr64(i64 %a, i8 %n) {
++  %c = zext i8 %n to i64
++  %r = ashr i64 %a, %c
++  ret i64 %r
++}
++
++@w = addrspace(4) global i128 0
++
++; CHECK-LABEL: mul128:
++; CHECK: lcall __mcs51_mul16
++define void @mul128() {
++  %a = load i128, ptr addrspace(4) @w
++  %r = mul i128 %a, %a
++  store i128 %r, ptr addrspace(4) @w
++  ret void
++}
++
++; CHECK-LABEL: divrem128:
++; CHECK: lcall __mcs51_div16
++; CHECK: lcall __mcs51_mod16
++define void @divrem128(i64 %x) {
++  %a = load i128, ptr addrspace(4) @w
++  %b = sext i64 %x to i128
++  %q = sdiv i128 %a, %b
++  %m = srem i128 %a, %b
++  %r = xor i128 %q, %m
++  store i128 %r, ptr addrspace(4) @w
++  ret void
++}
++
++; Enough live words here that the accumulator is spilled far from the top of the
++; stack while the carry is undefined.
++; CHECK-LABEL: high_half:
++; CHECK: lcall __mcs51_mul16
++define void @high_half(ptr %p) {
++  %a = load i64, ptr %p, align 1
++  %q = getelementptr i8, ptr %p, i16 8
++  %b = load i64, ptr %q, align 1
++  %x = sext i64 %a to i128
++  %y = sext i64 %b to i128
++  %m = mul i128 %x, %y
++  %h = lshr i128 %m, 64
++  %r = trunc i128 %h to i64
++  store i64 %r, ptr %p, align 1
++  ret void
++}
+diff --git a/llvm/test/CodeGen/8051/wide-int64.c b/llvm/test/CodeGen/8051/wide-int64.c
+index 39d184772..4971ffd11 100644
+--- a/llvm/test/CodeGen/8051/wide-int64.c
++++ b/llvm/test/CodeGen/8051/wide-int64.c
+@@ -26,7 +26,7 @@ unsigned char equal64(unsigned long long lhs, unsigned long long rhs) {
+ // CHECK-LABEL: add64:
+ // CHECK: addc a,
+ // CHECK-LABEL: multiply64:
+-// CHECK: mul ab
++// CHECK: lcall __mcs51_mul8
+ // CHECK-LABEL: less_than_unsigned64:
+ // CHECK-NOT: lcall
+ // CHECK: ret

@@ -1,0 +1,62 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Luke Lee <zekaizer@gmail.com>
+Date: Sat, 26 Dec 2026 15:38:13 +0900
+Subject: [PATCH] MCS51: Divide a byte by a constant with DIV
+
+The multiplication by the reciprocal took 49 bytes for x / 10, DIV AB takes 7.
+
+corpus/cases/ctest: 22163 -> 22109 bytes of code.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ llvm/lib/Target/MCS51/MCS51ISelLowering.cpp       |  5 +++++
+ llvm/lib/Target/MCS51/MCS51ISelLowering.h         |  2 ++
+ llvm/test/CodeGen/8051/divide-byte-by-constant.ll | 10 ++++++++++
+ 3 files changed, 17 insertions(+)
+ create mode 100644 llvm/test/CodeGen/8051/divide-byte-by-constant.ll
+
+diff --git a/llvm/lib/Target/MCS51/MCS51ISelLowering.cpp b/llvm/lib/Target/MCS51/MCS51ISelLowering.cpp
+index 94edd86a2..5e8f5e56e 100644
+--- a/llvm/lib/Target/MCS51/MCS51ISelLowering.cpp
++++ b/llvm/lib/Target/MCS51/MCS51ISelLowering.cpp
+@@ -451,6 +451,11 @@ MCS51TargetLowering::MCS51TargetLowering(const TargetMachine &TM,
+   computeRegisterProperties(STI.getRegisterInfo());
+ }
+ 
++// DIV AB takes less code than a multiplication by the reciprocal.
++bool MCS51TargetLowering::isIntDivCheap(EVT VT, AttributeList) const {
++  return VT == MVT::i8;
++}
++
+ EVT MCS51TargetLowering::getSetCCResultType(const DataLayout &, LLVMContext &,
+                                             EVT VT) const {
+   assert(!VT.isVector() && "MCS-51 does not support vector comparisons");
+diff --git a/llvm/lib/Target/MCS51/MCS51ISelLowering.h b/llvm/lib/Target/MCS51/MCS51ISelLowering.h
+index 8531aec4e..cb488f2ef 100644
+--- a/llvm/lib/Target/MCS51/MCS51ISelLowering.h
++++ b/llvm/lib/Target/MCS51/MCS51ISelLowering.h
+@@ -32,6 +32,8 @@ public:
+   }
+   SDValue LowerOperation(SDValue Op, SelectionDAG &DAG) const override;
+   SDValue PerformDAGCombine(SDNode *N, DAGCombinerInfo &DCI) const override;
++  bool isIntDivCheap(EVT VT, AttributeList Attr) const override;
++
+   void ReplaceNodeResults(SDNode *N, SmallVectorImpl<SDValue> &Results,
+                           SelectionDAG &DAG) const override;
+ 
+diff --git a/llvm/test/CodeGen/8051/divide-byte-by-constant.ll b/llvm/test/CodeGen/8051/divide-byte-by-constant.ll
+new file mode 100644
+index 000000000..17b540013
+--- /dev/null
++++ b/llvm/test/CodeGen/8051/divide-byte-by-constant.ll
+@@ -0,0 +1,10 @@
++; RUN: llc -mtriple=mcs51 -O2 -verify-machineinstrs -o - %s | FileCheck %s
++
++; CHECK-LABEL: tenth:
++; CHECK: mov {{r[0-7]}}, #10
++; CHECK: div ab
++; CHECK-NEXT: ret
++define i8 @tenth(i8 %a) {
++  %r = udiv i8 %a, 10
++  ret i8 %r
++}

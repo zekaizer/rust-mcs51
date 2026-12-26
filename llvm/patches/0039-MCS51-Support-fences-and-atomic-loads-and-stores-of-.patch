@@ -1,0 +1,131 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Luke Lee <zekaizer@gmail.com>
+Date: Sat, 26 Dec 2026 15:46:55 +0900
+Subject: [PATCH] MCS51: Support fences and atomic loads and stores of a byte
+
+Any fence stopped instruction selection, so core::sync::atomic::fence and
+compiler_fence did not compile. With one processor that executes in order they
+only bind the compiler: MEMBARRIER, no code.
+
+A byte moves in one instruction, so its atomic load and store are plain volatile
+accesses. An interrupt can come between the bytes of anything wider; those are
+now refused with a message that gives the sizes. Read-modify-write operations
+stay unselectable.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ llvm/lib/Target/MCS51/MCS51ISelLowering.cpp  | 20 ++++++++
+ llvm/lib/Target/MCS51/MCS51TargetMachine.cpp |  1 +
+ llvm/test/CodeGen/8051/atomic-byte-fence.ll  | 53 ++++++++++++++++++++
+ 3 files changed, 74 insertions(+)
+ create mode 100644 llvm/test/CodeGen/8051/atomic-byte-fence.ll
+
+diff --git a/llvm/lib/Target/MCS51/MCS51ISelLowering.cpp b/llvm/lib/Target/MCS51/MCS51ISelLowering.cpp
+index 5e8f5e56e..02bf30794 100644
+--- a/llvm/lib/Target/MCS51/MCS51ISelLowering.cpp
++++ b/llvm/lib/Target/MCS51/MCS51ISelLowering.cpp
+@@ -368,6 +368,10 @@ MCS51TargetLowering::MCS51TargetLowering(const TargetMachine &TM,
+   setOperationAction(ISD::ANY_EXTEND, MVT::i16, Custom);
+   setOperationAction(ISD::SIGN_EXTEND_INREG, {MVT::i1, MVT::i8}, Custom);
+   setOperationAction(ISD::BSWAP, MVT::i16, Legal);
++  setOperationAction(ISD::ATOMIC_FENCE, MVT::Other, Custom);
++  setOperationAction({ISD::ATOMIC_LOAD, ISD::ATOMIC_STORE}, MVT::i8, Custom);
++  // An interrupt can come between the two accesses of a word.
++  setMaxAtomicSizeInBitsSupported(8);
+   for (MVT VT : {MVT::i8, MVT::i16}) {
+     setLoadExtAction({ISD::EXTLOAD, ISD::ZEXTLOAD, ISD::SEXTLOAD}, VT, MVT::i1,
+                      Custom);
+@@ -687,6 +691,22 @@ void MCS51TargetLowering::ReplaceNodeResults(
+ SDValue MCS51TargetLowering::LowerOperation(SDValue Op,
+                                             SelectionDAG &DAG) const {
+   SDLoc DL(Op);
++  if (Op.getOpcode() == ISD::ATOMIC_FENCE)
++    // One processor, one bus: only the compiler can reorder accesses.
++    return DAG.getNode(ISD::MEMBARRIER, DL, MVT::Other, Op.getOperand(0));
++  if (auto *Atomic = dyn_cast<AtomicSDNode>(Op)) {
++    // One instruction moves a byte. A volatile access keeps the order of an
++    // atomic one.
++    MachineMemOperand *MMO = DAG.getMachineFunction().getMachineMemOperand(
++        Atomic->getPointerInfo(),
++        Atomic->getMemOperand()->getFlags() | MachineMemOperand::MOVolatile,
++        LocationSize::precise(1), Atomic->getAlign());
++    if (Op.getOpcode() == ISD::ATOMIC_STORE)
++      return DAG.getStore(Atomic->getChain(), DL, Atomic->getVal(),
++                          Atomic->getBasePtr(), MMO);
++    return DAG.getLoad(MVT::i8, DL, Atomic->getChain(), Atomic->getBasePtr(),
++                       MMO);
++  }
+   if (Op.getOpcode() == ISD::SIGN_EXTEND_INREG &&
+       Op.getValueType() == MVT::i16) {
+     EVT FromVT = cast<VTSDNode>(Op.getOperand(1))->getVT();
+diff --git a/llvm/lib/Target/MCS51/MCS51TargetMachine.cpp b/llvm/lib/Target/MCS51/MCS51TargetMachine.cpp
+index 6914f9e78..9079652dc 100644
+--- a/llvm/lib/Target/MCS51/MCS51TargetMachine.cpp
++++ b/llvm/lib/Target/MCS51/MCS51TargetMachine.cpp
+@@ -2902,6 +2902,7 @@ public:
+ 
+   void addIRPasses() override {
+     addPass(createMCS51InterruptVectorsPass());
++    addPass(createAtomicExpandLegacyPass());
+     addPass(createMCS51CodeConstantEscapePass());
+     addPass(createMCS51OverlayPass());
+     addPass(createMCS51StackAddressLoweringPass());
+diff --git a/llvm/test/CodeGen/8051/atomic-byte-fence.ll b/llvm/test/CodeGen/8051/atomic-byte-fence.ll
+new file mode 100644
+index 000000000..46122d1ea
+--- /dev/null
++++ b/llvm/test/CodeGen/8051/atomic-byte-fence.ll
+@@ -0,0 +1,53 @@
++; RUN: split-file %s %t
++; RUN: llc -mtriple=mcs51 -O2 -verify-machineinstrs -o - %t/ok.ll | FileCheck %s
++; RUN: llc -mtriple=mcs51 -O0 -verify-machineinstrs -o - %t/ok.ll | FileCheck %s
++; RUN: not llc -mtriple=mcs51 -filetype=null %t/word.ll 2>&1 | FileCheck %s --check-prefix=WORD
++
++; WORD: error: unsupported atomic load: target supports atomics up to 1 bytes, but this atomic accesses 2 bytes
++
++;--- ok.ll
++@x = addrspace(4) global i8 0
++
++; A fence is no code, but the stores around it stay where they are.
++; CHECK-LABEL: fences:
++; CHECK: mov a, #1
++; CHECK-NEXT: movx @dptr, a
++; CHECK-NOT: call
++; CHECK: mov a, #2
++; CHECK-NEXT: movx @dptr, a
++; CHECK-NOT: call
++; CHECK: mov a, #3
++; CHECK-NEXT: movx @dptr, a
++; CHECK-NEXT: ret
++define void @fences() {
++  store i8 1, ptr addrspace(4) @x
++  fence seq_cst
++  store i8 2, ptr addrspace(4) @x
++  fence syncscope("singlethread") seq_cst
++  store i8 3, ptr addrspace(4) @x
++  ret void
++}
++
++; CHECK-LABEL: exchange:
++; CHECK: movx a, @dptr
++; CHECK: movx @dptr, a
++define i8 @exchange(ptr %p, ptr %q, i8 %v) {
++  %r = load atomic i8, ptr %p acquire, align 1
++  store atomic i8 %v, ptr %q release, align 1
++  ret i8 %r
++}
++
++; Both loads stay.
++; CHECK-LABEL: twice:
++; CHECK-COUNT-2: movx a, @dptr
++define void @twice(ptr %p) {
++  %a = load atomic i8, ptr %p monotonic, align 1
++  %b = load atomic i8, ptr %p monotonic, align 1
++  ret void
++}
++
++;--- word.ll
++define i16 @word(ptr %p) {
++  %v = load atomic i16, ptr %p acquire, align 2
++  ret i16 %v
++}

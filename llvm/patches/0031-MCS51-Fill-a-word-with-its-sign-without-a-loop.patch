@@ -1,0 +1,52 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Luke Lee <zekaizer@gmail.com>
+Date: Sat, 26 Dec 2026 15:12:54 +0900
+Subject: [PATCH] MCS51: Fill a word with its sign without a loop
+
+An arithmetic shift by 15 is the high half of every extension to 32 bits. It
+filled the high byte and then ran a shift loop over the low one, although both
+are the sign.
+
+corpus/cases/ctest: 26211 -> 26167 bytes of code.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ llvm/lib/Target/MCS51/MCS51ISelLowering.cpp |  2 +-
+ llvm/test/CodeGen/8051/sign-fill.ll         | 15 +++++++++++++++
+ 2 files changed, 16 insertions(+), 1 deletion(-)
+ create mode 100644 llvm/test/CodeGen/8051/sign-fill.ll
+
+diff --git a/llvm/lib/Target/MCS51/MCS51ISelLowering.cpp b/llvm/lib/Target/MCS51/MCS51ISelLowering.cpp
+index 7643b811a..3a8ba23e6 100644
+--- a/llvm/lib/Target/MCS51/MCS51ISelLowering.cpp
++++ b/llvm/lib/Target/MCS51/MCS51ISelLowering.cpp
+@@ -3534,7 +3534,7 @@ MachineBasicBlock *MCS51TargetLowering::emitCustomInserter(
+       }
+       Register Lo = SubByte(*MBB, MII, Src, MCS51::sub_lo);
+       Register Hi = SubByte(*MBB, MII, Src, MCS51::sub_hi);
+-      if (K >= 16) {
++      if (K >= 16 || (IsArithmetic && K == 15)) {
+         Register Fill = IsArithmetic ? SignOf(*MBB, MII, Hi) : Zero(*MBB, MII);
+         Register Other = IsArithmetic ? Fill : Zero(*MBB, MII);
+         buildWord(*MBB, MII, DL, TII, Dst, Fill, Other);
+diff --git a/llvm/test/CodeGen/8051/sign-fill.ll b/llvm/test/CodeGen/8051/sign-fill.ll
+new file mode 100644
+index 000000000..9b2233eea
+--- /dev/null
++++ b/llvm/test/CodeGen/8051/sign-fill.ll
+@@ -0,0 +1,15 @@
++; RUN: llc -mtriple=mcs51 -O2 -verify-machineinstrs -o - %s | FileCheck %s
++
++; The sign fills the high word without a shift by 15.
++; CHECK-LABEL: word_to_long:
++; CHECK-NOT: djnz
++; CHECK: mov c, 231
++; CHECK-NEXT: clr a
++; CHECK-NEXT: subb a, #0
++; CHECK-NEXT: mov 50, a
++; CHECK-NEXT: mov 51, 50
++; CHECK: ret
++define i32 @word_to_long(i16 %x) {
++  %s = sext i16 %x to i32
++  ret i32 %s
++}
