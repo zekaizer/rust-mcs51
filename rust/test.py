@@ -43,14 +43,16 @@ def program(body, items=''):
     ''' + items + '#[unsafe(no_mangle)] extern "C" fn main() -> ! {\n' + body + '\nloop {}\n}\n'
 
 
-def cargo(folder, *args, toolchain=None):
-    """Runs cargo as rustup would: with the tools of one toolchain, and without settings of the tester."""
+def cargo(folder, *args, toolchain=None, target=None):
+    """Runs cargo as rustup would: with the tools of one toolchain, and without settings of the tester. `target` is the
+    folder for the results, also for a cargo that a test starts."""
     env = {k: v for k, v in os.environ.items() if not k.startswith(('RUST', 'MCS51', 'CARGO_'))}
     tools = str(toolchain or Project.toolchain)
     env |= {'PATH': f'{tools}/bin:/usr/bin:/bin'}
     # cargo finds `cargo-clippy` in ~/.cargo/bin first. With rustup that is a proxy, which would take the default toolchain.
     env |= {'RUSTUP_TOOLCHAIN': tools}
     env |= {k: os.environ[k] for k in ('CARGO_HOME', 'CARGO_NET_OFFLINE') if k in os.environ}
+    env |= {'CARGO_TARGET_DIR': str(target)} if target else {}
     return subprocess.run(['cargo', *args], cwd=folder, env=env, text=True, capture_output=True)
 
 
@@ -127,11 +129,16 @@ def code(image):
 class Hello(unittest.TestCase):
     """examples/hello, in its place, because it uses the crate `mcs51` beside it."""
 
-    def greets(self, profile):
+    def cargo(self, *args):
+        """Runs cargo without an error and returns its output and the folder of the results."""
         target = pathlib.Path(tempfile.mkdtemp(prefix='mcs51-test-'))
         self.addCleanup(shutil.rmtree, target)
-        r = cargo(REPO / 'examples/hello', 'build', '--locked', '--profile', profile, '--target-dir', target)
-        self.assertEqual(r.returncode, 0, r.stderr)
+        r = cargo(REPO / 'examples/hello', *args, target=target)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        return r, target
+
+    def greets(self, profile):
+        _, target = self.cargo('build', '--locked', '--profile', profile)
         image = target / TARGET / ('debug' if profile == 'dev' else profile) / 'hello.hex'
         subprocess.run(['s51', '-t', 'C52', '-X', '11.0592M', '-S', f'uart=0,in=/dev/null,out={target}/sent', image],
                        input='step 1 s\nquit\n', text=True, capture_output=True, timeout=60)
@@ -142,6 +149,15 @@ class Hello(unittest.TestCase):
 
     def test_dev(self):
         self.greets('dev')
+
+    def test_cargo_run(self):
+        r, _ = self.cargo('run', '--locked', '--release')
+        self.assertEqual(r.stdout, 'Hello, 8051!\n')
+        self.assertRegex(r.stderr, r'the program stops at 0x[0-9a-f]{4} \(main\+')
+
+    def test_cargo_test(self):
+        r, _ = self.cargo('test', '--locked')
+        self.assertIn('test result: ok. 2 passed; 0 failed', r.stdout)
 
 
 class Outputs(unittest.TestCase):

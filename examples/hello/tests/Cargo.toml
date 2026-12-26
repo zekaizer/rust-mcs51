@@ -1,0 +1,14 @@
+[package]
+name = "hello-tests"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[dev-dependencies]
+mcs51-emu = { path = "../../../mcs51-emu" }
+
+# cargo builds everything in this project for the 8051, except procedural macros and what they need: those run on the
+# computer. This package has no macro. It says that it is one so that `cargo test` runs its tests on the computer.
+[lib]
+proc-macro = true
+doctest = false

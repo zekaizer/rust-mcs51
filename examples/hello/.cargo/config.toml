@@ -1,2 +1,5 @@
 [build]
 target = "mcs51-unknown-none"
+
+[target.mcs51-unknown-none]
+runner = "mcs51-emu"

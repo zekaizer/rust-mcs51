@@ -7,5 +7,15 @@ publish = false
 [dependencies]
 mcs51 = { path = "../../mcs51", default-features = false, features = ["panic-halt"] }
 
+# The tests are the package in `tests`: they run on the computer, not on the 8051.
+[[bin]]
+name = "hello"
+test = false
+bench = false
+
+[workspace]
+members = ["tests"]
+default-members = [".", "tests"]
+
 [profile.release]
 opt-level = "z"

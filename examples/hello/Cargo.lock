@@ -10,11 +10,22 @@ dependencies = [
 ]
 
 [[package]]
+name = "hello-tests"
+version = "0.1.0"
+dependencies = [
+ "mcs51-emu",
+]
+
+[[package]]
 name = "mcs51"
 version = "0.1.0"
 dependencies = [
  "mcs51-macros",
 ]
+
+[[package]]
+name = "mcs51-emu"
+version = "0.1.0"
 
 [[package]]
 name = "mcs51-macros"
