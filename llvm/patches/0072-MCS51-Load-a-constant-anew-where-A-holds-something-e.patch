@@ -1,0 +1,129 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Luke Lee <zekaizer@gmail.com>
+Date: Sat, 26 Dec 2026 20:59:32 +0900
+Subject: [PATCH] MCS51: Load a constant anew where A holds something else
+
+A constant that is both an operand and the argument of a call stayed in the
+register class that has only A. An operand behind a change of A could not be
+loaded there, and register allocation failed.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ llvm/lib/Target/MCS51/MCS51TargetMachine.cpp | 60 +++++++++++++++++---
+ llvm/test/CodeGen/8051/constant-keeps-a.ll   | 25 ++++++++
+ 2 files changed, 76 insertions(+), 9 deletions(-)
+
+diff --git a/llvm/lib/Target/MCS51/MCS51TargetMachine.cpp b/llvm/lib/Target/MCS51/MCS51TargetMachine.cpp
+index b87913ab2..55200602a 100644
+--- a/llvm/lib/Target/MCS51/MCS51TargetMachine.cpp
++++ b/llvm/lib/Target/MCS51/MCS51TargetMachine.cpp
+@@ -870,6 +870,35 @@ private:
+ char MCS51SplitBitSelectAccess::ID = 0;
+ 
+ class MCS51AccCopyHoisting final : public MachineFunctionPass {
++  static bool isCopyToGPR8(const MachineInstr &MI, Register Source,
++                           const MachineRegisterInfo &MRI) {
++    if (!MI.isCopy() || MI.getOperand(1).getReg() != Source)
++      return false;
++    Register Dest = MI.getOperand(0).getReg();
++    return Dest.isVirtual() &&
++           MRI.getRegClass(Dest) == &MCS51::MCS51GPR8RegClass &&
++           MRI.hasOneDef(Dest);
++  }
++
++  /// Whether A still holds the value of Def at Use.
++  static bool isInAccumulator(const MachineInstr &Def, const MachineInstr &Use,
++                              const MachineRegisterInfo &MRI,
++                              const TargetRegisterInfo &TRI) {
++    if (Def.getParent() != Use.getParent())
++      return false;
++    for (const MachineInstr *MI = Def.getNextNode(); MI; MI = MI->getNextNode()) {
++      if (MI == &Use)
++        return true;
++      if (MI->modifiesRegister(MCS51::A, &TRI))
++        return false;
++      for (const MachineOperand &MO : MI->operands())
++        if (MO.isReg() && MO.isDef() && MO.getReg().isVirtual() &&
++            MRI.getRegClass(MO.getReg())->contains(MCS51::A))
++          return false;
++    }
++    return false;
++  }
++
+ public:
+   static char ID;
+   MCS51AccCopyHoisting() : MachineFunctionPass(ID) {}
+@@ -893,18 +922,31 @@ public:
+       SmallVector<MachineInstr *, 4> Copies;
+       bool OnlyCopies = true;
+       for (MachineInstr &Use : MRI.use_nodbg_instructions(AccValue)) {
+-        if (!Use.isCopy() || Use.getOperand(1).getReg() != AccValue ||
+-            !Use.getOperand(0).getReg().isVirtual() ||
+-            MRI.getRegClass(Use.getOperand(0).getReg()) !=
+-                &MCS51::MCS51GPR8RegClass ||
+-            !MRI.hasOneDef(Use.getOperand(0).getReg())) {
++        if (isCopyToGPR8(Use, AccValue, MRI))
++          Copies.push_back(&Use);
++        else
+           OnlyCopies = false;
+-          break;
+-        }
+-        Copies.push_back(&Use);
+       }
+-      if (!OnlyCopies || Copies.empty())
++      if (Copies.empty())
++        continue;
++      if (!OnlyCopies) {
++        if (Def->getOpcode() != MCS51::MOV_A_IMM)
++          continue;
++        // Where A holds a live value by now, the constant could not be loaded
++        // again for a copy.
++        const TargetSubtargetInfo &STI = MF.getSubtarget();
++        for (MachineInstr *Copy : Copies) {
++          if (isInAccumulator(*Def, *Copy, MRI, *STI.getRegisterInfo()))
++            continue;
++          BuildMI(*Copy->getParent(), Copy, Copy->getDebugLoc(),
++                  STI.getInstrInfo()->get(MCS51::MOV_RN_IMM),
++                  Copy->getOperand(0).getReg())
++              .addImm(Def->getOperand(1).getImm());
++          Copy->eraseFromParent();
++          Changed = true;
++        }
+         continue;
++      }
+ 
+       // Keep the accumulator value live only until its first GPR snapshot,
+       // even when its original copies are in successor blocks. Later copies
+diff --git a/llvm/test/CodeGen/8051/constant-keeps-a.ll b/llvm/test/CodeGen/8051/constant-keeps-a.ll
+index b32df9943..e6cbc5c37 100644
+--- a/llvm/test/CodeGen/8051/constant-keeps-a.ll
++++ b/llvm/test/CodeGen/8051/constant-keeps-a.ll
+@@ -20,3 +20,28 @@ negative:
+   store volatile i8 2, ptr addrspace(7) inttoptr (i8 u0x8C to ptr addrspace(7))
+   ret void
+ }
++
++declare void @put(i8)
++declare { i16, i1 } @llvm.smul.with.overflow.i16(i16, i16)
++declare i32 @llvm.sshl.sat.i32(i32, i32)
++
++; The same constant is the argument of a call before that. It turns out to be
++; one only after the call is lowered.
++; CHECK-LABEL: argument_and_operand:
++; CHECK: lcall put
++; CHECK: lcall __mulsi3
++; CHECK: anl a, #1
++; CHECK-NEXT: mov r[[ZERO:[0-7]]], #0
++; CHECK-NEXT: xch a, r[[ZERO]]
++; CHECK: lcall put
++define void @argument_and_operand(i16 %v) {
++  %product = call { i16, i1 } @llvm.smul.with.overflow.i16(i16 %v, i16 %v)
++  %overflow = extractvalue { i16, i1 } %product, 1
++  %wide = sext i1 %overflow to i32
++  %shifted = call i32 @llvm.sshl.sat.i32(i32 %wide, i32 16)
++  %zero = trunc i32 %shifted to i8
++  call void @put(i8 %zero)
++  %byte = sext i1 %overflow to i8
++  call void @put(i8 %byte)
++  ret void
++}

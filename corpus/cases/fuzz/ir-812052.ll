@@ -1,7 +1,4 @@
-; XFAIL: => 00
-; fails: rejected: ran out of registers during register allocation in function NAME
-; cause: the constant 0 is in a virtual register of the class that has only A. Its second use is after calls, where A
-; holds another value, so it cannot be reloaded there.
+; RUN: => 00
 target triple = "mcs51"
 
 define void @put(i8 %v) {
