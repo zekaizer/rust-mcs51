@@ -296,7 +296,7 @@ fn conflicts(
     let warnings = warnings.collect();
     let protected = profile.interrupts.protected.iter().flat_map(|name| names.find(name)).collect();
     let nests = need.handlers.as_ref().map_or(true, |handlers| handlers.at_once > 1);
-    let all = Contexts::new(search, layout, &protected);
+    let all = Contexts::new(search, layout, &protected, names);
     let (problems, avoidable) = all.problems(&contexts, nests, names);
     let Some(shared) = &layout.shared else { return (problems, warnings, None) };
     let reason = |cure| move |why| Reason { why, cure };

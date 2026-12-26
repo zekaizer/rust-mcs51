@@ -1712,6 +1712,24 @@ class Sdcc(unittest.TestCase):
                     if not message:
                         self.assertEqual(simulate_symbol(p.path / 'app.hex', '_seen', 2), bytes([300 & 255, 300 >> 8]))
 
+    def test_a_c_function_that_others_end_with(self):
+        """SDCC makes a jump of the last call in a function."""
+        source = """
+            #include <8052.h>
+            __xdata unsigned char seen, other;
+            unsigned char zero(void) { return 0; }
+            unsigned char add(unsigned char a, unsigned char b) { return a + b + zero(); }
+            unsigned char in_main(unsigned char x) { return add(x, 3); }
+            unsigned char in_timer(unsigned char x) { return add(x, 100); }
+            void timer(void) __interrupt(1) { other = in_timer(other); }
+            void main(void) { TMOD = 2; TR0 = 1; ET0 = 1; EA = 1; seen = in_main(seen); while (1); }"""
+        p = self.project({'main.c': source})
+        self.assertEqual((p.path / 'main.asm').read_text().count('ljmp\t_add\n'), 2)
+        r = self.link(p, 'main.rel', '-L', SDCC_LIBRARIES / 'small', '-l', 'mcs51')
+        self.assertEqual(r.stderr, 'error: two contexts can run _add at the same time, but its parameters or locals have a '
+                                   'fixed place\n  program: _main -> _in_main -> _add\n'
+                                   '  interrupt 1: _timer -> _in_timer -> _add\n' + self.HINT)
+
     def test_rust_contexts_in_a_function_of_c(self):
         """The same for a C function that two contexts in Rust call."""
         part = """

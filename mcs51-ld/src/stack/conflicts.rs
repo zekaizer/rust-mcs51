@@ -41,6 +41,8 @@ pub struct Contexts<'a> {
     layout: &'a Layout,
     /// The functions that no handler can interrupt.
     protected: &'a BTreeSet<u16>,
+    /// The first instructions of functions: those with a symbol, and those that something calls.
+    functions: BTreeSet<u16>,
     /// The frames in which another task can go on.
     waiting: BTreeSet<Id>,
 }
@@ -54,7 +56,7 @@ struct Uses {
     sites: BTreeMap<Variable, BTreeMap<u16, Site>>,
 }
 
-/// The first instruction in a frame that reads a variable, or the first one that writes it if none reads it.
+/// The first instruction of a function that reads a variable, or the first one that writes it if none reads it.
 #[derive(Clone, Copy)]
 struct Site {
     frame: Id,
@@ -74,8 +76,10 @@ enum Scope {
 }
 
 impl<'a> Contexts<'a> {
-    pub fn new(search: &'a Search, layout: &'a Layout, protected: &'a BTreeSet<u16>) -> Contexts<'a> {
-        let mut contexts = Contexts { search, layout, protected, waiting: BTreeSet::new() };
+    pub fn new(search: &'a Search, layout: &'a Layout, protected: &'a BTreeSet<u16>, names: &Names) -> Contexts<'a> {
+        let called = search.traces.values().flat_map(|trace| trace.frames.iter().map(|frame| frame.function));
+        let functions = called.chain(names.functions()).collect();
+        let mut contexts = Contexts { search, layout, protected, functions, waiting: BTreeSet::new() };
         let frames = || {
             let frames = |(entry, trace): (&u16, &'a Trace)| {
                 let entry = *entry;
@@ -207,13 +211,18 @@ impl<'a> Contexts<'a> {
         }
     }
 
+    /// Where the function with the instruction at `at` begins. A frame can have several: SDCC ends a function with a jump
+    /// to the one that it calls last.
+    fn function(&self, at: u16) -> u16 {
+        self.functions.range(..=at).next_back().copied().unwrap_or(0)
+    }
+
     /// The function with the instruction at `at`. An object of SDCC has no symbol for one that is `static`.
     fn name(&self, at: u16, names: &Names) -> String {
         let (start, name) = names.before(at).unwrap_or((0, "?"));
-        let functions = self.search.traces.values().flat_map(|trace| trace.frames.iter().map(|frame| frame.function));
-        let function = functions.filter(|function| (start..=at).contains(function)).max();
-        match (function, self.layout.code(at)) {
-            (Some(function), Some(code)) if function > start || name.starts_with('.') => {
+        let function = self.function(at);
+        match self.layout.code(at) {
+            Some(code) if function > start || name.starts_with('.') => {
                 format!("a static function in {} ({function:#06x})", short(&code.object))
             }
             _ => name.into(),
@@ -395,7 +404,7 @@ impl<'a> Contexts<'a> {
             };
             for (variable, at, reads) in self.sites(frame, &self.steps(id, leave_out), scope) {
                 let site = Site { frame: id, at, reads };
-                let first = sites.entry(variable).or_default().entry(frame.function).or_insert(site);
+                let first = sites.entry(variable).or_default().entry(self.function(at)).or_insert(site);
                 if reads && !first.reads {
                     *first = site;
                 }
@@ -407,11 +416,12 @@ impl<'a> Contexts<'a> {
     /// The parameters and locals that these `steps` of a frame use, each with the instruction for a [`Site`] and whether it
     /// reads.
     fn sites(&self, frame: &Frame, steps: &BTreeSet<u16>, scope: Scope) -> Vec<(Variable, u16, bool)> {
-        let mut places = BTreeMap::<Place, Vec<(u16, Access)>>::new();
+        let mut places = BTreeMap::<(Place, u16), Vec<(u16, Access)>>::new();
         for (at, step) in frame.steps.iter().filter(|(at, _)| steps.contains(at)) {
-            step.uses.iter().for_each(|(place, access)| places.entry(*place).or_default().push((*at, *access)));
+            let mut add = |place, access| places.entry((place, self.function(*at))).or_default().push((*at, access));
+            step.uses.iter().for_each(|(place, access)| add(*place, *access));
         }
-        let site = |(place, uses): (Place, Vec<(u16, Access)>)| {
+        let site = |((place, _), uses): ((Place, u16), Vec<(u16, Access)>)| {
             let first = |access: &[Access]| uses.iter().find(|(_, a)| access.contains(a)).map(|(at, _)| *at);
             let passed = first(&[Access::Address]);
             let read = passed.or(first(&[Access::Read, Access::Change]));
@@ -523,7 +533,7 @@ mod tests {
         with(Records::default(), layout, code, |search| {
             search.function(0x10).unwrap();
             let protected = protected.iter().copied().collect();
-            let contexts = Contexts::new(search, layout, &protected).conflicts(&contexts, false);
+            let contexts = Contexts::new(search, layout, &protected, &Names::parse("")).conflicts(&contexts, false);
             contexts.iter().map(|conflict| conflict.sides.each_ref().map(|(_, chain)| chain[chain.len() - 1])).collect()
         })
     }
@@ -629,6 +639,18 @@ mod tests {
     }
 
     #[test]
+    fn functions_that_end_with_a_jump_to_the_same_one() {
+        // lcall 20; sjmp .; 10: lcall 28; reti; 20: mov 50, #1; ljmp 30; 28: mov 50, #2; ljmp 30
+        let calls: Code = &[(0x00, "12 00 20 80 fe"), (0x10, "12 00 28 32")];
+        let jumps: Code = &[(0x20, "75 50 01 02 00 30"), (0x28, "75 50 02 02 00 30")];
+        // nop; mov a, 50; ret
+        let reads: Code = &[(0x30, "00 e5 50 22")];
+        let layout = layout(&[(0, true)], &[]);
+        assert_eq!(conflicts(&[], &layout, &[calls, jumps, reads]), BTreeSet::from([[0x31, 0x31]]));
+        assert_eq!(conflicts(&[0x30], &layout, &[calls, jumps, reads]), BTreeSet::new());
+    }
+
+    #[test]
     fn a_function_that_begins_behind_an_address() {
         // What SDCC makes of `pointer(x)`: lcall 28; sjmp 30; 28: push; push; mov dpl, 50; ret; 30: ret
         let code: Code = &[(0x20, "8f 50 00 12 00 28 80 06"), (0x28, "c0 51 c0 52 85 50 82 22"), (0x30, "22")];
@@ -638,7 +660,7 @@ mod tests {
         with(records, &layout, &[BOTH, code, &[(0x40, "22")]], |search| {
             search.function(0x10).unwrap();
             let protected = BTreeSet::new();
-            let conflicts = Contexts::new(search, &layout, &protected).conflicts(&contexts, false);
+            let conflicts = Contexts::new(search, &layout, &protected, &Names::parse("")).conflicts(&contexts, false);
             assert_eq!(
                 conflicts,
                 [Conflict { sides: [(0, vec![0x00, 0x20, 0x2c]), (1, vec![0x10, 0x20, 0x2c])], is_shared: false }]
@@ -656,7 +678,9 @@ mod tests {
             with(records, &layout, &[tasks, code], |search| {
                 search.task(0x10).unwrap();
                 let [none, all] = [vec![], vec![0x20]].map(BTreeSet::from_iter);
-                let conflicts = |protected| Contexts::new(search, &layout, protected).conflicts(&contexts, false);
+                let conflicts = |protected| {
+                    Contexts::new(search, &layout, protected, &Names::parse("")).conflicts(&contexts, false)
+                };
                 // It is the function itself that lets the others go on.
                 assert_eq!(conflicts(&none), conflicts(&all));
                 conflicts(&none).is_empty()
@@ -685,7 +709,7 @@ mod tests {
                 search.task(0x10).unwrap();
                 let blink = Context { unknown: unknown.map(String::from), ..context(0x10, false) };
                 let (contexts, protected) = ([context(0x00, false), blink], BTreeSet::new());
-                let frames = Contexts::new(search, &layout, &protected).frames(&contexts);
+                let frames = Contexts::new(search, &layout, &protected, &Names::parse("")).frames(&contexts);
                 frames.into_iter().map(|(context, way)| (context.entry, way)).collect::<Vec<_>>()
             })
         };
@@ -713,7 +737,7 @@ mod tests {
             with(Records::default(), &layout, &[&[(0x00, "00 80 fe")], code], |search| {
                 search.function(0x90).unwrap();
                 let protected = BTreeSet::new();
-                Contexts::new(search, &layout, &protected).way_to_rust(0x90)
+                Contexts::new(search, &layout, &protected, &Names::parse("")).way_to_rust(0x90)
             })
         };
         // The vector at 90 is from Rust.

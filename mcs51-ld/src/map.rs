@@ -74,6 +74,11 @@ impl Names {
         self.0.iter().filter(move |(_, other)| *other == name).map(|(address, _)| *address as u16)
     }
 
+    /// Where each function with a symbol begins.
+    pub fn functions(&self) -> impl Iterator<Item = u16> {
+        self.0.keys().map(|address| *address as u16)
+    }
+
     /// Whether something with a name begins at `address`.
     pub fn has(&self, address: u16) -> bool {
         self.0.contains_key(&address.into())
