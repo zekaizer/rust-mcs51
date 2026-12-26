@@ -1985,6 +1985,16 @@ class Sdcc(unittest.TestCase):
                     p = self.mixed(model, in_main=f'return {name}(x, 3);', in_timer=name, source=self.MIXED + too)
                     self.assertIn(f'two contexts can run _{name} at the same time', p.rejected())
 
+    def test_arguments_in_variables_for_a_c_function_that_has_them_on_the_stack(self):
+        fixed, reentrant = 'unsigned char a, unsigned char b)', 'unsigned char a, unsigned char b) __reentrant'
+        for name, callee, options in ('__reentrant', reentrant, []), ('--stack-auto', fixed, ['--stack-auto']):
+            with self.subTest(name):
+                _, r = self.called(fixed, callee, ([], options))
+                self.assertIn('ld.lld: error: undefined symbol: _add_PARM_2\n', r.stderr)
+                self.assertTrue(r.stderr.endswith(
+                    '\nerror: C passes arguments in variables to functions that do not have these, because they take them from '
+                    'the stack or have fewer parameters: _add' + self.HOW), r.stderr)
+
     def test_c_objects_that_call_a_function_of_rust_in_different_ways(self):
         source = self.MIXED.replace('unsafe extern "C" {', 'unsafe extern "C" { fn other(x: u8) -> u8;')
         source = source.replace('!= i.wrapping_add(3)', '!= i.wrapping_add(3) || unsafe { other(i) } != i.wrapping_add(7)')

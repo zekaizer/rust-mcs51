@@ -133,7 +133,8 @@ SDCC does not compare the declarations of two files, but the link fails if they 
 
 - C passes arguments on the stack, and the function takes them from variables. No object file says so, but the machine
   code shows it: the caller pushes bytes before the call and drops them after it.
-- C passes arguments in variables, and the function takes them from the stack. Then the symbol `_f_PARM_2` is missing.
+- C passes arguments in variables, and the function takes them from the stack or has fewer. Then the symbol `_f_PARM_2`
+  is missing.
 
 SDCC has no calls through pointers with more than one argument unless the type is `__reentrant`. Rust does the same:
 there, all arguments but the first are on the stack. Never take the address of a C function that has more parameters and

@@ -371,6 +371,11 @@ fn library(name: &str, folders: &[PathBuf]) -> Option<PathBuf> {
     folders.iter().flat_map(|folder| names.iter().map(|name| folder.join(name))).find(|file| file.is_file())
 }
 
+/// What to do about arguments in the wrong place.
+const DECLARE: &str = "The declaration of a function in C has to say __reentrant where the definition does, and only there. \
+                       --stack-auto says it for all functions, and --int-long-reent for those of arithmetic. Both need the \
+                       libraries of SDCC in its folders *-stack-auto";
+
 /// Rejects calls between the `linked` objects that pass arguments on the stack to a function that takes them from
 /// variables. SDCC compares only the declarations in one file.
 fn check_arguments(linked: &[(&str, &Facts)], elf: &Elf) -> Result<(), String> {
@@ -407,11 +412,24 @@ fn check_arguments(linked: &[(&str, &Facts)], elf: &Elf) -> Result<(), String> {
         return Ok(());
     }
     Err(format!(
-        "C passes arguments on the stack to functions that take them from variables:\n{}The declaration of a function in C \
-         has to say __reentrant where the definition does, and only there. --stack-auto says it for all functions, and \
-         --int-long-reent for those of arithmetic. Both need the libraries of SDCC in its folders *-stack-auto",
+        "C passes arguments on the stack to functions that take them from variables:\n{}{DECLARE}",
         calls.into_iter().collect::<String>()
     ))
+}
+
+/// The same the other way round: `messages` of `ld.lld` about variables that a function does not have.
+pub fn missing_variables(messages: &str) -> Option<String> {
+    let missing = messages.lines().filter_map(|line| line.split_once("undefined symbol: ")).map(|(_, symbol)| symbol);
+    let functions =
+        missing.clone().filter_map(layout::function).filter(|f| !missing.clone().any(|symbol| symbol == *f));
+    let functions = functions.collect::<BTreeSet<_>>();
+    (!functions.is_empty()).then(|| {
+        format!(
+            "C passes arguments in variables to functions that do not have these, because they take them from the stack or \
+             have fewer parameters: {}\n{DECLARE}",
+            functions.into_iter().collect::<Vec<_>>().join(", ")
+        )
+    })
 }
 
 #[cfg(test)]
@@ -597,6 +615,19 @@ mod tests {
         // Another reason for these bytes on the stack.
         let both = code("a", &[], &["_f", "_f_PARM_2"], &["_f"]);
         assert_eq!(check(&[("a", both), ("b", fixed)], ""), Ok(()));
+    }
+
+    #[test]
+    fn missing_variables_belong_to_a_function() {
+        let functions = |symbols: &[&str]| {
+            let line = |symbol: &&str| format!("ld.lld: error: undefined symbol: {symbol}\n>>> referenced by a.rel\n");
+            let message = missing_variables(&symbols.iter().map(line).collect::<String>())?;
+            Some(message.lines().next()?.rsplit(": ").next()?.to_string())
+        };
+        assert_eq!(functions(&["_f_PARM_2", "_f_PARM_3", "_g_PARM_2"]), Some("_f, _g".into()));
+        assert_eq!(functions(&["_x"]), None);
+        // The function itself is missing.
+        assert_eq!(functions(&["_f_PARM_2", "_f"]), None);
     }
 
     #[test]

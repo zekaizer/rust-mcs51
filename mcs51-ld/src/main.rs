@@ -138,6 +138,7 @@ fn run_linker(
             }
             eprint!("{messages}");
             let problem = what_does_not_fit(&messages, &output.with_extension("map"))
+                .or_else(|| sdcc::missing_variables(&messages))
                 .unwrap_or_else(|| format!("ld.lld failed ({})", result.status));
             let note = match &linked {
                 Some(elf) if lacks_room => Overlay::of(elf, objects, &places, reason)?.note(),
