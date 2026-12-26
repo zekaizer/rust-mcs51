@@ -603,7 +603,8 @@ class Linking(unittest.TestCase):
         self.assertIn('app::recursive -> app::recursive', message)
 
     def test_the_stack_of_interrupt_handlers(self):
-        """One handler of each priority can run at once: the program needs the two deepest."""
+        """Without priorities a handler does not interrupt another: the program needs the deepest one. As soon as the program
+        sets a priority, or the profile does not say how it would, it needs the two deepest."""
         items = ''.join(f'''
             extern "C" fn handler{n}() {{ {body} }}
             #[used] #[unsafe(link_section = ".mcs51.vector.{n}")]
@@ -616,10 +617,21 @@ class Linking(unittest.TestCase):
         self.assertIn('app::step', chains['interrupt 3'])
         self.assertLess(depths['interrupt 0'], depths['interrupt 1'])
         self.assertLess(depths['interrupt 1'], depths['interrupt 3'])
-        self.assertEqual(needs, depths['program'] + depths['interrupt 1'] + depths['interrupt 3'])
+        self.assertEqual(needs, depths['program'] + depths['interrupt 3'])
 
-    # Two tasks, `blink` and `send`, take turns with `run`, and timers 0 and 1 interrupt them all the time. Each handler and
-    # each task stays a while at its deepest place, so that the interrupts come there too.
+        def with_two(folder, why):
+            needs, chains = self.report(folder)
+            depths = {what: sum(chain.values()) for what, chain in chains.items()}
+            self.assertEqual(needs, depths['program'] + depths['interrupt 1'] + depths['interrupt 3'])
+            report = (folder / 'app.size').read_text()
+            self.assertRegex(report, f'\nhandlers that count: the 2 deepest, one for each priority, as {why}\n$')
+        with_two(self.project('[interrupts]\npriority_registers = []', items=items).build(),
+                 'the profile does not say which registers set priorities')
+        with_two(self.with_assembly('.section .text.high,"ax"\n.globl high\nhigh: setb 0xb9\nret', '', 'unsafe { high() }',
+                                    items + 'unsafe extern "C" { fn high(); }').build(), 'high sets priorities at 0x....')
+
+    # Two tasks, `blink` and `send`, take turns with `run`, and timers 0 and 1 interrupt them all the time. Each handler
+    # and each task stays a while at its deepest place, so that the interrupts come there too.
     TASKS = '''
         .section .mcs51.data1.bss,"aw",@nobits
         waiting: .space 2               ; the stack pointers of the two that wait, the next one first
@@ -764,6 +776,13 @@ class Linking(unittest.TestCase):
                                 folder / 'app.elf'], text=True, capture_output=True, check=True).stdout
         self.assertIn('the program needs 15 bytes of stack\nthe task blink needs 12 bytes of stack and has 12 bytes, 0x48 to 0x53\n',
                       shown)
+
+    def test_the_stacks_of_tasks_without_priorities(self):
+        """The handlers take turns too, although both want to run all the time."""
+        folder = self.with_tasks(priority='').build()
+        stacks = {what: needs for what, (needs, _, _) in self.stacks(folder).items()}
+        self.assertEqual(stacks, {'program': 2 + 2 + 2 + 5, 'task blink': 1 + 2 + 5, 'task send': 2 + 3 + 2 + 5})
+        self.assertEqual(self.used(folder), stacks)
 
     def test_the_place_of_a_stack_in_the_profile(self):
         folder = self.with_tasks('[tasks.send]\nrange = [0x08, 0x27]\n[stack]\nrange = [0xe0, 0xff]',

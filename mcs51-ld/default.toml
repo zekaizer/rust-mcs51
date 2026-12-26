@@ -40,9 +40,9 @@ registers = { first = 0x30, count = 24 }
 # here how much that is, if you know it. Then so much must be left for the stack, and nothing checks whether it is enough.
 # size = 100
 
-# The stack of the task NAME (docs/contexts.md). Only a task with one of these keys belongs here: the link computes how
-# much each task needs, interrupt handlers included, and puts the stacks behind the variables, in the order of the names.
-# A name that the program does not have is an error.
+# The stack of the task NAME (docs/contexts.md). Only a task that needs one of these keys belongs here: the link computes
+# how much each task needs, interrupt handlers included, and puts the stacks behind the variables, in the order of the
+# names. A name that the program does not have is an error.
 # [tasks.NAME]
 # A fixed place in the ranges of [iram]. The link fails if the task needs more.
 # range = [0x80, 0x9f]
@@ -71,6 +71,11 @@ step = 8
 # The levels that the program can choose for an interrupt. A handler interrupts only those of a lower level, so this many
 # can be on the stack at once. Some chips have 4.
 priorities = 2
+# The special function registers that set these levels. All interrupts have the same level until the program writes to one
+# of them, so as long as it does not, only the deepest handler counts for the stack. Otherwise one counts for each level.
+# [] if a program can set a level in another way too, such as with movx. The default is IP and, for the many successors of
+# the 8052 that have it, IPH. If count, first, step or priorities is not as here, the default is [].
+priority_registers = [0xb7, 0xb8]
 
 # The link fails if the program takes more bytes than this. Default: no limit but the ranges.
 [budget]

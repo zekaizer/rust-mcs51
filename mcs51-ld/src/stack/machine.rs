@@ -94,12 +94,21 @@ pub struct Machine<'a> {
     pub code: &'a [Chunk],
     /// The places in internal RAM that the compiler uses like registers.
     pub registers: Span,
+    /// The SFRs that set the priorities of the interrupts.
+    pub priority_registers: &'a [u8],
 }
 
 impl Machine<'_> {
-    fn byte(&self, address: u16) -> Result<u8, Why> {
+    pub fn byte(&self, address: u16) -> Result<u8, Why> {
         let at = |chunk: &Chunk| chunk.bytes.get(u32::from(address).checked_sub(chunk.address)? as usize).copied();
         self.code.iter().find_map(at).ok_or(Why::NoProgram)
+    }
+
+    /// Whether the instruction at `address` sets the priority of an interrupt.
+    pub fn sets_priority(&self, address: u16) -> bool {
+        let register =
+            self.byte(address).and_then(|opcode| written_register(opcode, |n| self.byte(address.wrapping_add(n))));
+        matches!(register, Ok(Some(register)) if self.priority_registers.contains(&register))
     }
 
     fn has_register(&self, address: u8) -> bool {
@@ -143,6 +152,19 @@ fn length(opcode: u8) -> u16 {
         _ if opcode & 0x0f == 1 => 2,
         _ => 1,
     }
+}
+
+/// The direct address that an instruction writes to, as a byte or as a bit. The instructions that write to A, B, DPTR,
+/// PSW or SP without naming the address do not count. `operand` gives the bytes behind the opcode, which is number 0.
+fn written_register(opcode: u8, operand: impl Fn(u16) -> Result<u8, Why>) -> Result<Option<u8>, Why> {
+    Ok(match opcode {
+        0x05 | 0x15 | 0x42 | 0x43 | 0x52 | 0x53 | 0x62 | 0x63 | 0x75 | 0x86..=0x8f | 0xc5 | 0xd0 | 0xd5 | 0xf5 => {
+            Some(operand(1)?)
+        }
+        0x85 => Some(operand(2)?),
+        0x10 | 0x92 | 0xb2 | 0xc2 | 0xd2 => Some(operand(1)?).filter(|bit| *bit >= 0x80).map(|bit| bit & 0xf8),
+        _ => None,
+    })
 }
 
 fn relative(next: u16, offset: u8) -> u16 {
@@ -655,5 +677,41 @@ impl State {
             Some(false) => Next::To(vec![self.pc]),
             None => Next::To(vec![self.pc, target]),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Notes whether the program writes to IP.
+    struct Ip(bool);
+
+    impl mcs51_emu::Device for Ip {
+        fn write_sfr(&mut self, address: u8, _: u8, _: &mut mcs51_emu::Bus) -> bool {
+            self.0 |= address == mcs51_emu::sfr::IP;
+            false
+        }
+    }
+
+    #[test]
+    fn the_emulator_agrees_on_what_writes_to_a_register() {
+        let mut writes = 0;
+        for opcode in (0..=0xff).filter(|opcode| *opcode != 0xa5) {
+            // IP as the first and as the second operand, one of its bits, and none of them.
+            for operands in [[0xb8, 0x90], [0x90, 0xb8], [0xb9, 0x90], [0x38, 0x39]] {
+                let program = [[opcode].as_slice(), &operands].concat();
+                let mut emulator = mcs51_emu::Machine::new(Default::default(), Ip(false));
+                emulator.load(&mcs51_emu::Image::from_binary(0, &program));
+                emulator.bus.sfr[mcs51_emu::sfr::IP] = 0xff; // jbc writes only then
+                emulator.step().unwrap();
+                let code = [Chunk { address: 0, bytes: program }];
+                let machine = Machine { code: &code, registers: Span::new(0x30, 0x48), priority_registers: &[0xb8] };
+                assert_eq!(machine.sets_priority(0), emulator.device.0, "{:02x?}", code[0].bytes);
+                writes += u32::from(emulator.device.0);
+            }
+        }
+        // 23 opcodes with a first operand, one with a second, and five with a bit, which can also be bit 0 of IP.
+        assert_eq!(writes, 23 + 1 + 5 * 2);
     }
 }

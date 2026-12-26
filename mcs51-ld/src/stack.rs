@@ -14,6 +14,7 @@ use crate::elf::Elf;
 use crate::map::Names;
 use crate::profile::Profile;
 use crate::script;
+use machine::Machine;
 use search::{Link, Search, Unknown, Why};
 
 /// Code that has a stack of its own.
@@ -44,8 +45,10 @@ pub struct Need {
 struct Handlers {
     /// With their names.
     chains: Vec<(String, Chain)>,
-    /// How many can run at once: each interrupts one of a lower priority.
+    /// How many can run at once.
     at_once: usize,
+    /// Why it is this number.
+    reason: String,
 }
 
 /// The deepest chain of calls: the functions and the bytes that each has on the stack.
@@ -87,7 +90,12 @@ impl Need {
     /// The error is about what the program says of itself.
     pub fn of(elf: &Elf, names: &Names, profile: &Profile) -> Result<Need, String> {
         let records = calls::read(elf)?;
-        let mut search = Search::new(&elf.code, elf.entry, profile.iram.registers.span(), &records);
+        let machine = Machine {
+            code: &elf.code,
+            registers: profile.iram.registers.span(),
+            priority_registers: profile.priority_registers(),
+        };
+        let mut search = Search::new(machine, elf.entry, &records);
         let chain = |links: Vec<Link>| Chain::new(&links, names);
         let open = |unknown| explain(&unknown, names);
 
@@ -101,9 +109,10 @@ impl Need {
         }
 
         let mut handlers = || {
-            let (mut chains, mut called) = (Vec::new(), BTreeSet::new());
+            let (mut chains, mut called, mut lets_in) = (Vec::new(), BTreeSet::new(), Vec::new());
             let mut handler = |name: String, entry| {
                 let links = search.function(entry).map_err(|unknown| format!("{name}: {}", open(unknown)))?;
+                lets_in.extend(search.lets_in(entry));
                 Ok::<_, String>((name, chain(links), search.interrupts(entry)))
             };
             for (number, vector) in script::handlers(elf) {
@@ -111,12 +120,22 @@ impl Need {
                 chains.push((name, chain));
                 called.extend(interrupts);
             }
+            let in_image = chains.len();
             for (name, entry) in records.interrupts.iter().filter(|(_, entry)| !called.contains(entry)) {
                 let (name, mut chain, _) = handler(format!("interrupt {name}"), *entry)?;
                 chain.0.insert(0, ("the entry outside of the image, without what it saves".into(), ADDRESS));
                 chains.push((name, chain));
             }
-            Ok(Handlers { chains, at_once: profile.interrupts.priorities.into() })
+            // One handler interrupts another of a lower priority, and any that has let others in.
+            let runs_alone = chains.len() == in_image && profile.starts_at_reset();
+            let is_followed = !search.has_lost_switch && contexts.values().all(Result::is_ok);
+            let (mut at_once, mut reason) = priorities(profile, search.sets_priority, names, runs_alone, is_followed);
+            if !lets_in.is_empty() {
+                at_once += lets_in.len();
+                let places = lets_in.iter().map(|at| format!("{} lets others in at {at:#06x}", names.at(*at)));
+                reason += &format!(", but {}", places.collect::<Vec<_>>().join(" and "));
+            }
+            Ok(Handlers { chains, at_once, reason })
         };
         Ok(Need { handlers: handlers(), contexts })
     }
@@ -144,14 +163,38 @@ impl Need {
                 write(context, chain);
             }
         }
-        if let Ok(Handlers { chains, at_once }) = &self.handlers {
+        if let Ok(Handlers { chains, at_once, reason }) = &self.handlers {
             chains.iter().for_each(|(name, chain)| write(name, chain));
             if chains.len() > *at_once {
-                writeln!(out, "handlers that count: the {at_once} deepest, one for each priority").unwrap();
+                let number = if *at_once == 1 { String::new() } else { format!("{at_once} ") };
+                writeln!(out, "handlers that count: the {number}deepest, {reason}").unwrap();
             }
         }
         out
     }
+}
+
+/// How many priorities the interrupts can have, and why. All have the same after a reset. More than one counts unless
+/// it is certain that nothing changes that.
+fn priorities(
+    profile: &Profile,
+    sets_priority: Option<u16>,
+    names: &Names,
+    runs_alone: bool,
+    is_followed: bool,
+) -> (usize, String) {
+    let all = usize::from(profile.interrupts.priorities);
+    let reason = match sets_priority {
+        _ if all == 1 => return (1, "as the chip has one priority".into()),
+        Some(at) => format!("{} sets priorities at {at:#06x}", names.at(at)),
+        None if profile.priority_registers().is_empty() => {
+            "the profile does not say which registers set priorities".into()
+        }
+        None if !runs_alone => "code outside of the image may have set priorities".into(),
+        None if !is_followed => "the program goes where the linker cannot follow it".into(),
+        None => return (1, "as the program sets no priority".into()),
+    };
+    (all, format!("one for each priority, as {reason}"))
 }
 
 fn explain(unknown: &Unknown, names: &Names) -> String {
@@ -200,6 +243,8 @@ mod tests {
       50       50        5     1 CODE                         swap
       60       60        5     1 CODE                 app.o:(.text.enter)
       60       60        5     1 CODE                         enter
+      70       70        8     1 CODE                 app.o:(.text.nested)
+      70       70        8     1 CODE                         app::nested
 ";
 
     /// A program that calls `f`, which pushes a byte, with these handlers by number.
@@ -208,6 +253,10 @@ mod tests {
     }
 
     fn need_on(profile: &str, f: &[u8], handlers: &[(u8, u32)], records: &[(u8, &str)]) -> Need {
+        need_with(&[0x8f, 0x81, 0x22], profile, f, handlers, records) // mov sp, r7; ret
+    }
+
+    fn need_with(swap: &[u8], profile: &str, f: &[u8], handlers: &[(u8, u32)], records: &[(u8, &str)]) -> Need {
         let chunk = |address, bytes: &[u8]| Chunk { address, bytes: bytes.to_vec() };
         let code = vec![
             chunk(0x00, &[0x75, 0x81, 0x47]),             // mov sp, #47
@@ -216,8 +265,9 @@ mod tests {
             chunk(0x20, &[0x32]),                         // reti
             chunk(0x30, &[0xc0, 0xe0, 0xd0, 0xe0, 0x32]), // push acc; pop acc; reti
             chunk(0x40, &[0x12, 0x00, 0x50, 0x80, 0xfb]), // lcall 50; sjmp 40
-            chunk(0x50, &[0x8f, 0x81, 0x22]),             // mov sp, r7; ret
-            chunk(0x60, &[0x12, 0x00, 0x20, 0x32]),       // lcall 20; reti
+            chunk(0x50, swap),
+            chunk(0x60, &[0x12, 0x00, 0x20, 0x32]), // lcall 20; reti
+            chunk(0x70, &[0x12, 0x00, 0x14, 0xc0, 0xe0, 0xd0, 0xe0, 0x32]), // lcall 14; push acc; pop acc; reti
         ];
         let section = |&(number, address)| Section { name: format!(".vector.{number}"), address, size: 3 };
         let sections = handlers.iter().map(section).collect();
@@ -240,32 +290,89 @@ mod tests {
     const TASK: [(u8, &str); 2] = [(0x40, "task blink"), (0x50, "switch 2")];
 
     #[test]
-    fn the_deepest_handlers_count_on_top_of_the_program() {
+    fn the_handlers_count_on_top_of_the_program() {
         assert_eq!(program(&need(&PUSHES, &[])), Ok(3));
         assert_eq!(program(&need(&PUSHES, &[(0, 0x20)])), Ok(3 + 2));
         let need = need(&PUSHES, &[(0, 0x20), (1, 0x30), (5, 0x30)]);
-        assert_eq!(program(&need), Ok(3 + 3 + 3));
+        assert_eq!(program(&need), Ok(3 + 3));
         assert_eq!(
             need.chains(|_| true),
             "    3  program\n        3  app::f\n    2  interrupt 0\n        2  app::tick\n    3  interrupt 1\n        \
-             3  app::rx\n    3  interrupt 5\n        3  app::rx\nhandlers that count: the 2 deepest, one \
-             for each priority\n"
+             3  app::rx\n    3  interrupt 5\n        3  app::rx\nhandlers that count: the deepest, as the program \
+             sets no priority\n"
         );
     }
+
+    /// `f`, which sets the priority register of the 8052 and pushes a byte.
+    const SETS_PRIORITY: [u8; 8] = [0x75, 0xb8, 0x02, 0xc0, 0xe0, 0xd0, 0xe0, 0x22];
 
     #[test]
     fn one_handler_of_each_priority_counts() {
         let handlers = [(0, 0x20), (1, 0x30), (5, 0x30)];
-        let bytes = |profile| program(&need_on(profile, &PUSHES, &handlers, &[])).unwrap();
-        assert_eq!(bytes("[interrupts]\npriorities = 1"), 3 + 3);
-        assert_eq!(bytes("[interrupts]\npriorities = 2"), 3 + 3 + 3);
-        assert_eq!(bytes("[interrupts]\npriorities = 4"), 3 + 3 + 3 + 2);
+        let need = |profile: &str| need_on(&format!("[interrupts]\n{profile}"), &SETS_PRIORITY, &handlers, &[]);
+        let bytes = |profile| program(&need(profile)).unwrap();
+        assert_eq!(bytes("priorities = 1"), 3 + 3);
+        assert_eq!(bytes(""), 3 + 3 + 3);
+        assert_eq!(bytes("priorities = 4"), 3 + 3 + 3 + 2);
+        let last = |profile| need(profile).chains(|_| true).lines().last().unwrap().to_string();
+        assert_eq!(last("priorities = 1"), "handlers that count: the deepest, as the chip has one priority");
+        assert_eq!(
+            last(""),
+            "handlers that count: the 2 deepest, one for each priority, as app::f sets priorities at 0x0010"
+        );
+    }
+
+    #[test]
+    fn a_priority_that_may_be_set_elsewhere_counts() {
+        let handlers = [(0, 0x20), (1, 0x30), (3, 0x20), (5, 0x20)];
+        let last = |need: Need| {
+            let bytes = need.stacks().next().unwrap().1.unwrap_or(0);
+            (bytes, need.chains(|_| true).lines().last().unwrap().split_once(", as ").unwrap().1.to_string())
+        };
+        let on = |profile| last(need_on(profile, &PUSHES, &handlers, &[]));
+        assert_eq!(on(""), (3 + 3, "the program sets no priority".into()));
+        let registers = "the profile does not say which registers set priorities";
+        assert_eq!(on("[interrupts]\npriorities = 3"), (3 + 3 + 2 + 2, registers.into()));
+        assert_eq!(on("[interrupts]\npriorities = 3\npriority_registers = [0xb8]"), on(""));
+        assert_eq!(on("[interrupts]\npriority_registers = []"), (3 + 3 + 2, registers.into()));
+        let outside = "code outside of the image may have set priorities";
+        assert_eq!(on("[startup]\nstack = false"), (3 + 3 + 2, outside.into()));
+        // The entry of an interrupt that is not in the image.
+        let foreign = need_on("", &PUSHES, &[(1, 0x30), (5, 0x30)], &[(0x20, "interrupt tick")]);
+        assert_eq!(last(foreign), (3 + 4 + 3, outside.into()));
+        // What a task does is only known if its depth is.
+        let task = need_on("", &PUSHES, &handlers, &TASK[..1]);
+        assert_eq!(last(task), (3 + 3 + 2, "the program goes where the linker cannot follow it".into()));
+    }
+
+    #[test]
+    fn a_priority_can_be_set_by_code_that_only_a_task_runs() {
+        let handlers = [(0, 0x20), (1, 0x30)];
+        let bytes = |swap: &[u8], records: &[_]| program(&need_with(swap, "", &PUSHES, &handlers, records)).unwrap();
+        let sets_priority = [0xd2, 0xb9, 0x22]; // setb b9; ret
+        assert_eq!(bytes(&sets_priority, &[]), 3 + 3);
+        assert_eq!(bytes(&sets_priority, &TASK[..1]), 3 + 3 + 2);
+        // Nothing follows a switch, but its code counts up to the end.
+        assert_eq!(bytes(&[0x8f, 0x81, 0x22], &TASK), 3 + 3);
+        assert_eq!(bytes(&[0x8f, 0x81, 0xd2, 0xb9, 0x22], &TASK), 3 + 3 + 2);
+    }
+
+    #[test]
+    fn a_handler_that_lets_others_in_counts_with_them() {
+        // interrupt 0: lcall 14; push acc; pop acc; reti; and at 14 a reti that ends the handler for the processor.
+        let f = [0x22, 0x00, 0x00, 0x00, 0x32];
+        let need = need_on("", &f, &[(0, 0x70), (1, 0x30), (5, 0x20)], &[]);
+        assert_eq!(program(&need), Ok(2 + 4 + 3));
+        assert!(need.chains(|_| true).ends_with(
+            "handlers that count: the 2 deepest, as the program sets no priority, but app::nested lets others in at \
+             0x0070\n"
+        ));
     }
 
     #[test]
     fn the_handlers_count_for_each_task_and_for_main() {
         let need = need_on("", &PUSHES, &[(0, 0x20), (1, 0x30)], &TASK);
-        assert_eq!(bytes(&need), [("program".into(), Ok(3 + 5)), ("task blink".into(), Ok(2 + 5))]);
+        assert_eq!(bytes(&need), [("program".into(), Ok(3 + 3)), ("task blink".into(), Ok(2 + 3))]);
         assert_eq!(need.chains(|context| *context != Context::Program).lines().next(), Some("    2  task blink"));
         assert!(
             need.chains(|_| true).contains("    3  program\n        3  app::f\n    2  task blink\n        2  swap\n")
@@ -288,7 +395,7 @@ mod tests {
         // Another vector does not. What calls `tick` is outside of the image, and an interrupt too.
         let need = need_on("", &PUSHES, &[(1, 0x30)], &records);
         assert_eq!(program(&need), Ok(3 + 3 + 4));
-        assert!(need.chains(|_| true).ends_with(
+        assert!(need.chains(|_| true).contains(
             "    4  interrupt tick\n        2  the entry outside of the image, without what it saves\n        2  \
              app::tick\n"
         ));

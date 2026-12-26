@@ -48,8 +48,15 @@ interrupt in use, on most chips at 3 + 8 * N:
 The link fails when a handler has no slot, or when there are two for one interrupt.
 
 The stack needs room for handlers on top of the deepest place of the program. `mcs51-ld` computes it: for each handler 2
-bytes for the return address, the saved registers and what it calls. It does not know the priorities that the program
-sets, so it counts the deepest handlers, one for each priority that the chip has (`[interrupts] priorities`).
+bytes for the return address, the saved registers and what it calls. A handler interrupts only one of a lower priority,
+and after a reset all have the same. So the deepest handler alone counts, unless the image has an instruction that writes
+to a register for priorities (`[interrupts] priority_registers`). Then the deepest handlers count, one for each priority
+that the chip has (`[interrupts] priorities`).
+
+They also do when the linker cannot be sure: the profile does not name the registers, code outside of the image starts it
+or calls a function in `.mcs51.interrupt.NAME`, or a part of the program has no known depth. A handler that executes
+`reti` in a function it calls and then goes on counts in addition to these, once. The report `name.size` says how many
+count and why.
 
 ## What the program must do
 

@@ -7,3 +7,6 @@ publish = false
 [dependencies]
 serde = { version = "1", features = ["derive"] }
 toml = { version = "1", default-features = false, features = ["parse", "serde", "std"] }
+
+[dev-dependencies]
+mcs51-emu = { path = "../mcs51-emu" }

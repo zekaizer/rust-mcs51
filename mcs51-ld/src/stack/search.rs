@@ -7,11 +7,12 @@ use std::rc::Rc;
 use super::calls::Records;
 use super::machine::Byte::Stacked;
 use super::machine::{Byte, Caller, Machine, Next, State};
-use crate::elf::Chunk;
-use crate::profile::Span;
 
 /// Bytes that a call and an interrupt put on the stack.
 const RETURN_ADDRESS: i16 = 2;
+
+/// The opcode of the instruction that ends a handler.
+const RETI: u8 = 0x32;
 
 /// Instructions that one walk may follow. The largest functions take some ten thousand.
 const PATIENCE: u32 = 200_000;
@@ -79,6 +80,10 @@ struct Function {
     has_place: bool,
     /// Where it jumps to the start of the program.
     restart: Option<u16>,
+    /// It returns with `reti`.
+    ends_in_reti: bool,
+    /// Where a `reti` ends the handler for the processor, but not the function. From there on every interrupt can come.
+    lets_in: Option<u16>,
 }
 
 /// The highest place that a function reaches in the stack. Places count as in [`State`].
@@ -119,6 +124,11 @@ pub struct Search<'a> {
     /// The program gives the stack pointer a fixed value at its start.
     has_place: bool,
     records: &'a Records,
+    /// An instruction that sets the priority of an interrupt. What follows the place where a search ended without an
+    /// answer is not known.
+    pub sets_priority: Option<u16>,
+    /// A switch goes where nothing can follow it.
+    pub has_lost_switch: bool,
     /// The functions that are done.
     functions: HashMap<u16, Result<Rc<Function>, Unknown>>,
     /// The functions that wait for one that they call, the outermost first.
@@ -126,10 +136,46 @@ pub struct Search<'a> {
 }
 
 impl<'a> Search<'a> {
-    /// `entry` is the start of the program, and `registers` the internal RAM that the compiler uses like registers.
-    pub fn new(code: &'a [Chunk], entry: u16, registers: Span, records: &'a Records) -> Search<'a> {
-        let machine = Machine { code, registers };
-        Search { machine, program: entry, has_place: false, records, functions: HashMap::new(), open: Vec::new() }
+    /// `entry` is the start of the program.
+    pub fn new(machine: Machine<'a>, entry: u16, records: &'a Records) -> Search<'a> {
+        let mut search = Search {
+            machine,
+            program: entry,
+            has_place: false,
+            records,
+            sets_priority: None,
+            has_lost_switch: false,
+            functions: HashMap::new(),
+            open: Vec::new(),
+        };
+        records.switches.keys().for_each(|switch| search.look_through(*switch));
+        search
+    }
+
+    /// Notes what a switch does to the priorities. No walk goes through it, because the stack pointer is not known
+    /// there.
+    fn look_through(&mut self, switch: u16) {
+        let (mut waiting, mut seen) = (vec![switch], BTreeSet::new());
+        while let Some(at) = waiting.pop() {
+            if !seen.insert(at) {
+                continue;
+            }
+            self.note_priority(at);
+            let mut state = State::new(at);
+            match state.step(&self.machine, &Caller { base: 0, is_program: false }) {
+                Ok(Next::On) | Err(Why::StackPointer) => waiting.push(state.pc),
+                Ok(Next::To(targets)) => waiting.extend(targets),
+                Ok(Next::Call(target)) => waiting.extend([target, state.pc]),
+                Ok(Next::Back(..)) => {}
+                Ok(Next::Pointer) | Err(_) => self.has_lost_switch = true,
+            }
+        }
+    }
+
+    fn note_priority(&mut self, at: u16) {
+        if self.sets_priority.is_none() && self.machine.sets_priority(at) {
+            self.sets_priority = Some(at);
+        }
     }
 
     /// The deepest chain of calls of the program. Nothing has called it, so it has no return address.
@@ -147,8 +193,8 @@ impl<'a> Search<'a> {
         Ok(self.chain(&function.peak, -RETURN_ADDRESS))
     }
 
-    /// The deepest chain of calls of the task that begins with the function at `entry`. Nothing has called that function, so
-    /// it has no return address and cannot return. Call [`Search::program`] first.
+    /// The deepest chain of calls of the task that begins with the function at `entry`. Nothing has called that
+    /// function, so it has no return address and cannot return. Call [`Search::program`] first.
     pub fn task(&mut self, entry: u16) -> Result<Vec<Link>, Unknown> {
         let task = self.walk(entry, Kind::Task)?;
         self.check_restart(&task)?;
@@ -161,6 +207,12 @@ impl<'a> Search<'a> {
             Some(Ok(function)) => function.interrupts.clone(),
             _ => BTreeSet::new(),
         }
+    }
+
+    /// Where the function at `entry` ends the handler for the processor and goes on. Call [`Search::function`] with it
+    /// first.
+    pub fn lets_in(&self, entry: u16) -> Option<u16> {
+        self.functions.get(&entry)?.as_ref().ok()?.lets_in
     }
 
     /// A jump to the start of the program ends everything before it, unless the stack goes on where it is.
@@ -247,6 +299,8 @@ struct Walk {
     start: Option<u8>,
     interrupts: BTreeSet<u16>,
     restart: Option<u16>,
+    ends_in_reti: bool,
+    lets_in: Option<u16>,
 }
 
 impl Walk {
@@ -263,6 +317,8 @@ impl Walk {
             start: None,
             interrupts: BTreeSet::new(),
             restart: None,
+            ends_in_reti: false,
+            lets_in: None,
         }
     }
 
@@ -271,6 +327,7 @@ impl Walk {
         while let Some((mut state, calls)) = self.waiting.pop() {
             loop {
                 let (at, mut height) = (state.pc, state.sp);
+                search.note_priority(at);
                 let unknown = |why| Unknown { why, at, path: path(search, &calls) };
                 patience = patience.checked_sub(1).ok_or_else(|| unknown(Why::Patience))?;
                 if search.records.interrupts.iter().any(|(_, function)| *function == at) {
@@ -280,7 +337,7 @@ impl Walk {
                     self.reach(state.sp - RETURN_ADDRESS + i16::from(*bytes), at, &calls, None);
                     let (high, low) = (state.pop(), state.pop());
                     state.resume();
-                    self.back(at, state, calls.clone(), high, low).map_err(unknown)?;
+                    self.back(at, state, calls.clone(), high, low, false).map_err(unknown)?;
                     break;
                 }
 
@@ -320,7 +377,8 @@ impl Walk {
                                 }
                             }
                             Next::Back(high, low) => {
-                                self.back(at, state, calls.clone(), high, low).map_err(unknown)?;
+                                let is_reti = search.machine.byte(at) == Ok(RETI);
+                                self.back(at, state, calls.clone(), high, low, is_reti).map_err(unknown)?;
                             }
                             Next::Call(_) | Next::Pointer => unreachable!(),
                         }
@@ -339,6 +397,8 @@ impl Walk {
             interrupts: self.interrupts,
             has_place: self.start.is_some(),
             restart: self.restart,
+            ends_in_reti: self.ends_in_reti,
+            lets_in: self.lets_in,
         })
     }
 
@@ -368,10 +428,11 @@ impl Walk {
                 Ok(known) => {
                     self.restart = self.restart.or(known.restart);
                     self.interrupts.extend(&known.interrupts);
+                    self.lets_in = self.lets_in.or(known.lets_in).or(known.ends_in_reti.then_some(at));
                     self.reach(state.sp + known.peak.height, at, calls, Some((function, sp)));
                     let (high, low) = (state.stacked(state.sp), state.stacked(state.sp - 1));
                     for end in &known.ends {
-                        let back = self.back(at, state.after(end), Vec::new(), high, low);
+                        let back = self.back(at, state.after(end), Vec::new(), high, low, false);
                         back.map_err(|why| Unknown { why, at, path: path.clone() })?;
                     }
                     return Ok(());
@@ -406,9 +467,18 @@ impl Walk {
     }
 
     /// Goes to a return address: that of a call within the walk, or that of the function itself.
-    fn back(&mut self, at: u16, mut state: State, mut calls: Vec<Call>, high: Byte, low: Byte) -> Result<(), Why> {
+    fn back(
+        &mut self,
+        at: u16,
+        mut state: State,
+        mut calls: Vec<Call>,
+        high: Byte,
+        low: Byte,
+        is_reti: bool,
+    ) -> Result<(), Why> {
         match (high, low) {
             (Stacked(0), Stacked(-1)) if self.kind != Kind::Task => {
+                self.ends_in_reti |= is_reti;
                 match self.ends.iter_mut().find(|end| end.sp == state.sp) {
                     Some(end) => _ = end.join(&state),
                     None => self.ends.push(state),
@@ -416,6 +486,7 @@ impl Walk {
             }
             _ => {
                 let (Some(high), Some(low)) = (high.value(), low.value()) else { return Err(Why::Return) };
+                self.lets_in = self.lets_in.or(is_reti.then_some(at));
                 state.pc = u16::from_be_bytes([high, low]);
                 if let Some(returned) = calls.iter().rposition(|call| call.back == state.pc) {
                     calls.truncate(returned);
@@ -440,11 +511,17 @@ impl Walk {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::elf::Chunk;
+    use crate::profile::Span;
 
     /// CODE from address 0, in hexadecimal. What follows a semicolon is a comment.
     fn code(text: &str) -> Vec<Chunk> {
         let digits = text.lines().flat_map(|line| line.split(';').next()).flat_map(str::split_whitespace);
         vec![Chunk { address: 0, bytes: digits.map(|byte| u8::from_str_radix(byte, 16).unwrap()).collect() }]
+    }
+
+    fn machine(code: &[Chunk]) -> Machine<'_> {
+        Machine { code, registers: Span::new(0x30, 0x48), priority_registers: &[0xb8] }
     }
 
     fn search<T>(text: &str, find: impl FnOnce(&mut Search) -> T) -> T {
@@ -457,7 +534,7 @@ mod tests {
     }
 
     fn search_with<T>(records: &Records, entry: u16, text: &str, find: impl FnOnce(&mut Search) -> T) -> T {
-        find(&mut Search::new(&code(text), entry, Span::new(0x30, 0x48), records))
+        find(&mut Search::new(machine(&code(text)), entry, records))
     }
 
     /// The depth of the function at 0, without its return address.
@@ -518,7 +595,7 @@ mod tests {
         image[0].bytes.extend([0x01, 0x01]);
         let records = Records::default();
         assert_eq!(
-            links(&Search::new(&image, 0xffff, Span::new(0x30, 0x48), &records).function(0x07fe).unwrap()),
+            links(&Search::new(machine(&image), 0xffff, &records).function(0x07fe).unwrap()),
             [(0x07fe, 2), (0x0801, 3)]
         );
     }
@@ -697,7 +774,7 @@ mod tests {
         );
         let depth = |targets: &[u16]| {
             let pointers = Pointers::from([(0x05, targets.iter().copied().collect())]);
-            Search::new(&code, 0xffff, Span::new(0x30, 0x48), &Records { pointers, ..Records::default() })
+            Search::new(machine(&code), 0xffff, &Records { pointers, ..Records::default() })
                 .function(0)
                 .map(|chain| chain.iter().map(|link| link.bytes).sum::<u16>())
         };

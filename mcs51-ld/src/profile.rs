@@ -84,6 +84,7 @@ pub struct Interrupts {
     first: Option<u16>,
     step: u16,
     pub priorities: u8,
+    priority_registers: Option<Vec<u8>>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Deserialize)]
@@ -166,7 +167,7 @@ impl Default for Startup {
 
 impl Default for Interrupts {
     fn default() -> Interrupts {
-        Interrupts { count: 6, first: None, step: 8, priorities: 2 }
+        Interrupts { count: 6, first: None, step: 8, priorities: 2, priority_registers: None }
     }
 }
 
@@ -254,6 +255,9 @@ impl Profile {
         if self.interrupts.priorities == 0 {
             return Err("[interrupts] priorities = 0: a chip has at least one".into());
         }
+        if let Some(register) = self.interrupts.priority_registers.iter().flatten().find(|register| **register < 0x80) {
+            return Err(format!("[interrupts] priority_registers: {register:#04x} is not a special function register"));
+        }
         if self.interrupts.count > 0 {
             if u32::from(self.interrupts.step) < JUMP {
                 return Err(format!("[interrupts] step: a vector takes {JUMP} bytes"));
@@ -276,6 +280,23 @@ impl Profile {
             Ram::Xdata => vec![Span::new(0, 0x1_0000)],
             Ram::Idata => vec![],
         })
+    }
+
+    /// The SFRs that set the priorities of the interrupts. Empty if the profile does not tell.
+    pub fn priority_registers(&self) -> &[u8] {
+        let Interrupts { count, step, priorities, .. } = self.interrupts;
+        match &self.interrupts.priority_registers {
+            Some(registers) => registers,
+            // Other interrupts, or more priorities, need other registers.
+            None if (count, step, priorities) == (6, 8, 2) && self.vector(0) == JUMP => &[0xb7, 0xb8],
+            None => &[],
+        }
+    }
+
+    /// Whether nothing runs before the image. What begins elsewhere, or relies on others for the startup, is started by
+    /// other code.
+    pub fn starts_at_reset(&self) -> bool {
+        self.code.ranges[0].start == 0 && self.startup == Startup::default()
     }
 
     /// The address of the vector of interrupt `number`.
@@ -346,6 +367,10 @@ mod tests {
         assert_eq!(documented.xdata.ranges.take(), Some(Profile::default().xdata()));
         assert_eq!(documented.iram.ranges.take(), Some(Iram::default().ranges()));
         assert_eq!(documented.interrupts.first.take(), Some(Profile::default().vector(0) as u16));
+        assert_eq!(
+            documented.interrupts.priority_registers.take().as_deref(),
+            Some(Profile::default().priority_registers())
+        );
         assert_eq!(documented, Profile::default());
         assert_eq!(Profile::parse("").unwrap(), Profile::default());
     }
@@ -392,6 +417,7 @@ mod tests {
             ("[interrupts]\nfirst = 2", "[interrupts]"),
             ("[interrupts]\npriorities = 0", "at least one"),
             ("[code]\nranges = [[0, 0x1f]]", "[interrupts]"),
+            ("[interrupts]\npriority_registers = [0xb8, 0x38]", "[interrupts] priority_registers: 0x38 is not"),
         ] {
             assert!(error(text).contains(part), "{text}: {}", error(text));
         }
@@ -409,6 +435,32 @@ mod tests {
     fn vectors_follow_the_start_of_code() {
         let profile = Profile::parse("[code]\nranges = [[0x4000, 0x7fff]]").unwrap();
         assert_eq!((profile.vector(0), profile.vector(2)), (0x4003, 0x4013));
+    }
+
+    #[test]
+    fn the_priority_registers_are_known_for_the_interrupts_of_the_8052_only() {
+        let registers = |text| Profile::parse(&format!("[interrupts]\n{text}")).unwrap().priority_registers().to_vec();
+        for text in ["", "count = 6\nfirst = 3\nstep = 8\npriorities = 2"] {
+            assert_eq!(registers(text), [0xb7, 0xb8]);
+        }
+        for text in ["count = 5", "count = 7", "first = 11", "step = 4", "priorities = 4", "priority_registers = []"] {
+            assert_eq!(registers(text), [], "{text}");
+        }
+        assert_eq!(registers("priorities = 4\npriority_registers = [0xa9, 0xb9]"), [0xa9, 0xb9]);
+    }
+
+    #[test]
+    fn whether_reset_starts_the_image() {
+        let starts = |text| Profile::parse(text).unwrap().starts_at_reset();
+        assert!(starts(""));
+        for text in [
+            "[code]\nranges = [[0x4000, 0x7fff]]",
+            "[startup]\nstack = false",
+            "[startup]\ncopy = false",
+            "[startup]\nclear = false",
+        ] {
+            assert!(!starts(text), "{text}");
+        }
     }
 
     #[test]

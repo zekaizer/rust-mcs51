@@ -32,6 +32,7 @@ version = "0.1.0"
 name = "mcs51-ld"
 version = "0.1.0"
 dependencies = [
+ "mcs51-emu",
  "serde",
  "toml",
 ]
