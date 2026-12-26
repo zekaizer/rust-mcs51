@@ -20,7 +20,7 @@ fn twos(words: &mut [i32], distance: &(bool, u8), bytes: &[u8]) -> [u8; 8] {
 
 #[inline(never)]
 fn test() {
-    let mut words: [i32; 8] = core::array::from_fn(|_| 0);
+    let mut words: [i32; 16] = core::array::from_fn(|_| 0);
     let result = twos(&mut words, &(false, inp(4)), &[0, 1, 0, 0]);
     for byte in words.iter().flat_map(|word| word.to_le_bytes()) {
         core::hint::black_box(byte);
