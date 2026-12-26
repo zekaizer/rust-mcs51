@@ -1,0 +1,284 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Luke Lee <zekaizer@gmail.com>
+Date: Sun, 27 Dec 2026 04:54:27 +0900
+Subject: [PATCH] MCS51: Give libraries the address of a pointer for one memory
+ of SDCC
+
+A pointer such as __xdata char * in the C of SDCC is only an address, and a
+library that makes one of a plain pointer has to know that it leads there.
+The functions __mcs51_sdcc_xdata_address, __mcs51_sdcc_idata_address and
+__mcs51_sdcc_code_address give the address, or an error that names the object
+in another memory. What they get escapes to C.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ llvm/lib/Target/MCS51/MCS51MemoryModel.cpp    |  38 ++++++
+ llvm/lib/Target/MCS51/MCS51PointsTo.cpp       |   6 +
+ llvm/lib/Target/MCS51/MCS51SdccCalls.cpp      |   3 +
+ llvm/lib/Target/MCS51/MCS51SdccCalls.h        |  17 ++-
+ .../test/CodeGen/8051/sdcc-memory-pointers.ll | 117 ++++++++++++++++++
+ 5 files changed, 178 insertions(+), 3 deletions(-)
+ create mode 100644 llvm/test/CodeGen/8051/sdcc-memory-pointers.ll
+
+diff --git a/llvm/lib/Target/MCS51/MCS51MemoryModel.cpp b/llvm/lib/Target/MCS51/MCS51MemoryModel.cpp
+index 47f964503..725384530 100644
+--- a/llvm/lib/Target/MCS51/MCS51MemoryModel.cpp
++++ b/llvm/lib/Target/MCS51/MCS51MemoryModel.cpp
+@@ -185,6 +185,8 @@ private:
+   // Rewriting
+   void placeLocals();
+   void rewriteTags();
++  void checkAddresses(SdccMarker Kind, unsigned Memory);
++  void rewriteAddresses();
+   void rewriteRAMPointers();
+   Value *tagOf(Value *Pointer);
+   void rewriteAccesses();
+@@ -1100,6 +1102,28 @@ void MemoryModel::forEachUntagged(function_ref<void(Access)> Visit) {
+   }
+ }
+ 
++// C reads what the pointer leads to from Memory.
++void MemoryModel::checkAddresses(SdccMarker Kind, unsigned Memory) {
++  for (CallBase *Marker : markers(Kind)) {
++    const PointerSet &Set = PT->get(Marker->getArgOperand(0));
++    MemoryMask Mask = knownMemoriesOf(Set);
++    if (Mask && !isPowerOf2_32(Mask)) {
++      reportConflict({Marker, 0, false});
++      continue;
++    }
++    for (auto [Id, At] : Set) {
++      const Object &O = PT->object(Id);
++      if (isIncidental(O) || memoryOf(O) == Memory)
++        continue;
++      error(*Marker, "C needs a pointer to " + memoryName(Memory) +
++                         ", but this one leads to " +
++                         memoryName(memoryOf(O)) + ": " + describe(O) +
++                         whyOnStack(Set));
++      break;
++    }
++  }
++}
++
+ void MemoryModel::check() {
+   auto TooLarge = [&](uint64_t Size) {
+     return (" has " + Twine(Size) +
+@@ -1116,6 +1140,9 @@ void MemoryModel::check() {
+     }
+   }
+   forEachUntagged([&](Access A) { reportConflict(A); });
++  checkAddresses(SdccMarker::XDataAddress, XData);
++  checkAddresses(SdccMarker::IDataAddress, IData);
++  checkAddresses(SdccMarker::CodeAddress, Code);
+   for (Function &F : M) {
+     forEachAccess(F, [&](Access A) {
+       const PointerSet &Set = PT->get(A.I->getOperand(A.Operand));
+@@ -1534,6 +1561,16 @@ void MemoryModel::rewriteTags() {
+   }
+ }
+ 
++void MemoryModel::rewriteAddresses() {
++  for (SdccMarker Kind : {SdccMarker::XDataAddress, SdccMarker::IDataAddress,
++                          SdccMarker::CodeAddress})
++    for (CallBase *Marker : markers(Kind)) {
++      Marker->replaceAllUsesWith(IRBuilder<>(Marker).CreatePtrToInt(
++          Marker->getArgOperand(0), Marker->getType()));
++      Marker->eraseFromParent();
++    }
++}
++
+ void MemoryModel::rewriteRAMPointers() {
+   for (CallBase *Marker : markers(SdccMarker::RAMPointer)) {
+     Marker->replaceAllUsesWith(IRBuilder<>(Marker).CreateIntToPtr(
+@@ -1692,6 +1729,7 @@ void MemoryModel::run() {
+     return;
+   }
+   rewriteTags();
++  rewriteAddresses();
+   rewriteAccesses();
+   if (RAM == IData)
+     rewriteCompares();
+diff --git a/llvm/lib/Target/MCS51/MCS51PointsTo.cpp b/llvm/lib/Target/MCS51/MCS51PointsTo.cpp
+index 8fb1e14f7..010bdf60e 100644
+--- a/llvm/lib/Target/MCS51/MCS51PointsTo.cpp
++++ b/llvm/lib/Target/MCS51/MCS51PointsTo.cpp
+@@ -774,6 +774,12 @@ void PointsTo::call(const CallBase &Call) {
+     addTo(&Call, 0, UnknownId);
+     foundForeignPointer();
+     return;
++  case SdccMarker::XDataAddress:
++  case SdccMarker::IDataAddress:
++  case SdccMarker::CodeAddress:
++    Changed |= EscapedPointers.merge(fromOutside(get(Call.getArgOperand(0))),
++                                     Position::any());
++    return;
+   case SdccMarker::None:
+     break;
+   }
+diff --git a/llvm/lib/Target/MCS51/MCS51SdccCalls.cpp b/llvm/lib/Target/MCS51/MCS51SdccCalls.cpp
+index 57177481d..22a179f61 100644
+--- a/llvm/lib/Target/MCS51/MCS51SdccCalls.cpp
++++ b/llvm/lib/Target/MCS51/MCS51SdccCalls.cpp
+@@ -60,6 +60,9 @@ SdccMarker MCS51::getSdccMarker(const CallBase &Call) {
+   return StringSwitch<SdccMarker>(Callee->getName())
+       .Case(MemoryTagName, SdccMarker::MemoryTag)
+       .Case(RAMPointerName, SdccMarker::RAMPointer)
++      .Case("__mcs51_sdcc_xdata_address", SdccMarker::XDataAddress)
++      .Case("__mcs51_sdcc_idata_address", SdccMarker::IDataAddress)
++      .Case("__mcs51_sdcc_code_address", SdccMarker::CodeAddress)
+       .Default(SdccMarker::None);
+ }
+ 
+diff --git a/llvm/lib/Target/MCS51/MCS51SdccCalls.h b/llvm/lib/Target/MCS51/MCS51SdccCalls.h
+index fb25de7e2..006537b93 100644
+--- a/llvm/lib/Target/MCS51/MCS51SdccCalls.h
++++ b/llvm/lib/Target/MCS51/MCS51SdccCalls.h
+@@ -23,12 +23,23 @@ enum SdccTag {
+   SdccCode = 0x80,
+ };
+ 
+-/// What MCS51SdccCalls leaves to MCS51MemoryModel, as calls of functions that
+-/// do not exist:
++/// What MCS51MemoryModel answers, as calls of functions that do not exist.
++/// MCS51SdccCalls makes the first two. The crate `mcs51` uses all of them, so
++/// their names, __mcs51_sdcc_*, are an interface.
+ /// MemoryTag, i8 (ptr): the SdccTag of a plain pointer.
+ /// RAMPointer, ptr (i16): the plain pointer with this address. It comes from
+ /// outside of the program, and leads to the memory of -mcs51-ram.
+-enum class SdccMarker { None, MemoryTag, RAMPointer };
++/// XDataAddress, IDataAddress, CodeAddress, i16 (ptr): the address of a plain
++/// pointer. It is an error if the pointer leads to another memory. C can write
++/// there.
++enum class SdccMarker {
++  None,
++  MemoryTag,
++  RAMPointer,
++  XDataAddress,
++  IDataAddress,
++  CodeAddress
++};
+ SdccMarker getSdccMarker(const CallBase &Call);
+ 
+ /// Whether startup code calls F to run the program. SDCC has a `_` before the
+diff --git a/llvm/test/CodeGen/8051/sdcc-memory-pointers.ll b/llvm/test/CodeGen/8051/sdcc-memory-pointers.ll
+new file mode 100644
+index 000000000..e002b7b8b
+--- /dev/null
++++ b/llvm/test/CodeGen/8051/sdcc-memory-pointers.ll
+@@ -0,0 +1,117 @@
++; RUN: split-file %s %t
++; RUN: llc -mtriple=mcs51 -mcs51-ram=xdata < %t/xdata.ll | FileCheck %t/xdata.ll
++; RUN: llc -mtriple=mcs51 -mcs51-ram=idata < %t/idata.ll | FileCheck %t/idata.ll
++; RUN: not llc -mtriple=mcs51 -mcs51-ram=xdata < %t/errors.ll 2>&1 | FileCheck %t/errors.ll --implicit-check-not=error: --check-prefixes=CHECK,XDATA
++; RUN: not llc -mtriple=mcs51 -mcs51-ram=idata < %t/errors.ll 2>&1 | FileCheck %t/errors.ll --implicit-check-not=error: --check-prefixes=CHECK,IDATA
++; RUN: not llc -mtriple=mcs51 -mcs51-ram=xdata < %t/written.ll 2>&1 | FileCheck %t/written.ll --implicit-check-not=error:
++
++; A plain pointer becomes one that names its memory in C, such as `__xdata char *`.
++
++;--- xdata.ll
++@counter = global [2 x i8] zeroinitializer
++@text = internal constant [3 x i8] c"ab\00"
++declare i16 @__mcs51_sdcc_xdata_address(ptr)
++declare i16 @__mcs51_sdcc_code_address(ptr)
++declare x86_stdcallcc void @_far(i16)
++
++; CHECK-LABEL: of_global:
++; CHECK: mov dptr, #xdata16(counter+1)
++; CHECK-NEXT: lcall _far
++define void @of_global() {
++  %p = call i16 @__mcs51_sdcc_xdata_address(ptr getelementptr inbounds (i8, ptr @counter, i16 1))
++  call x86_stdcallcc void @_far(i16 %p)
++  ret void
++}
++
++; CHECK-LABEL: of_constant:
++; CHECK: mov dptr, #code16(text)
++; CHECK-NEXT: lcall _far
++define void @of_constant() {
++  %p = call i16 @__mcs51_sdcc_code_address(ptr @text)
++  call x86_stdcallcc void @_far(i16 %p)
++  ret void
++}
++
++; No memory is wrong for null.
++; CHECK-LABEL: of_null:
++; CHECK: mov dptr, #0
++; CHECK-NEXT: lcall _far
++define void @of_null() {
++  %p = call i16 @__mcs51_sdcc_code_address(ptr null)
++  call x86_stdcallcc void @_far(i16 %p)
++  ret void
++}
++
++;--- idata.ll
++declare i16 @__mcs51_sdcc_idata_address(ptr)
++declare x86_stdcallcc void @_near(i8)
++
++; CHECK-LABEL: of_local:
++; CHECK: add a,
++; CHECK: mov 130,
++; CHECK: lcall _near
++define i8 @of_local() {
++  %local = alloca [4 x i8]
++  store volatile i8 1, ptr %local
++  %p = call i16 @__mcs51_sdcc_idata_address(ptr %local)
++  %byte = trunc i16 %p to i8
++  call x86_stdcallcc void @_near(i8 %byte)
++  %v = load i8, ptr %local
++  ret i8 %v
++}
++
++;--- errors.ll
++@counter = global i8 0
++@text = internal constant [3 x i8] c"ab\00"
++declare i16 @__mcs51_sdcc_xdata_address(ptr)
++declare i16 @__mcs51_sdcc_idata_address(ptr)
++declare i16 @__mcs51_sdcc_code_address(ptr)
++
++; CHECK: error: in 'constant_to_xdata': C needs a pointer to XDATA, but this one leads to CODE: constant 'text' ("ab\00")
++define i16 @constant_to_xdata() {
++  %p = call i16 @__mcs51_sdcc_xdata_address(ptr @text)
++  ret i16 %p
++}
++
++; XDATA: error: in 'global_to_idata': C needs a pointer to internal RAM, but this one leads to XDATA: static 'counter'
++define i16 @global_to_idata() {
++  %p = call i16 @__mcs51_sdcc_idata_address(ptr @counter)
++  ret i16 %p
++}
++
++; IDATA: error: in 'global_to_xdata': C needs a pointer to XDATA, but this one leads to internal RAM: static 'counter'
++define i16 @global_to_xdata() {
++  %p = call i16 @__mcs51_sdcc_xdata_address(ptr @counter)
++  ret i16 %p
++}
++
++; CHECK: error: in 'unknown_to_code': C needs a pointer to CODE, but this one leads to {{XDATA|internal RAM}}: an address that is not known when linking
++define i16 @unknown_to_code(i16 %a) {
++  %q = inttoptr i16 %a to ptr
++  %p = call i16 @__mcs51_sdcc_code_address(ptr %q)
++  ret i16 %p
++}
++
++; CHECK: error: in 'either': a plain pointer can mean constant 'text' ("ab\00") in CODE or static 'counter' in {{.*}}; it must have one memory
++define i16 @either(i1 %c) {
++  %q = select i1 %c, ptr @counter, ptr @text
++  %p = call i16 @__mcs51_sdcc_code_address(ptr %q)
++  ret i16 %p
++}
++
++;--- written.ll
++@text = internal constant [3 x i8] c"ab\00"
++declare i16 @__mcs51_sdcc_xdata_address(ptr)
++declare x86_stdcallcc void @_far(i16)
++
++; C can write to what the pointer leads to, even another pointer.
++; CHECK: error: in 'written_by_c': a plain pointer can mean constant 'text' ("ab\00") in CODE or
++define i8 @written_by_c() {
++  %slot = alloca ptr
++  store ptr @text, ptr %slot
++  %p = call i16 @__mcs51_sdcc_xdata_address(ptr %slot)
++  call x86_stdcallcc void @_far(i16 %p)
++  %q = load ptr, ptr %slot
++  %v = load i8, ptr %q
++  ret i8 %v
++}
