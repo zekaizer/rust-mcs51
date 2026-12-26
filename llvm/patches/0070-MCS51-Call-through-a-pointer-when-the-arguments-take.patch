@@ -1,0 +1,126 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Luke Lee <zekaizer@gmail.com>
+Date: Sat, 26 Dec 2026 20:21:14 +0900
+Subject: [PATCH] MCS51: Call through a pointer when the arguments take all
+ registers
+
+Four words as arguments fill the eight registers of -mcs51-registers=8, and
+the register allocator ran out of them for the address of an indirect call.
+Keep the address on the stack while the arguments get into their registers.
+DPTR cannot hold it: the addresses of functions and variables go through it.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ llvm/lib/Target/MCS51/MCS51ISelLowering.cpp   | 30 +++++++++++-
+ .../CodeGen/8051/imaginary-registers-icall.ll | 47 +++++++++++++++++++
+ 2 files changed, 75 insertions(+), 2 deletions(-)
+ create mode 100644 llvm/test/CodeGen/8051/imaginary-registers-icall.ll
+
+diff --git a/llvm/lib/Target/MCS51/MCS51ISelLowering.cpp b/llvm/lib/Target/MCS51/MCS51ISelLowering.cpp
+index b535a0856..846809dee 100644
+--- a/llvm/lib/Target/MCS51/MCS51ISelLowering.cpp
++++ b/llvm/lib/Target/MCS51/MCS51ISelLowering.cpp
+@@ -1585,6 +1585,13 @@ SDValue MCS51TargetLowering::LowerVAARG(SDValue Op,
+   return DAG.getMergeValues(Results, DL);
+ }
+ 
++/// Whether the words among the arguments take all registers that can hold the
++/// address of an indirect call. If so, it is on the stack from before the first
++/// argument gets into its register until after the last.
++static bool wordsLeaveNoRegister(bool UsesIP3) {
++  return UsesIP3 && MCS51::getNumImaginaryRegisters() == 8;
++}
++
+ SDValue MCS51TargetLowering::LowerCall(
+     CallLoweringInfo &CLI, SmallVectorImpl<SDValue> &InVals) const {
+   SelectionDAG &DAG = CLI.DAG;
+@@ -1618,6 +1625,9 @@ SDValue MCS51TargetLowering::LowerCall(
+   SDValue Chain = CLI.Chain;
+   SDValue InGlue;
+   unsigned CallFrameSize = CCInfo.getStackSize();
++  if (!isa<GlobalAddressSDNode, ExternalSymbolSDNode>(CLI.Callee) &&
++      wordsLeaveNoRegister(CCInfo.isAllocated(MCS51::IP3)))
++    CallFrameSize += 2; // For the address to call.
+   Chain = DAG.getCALLSEQ_START(Chain, CallFrameSize, 0, DL);
+   SmallVector<std::pair<Register, SDValue>, 8> RegsToPass;
+   SmallVector<std::pair<int64_t, SDValue>, 4> StackArgs;
+@@ -2815,8 +2825,24 @@ MachineBasicBlock *MCS51TargetLowering::emitCustomInserter(
+   unsigned CallOpcode = MI.getOpcode();
+   if (CallOpcode == MCS51::ICALL_W) {
+     Register Target = MI.getOperand(0).getReg();
+-    BuildMI(*MBB, MI, DL, TII.get(TargetOpcode::COPY), MCS51::DPTR)
+-        .addReg(Target);
++    if (wordsLeaveNoRegister(MI.readsRegister(MCS51::IP3, /*TRI=*/nullptr))) {
++      MachineBasicBlock::iterator Arguments = MI;
++      while (Arguments != MBB->begin() && std::prev(Arguments)->isCopy() &&
++             std::prev(Arguments)->getOperand(0).getReg().isPhysical())
++        --Arguments;
++      for (unsigned Half : {MCS51::sub_hi, MCS51::sub_lo})
++        BuildMI(*MBB, Arguments, DL, TII.get(MCS51::PUSH_IM))
++            .addReg(Target, {}, Half);
++      BuildMI(*MBB, MI, DL, TII.get(MCS51::POP_DIRECT))
++          .addImm(0x82)
++          .addReg(MCS51::DPL, RegState::ImplicitDefine);
++      BuildMI(*MBB, MI, DL, TII.get(MCS51::POP_DIRECT))
++          .addImm(0x83)
++          .addReg(MCS51::DPH, RegState::ImplicitDefine);
++    } else {
++      BuildMI(*MBB, MI, DL, TII.get(TargetOpcode::COPY), MCS51::DPTR)
++          .addReg(Target);
++    }
+     auto Call = BuildMI(*MBB, MI, DL, TII.get(MCS51::ICALL));
+     // Preserve the argument-register uses and result-register defs attached
+     // by LowerCall; dropping them lets the argument copies be deleted.
+diff --git a/llvm/test/CodeGen/8051/imaginary-registers-icall.ll b/llvm/test/CodeGen/8051/imaginary-registers-icall.ll
+new file mode 100644
+index 000000000..7851bff88
+--- /dev/null
++++ b/llvm/test/CodeGen/8051/imaginary-registers-icall.ll
+@@ -0,0 +1,47 @@
++; RUN: llc -mtriple=mcs51 -mcs51-registers=8 -verify-machineinstrs < %s | FileCheck %s
++; RUN: llc -mtriple=mcs51 -mcs51-registers=8 -O0 < %s | FileCheck %s
++; RUN: llc -mtriple=mcs51 < %s | FileCheck %s --check-prefix=MORE
++
++; With eight imaginary registers, four words as arguments leave none for the
++; address of an indirect call. DPTR cannot hold it meanwhile: the address of a
++; function goes through DPTR, too.
++
++declare i16 @seven()
++
++; CHECK-LABEL: words:
++; CHECK: push [[HI:[0-9]+]]
++; CHECK-NEXT: push [[LO:[0-9]+]]
++; CHECK: mov dptr, #seven
++; CHECK: pop 130
++; CHECK-NEXT: pop 131
++; CHECK-NEXT: lcall .Lwords.mcs51.icall
++; MORE-LABEL: words:
++; MORE-NOT: pop 130
++; MORE: lcall .Lwords.mcs51.icall
++define void @words(ptr %f) {
++  call void %f(ptr @seven, i16 17, i16 11, i16 5)
++  ret void
++}
++
++; Arguments on the stack are below the address.
++; CHECK-LABEL: more_words:
++; CHECK: push
++; CHECK: push
++; CHECK: push [[HI:[0-9]+]]
++; CHECK-NEXT: push [[LO:[0-9]+]]
++; CHECK: pop 130
++; CHECK-NEXT: pop 131
++; CHECK-NEXT: lcall .Lmore_words.mcs51.icall
++define void @more_words(ptr %f, i16 %a) {
++  call void %f(i16 %a, i16 17, i16 11, i16 5, i16 %a)
++  ret void
++}
++
++; Three words leave a register.
++; CHECK-LABEL: fewer_words:
++; CHECK-NOT: pop 130
++; CHECK: lcall .Lfewer_words.mcs51.icall
++define void @fewer_words(ptr %f) {
++  call void %f(ptr @seven, i16 17, i16 11)
++  ret void
++}

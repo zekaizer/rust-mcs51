@@ -1,0 +1,335 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Luke Lee <zekaizer@gmail.com>
+Date: Sat, 26 Dec 2026 20:19:25 +0900
+Subject: [PATCH] MCS51: Let -mcs51-first-register place the imaginary
+ registers
+
+They were always at the addresses 48 to 71, which a chip or a program may
+need for something else. The addresses are still those of the encoding
+unless the option moves them; one function translates. Addresses that a
+program names itself do not move.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ llvm/lib/Target/MCS51/MCS51AsmPrinter.cpp     | 28 +++++---
+ llvm/lib/Target/MCS51/MCS51FrameLowering.cpp  |  9 +--
+ llvm/lib/Target/MCS51/MCS51InstrInfo.cpp      |  2 +-
+ llvm/lib/Target/MCS51/MCS51Interrupt.cpp      |  5 +-
+ .../MCS51/MCTargetDesc/MCS51InstPrinter.cpp   |  6 +-
+ .../MCS51/MCTargetDesc/MCS51MCCodeEmitter.cpp |  2 +-
+ .../MCS51/MCTargetDesc/MCS51MCTargetDesc.cpp  | 12 ++++
+ .../MCS51/MCTargetDesc/MCS51MCTargetDesc.h    |  7 ++
+ .../CodeGen/8051/imaginary-registers-place.ll | 68 +++++++++++++++++++
+ 9 files changed, 121 insertions(+), 18 deletions(-)
+ create mode 100644 llvm/test/CodeGen/8051/imaginary-registers-place.ll
+
+diff --git a/llvm/lib/Target/MCS51/MCS51AsmPrinter.cpp b/llvm/lib/Target/MCS51/MCS51AsmPrinter.cpp
+index 3733b4a1c..fbb84badf 100644
+--- a/llvm/lib/Target/MCS51/MCS51AsmPrinter.cpp
++++ b/llvm/lib/Target/MCS51/MCS51AsmPrinter.cpp
+@@ -1,5 +1,6 @@
+ #include "MCS51.h"
+ #include "MCS51Banking.h"
++#include "MCS51RegisterInfo.h"
+ #include "MCTargetDesc/MCS51InstPrinter.h"
+ #include "MCTargetDesc/MCS51MCTargetDesc.h"
+ #include "TargetInfo/MCS51TargetInfo.h"
+@@ -66,7 +67,11 @@ public:
+ 
+     const MachineOperand &MO = MI->getOperand(OpNo);
+     if (MO.isReg()) {
+-      OS << MCS51InstPrinter::getRegisterName(MO.getReg());
++      if (MCS51::MCS51Imag8RegClass.contains(MO.getReg()))
++        OS << MCS51::getDirectAddress(*MF->getSubtarget().getRegisterInfo(),
++                                      MO.getReg());
++      else
++        OS << MCS51InstPrinter::getRegisterName(MO.getReg());
+       return false;
+     }
+     if (MO.isImm()) {
+@@ -262,7 +267,7 @@ public:
+     auto Direct = [&](Register Reg) {
+       return MCOperand::createImm(Reg == MCS51::DPL   ? 0x82
+                                   : Reg == MCS51::DPH ? 0x83
+-                                                      : TRI.getEncodingValue(Reg));
++                                  : MCS51::getDirectAddress(TRI, Reg));
+     };
+     auto SetCount = [&](unsigned Value) {
+       Emit(MCS51::MOV_RN_IMM, {Count, MCOperand::createImm(Value)});
+@@ -385,9 +390,9 @@ public:
+       Register Count;
+       auto AddPair = [&](Register Pair) {
+         Bytes.push_back(
+-            TRI->getEncodingValue(TRI->getSubReg(Pair, MCS51::sub_lo)));
++            MCS51::getDirectAddress(*TRI, TRI->getSubReg(Pair, MCS51::sub_lo)));
+         Bytes.push_back(
+-            TRI->getEncodingValue(TRI->getSubReg(Pair, MCS51::sub_hi)));
++            MCS51::getDirectAddress(*TRI, TRI->getSubReg(Pair, MCS51::sub_hi)));
+       };
+       if (IsLong) {
+         AddPair(MI->getOperand(0).getReg());
+@@ -397,7 +402,8 @@ public:
+         AddPair(MI->getOperand(0).getReg());
+         Count = MI->getOperand(1).getReg();
+       } else {
+-        Bytes.push_back(TRI->getEncodingValue(MI->getOperand(0).getReg()));
++        Bytes.push_back(
++            MCS51::getDirectAddress(*TRI, MI->getOperand(0).getReg()));
+         Count = MI->getOperand(1).getReg();
+       }
+       MCSymbol *Loop = OutContext.createTempSymbol("mcs51_shift_loop", true);
+@@ -451,8 +457,10 @@ public:
+     if (MI->getOpcode() == MCS51::BSWAP16) {
+       const TargetRegisterInfo *TRI = MF->getSubtarget().getRegisterInfo();
+       Register Pair = MI->getOperand(0).getReg();
+-      int64_t Lo = TRI->getEncodingValue(TRI->getSubReg(Pair, MCS51::sub_lo));
+-      int64_t Hi = TRI->getEncodingValue(TRI->getSubReg(Pair, MCS51::sub_hi));
++      int64_t Lo = MCS51::getDirectAddress(
++          *TRI, TRI->getSubReg(Pair, MCS51::sub_lo));
++      int64_t Hi = MCS51::getDirectAddress(
++          *TRI, TRI->getSubReg(Pair, MCS51::sub_hi));
+       auto Emit = [&](unsigned Opcode, ArrayRef<MCOperand> Operands) {
+         MCInst Inst;
+         Inst.setOpcode(Opcode);
+@@ -478,8 +486,10 @@ public:
+       };
+       const TargetRegisterInfo *TRI = MF->getSubtarget().getRegisterInfo();
+       Register Pair = MI->getOperand(0).getReg();
+-      int64_t Lo = TRI->getEncodingValue(TRI->getSubReg(Pair, MCS51::sub_lo));
+-      int64_t Hi = TRI->getEncodingValue(TRI->getSubReg(Pair, MCS51::sub_hi));
++      int64_t Lo = MCS51::getDirectAddress(
++          *TRI, TRI->getSubReg(Pair, MCS51::sub_lo));
++      int64_t Hi = MCS51::getDirectAddress(
++          *TRI, TRI->getSubReg(Pair, MCS51::sub_hi));
+       bool IsInc = MI->getOpcode() == MCS51::INC16;
+       MCSymbol *Skip = OutContext.createTempSymbol("mcs51_word_skip", true);
+       Emit(IsInc ? MCS51::INC_DIRECT : MCS51::DEC_DIRECT,
+diff --git a/llvm/lib/Target/MCS51/MCS51FrameLowering.cpp b/llvm/lib/Target/MCS51/MCS51FrameLowering.cpp
+index e33a8c8ac..f8cef77c5 100644
+--- a/llvm/lib/Target/MCS51/MCS51FrameLowering.cpp
++++ b/llvm/lib/Target/MCS51/MCS51FrameLowering.cpp
+@@ -155,7 +155,7 @@ bool MCS51FrameLowering::spillCalleeSavedRegisters(
+     }
+ 
+     Register Reg = Action.Reg;
+-    unsigned Direct = TRI->getEncodingValue(Reg);
++    unsigned Direct = MCS51::getDirectAddress(*TRI, Reg);
+     BuildMI(MBB, MI, DebugLoc(), TII.get(MCS51::PUSH_DIRECT))
+         .addImm(Direct)
+         .addReg(Reg, RegState::Implicit)
+@@ -186,7 +186,7 @@ bool MCS51FrameLowering::restoreCalleeSavedRegisters(
+       continue;
+     }
+     Register Reg = Action.Reg;
+-    unsigned Direct = TRI->getEncodingValue(Reg);
++    unsigned Direct = MCS51::getDirectAddress(*TRI, Reg);
+     BuildMI(MBB, MI, DebugLoc(), TII.get(MCS51::POP_DIRECT))
+         .addImm(Direct)
+         .addReg(Reg, RegState::ImplicitDefine)
+@@ -244,8 +244,9 @@ static void emitStackAdjustment(MachineBasicBlock &MBB,
+ // the linker names their region.
+ static uint64_t getStackRoom(const MachineFunction &MF) {
+   const Module &M = *MF.getFunction().getParent();
+-  uint64_t End =
+-      MF.getSubtarget().getRegisterInfo()->getEncodingValue(MCS51::IM23) + 1;
++  uint64_t End = MCS51::getDirectAddress(
++                     *MF.getSubtarget().getRegisterInfo(), MCS51::IM23) +
++                 1;
+   uint64_t Used = 8 + 24; // R0 to R7 and the imaginary registers.
+   for (const GlobalVariable &GV : M.globals())
+     if (!GV.isDeclaration() && (GV.getAddressSpace() == MCS51::Data ||
+diff --git a/llvm/lib/Target/MCS51/MCS51InstrInfo.cpp b/llvm/lib/Target/MCS51/MCS51InstrInfo.cpp
+index 3a68c7ccf..4f392cb43 100644
+--- a/llvm/lib/Target/MCS51/MCS51InstrInfo.cpp
++++ b/llvm/lib/Target/MCS51/MCS51InstrInfo.cpp
+@@ -222,7 +222,7 @@ void MCS51InstrInfo::copyPhysReg(MachineBasicBlock &MBB,
+       return;
+     }
+     BuildMI(MBB, MI, DL, get(MCS51::MOV_RN_DIRECT), DestReg)
+-        .addImm(RI.getEncodingValue(SrcReg))
++        .addImm(MCS51::getDirectAddress(RI, SrcReg))
+         .addReg(SrcReg, getKillRegState(KillSrc) | RegState::Implicit);
+     return;
+   }
+diff --git a/llvm/lib/Target/MCS51/MCS51Interrupt.cpp b/llvm/lib/Target/MCS51/MCS51Interrupt.cpp
+index 6bad75e28..84954a9e7 100644
+--- a/llvm/lib/Target/MCS51/MCS51Interrupt.cpp
++++ b/llvm/lib/Target/MCS51/MCS51Interrupt.cpp
+@@ -116,7 +116,7 @@ class MCS51InterruptSaves final : public MachineFunctionPass {
+       case MCS51::DPH: Bytes.set(0x83); break;
+       default:
+         if (MCS51::MCS51ByteRegClass.contains(Part))
+-          Bytes.set(TRI.getEncodingValue(Part));
++          Bytes.set(MCS51::getDirectAddress(TRI, Part));
+       }
+     }
+   }
+@@ -219,7 +219,8 @@ public:
+       if (Changed[Address])
+         Saves.push_back(Address);
+     for (unsigned Reg : MCS51::MCS51ByteRegClass) {
+-      unsigned Address = MF.getSubtarget().getRegisterInfo()->getEncodingValue(Reg);
++      unsigned Address =
++          MCS51::getDirectAddress(*MF.getSubtarget().getRegisterInfo(), Reg);
+       if (Reg != MCS51::DPL && Reg != MCS51::DPH && Changed[Address])
+         Saves.push_back(Address);
+     }
+diff --git a/llvm/lib/Target/MCS51/MCTargetDesc/MCS51InstPrinter.cpp b/llvm/lib/Target/MCS51/MCTargetDesc/MCS51InstPrinter.cpp
+index 415ef8750..4481213c3 100644
+--- a/llvm/lib/Target/MCS51/MCTargetDesc/MCS51InstPrinter.cpp
++++ b/llvm/lib/Target/MCS51/MCTargetDesc/MCS51InstPrinter.cpp
+@@ -3,6 +3,7 @@
+ #include "llvm/MC/MCAsmInfo.h"
+ #include "llvm/MC/MCExpr.h"
+ #include "llvm/MC/MCInst.h"
++#include "llvm/MC/MCRegisterInfo.h"
+ #include "llvm/Support/Compiler.h"
+ #include "llvm/Support/ErrorHandling.h"
+ #include "llvm/ADT/Twine.h"
+@@ -13,7 +14,10 @@ using namespace llvm;
+ #include "MCS51GenAsmWriter.inc"
+ 
+ void MCS51InstPrinter::printRegName(raw_ostream &OS, MCRegister Reg) {
+-  OS << getRegisterName(Reg);
++  if (MRI.getRegClass(MCS51::MCS51Imag8RegClassID).contains(Reg))
++    OS << MCS51::getDirectAddress(MRI, Reg);
++  else
++    OS << getRegisterName(Reg);
+ }
+ 
+ void MCS51InstPrinter::printOperand(const MCInst *MI, unsigned OpNo,
+diff --git a/llvm/lib/Target/MCS51/MCTargetDesc/MCS51MCCodeEmitter.cpp b/llvm/lib/Target/MCS51/MCTargetDesc/MCS51MCCodeEmitter.cpp
+index 4b580d980..0902b6377 100644
+--- a/llvm/lib/Target/MCS51/MCTargetDesc/MCS51MCCodeEmitter.cpp
++++ b/llvm/lib/Target/MCS51/MCTargetDesc/MCS51MCCodeEmitter.cpp
+@@ -23,7 +23,7 @@ class MCS51MCCodeEmitter final : public MCCodeEmitter {
+                              SmallVectorImpl<MCFixup> &,
+                              const MCSubtargetInfo &) const {
+     if (Op.isReg())
+-      return MRI.getEncodingValue(Op.getReg());
++      return MCS51::getDirectAddress(MRI, Op.getReg());
+     if (Op.isImm())
+       return static_cast<uint32_t>(Op.getImm());
+     report_fatal_error("unsupported MCS-51 machine operand encoding");
+diff --git a/llvm/lib/Target/MCS51/MCTargetDesc/MCS51MCTargetDesc.cpp b/llvm/lib/Target/MCS51/MCTargetDesc/MCS51MCTargetDesc.cpp
+index 801311f6f..f73d61eae 100644
+--- a/llvm/lib/Target/MCS51/MCTargetDesc/MCS51MCTargetDesc.cpp
++++ b/llvm/lib/Target/MCS51/MCTargetDesc/MCS51MCTargetDesc.cpp
+@@ -10,6 +10,7 @@
+ #include "llvm/MC/MCRegisterInfo.h"
+ #include "llvm/MC/MCSubtargetInfo.h"
+ #include "llvm/MC/TargetRegistry.h"
++#include "llvm/Support/CommandLine.h"
+ #include "llvm/Support/Compiler.h"
+ 
+ using namespace llvm;
+@@ -21,6 +22,17 @@ using namespace llvm;
+ #define GET_REGINFO_MC_DESC
+ #include "MCS51GenRegisterInfo.inc"
+ 
++static cl::opt<unsigned> FirstRegister(
++    "mcs51-first-register", cl::init(48),
++    cl::desc("address of the bytes of internal RAM that serve as registers"));
++
++unsigned MCS51::getDirectAddress(const MCRegisterInfo &MRI, MCRegister Reg) {
++  unsigned Address = MRI.getEncodingValue(Reg);
++  if (MRI.getRegClass(MCS51::MCS51Imag8RegClassID).contains(Reg))
++    Address += FirstRegister - MRI.getEncodingValue(MCS51::IM0);
++  return Address;
++}
++
+ MCInstrInfo *llvm::createMCS51MCInstrInfo() {
+   auto *Info = new MCInstrInfo();
+   InitMCS51MCInstrInfo(Info);
+diff --git a/llvm/lib/Target/MCS51/MCTargetDesc/MCS51MCTargetDesc.h b/llvm/lib/Target/MCS51/MCTargetDesc/MCS51MCTargetDesc.h
+index f92fd1e7c..58abea309 100644
+--- a/llvm/lib/Target/MCS51/MCTargetDesc/MCS51MCTargetDesc.h
++++ b/llvm/lib/Target/MCS51/MCTargetDesc/MCS51MCTargetDesc.h
+@@ -21,6 +21,13 @@ class MCTargetOptions;
+ class MCStreamer;
+ class MCObjectWriter;
+ class MCObjectTargetWriter;
++class MCRegister;
++
++namespace MCS51 {
++/// The address of a byte register in internal RAM: R0 to R7 of bank 0, or an
++/// imaginary register at the place that -mcs51-first-register gives it.
++unsigned getDirectAddress(const MCRegisterInfo &MRI, MCRegister Reg);
++} // namespace MCS51
+ 
+ MCInstrInfo *createMCS51MCInstrInfo();
+ MCRegisterInfo *createMCS51MCRegisterInfo(const Triple &TT);
+diff --git a/llvm/test/CodeGen/8051/imaginary-registers-place.ll b/llvm/test/CodeGen/8051/imaginary-registers-place.ll
+new file mode 100644
+index 000000000..112c25028
+--- /dev/null
++++ b/llvm/test/CodeGen/8051/imaginary-registers-place.ll
+@@ -0,0 +1,68 @@
++; RUN: llc -mtriple=mcs51 -mcs51-first-register=33 < %s | FileCheck %s --implicit-check-not='{{[ ,](5[7-9]|6[0-9]|7[01])}}{{$}}'
++; RUN: llc -mtriple=mcs51 -mcs51-first-register=33 -filetype=obj < %s | llvm-objdump -d - | FileCheck %s --check-prefix=BYTES
++
++; -mcs51-first-register says where the bytes of internal RAM are that serve as
++; registers.
++
++declare void @g()
++
++; CHECK-LABEL: keep:
++; CHECK: lcall __mcs51_save_im
++; CHECK: lcall g
++define i16 @keep(i16 %a, i16 %b, i16 %c, i16 %d) {
++  call void @g()
++  %e = xor i16 %a, %b
++  %f = xor i16 %c, %d
++  %h = mul i16 %e, %f
++  %i = add i16 %h, %a
++  %j = mul i16 %i, %b
++  %k = add i16 %j, %c
++  %l = mul i16 %k, %d
++  ret i16 %l
++}
++
++; An address that the program names itself does not move with the registers.
++; CHECK-LABEL: absolute:
++; CHECK: mov 33, 48
++; CHECK: mov 34, 49
++; BYTES-LABEL: <absolute>:
++; BYTES: 85 30 21
++; BYTES: 85 31 22
++define i16 @absolute() {
++  %v = load volatile i16, ptr addrspace(1) inttoptr (i8 48 to ptr addrspace(1))
++  ret i16 %v
++}
++
++; Operands of inline assembly, and instructions that become several ones.
++; CHECK-LABEL: assembly:
++; CHECK: xch a, 33
++define i8 @assembly(i8 %a) {
++  %r = call i8 asm "xch a, $0", "={im0},0,~{a}"(i8 %a)
++  ret i8 %r
++}
++
++; CHECK-LABEL: shift:
++; CHECK: mov a, 33
++; CHECK-NEXT: rlc a
++; CHECK-NEXT: mov 33, a
++; CHECK-NEXT: mov a, 34
++; CHECK-NEXT: rlc a
++; CHECK-NEXT: mov 34, a
++define i16 @shift(i16 %a, i8 %n) {
++  %w = zext i8 %n to i16
++  %r = shl i16 %a, %w
++  ret i16 %r
++}
++
++; A handler saves them where they are.
++; CHECK-LABEL: handler:
++; CHECK: push 33
++; CHECK: push 40
++; CHECK: lcall g
++; CHECK: pop 40
++; CHECK: pop 33
++; CHECK: reti
++define void @handler() "interrupt"="1" {
++  call void @g()
++  ret void
++}
