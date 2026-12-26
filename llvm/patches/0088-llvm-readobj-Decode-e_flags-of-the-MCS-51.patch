@@ -1,0 +1,97 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Luke Lee <zekaizer@gmail.com>
+Date: Sun, 27 Dec 2026 00:12:35 +0900
+Subject: [PATCH] [llvm-readobj] Decode e_flags of the MCS-51
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ llvm/test/MC/MCS51/eflags.s           | 13 +++++++++--
+ llvm/tools/llvm-readobj/ELFDumper.cpp | 31 ++++++++++++++++++++++++++-
+ 2 files changed, 41 insertions(+), 3 deletions(-)
+
+diff --git a/llvm/test/MC/MCS51/eflags.s b/llvm/test/MC/MCS51/eflags.s
+index 9b124b63b..6c7c5ca3f 100644
+--- a/llvm/test/MC/MCS51/eflags.s
++++ b/llvm/test/MC/MCS51/eflags.s
+@@ -2,14 +2,23 @@
+ ; RUN: llvm-mc -triple=mcs51 --defsym FLAGS=0x301811 %s | FileCheck %s --check-prefix=ASM
+ ; RUN: llvm-mc -triple=mcs51 -filetype=null --defsym FLAGS=0x301811 %s
+ ; RUN: llvm-mc -triple=mcs51 -filetype=obj -mcs51-relocatable-registers --defsym FLAGS=0x1801 %s | llvm-readelf -h - | FileCheck %s --check-prefix=LIBRARY
++; RUN: llvm-mc -triple=mcs51 -filetype=obj --defsym FLAGS=0x3000021 %s -o %t.o
++; RUN: llvm-readelf -h %t.o | FileCheck %s --check-prefix=SDCC
++; RUN: llvm-readobj -h %t.o | FileCheck %s --check-prefix=LLVM
+ ; RUN: not llvm-mc -triple=mcs51 -filetype=obj --defsym FLAGS=0x1801 %s -o /dev/null 2>&1 | FileCheck %s --check-prefix=PLACE
+ ; RUN: not llvm-mc -triple=mcs51 -filetype=obj --defsym FLAGS=0x100000000 %s -o /dev/null 2>&1 | FileCheck %s --check-prefix=WIDE
+ ; RUN: not llvm-mc -triple=mcs51 -filetype=obj --defsym FLAGS=-1 %s -o /dev/null 2>&1 | FileCheck %s --check-prefix=WIDE
+ ; RUN: not llvm-mc -triple=mcs51 -filetype=obj --defsym FLAGS=1 --defsym MORE=1 %s -o /dev/null 2>&1 | FileCheck %s --check-prefix=MORE
+ 
+-; CHECK: Flags: 0x301811
++; CHECK: Flags: 0x301811, abi1, xdata, 24 registers at 0x30{{$}}
+ ; ASM: .mcs51_eflags 0x301811
+-; LIBRARY: Flags: 0x1801
++; LIBRARY: Flags: 0x1801, abi1, 24 registers{{$}}
++; SDCC: Flags: 0x3000021, abi1, idata, sdcc-large{{$}}
++; LLVM:      Flags [ (0x3000021)
++; LLVM-NEXT:   EF_MCS51_ABI_V1 (0x1)
++; LLVM-NEXT:   EF_MCS51_RAM_IDATA (0x20)
++; LLVM-NEXT:   EF_MCS51_SDCC_LARGE (0x3000000)
++; LLVM-NEXT: ]
+ ; PLACE: :[[@LINE+3]]:15: error: code that leaves the place of its registers to the linker needs -mcs51-relocatable-registers
+ ; WIDE: :[[@LINE+2]]:15: error: e_flags have 32 bits
+ 
+diff --git a/llvm/tools/llvm-readobj/ELFDumper.cpp b/llvm/tools/llvm-readobj/ELFDumper.cpp
+index bdc3062f3..d76eb4890 100644
+--- a/llvm/tools/llvm-readobj/ELFDumper.cpp
++++ b/llvm/tools/llvm-readobj/ELFDumper.cpp
+@@ -1774,6 +1774,18 @@ constexpr EnumStringDef<unsigned, 2> ElfHeaderLoongArchFlagsDefs[] = {
+ constexpr auto ElfHeaderLoongArchFlags =
+     BUILD_ENUM_STRINGS(ElfHeaderLoongArchFlagsDefs);
+ 
++constexpr EnumStringDef<unsigned, 2> ElfHeaderMCS51FlagsDefs[] = {
++    ENUM_ENT(EF_MCS51_ABI_V1, "abi1"),
++    ENUM_ENT(EF_MCS51_RAM_XDATA, "xdata"),
++    ENUM_ENT(EF_MCS51_RAM_IDATA, "idata"),
++    ENUM_ENT(EF_MCS51_SDCC_SMALL, "sdcc-small"),
++    ENUM_ENT(EF_MCS51_SDCC_MEDIUM, "sdcc-medium"),
++    ENUM_ENT(EF_MCS51_SDCC_LARGE, "sdcc-large"),
++    ENUM_ENT(EF_MCS51_SDCC_HUGE, "sdcc-huge"),
++};
++constexpr auto ElfHeaderMCS51Flags =
++    BUILD_ENUM_STRINGS(ElfHeaderMCS51FlagsDefs);
++
+ constexpr EnumStringDef<unsigned, 2> ElfHeaderXtensaFlagsDefs[] = {
+     ENUM_ENT_1(EF_XTENSA_MACH_NONE),
+     ENUM_ENT_1(EF_XTENSA_XT_INSN),
+@@ -3770,7 +3782,20 @@ template <class ELFT> void GNUELFDumper<ELFT>::printFileHeaders() {
+   else if (e.e_machine == EM_XTENSA)
+     ElfFlags = printFlags(e.e_flags, EnumStrings(ElfHeaderXtensaFlags),
+                           unsigned(ELF::EF_XTENSA_MACH));
+-  else if (e.e_machine == EM_CUDA) {
++  else if (e.e_machine == EM_8051) {
++    ElfFlags = printFlags(e.e_flags, EnumStrings(ElfHeaderMCS51Flags),
++                          unsigned(ELF::EF_MCS51_ABI),
++                          unsigned(ELF::EF_MCS51_RAM),
++                          unsigned(ELF::EF_MCS51_SDCC_MODEL));
++    unsigned Registers = (e.e_flags & ELF::EF_MCS51_REGISTERS) >>
++                         ELF::EF_MCS51_REGISTERS_SHIFT;
++    unsigned First = (e.e_flags & ELF::EF_MCS51_FIRST_REGISTER) >>
++                     ELF::EF_MCS51_FIRST_REGISTER_SHIFT;
++    if (Registers)
++      ElfFlags += ", " + to_string(Registers) + " registers";
++    if (First)
++      ElfFlags += " at 0x" + utohexstr(First, /*LowerCase=*/true);
++  } else if (e.e_machine == EM_CUDA) {
+     unsigned Mask = e.e_ident[ELF::EI_ABIVERSION] == ELF::ELFABIVERSION_CUDA_V1
+                         ? ELF::EF_CUDA_SM
+                         : ELF::EF_CUDA_SM_MASK;
+@@ -7666,6 +7691,10 @@ template <class ELFT> void LLVMELFDumper<ELFT>::printFileHeaders() {
+       W.printFlags("Flags", E.e_flags, EnumStrings(ElfHeaderLoongArchFlags),
+                    unsigned(ELF::EF_LOONGARCH_ABI_MODIFIER_MASK),
+                    unsigned(ELF::EF_LOONGARCH_OBJABI_MASK));
++    else if (E.e_machine == EM_8051)
++      W.printFlags("Flags", E.e_flags, EnumStrings(ElfHeaderMCS51Flags),
++                   unsigned(ELF::EF_MCS51_ABI), unsigned(ELF::EF_MCS51_RAM),
++                   unsigned(ELF::EF_MCS51_SDCC_MODEL));
+     else if (E.e_machine == EM_XTENSA)
+       W.printFlags("Flags", E.e_flags, EnumStrings(ElfHeaderXtensaFlags),
+                    unsigned(ELF::EF_XTENSA_MACH));
