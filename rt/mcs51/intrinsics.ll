@@ -121,6 +121,50 @@ define void @__mcs51_irq_enable_idle() alwaysinline nounwind {
   ret void
 }
 
+; Tasks, see docs/contexts.md.
+
+; Puts A into SP and returns on that stack, with the old SP in A for a call to __mcs51_task_switch and in R7, where a
+; function has its first argument, for the beginning of a task.
+module asm ".section .text.__mcs51_task_swap,\22ax\22,@progbits"
+module asm "__mcs51_task_swap:"
+module asm "  xch a, 0x81"
+module asm "  mov r7, a"
+module asm "  ret"
+module asm ".section .mcs51.calls,\22o\22,@progbits,.text.__mcs51_task_swap"
+module asm "  .short __mcs51_task_swap"
+module asm "  .asciz \22switch 2\22"
+
+; Prepares the stack that starts at %stack for a task that begins with %first, and puts its SP into %slot. All three are
+; constant. The stack is a function here: the compiler takes the address of any other symbol for one in the RAM of the
+; profile.
+define void @__mcs51_task_start(ptr %slot, ptr %stack, ptr %first) alwaysinline nounwind {
+  %a = addrspacecast ptr %slot to ptr addrspace(2)
+  call void asm sideeffect "mov r0, #lo8($1)\0Amov @r0, #lo8($2)\0Ainc r0\0Amov @r0, #hi8($2)\0Amov $0, r0", "i,i,i,~{r0},~{memory}"(ptr addrspace(2) %a, ptr %stack, ptr %first)
+  ret void
+}
+
+; Goes on with the task that waits on the stack at %sp. Returns when another one goes on with this one, with the SP of
+; that. The compiler knows the call as a point where other tasks run by its attribute, which inlining keeps. The list has
+; every register that a program can have; those above the number in the profile do not count.
+define i8 @__mcs51_task_switch(i8 %sp) alwaysinline nounwind {
+  %old = call i8 asm sideeffect "lcall __mcs51_task_swap", "={a},{a},~{b},~{psw},~{dptr},~{r0},~{r1},~{r2},~{r3},~{r4},~{r5},~{r6},~{r7},~{im0},~{im1},~{im2},~{im3},~{im4},~{im5},~{im6},~{im7},~{im8},~{im9},~{im10},~{im11},~{im12},~{im13},~{im14},~{im15},~{im16},~{im17},~{im18},~{im19},~{im20},~{im21},~{im22},~{im23},~{memory}"(i8 %sp) "mcs51-task-switch"
+  ret i8 %old
+}
+
+; A byte of internal RAM by direct address. %p is a constant, a variable in .mcs51.data1.
+
+define i8 @__mcs51_direct_read(ptr %p) alwaysinline nounwind {
+  %a = addrspacecast ptr %p to ptr addrspace(2)
+  %v = call i8 asm sideeffect "mov a, $1", "={a},i"(ptr addrspace(2) %a)
+  ret i8 %v
+}
+
+define void @__mcs51_direct_write(ptr %p, i8 %v) alwaysinline nounwind {
+  %a = addrspacecast ptr %p to ptr addrspace(2)
+  call void asm sideeffect "mov $0, a", "i,{a}"(ptr addrspace(2) %a, i8 %v)
+  ret void
+}
+
 ; Internal RAM, by address.
 
 define i8 @__mcs51_idata_read(i8 %a) alwaysinline nounwind {

@@ -17,6 +17,7 @@ A program says in comments what to expect:
     // SIZE <= 300                          bytes of program memory, without the start-up
     // REJECT: text                         the build fails with a message that contains the text
     // XFAIL: text                          known to fail with a message that contains the text; an error once it works
+    // XFAIL(xdata): text                   the same, only where a reference means this memory
 
 Tools: MCS51_BIN and MCS51_RT as for corpus/run.py; MCS51_RUSTC, whose folder has the matching cargo as well.
 """
@@ -95,7 +96,7 @@ def run(image, ms, out):
 
 def judge(source, ram, work, verbose):
     bad = check(source, ram, work, verbose)
-    if m := re.search(r'(?m)^// XFAIL: (.*)$', source.read_text()):
+    if m := re.search(rf'(?m)^// XFAIL(?:\({ram}\))?: (.*)$', source.read_text()):
         if not bad:
             return ['works now, remove XFAIL']
         if m[1] in '\n'.join(bad):

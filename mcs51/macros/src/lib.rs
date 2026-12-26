@@ -10,16 +10,21 @@ pub fn entry(attribute: TokenStream, item: TokenStream) -> TokenStream {
     if let Some(token) = attribute.into_iter().next() {
         return error(token.span(), "#[entry] takes no arguments");
     }
-    let name = match function(&item, "entry", true) {
-        Ok(name) => name,
+    let function = match Function::parse(&item, "entry", "()", "-> !", |_| true) {
+        Ok(function) => function,
         Err(e) => return e,
     };
-    // The wrapper keeps the function itself callable from Rust only, and its symbol out of the way of `main`.
-    let wrapper = "const _: () = {
-        #[unsafe(export_name = \"main\")]
-        extern \"C\" fn entry() -> ! { let main: fn() -> ! = NAME; main() }
-    };";
-    with(item, wrapper, &[("NAME", name.into())])
+    // The wrapper keeps the function itself callable from Rust only, and its symbol out of the way of `main`. The types
+    // of the parameters say which tasks to start.
+    let types = "_,".repeat(function.parameters);
+    let tasks = "unsafe { ::mcs51::task::Task::start() },".repeat(function.parameters);
+    let wrapper = format!(
+        "const _: () = {{
+            #[unsafe(export_name = \"main\")]
+            extern \"C\" fn entry() -> ! {{ let main: fn({types}) -> ! = NAME; main({tasks}) }}
+        }};"
+    );
+    with(item, &wrapper, &[("NAME", function.name.into())])
 }
 
 /// Marks an interrupt handler. See `mcs51::interrupt`.
@@ -44,8 +49,8 @@ pub fn interrupt(attribute: TokenStream, item: TokenStream) -> TokenStream {
             Err(_) => return error(token.span(), USAGE),
         },
     };
-    let name = match function(&item, "interrupt", false) {
-        Ok(name) => name,
+    let function = match Function::parse(&item, "interrupt", "()", "", |parameters| parameters == 0) {
+        Ok(function) => function,
         Err(e) => return e,
     };
     // The backend turns a function whose address is in such a section into a handler that saves what it uses and ends
@@ -63,7 +68,60 @@ pub fn interrupt(attribute: TokenStream, item: TokenStream) -> TokenStream {
     };";
     let symbol = Literal::string(&format!("__mcs51_vector_{number}"));
     let section = Literal::string(&format!(".mcs51.vector.{number}"));
-    with(item, wrapper, &[("NAME", name.into()), ("SYMBOL", symbol.into()), ("SECTION", section.into())])
+    with(item, wrapper, &[("NAME", function.name.into()), ("SYMBOL", symbol.into()), ("SECTION", section.into())])
+}
+
+/// Marks the function of a task. See `mcs51::task`.
+#[proc_macro_attribute]
+pub fn task(attribute: TokenStream, item: TokenStream) -> TokenStream {
+    if let Some(token) = attribute.into_iter().next() {
+        return error(token.span(), "#[task] takes no arguments: the task has the name of its function");
+    }
+    let function = match Function::parse(&item, "task", "(main: Task<name>)", "-> !", |parameters| parameters == 1) {
+        Ok(function) => function,
+        Err(e) => return e,
+    };
+    // The type has the name of the function, which is free: functions and types have names of their own. The static tells
+    // the backend and the linker of the task, see docs/contexts.md, and makes a second task of the name an error.
+    let wrapper = "
+        #[doc = DOC]
+        #[allow(non_camel_case_types)]
+        VISIBILITY enum NAME {}
+        const _: () = {
+            // SAFETY: only this type has this byte and this stack.
+            unsafe impl ::mcs51::task::Definition for NAME {
+                const SAVED_SP: *mut u8 = {
+                    #[cfg_attr(target_arch = \"mcs51\", unsafe(link_section = \".mcs51.data1.bss\"))]
+                    static SAVED_SP: ::mcs51::mem::Place<u8> = ::mcs51::mem::Place::zeroed();
+                    (&raw const SAVED_SP).cast_mut().cast()
+                };
+                const STACK: unsafe extern \"C\" fn() = {
+                    unsafe extern \"C\" { #[link_name = STACK_SYMBOL] fn stack(); }
+                    stack
+                };
+                #[inline(always)]
+                fn run(main: ::mcs51::task::Task<Self>) -> ! { NAME(main) }
+            }
+            #[cfg(target_arch = \"mcs51\")]
+            #[used]
+            #[unsafe(export_name = SYMBOL)]
+            #[unsafe(link_section = SECTION)]
+            static TASK: ::mcs51::task::First = ::mcs51::task::first::<NAME>;
+            #[cfg(not(target_arch = \"mcs51\"))]
+            const _: ::mcs51::task::First = ::mcs51::task::first::<NAME>;
+        };";
+    let name = function.name.to_string();
+    let name = name.trim_start_matches("r#");
+    let text = |text: String| TokenTree::from(Literal::string(&text));
+    let words = [
+        ("DOC", text(format!("The task [`{name}`](fn@{name})."))),
+        ("VISIBILITY", Group::new(Delimiter::None, function.visibility).into()),
+        ("STACK_SYMBOL", text(format!("__mcs51_task_{name}_stack_start"))),
+        ("SYMBOL", text(format!("__mcs51_task_{name}"))),
+        ("SECTION", text(format!(".mcs51.task.{name}"))),
+        ("NAME", function.name.into()),
+    ];
+    with(item, wrapper, &words)
 }
 
 /// Writes text and numbers without `core::fmt`. See `mcs51::uwrite`.
@@ -78,32 +136,67 @@ pub fn uwriteln(input: TokenStream) -> TokenStream {
     format::expand(input, "\\r\\n").unwrap_or_else(|e| e)
 }
 
-/// The name of the function in `item`. The types of a wrapper check the signature too, but this says what is wrong at
-/// the place where it is.
-fn function(item: &TokenStream, attribute: &str, diverges: bool) -> Result<Ident, TokenStream> {
-    let wanted = format!(
-        "#[{attribute}] needs a function of the form `fn name(){} {{ ... }}`",
-        if diverges { " -> !" } else { "" }
-    );
-    let tokens: Vec<TokenTree> = item.clone().into_iter().collect();
-    let at = tokens.iter().position(|t| matches!(t, TokenTree::Ident(i) if i.to_string() == "fn"));
-    let Some(at) = at else {
-        return Err(error(tokens.first().map_or(Span::call_site(), TokenTree::span), &wanted));
-    };
-    if let Some(TokenTree::Ident(word)) = at.checked_sub(1).map(|i| &tokens[i])
-        && matches!(word.to_string().as_str(), "unsafe" | "async" | "const")
-    {
-        return Err(error(word.span(), &wanted));
+/// What an attribute needs to know of its function.
+struct Function {
+    visibility: TokenStream,
+    name: Ident,
+    /// How many there are.
+    parameters: usize,
+}
+
+impl Function {
+    /// The function in `item`. The types of a wrapper check the signature too, but this says what is wrong at the place
+    /// where it is. The parameters and the result are for the message.
+    fn parse(
+        item: &TokenStream,
+        attribute: &str,
+        parameters: &str,
+        result: &str,
+        accepts: impl FnOnce(usize) -> bool,
+    ) -> Result<Function, TokenStream> {
+        let space = if result.is_empty() { "" } else { " " };
+        let wanted =
+            format!("#[{attribute}] needs a function of the form `fn name{parameters}{space}{result} {{ ... }}`");
+        let tokens: Vec<TokenTree> = item.clone().into_iter().collect();
+        let is = |token: &TokenTree, word: &str| matches!(token, TokenTree::Ident(i) if i.to_string() == word);
+        let Some(at) = tokens.iter().position(|t| is(t, "fn")) else {
+            return Err(error(tokens.first().map_or(Span::call_site(), TokenTree::span), &wanted));
+        };
+        if let Some(TokenTree::Ident(word)) = at.checked_sub(1).map(|i| &tokens[i])
+            && matches!(word.to_string().as_str(), "unsafe" | "async" | "const")
+        {
+            return Err(error(word.span(), &wanted));
+        }
+        let Some(TokenTree::Ident(name)) = tokens.get(at + 1) else {
+            return Err(error(tokens[at].span(), &wanted));
+        };
+        let count = match tokens.get(at + 2) {
+            Some(TokenTree::Group(list)) if list.delimiter() == Delimiter::Parenthesis => count(list.stream()),
+            _ => return Err(error(name.span(), &wanted)),
+        };
+        let found: String = tokens[at + 3..tokens.len() - 1].iter().map(ToString::to_string).collect();
+        if found != result.replace(' ', "") || !accepts(count) {
+            return Err(error(name.span(), &wanted));
+        }
+        let start = tokens.iter().position(|t| is(t, "pub")).unwrap_or(at);
+        Ok(Function { visibility: tokens[start..at].iter().cloned().collect(), name: name.clone(), parameters: count })
     }
-    let Some(TokenTree::Ident(name)) = tokens.get(at + 1) else {
-        return Err(error(tokens[at].span(), &wanted));
-    };
-    let signature: Vec<String> = tokens[at + 2..tokens.len() - 1].iter().map(ToString::to_string).collect();
-    let expected: &[&str] = if diverges { &["()", "-", ">", "!"] } else { &["()"] };
-    if signature != expected {
-        return Err(error(name.span(), &wanted));
+}
+
+/// How many parameters the list of a function has. A comma in the arguments of a type does not count.
+fn count(list: TokenStream) -> usize {
+    let (mut parameters, mut depth, mut is_new) = (0, 0, true);
+    for token in list {
+        match token.to_string().as_str() {
+            "," if depth == 0 => is_new = true,
+            other => {
+                depth += i32::from(other == "<") - i32::from(other == ">");
+                parameters += usize::from(is_new);
+                is_new = false;
+            }
+        }
     }
-    Ok(name.clone())
+    parameters
 }
 
 /// `item`, inlined into its wrapper, which is `template` with some of its words replaced.

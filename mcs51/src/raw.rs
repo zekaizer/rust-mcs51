@@ -26,6 +26,7 @@ pub unsafe fn code_read2(p: *mut u8) -> [u8; 2] {
 
 #[cfg(target_arch = "mcs51")]
 mod imp {
+    use crate::task::First;
     use core::ptr::without_provenance_mut;
 
     unsafe extern "C" {
@@ -73,6 +74,15 @@ mod imp {
         #[link_name = "__mcs51_delay24"]
         pub safe fn delay24(const_lo: u8, const_mid: u8, const_hi: u8);
 
+        #[link_name = "__mcs51_task_start"]
+        pub fn task_start(const_sp: *mut u8, const_stack: unsafe extern "C" fn(), const_first: First);
+        #[link_name = "__mcs51_task_switch"]
+        pub fn task_switch(sp: u8) -> u8;
+
+        #[link_name = "__mcs51_direct_read"]
+        pub fn direct_read(const_p: *mut u8) -> u8;
+        #[link_name = "__mcs51_direct_write"]
+        pub fn direct_write(const_p: *mut u8, v: u8);
         fn __mcs51_idata_read(a: u8) -> u8;
         fn __mcs51_idata_write(a: u8, v: u8);
         fn __mcs51_xdata_read(a: u16) -> u8;
@@ -143,6 +153,7 @@ mod imp {
 #[cfg(not(target_arch = "mcs51"))]
 #[allow(clippy::missing_safety_doc, reason = "the contracts are those of the types that call these functions")]
 mod imp {
+    use crate::task::First;
     use core::sync::atomic::{AtomicU8, Ordering::SeqCst};
 
     static mut IDATA: [u8; 0x100] = [0; 0x100];
@@ -205,6 +216,17 @@ mod imp {
             irq_enable();
             sfr_or(0x87, 1);
         }
+    }
+
+    pub unsafe fn task_start(_: *mut u8, _: unsafe extern "C" fn(), _: First) {}
+    pub unsafe fn task_switch(_: u8) -> u8 {
+        panic!("tasks run on the 8051 only")
+    }
+    pub unsafe fn direct_read(p: *mut u8) -> u8 {
+        unsafe { p.read_volatile() }
+    }
+    pub unsafe fn direct_write(p: *mut u8, v: u8) {
+        unsafe { p.write_volatile(v) }
     }
 
     pub fn nop() {}

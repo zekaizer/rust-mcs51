@@ -22,8 +22,8 @@ fn main() -> ! {
 }
 ```
 
-This is 33 bytes of code besides the start-up. `examples/` has two more programs: a timer interrupt that shares its
-count with the main loop, and output to the serial port.
+This is 33 bytes of code besides the start-up. `examples/` has three more programs: a timer interrupt that shares its
+count with the main loop, output to the serial port, and both at once as two tasks.
 
 ## Registers
 
@@ -103,6 +103,51 @@ A critical section clears `EA` and puts it back to what it was, so sections can 
 `power::idle_until(|cs| ...)` sleeps until something that a handler does, and misses no interrupt between the check and
 the sleep.
 
+## Tasks
+
+Two jobs that both wait can be written as if each were the only one. A task is a function with a stack of its own that
+takes turns with `main`:
+
+```no_run
+#![no_main]
+use mcs51::reg51::*;
+use mcs51::task::Task;
+
+#[mcs51::task]
+fn echo(main: Task<echo>) -> ! {
+    loop {
+        until(main, || RI.take());
+        SBUF.write(SBUF.read());
+    }
+}
+
+#[mcs51::entry]
+fn main(echo: Task<echo>) -> ! {
+    // ... sets up the serial port ...
+    loop {
+        until(echo, || TF0.take());
+        P1.toggle_bits(0x01);
+    }
+}
+
+/// Lets the other side run until `done`.
+#[inline(always)]
+fn until(other: Task<echo>, mut done: impl FnMut() -> bool) {
+    while !done() {
+        // SAFETY: nothing calls this in a critical section.
+        unsafe { other.switch() }
+    }
+}
+```
+
+The parameters of `main` are the tasks of the program. There is no scheduler: `switch` goes to the other side and
+returns when that switches back. It takes 7 bytes of code; a program with tasks has 4 bytes more, and 12 for each task.
+A task also needs one byte of internal RAM and its stack, with room for the interrupt handlers. The linker computes and
+places the stacks. See `task` for what tasks can share, and why `until` is inlined.
+
+`async` functions do the same on one stack, with an executor of your choice. They need no support from this crate, and
+more code.
+
 ## Text, time, power, panics
 
 - `uwriteln!(serial, "{value} = 0x{value:04x}")` writes integers, `bool` and `str` to anything that implements
@@ -128,8 +173,10 @@ the sleep.
   built without one of its own. Being bitcode, they are inlined.
 - Start-up code that calls `main`, and an interrupt vector for each static `__mcs51_vector_N`. That static is in the
   section `.mcs51.vector.N` and holds the address of the handler, an `extern "C" fn()`.
-- The sections `.mcs51.xdata.bss`, `.mcs51.xdata.init`, `.mcs51.data2.bss`, `.mcs51.data2.init` and
+- The sections `.mcs51.xdata.bss`, `.mcs51.xdata.init`, `.mcs51.data1.bss`, `.mcs51.data2.bss`, `.mcs51.data2.init` and
   `.mcs51.code.rodata`.
+- For tasks: a stack for each static in a section `.mcs51.task.NAME`, which holds the address of the first function. The
+  symbol `__mcs51_task_NAME_stack_start` is its first byte.
 
 ## Tests
 

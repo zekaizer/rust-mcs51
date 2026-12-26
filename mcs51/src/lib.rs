@@ -17,6 +17,7 @@ mod raw;
 pub mod reg51;
 pub mod reg52;
 pub mod sfr;
+pub mod task;
 
 pub use mem::{Code, Idata, Xdata};
 pub use sfr::{Sfr, SfrBit};
@@ -36,12 +37,15 @@ pub fn nop() {
 /// }
 /// ```
 ///
-/// The start-up code calls it once, when variables have their values. It takes nothing and never returns:
+/// The start-up code calls it once, when variables have their values. It never returns:
 ///
 /// ```compile_fail
 /// #[mcs51::entry]
 /// fn main() {}
 /// ```
+///
+/// Its parameters are the tasks of the program, each a [`Task`](task::Task). Most programs have none. See
+/// [`task`](mod@task).
 pub use mcs51_macros::entry;
 
 /// Marks a function as the handler of an interrupt.
@@ -70,6 +74,47 @@ pub use mcs51_macros::entry;
 /// An interrupt has one handler, a second one does not compile. The handler runs when the bit of the interrupt in `IE`
 /// and `EA` are set; see [`interrupt`](mod@interrupt).
 pub use mcs51_macros::interrupt;
+
+/// Marks the function of a task, which takes turns with `main`.
+///
+/// ```no_run
+/// # #![no_main]
+/// use mcs51::reg51::P1;
+/// use mcs51::task::Task;
+///
+/// #[mcs51::task]
+/// fn blink(main: Task<blink>) -> ! {
+///     loop {
+///         P1.toggle_bits(0x01);
+///         // SAFETY: not in a critical section.
+///         unsafe { main.switch() };
+///     }
+/// }
+///
+/// #[mcs51::entry]
+/// fn main(blink: Task<blink>) -> ! {
+///     loop {
+///         // ...
+///         // SAFETY: not in a critical section.
+///         unsafe { blink.switch() };
+///     }
+/// }
+/// ```
+///
+/// The function never returns. A type of the same name stands for the task, so [`Task<blink>`](task::Task) is the handle
+/// for it. `main` gets the handle as a parameter, see [`entry`]; there is no other safe way to one. A type that is no
+/// task does not work:
+///
+/// ```compile_fail
+/// #[mcs51::entry]
+/// fn main(blink: u8) -> ! {
+///     loop {}
+/// }
+/// ```
+///
+/// The name is that of the task in the whole program, in the profile and in the report of the linker as well. A second
+/// task of the same name does not link. See [`task`](mod@task).
+pub use mcs51_macros::task;
 
 /// Writes text and numbers to a [`fmt::Write`], without `core::fmt`.
 ///
