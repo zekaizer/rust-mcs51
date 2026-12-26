@@ -1,0 +1,81 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Luke Lee <zekaizer@gmail.com>
+Date: Sat, 26 Dec 2026 15:28:19 +0900
+Subject: [PATCH] MCS51: Accept initial values in more than one range of XDATA
+
+The linker rejected initialized XDATA objects outside the output section
+`.data`. XDATA with a hole needs a second one on the other side of it, with
+a load image of its own. `.data.N` is accepted now as well; any other name
+is still an error, because no startup code would copy it.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ lld/ELF/Arch/MCS51.cpp                 |  3 +-
+ lld/test/ELF/mcs51-xdata-init-ranges.s | 41 ++++++++++++++++++++++++++
+ 2 files changed, 43 insertions(+), 1 deletion(-)
+ create mode 100644 lld/test/ELF/mcs51-xdata-init-ranges.s
+
+diff --git a/lld/ELF/Arch/MCS51.cpp b/lld/ELF/Arch/MCS51.cpp
+index 26d58b129..571d48220 100644
+--- a/lld/ELF/Arch/MCS51.cpp
++++ b/lld/ELF/Arch/MCS51.cpp
+@@ -599,10 +599,11 @@ void MCS51::relocate(uint8_t *loc, const Relocation &rel, uint64_t val) const {
+ 
+ void MCS51::relocateAlloc(InputSection &sec, uint8_t *buf) const {
+   if (isMCS51XDataInitSection(sec.name)) {
++    StringRef outName = sec.getOutputSection()->name;
+     auto hasDefinition = [&](StringRef name) {
+       return dyn_cast_or_null<Defined>(ctx.symtab->find(name)) != nullptr;
+     };
+-    if (sec.getOutputSection()->name != ".data" ||
++    if ((outName != ".data" && !outName.starts_with(".data.")) ||
+         !hasDefinition("__mcs51_data_start") ||
+         !hasDefinition("__mcs51_data_end") ||
+         !hasDefinition("__mcs51_data_load"))
+diff --git a/lld/test/ELF/mcs51-xdata-init-ranges.s b/lld/test/ELF/mcs51-xdata-init-ranges.s
+new file mode 100644
+index 000000000..53af6cc54
+--- /dev/null
++++ b/lld/test/ELF/mcs51-xdata-init-ranges.s
+@@ -0,0 +1,41 @@
++# RUN: rm -rf %t && split-file %s %t
++# RUN: llvm-mc -triple=mcs51 -filetype=obj %t/a.s -o %t/a.o
++# RUN: ld.lld -m elf32-mcs51 -T %t/ranges.ld --enable-non-contiguous-regions %t/a.o -o %t/a
++# RUN: llvm-readelf -S %t/a | FileCheck %s
++# RUN: not ld.lld -m elf32-mcs51 -T %t/other.ld %t/a.o -o %t/b 2>&1 | FileCheck %s --check-prefix=ERR
++
++# XDATA with a hole needs one output section with a load image on each side of
++# it. Their names are .data and .data.N.
++
++# CHECK: .data             PROGBITS        00000100 {{.*}} 000004
++# CHECK: .data.1           PROGBITS        00000200 {{.*}} 000004
++
++# ERR: initialized MCS-51 XDATA section '.mcs51.xdata.init.a' has no startup copy path
++
++#--- a.s
++        .section .mcs51.xdata.init.a,"aw",@progbits
++a:      .byte 1, 2, 3, 4
++        .section .mcs51.xdata.init.b,"aw",@progbits
++b:      .byte 5, 6, 7, 8
++
++#--- ranges.ld
++MEMORY {
++  CODE : ORIGIN = 0, LENGTH = 0x100
++  LOW : ORIGIN = 0x100, LENGTH = 6
++  HIGH : ORIGIN = 0x200, LENGTH = 6
++}
++SECTIONS {
++  .data : { *(.mcs51.xdata.init.*) } > LOW AT> CODE
++  .data.1 : { *(.mcs51.xdata.init.*) } > HIGH AT> CODE
++  __mcs51_data_start = ADDR(.data);
++  __mcs51_data_end = ADDR(.data) + SIZEOF(.data);
++  __mcs51_data_load = LOADADDR(.data);
++}
++
++#--- other.ld
++SECTIONS {
++  .other 0x100 : { *(.mcs51.xdata.init.*) }
++  __mcs51_data_start = 0;
++  __mcs51_data_end = 0;
++  __mcs51_data_load = 0;
++}
