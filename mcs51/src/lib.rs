@@ -6,6 +6,7 @@
 extern crate self as mcs51;
 
 pub mod delay;
+pub mod fmt;
 #[cfg(feature = "embedded-hal")]
 mod hal;
 pub mod interrupt;
@@ -69,3 +70,31 @@ pub use mcs51_macros::entry;
 /// An interrupt has one handler, a second one does not compile. The handler runs when the bit of the interrupt in `IE`
 /// and `EA` are set; see [`interrupt`](mod@interrupt).
 pub use mcs51_macros::interrupt;
+
+/// Writes text and numbers to a [`fmt::Write`], without `core::fmt`.
+///
+/// ```
+/// # struct Out(Vec<u8>);
+/// # impl mcs51::fmt::Write for Out { fn write_byte(&mut self, byte: u8) { self.0.push(byte) } }
+/// # let mut out = Out(vec![]);
+/// let name = "x";
+/// mcs51::uwrite!(out, "{name} = {} = 0x{:04X}", -31, 0x2Au16);
+/// # assert_eq!(out.0, b"x = -31 = 0x002A");
+/// ```
+///
+/// A value is `{}` or `{name}`; it needs [`fmt::Display`]. `{:x}` and `{:X}` write an integer in hexadecimal, with a
+/// number of digits like `{:04x}` filled up with zeros. There is nothing else, and the format is checked when
+/// compiling:
+///
+/// ```compile_fail
+/// # struct Out; impl mcs51::fmt::Write for Out { fn write_byte(&mut self, _: u8) {} }
+/// mcs51::uwrite!(Out, "{}", 1u8, 2u8);
+/// ```
+/// ```compile_fail
+/// # struct Out; impl mcs51::fmt::Write for Out { fn write_byte(&mut self, _: u8) {} }
+/// mcs51::uwrite!(Out, "{:?}", 1u8);
+/// ```
+pub use mcs51_macros::uwrite;
+
+/// [`uwrite!`] with `\r\n` at the end.
+pub use mcs51_macros::uwriteln;

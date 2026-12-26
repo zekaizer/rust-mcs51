@@ -1,7 +1,7 @@
 # mcs51
 
 Firmware for the 8051 and its descendants in ordinary Rust: registers, the memories a reference does not reach,
-interrupts, exact delays and panics.
+interrupts, exact delays, text output and panics.
 
 ```rust,ignore
 #![no_std]
@@ -96,8 +96,10 @@ unsafe { mcs51::interrupt::enable() };
 
 A critical section clears `EA` and puts it back to what it was, so sections can be nested and used in handlers.
 
-## Time, power, panics
+## Text, time, power, panics
 
+- `uwriteln!(serial, "{value} = 0x{value:04x}")` writes integers, `bool` and `str` to anything that implements
+  `fmt::Write`. `core::fmt` does not link once it writes a number, see `fmt`.
 - `delay::cycles::<N>()` takes exactly `N` machine cycles. `Delay<CYCLES>` has milliseconds.
 - `power::idle()` and `power::power_down()`.
 - A panic needs one of: the feature `panic-halt`; `panic_code!(P1 = 0xEE);`, which shows a code first; or a

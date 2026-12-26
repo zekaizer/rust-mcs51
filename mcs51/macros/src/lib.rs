@@ -1,4 +1,6 @@
-//! The attributes of the crate `mcs51`, which documents them.
+//! The attributes and `uwrite!` of the crate `mcs51`, which documents them.
+
+mod format;
 
 use proc_macro::{Delimiter, Group, Ident, Literal, Punct, Spacing, Span, TokenStream, TokenTree};
 
@@ -62,6 +64,18 @@ pub fn interrupt(attribute: TokenStream, item: TokenStream) -> TokenStream {
     let symbol = Literal::string(&format!("__mcs51_vector_{number}"));
     let section = Literal::string(&format!(".mcs51.vector.{number}"));
     with(item, wrapper, &[("NAME", name.into()), ("SYMBOL", symbol.into()), ("SECTION", section.into())])
+}
+
+/// Writes text and numbers without `core::fmt`. See `mcs51::uwrite`.
+#[proc_macro]
+pub fn uwrite(input: TokenStream) -> TokenStream {
+    format::expand(input, "").unwrap_or_else(|e| e)
+}
+
+/// Like `uwrite!`, with `\r\n` at the end. See `mcs51::uwriteln`.
+#[proc_macro]
+pub fn uwriteln(input: TokenStream) -> TokenStream {
+    format::expand(input, "\\r\\n").unwrap_or_else(|e| e)
 }
 
 /// The name of the function in `item`. The types of a wrapper check the signature too, but this says what is wrong at
