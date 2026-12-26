@@ -1,0 +1,104 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Luke Lee <zekaizer@gmail.com>
+Date: Sun, 27 Dec 2026 05:48:06 +0900
+Subject: [PATCH] MCS51: Reload a pair if one half of it is read
+
+The reload of a spilled pair was taken as redundant if an instruction wrote one
+half of it before a read. The other half was read without a value.
+
+No function changes in 2425 modules of the corpus, of the generators, of
+gcc-torture and c-testsuite, and in the reference firmware.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ llvm/lib/Target/MCS51/MCS51TargetMachine.cpp  | 21 +---------
+ .../CodeGen/8051/redundant-spill-copy.mir     | 41 +++++++++++++++++++
+ 2 files changed, 42 insertions(+), 20 deletions(-)
+ create mode 100644 llvm/test/CodeGen/8051/redundant-spill-copy.mir
+
+diff --git a/llvm/lib/Target/MCS51/MCS51TargetMachine.cpp b/llvm/lib/Target/MCS51/MCS51TargetMachine.cpp
+index be46bb56a..318a1ee85 100644
+--- a/llvm/lib/Target/MCS51/MCS51TargetMachine.cpp
++++ b/llvm/lib/Target/MCS51/MCS51TargetMachine.cpp
+@@ -1053,7 +1053,6 @@ public:
+ 
+   bool runOnMachineFunction(MachineFunction &MF) override {
+     MCS51DebugInstrLift Lift(MF);
+-    const TargetRegisterInfo *TRI = MF.getSubtarget().getRegisterInfo();
+     bool Changed = false;
+     for (MachineBasicBlock &MBB : MF) {
+       for (auto I = MBB.begin(); I != MBB.end();) {
+@@ -1071,25 +1070,7 @@ public:
+         // always redundant. The load itself is only dead when nothing reads
+         // the register afterwards.
+         Register Reg = Load->getOperand(0).getReg();
+-        bool UsedAfter = false;
+-        bool Redefined = false;
+-        for (MachineInstr *Later = Store->getNextNode(); Later;
+-             Later = Later->getNextNode()) {
+-          if (Later->readsRegister(Reg, TRI)) {
+-            UsedAfter = true;
+-            break;
+-          }
+-          if (Later->modifiesRegister(Reg, TRI)) {
+-            Redefined = true;
+-            break;
+-          }
+-        }
+-        if (!UsedAfter && !Redefined)
+-          for (const MachineBasicBlock *Succ : MBB.successors())
+-            for (const MachineBasicBlock::RegisterMaskPair &LiveIn :
+-                 Succ->liveins())
+-              if (TRI->regsOverlap(Reg, LiveIn.PhysReg))
+-                UsedAfter = true;
++        bool UsedAfter = isLiveAfter(*Store, Reg);
+         MachineInstr *Next = Store->getNextNode();
+         I = Next ? Next->getIterator() : MBB.end();
+         ++NumSpillCopies;
+diff --git a/llvm/test/CodeGen/8051/redundant-spill-copy.mir b/llvm/test/CodeGen/8051/redundant-spill-copy.mir
+new file mode 100644
+index 000000000..358e53a13
+--- /dev/null
++++ b/llvm/test/CodeGen/8051/redundant-spill-copy.mir
+@@ -0,0 +1,41 @@
++# RUN: llc -mtriple=mcs51 -verify-machineinstrs -start-after=stack-slot-coloring -stop-before=machinelicm %s -o - | FileCheck %s
++
++# A pair that is stored back to the slot it was just loaded from. The store is
++# not needed; the load is needed as long as one half is read.
++--- |
++  define void @unused() { ret void }
++  define void @half_used() { ret void }
++...
++---
++# CHECK-LABEL: name: unused
++# CHECK:       body:
++# CHECK-NOT:   SPILL_
++# CHECK:       RET_NOA
++name:            unused
++tracksRegLiveness: true
++stack:
++  - { id: 0, size: 2, alignment: 1 }
++body:             |
++  bb.0:
++    $ip4 = SPILL_LOAD16 %stack.0, 0, implicit-def dead $r1, implicit $sp :: (load (s16) from %stack.0)
++    SPILL_STORE16 %stack.0, 0, killed $ip4, implicit-def dead $r1, implicit $sp :: (store (s16) into %stack.0)
++    RET_NOA
++...
++---
++# CHECK-LABEL: name: half_used
++# CHECK:       $ip4 = SPILL_LOAD16
++# CHECK-NEXT:  $im8 = MOV_IM_IMM 1
++# CHECK-NEXT:  $a = MOV_A_IM {{.*}}$im9
++name:            half_used
++tracksRegLiveness: true
++stack:
++  - { id: 0, size: 2, alignment: 1 }
++body:             |
++  bb.0:
++    $ip4 = SPILL_LOAD16 %stack.0, 0, implicit-def dead $r1, implicit $sp :: (load (s16) from %stack.0)
++    SPILL_STORE16 %stack.0, 0, $ip4, implicit-def dead $r1, implicit $sp :: (store (s16) into %stack.0)
++    $im8 = MOV_IM_IMM 1
++    $a = MOV_A_IM $im9
++    MOV_DIRECT_IM 128, $im8
++    RET_NOA implicit $a
++...
