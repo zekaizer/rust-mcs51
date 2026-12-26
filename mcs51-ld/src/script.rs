@@ -61,6 +61,7 @@ pub fn generate(profile: &Profile, origin: &str, startup: &[Step]) -> String {
 
     script.line(&format!("/* Made by mcs51-ld from {origin}. */"));
     script.line("ENTRY(__mcs51_start)");
+    script.chip(profile);
     script.line("MEMORY {");
     for (name, ranges) in [("CODE", &code), ("XDATA", &xdata), ("IRAM", &iram)] {
         for (i, r) in ranges.iter().enumerate() {
@@ -113,6 +114,15 @@ impl Script {
 
     fn assert(&mut self, condition: &str, message: &str) {
         writeln!(self.asserts, "ASSERT({condition}, \"{message}\")").unwrap();
+    }
+
+    /// The memory of the chip as symbols, for the program `mcs51-emu`: cargo gives it no more than the ELF file.
+    fn chip(&mut self, profile: &Profile) {
+        self.line(&format!("__mcs51_iram_size = {:#x};", profile.iram.size()));
+        for (i, r) in profile.xdata.ranges.iter().enumerate() {
+            self.line(&format!("__mcs51_xdata_{i}_first = {:#x};", r.start));
+            self.line(&format!("__mcs51_xdata_{i}_last = {:#x};", r.end - 1));
+        }
     }
 
     /// The jump over the vectors and those that have a handler. The code follows the last of these.
@@ -240,5 +250,25 @@ impl Script {
             "SIZEOF(.unsupported) == 0",
             "a variable is in PDATA or in bits, or has an initial value in internal RAM: the startup code cannot do it",
         );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_image_says_which_memory_the_chip_has() {
+        let profile = "[iram]\nsize = 128\n[xdata]\nranges = [[0x0000, 0x07ff], [0xfff0, 0xffff]]";
+        let script = generate(&Profile::parse(profile).unwrap(), "a test", &[]);
+        for symbol in [
+            "__mcs51_iram_size = 0x80;",
+            "__mcs51_xdata_0_first = 0x0;",
+            "__mcs51_xdata_0_last = 0x7ff;",
+            "__mcs51_xdata_1_first = 0xfff0;",
+            "__mcs51_xdata_1_last = 0xffff;",
+        ] {
+            assert!(script.contains(symbol), "{symbol} is not in {script}");
+        }
     }
 }
