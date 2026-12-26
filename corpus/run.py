@@ -106,7 +106,9 @@ def build(source, work, level, args=(), interrupts=False):
         ir = source
         if source.suffix == '.c':
             opt = {'0': '-O0', '2': '-Oz'}[level]
-            tool([CLANG, '--target=msp430-none-elf', opt, '-ffreestanding', '-w', '-I', HERE / 'support', *args, '-S',
+            # mcs51 aligns nothing: with padding from clang, a getelementptr would mean another offset after retarget().
+            tool([CLANG, '--target=msp430-none-elf', opt, '-fpack-struct=1', '-ffreestanding', '-w', '-I',
+                  HERE / 'support', *args, '-S',
                   '-emit-llvm', source, '-o', 'm.ll'], work)
             ir = work / 't.ll'
             ir.write_text(retarget((work / 'm.ll').read_text()))
