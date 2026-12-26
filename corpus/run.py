@@ -229,8 +229,9 @@ def emulate(work, halt, timeout):
 
 def stack_need(work):
     """The bytes of stack that work/t.elf can use, computed from its code. None for a recursion and the like."""
+    (work / 'mcs51.toml').write_text('[iram]\nregisters = { first = %d, count = %d }\n' % REGISTERS)
     try:
-        r = subprocess.run([LD, '--stack', 't.elf'], cwd=work, capture_output=True, text=True)
+        r = subprocess.run([LD, '--stack', 't.elf', '-L.'], cwd=work, capture_output=True, text=True)
     except FileNotFoundError:
         raise SystemExit(f'there is no program {LD}: run rust/build.sh or set MCS51_LD')
     need = re.match(r'the program needs (\d+) bytes of stack\n', r.stdout)

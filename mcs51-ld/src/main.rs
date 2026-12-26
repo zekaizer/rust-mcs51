@@ -33,7 +33,7 @@ const PROFILE: &str = "mcs51.toml";
 fn main() -> ExitCode {
     let args = env::args().skip(1).collect::<Vec<_>>();
     let result = match &args[..] {
-        [option, elf] if option == "--stack" => print_stack(Path::new(elf)),
+        [option, elf, directories @ ..] if option == "--stack" => print_stack(Path::new(elf), directories),
         _ => link(args),
     };
     match result {
@@ -112,10 +112,12 @@ fn link(args: Vec<String>) -> Result<(), String> {
         .map_err(|e| format!("cannot copy the output files: {e}"))
 }
 
-/// What the report says about the stack, for a program that is linked already. The map must be beside it.
-fn print_stack(file: &Path) -> Result<(), String> {
+/// What the report says about the stack, for a program that is linked already. The map must be beside it. As for a link,
+/// `-L` names the directory of the profile.
+fn print_stack(file: &Path, directories: &[String]) -> Result<(), String> {
+    let (profile, _) = find_profile(values(directories, "-L"))?;
     let elf = Elf::parse(&read(file)?).ok_or("this is not a 32-bit ELF file")?;
-    let need = Need::of(&elf, &names(file)?, &Profile::default())?;
+    let need = Need::of(&elf, &names(file)?, &profile)?;
     print!("the program needs {} bytes of stack\n{}", need.bytes(), need.chains());
     Ok(())
 }
