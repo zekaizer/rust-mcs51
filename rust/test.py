@@ -1878,12 +1878,12 @@ class Sdcc(unittest.TestCase):
         self.assertIn('two contexts can run _part at the same time', message)
         self.assertRegex(message, r'\n *program: .*main.* -> _part\n *interrupt 1: \w+ -> _part\n')
 
-    def called(self, caller, callee, options=((), ()), model='small', libraries=''):
+    def called(self, caller, callee, options=((), ()), model='small', libraries='', call='add(3, 4)'):
         """`main.c` calls `add` of `part.c`, which each of them declares in its own way."""
         p = self.project({}, {'main.c': """__xdata unsigned char seen[2];
             extern unsigned char add(%s;
             volatile int three = 3, product;
-            void main(void) { seen[0] = add(3, 4); product = three * three; seen[1] = product; while (1); }""" % caller,
+            void main(void) { seen[0] = %s; product = three * three; seen[1] = product; while (1); }""" % (caller, call),
                               'part.c': 'unsigned char add(%s { return a + b; }' % callee})
         for name, extra in zip(['main.c', 'part.c'], options):
             self.compile(p, name, f'--model-{model}', *extra)
@@ -1994,6 +1994,18 @@ class Sdcc(unittest.TestCase):
                 self.assertTrue(r.stderr.endswith(
                     '\nerror: C passes arguments in variables to functions that do not have these, because they take them from '
                     'the stack or have fewer parameters: _add' + self.HOW), r.stderr)
+
+    def test_a_call_in_c_without_the_arguments(self):
+        """The program links, as the function may not need them."""
+        fixed, bit = 'unsigned char a, unsigned char b)', 'unsigned char a, __bit b)'
+        for name, caller, callee, call in [('no prototype', ')', fixed, 'add()'), ('a bit', bit + '__reentrant', bit, 'add(3, 1)')]:
+            with self.subTest(name):
+                p, r = self.called(caller, callee, call=call)
+                self.assertEqual((r.returncode, r.stderr), (
+                    0, 'warning: C calls functions without the arguments that they take from variables:\n'
+                       '  main.rel calls _add in part.rel\nTheir declaration needs all parameters of the definition, and '
+                       '__reentrant only if the definition has it\n'))
+                self.assertTrue((p.path / 'app.hex').exists())
 
     def test_c_objects_that_call_a_function_of_rust_in_different_ways(self):
         source = self.MIXED.replace('unsafe extern "C" {', 'unsafe extern "C" { fn other(x: u8) -> u8;')

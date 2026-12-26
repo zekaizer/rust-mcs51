@@ -129,12 +129,14 @@ all functions, so objects with and without it can share only those that say it t
 `--int-long-reent` says it for the functions of arithmetic. Both need the libraries of SDCC in its folders
 `*-stack-auto`.
 
-SDCC does not compare the declarations of two files, but the link fails if they do not fit:
+SDCC does not compare the declarations of two files, but the linker does so for the place of the arguments:
 
 - C passes arguments on the stack, and the function takes them from variables. No object file says so, but the machine
-  code shows it: the caller pushes bytes before the call and drops them after it.
-- C passes arguments in variables, and the function takes them from the stack or has fewer. Then the symbol `_f_PARM_2`
-  is missing.
+  code shows it: the caller pushes bytes before the call and drops them after it. This is an error.
+- C passes arguments in variables, and the function takes them from the stack or has fewer. This is an error, as the
+  symbol `_f_PARM_2` is missing.
+- C calls the function, but does neither. This is a warning, as the function may not need what it does not get: the
+  declaration is `f()`, or is `__reentrant` and has only a `__bit` behind the first parameter.
 
 SDCC has no calls through pointers with more than one argument unless the type is `__reentrant`. Rust does the same:
 there, all arguments but the first are on the stack. Never take the address of a C function that has more parameters and

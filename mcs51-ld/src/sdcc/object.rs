@@ -36,9 +36,9 @@ pub struct Facts {
     pub is_c: bool,
     /// The sections, in the order of the ELF file.
     pub parts: Vec<Part>,
-    /// The functions of other objects that code in C passes arguments on the stack, and the index of the section with the
-    /// call.
-    pub on_stack: Vec<(usize, String)>,
+    /// The functions of other objects that code in C calls: the index of the section with the call, the function, and whether
+    /// it has arguments on the stack.
+    pub calls: Vec<(usize, String, bool)>,
 }
 
 impl Facts {
@@ -102,7 +102,7 @@ pub fn convert(module: &Module, file: &str, number: usize) -> Result<Object, Pro
     let table = converter.symbols(file)?;
     converter.facts.parts = (0..converter.pieces.len()).map(|index| converter.part(index)).collect();
     if converter.facts.is_c {
-        converter.facts.on_stack = (0..converter.pieces.len()).flat_map(|index| converter.on_stack(index)).collect();
+        converter.facts.calls = (0..converter.pieces.len()).flat_map(|index| converter.calls(index)).collect();
     }
     let pieces = converter.pieces.iter();
     let sections = pieces.map(|piece| converter.section(piece, &table)).collect::<Result<Vec<_>, _>>()?;
@@ -435,8 +435,8 @@ impl Converter<'_> {
         }
     }
 
-    /// The functions of other objects that the code of a section passes arguments on the stack, with its index.
-    fn on_stack(&self, index: usize) -> Vec<(usize, String)> {
+    /// The calls in the code of a section, with its index.
+    fn calls(&self, index: usize) -> Vec<(usize, String, bool)> {
         let piece = &self.pieces[index];
         if piece.flags & EXECUTE == 0 {
             return Vec::new();
@@ -449,9 +449,21 @@ impl Converter<'_> {
             Target::Symbol(symbol) => self.module.symbols[symbol].name != "_bp",
         });
         let variables = variables.map(|r| r.offset - piece.range.start).collect::<HashSet<_>>();
-        let calls = calls::with_arguments_on_the_stack(&code, |at| variables.contains(&at));
-        let outside = &self.facts.parts[index].outside;
-        outside.iter().filter(|(at, _)| calls.contains(at)).map(|(_, name)| (index, name.clone())).collect()
+        let on_stack = calls::with_arguments_on_the_stack(&code, |at| variables.contains(&at));
+        let calls = self.relocations(piece).filter_map(|relocation| {
+            let at = relocation.offset - piece.range.start;
+            let is_call = match relocation.field {
+                Field::Word => at.checked_sub(1).is_some_and(|before| matches!(code[before as usize], LJMP | LCALL)),
+                field => field == Field::Jump11,
+            };
+            match relocation.target {
+                Target::Symbol(symbol) if is_call => {
+                    Some((index, self.module.symbols[symbol].name.clone(), on_stack.contains(&at)))
+                }
+                _ => None,
+            }
+        });
+        calls.collect()
     }
 
     fn relocations(&self, piece: &Piece) -> impl Iterator<Item = &Relocation> {
@@ -746,17 +758,17 @@ mod tests {
     }
 
     #[test]
-    fn code_in_c_shows_which_functions_have_arguments_on_the_stack() {
+    fn code_in_c_shows_what_it_calls_and_how() {
         // f(x, 0): `push acc`, `lcall _f`, `dec sp`. Then g(x).
         let areas = ["A HOME size 1 flags 20 addr 0", "A CSEG size d flags 20 addr 0"];
         let code = "T 00 00 00 E4 C0 E0 12 00 00 15 81 12 00 00 22 00";
         let symbols = ["S _f Ref000000", "S _g Ref000000"];
         let mut module = module(&symbols, &areas, &[code, "R 00 00 00 01 02 07 00 00 02 0C 00 01"]);
-        let on_stack = |module: &Module| convert(module, "a.rel", 7).unwrap().facts.on_stack;
-        assert_eq!(on_stack(&module), [(1, "_f".into())]);
+        let calls = |module: &Module| convert(module, "a.rel", 7).unwrap().facts.calls;
+        assert_eq!(calls(&module), [(1, "_f".into(), true), (1, "_g".into(), false)]);
         // Assembly has its own ways.
         module.options.1.clear();
-        assert_eq!(on_stack(&module), []);
+        assert_eq!(calls(&module), []);
     }
 
     #[test]

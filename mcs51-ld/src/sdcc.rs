@@ -130,8 +130,8 @@ impl Objects {
         used.map(|(name, facts)| Ok((name.as_str(), facts.as_ref().map_err(String::clone)?))).collect()
     }
 
-    /// Finds what does not fit together in the linked program.
-    pub fn check(&self, elf: &Elf, profile: &Profile) -> Result<(), String> {
+    /// Finds what does not fit together in the linked program. The result is a warning.
+    pub fn check(&self, elf: &Elf, profile: &Profile) -> Result<Option<String>, String> {
         let linked = self.linked(elf)?;
 
         // Many objects define the same registers, and usually nobody else uses that. Then a difference does no harm.
@@ -377,8 +377,9 @@ const DECLARE: &str = "The declaration of a function in C has to say __reentrant
                        libraries of SDCC in its folders *-stack-auto";
 
 /// Rejects calls between the `linked` objects that pass arguments on the stack to a function that takes them from
-/// variables. SDCC compares only the declarations in one file.
-fn check_arguments(linked: &[(&str, &Facts)], elf: &Elf) -> Result<(), String> {
+/// variables. SDCC compares only the declarations in one file. The result is a warning about calls that do not pass the
+/// arguments at all.
+fn check_arguments(linked: &[(&str, &Facts)], elf: &Elf) -> Result<Option<String>, String> {
     let with_variables = linked.iter().map(|(_, facts)| facts.with_variables()).collect::<Vec<_>>();
     let objects = || linked.iter().zip(&with_variables);
     // The object that says that a function takes its arguments from variables, and whether it defines the function. If no
@@ -396,11 +397,17 @@ fn check_arguments(linked: &[(&str, &Facts)], elf: &Elf) -> Result<(), String> {
         }
     }
 
-    let mut calls = BTreeSet::new();
+    let (mut on_stack, mut without) = (BTreeSet::new(), BTreeSet::new());
     for ((name, facts), with_variables) in objects() {
-        for (part, function) in &facts.on_stack {
+        for (part, function, is_on_stack) in &facts.calls {
             let function = &**function;
             let is_linked = elf.symbols.contains_key(&facts.parts[*part].mark);
+            let calls = match is_on_stack {
+                true => &mut on_stack,
+                // The names of support functions begin with `_` in C. They get values in registers as well.
+                false if function.starts_with("__") => continue,
+                false => &mut without,
+            };
             let owner = owners.get(function).filter(|_| is_linked && !with_variables.contains(function));
             calls.extend(owner.map(|(owner, is_definer)| match is_definer {
                 true => format!("  {name} calls {function} in {owner}\n"),
@@ -408,13 +415,20 @@ fn check_arguments(linked: &[(&str, &Facts)], elf: &Elf) -> Result<(), String> {
             }));
         }
     }
-    if calls.is_empty() {
-        return Ok(());
+    let list = |calls: BTreeSet<String>| calls.into_iter().collect::<String>();
+    if !on_stack.is_empty() {
+        return Err(format!(
+            "C passes arguments on the stack to functions that take them from variables:\n{}{DECLARE}",
+            list(on_stack)
+        ));
     }
-    Err(format!(
-        "C passes arguments on the stack to functions that take them from variables:\n{}{DECLARE}",
-        calls.into_iter().collect::<String>()
-    ))
+    Ok((!without.is_empty()).then(|| {
+        format!(
+            "C calls functions without the arguments that they take from variables:\n{}Their declaration needs all \
+             parameters of the definition, and __reentrant only if the definition has it",
+            list(without)
+        )
+    }))
 }
 
 /// The same the other way round: `messages` of `ld.lld` about variables that a function does not have.
@@ -573,17 +587,18 @@ mod tests {
 
     fn check(objects: &[(&str, Facts)], sections: &[(&str, u32, u32)]) -> Result<(), String> {
         let (objects, elf) = linked(objects, sections);
-        objects.check(&elf, &Profile::parse("[code]\nranges = [[0, 0x7fff]]").unwrap())
+        objects.check(&elf, &Profile::parse("[code]\nranges = [[0, 0x7fff]]").unwrap()).map(drop)
     }
 
-    /// An object that defines the functions and variables `symbols`, uses others, and passes `on_stack` arguments there.
-    fn code(name: &str, symbols: &[&str], uses: &[&str], on_stack: &[&str]) -> Facts {
+    /// An object that defines the functions and variables `symbols`, uses others, and calls functions, some with arguments on
+    /// the stack.
+    fn code(name: &str, symbols: &[&str], uses: &[&str], calls: &[(&str, bool)]) -> Facts {
         let part = Part { memory: Memory::Code, is_overlay: false, ..overlay(name, 9).parts.remove(0) };
         let symbols = symbols.iter().map(|name| (0, name.to_string())).collect();
         Facts {
             parts: vec![Part { symbols, ..part }],
             uses: uses.iter().map(|name| name.to_string()).collect(),
-            on_stack: on_stack.iter().map(|name| (0, name.to_string())).collect(),
+            calls: calls.iter().map(|(name, on_stack)| (0, name.to_string(), *on_stack)).collect(),
             ..Facts::default()
         }
     }
@@ -594,27 +609,36 @@ mod tests {
             let (objects, mut elf) = linked(objects, &[]);
             let marks = ["a", "b", "c"].into_iter().filter(|name| *name != left_out);
             elf.symbols = marks.map(|name| (format!("{MARK}{name}"), 0)).collect();
-            let result = objects.check(&elf, &Profile::default());
-            result.map_err(|message| message.lines().skip(1).filter(|l| l.starts_with(' ')).collect::<String>())
+            let calls = |message: String| message.lines().filter(|line| line.starts_with(' ')).collect::<String>();
+            objects.check(&elf, &Profile::default()).map(|warning| warning.map(calls)).map_err(calls)
         };
-        let caller = code("a", &[], &["_f"], &["_f"]);
+        let caller = code("a", &[], &["_f"], &[("_f", true)]);
         let fixed = code("b", &["_f", "_f_PARM_2"], &[], &[]);
         let other = code("c", &[], &["_f", "_f_PARM_2"], &[]);
         assert_eq!(check(&[("a", caller.clone()), ("b", fixed.clone())], ""), Err("  a calls _f in b".into()));
-        assert_eq!(check(&[("a", caller.clone()), ("b", fixed.clone())], "a"), Ok(()));
-        assert_eq!(check(&[("a", caller.clone()), ("b", code("b", &["_f"], &[], &[]))], ""), Ok(()));
+        assert_eq!(check(&[("a", caller.clone()), ("b", fixed.clone())], "a"), Ok(None));
+        assert_eq!(check(&[("a", caller.clone()), ("b", code("b", &["_f"], &[], &[]))], ""), Ok(None));
         // The function is in Rust.
-        assert_eq!(check(&[("a", caller.clone())], ""), Ok(()));
+        assert_eq!(check(&[("a", caller.clone())], ""), Ok(None));
         assert_eq!(
             check(&[("a", caller.clone()), ("c", other.clone())], ""),
             Err("  a calls _f, but c uses variables".into())
         );
         // `ld.lld` looks for its variables in code that is left out, too. For a function in C they are a missing symbol then.
         assert!(check(&[("a", caller.clone()), ("c", other.clone())], "c").is_err());
-        assert_eq!(check(&[("a", caller), ("b", code("b", &["_f"], &[], &[])), ("c", other)], "c"), Ok(()));
-        // Another reason for these bytes on the stack.
-        let both = code("a", &[], &["_f", "_f_PARM_2"], &["_f"]);
-        assert_eq!(check(&[("a", both), ("b", fixed)], ""), Ok(()));
+        assert_eq!(check(&[("a", caller), ("b", code("b", &["_f"], &[], &[])), ("c", other)], "c"), Ok(None));
+
+        let bare = code("a", &[], &["_f"], &[("_f", false)]);
+        assert_eq!(check(&[("a", bare.clone()), ("b", fixed.clone())], ""), Ok(Some("  a calls _f in b".into())));
+        assert_eq!(check(&[("a", bare.clone()), ("b", fixed.clone())], "a"), Ok(None));
+        assert_eq!(check(&[("a", bare), ("b", code("b", &["_f"], &[], &[]))], ""), Ok(None));
+        // The compiler passes the value to `_gptrput` in A.
+        let support =
+            [("a", code("a", &[], &["__f"], &[("__f", false)])), ("b", code("b", &["__f", "__f_PARM_2"], &[], &[]))];
+        assert_eq!(check(&support, ""), Ok(None));
+        // It uses the variables, so the bytes on the stack are something else.
+        let both = code("a", &[], &["_f", "_f_PARM_2"], &[("_f", true)]);
+        assert_eq!(check(&[("a", both), ("b", fixed)], ""), Ok(None));
     }
 
     #[test]
@@ -656,7 +680,7 @@ mod tests {
     fn a_member_that_cannot_be_converted_matters_only_if_it_is_linked() {
         let (mut objects, mut elf) = linked(&[], &[]);
         objects.objects.insert("a.lib(b.rel)".into(), Err("a.lib(b.rel):7: it is not supported".into()));
-        assert_eq!(objects.check(&elf, &Profile::parse("").unwrap()), Ok(()));
+        assert_eq!(objects.check(&elf, &Profile::parse("").unwrap()), Ok(None));
         elf.files.push("a.lib(b.rel)".into());
         let problem = "a.lib(b.rel):7: it is not supported";
         assert_eq!(objects.check(&elf, &Profile::parse("").unwrap()), Err(problem.into()));
