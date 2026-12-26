@@ -1,0 +1,418 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Luke Lee <zekaizer@gmail.com>
+Date: Sat, 26 Dec 2026 15:06:03 +0900
+Subject: [PATCH] MCS51: Add the relocations that debug information needs
+
+DWARF refers to other debug sections with 32-bit offsets and describes code by
+the distance between labels. The target had no 32-bit relocation, and it could
+not express a distance across an instruction that the linker may shorten, which
+every LCALL and LJMP is. Compiling anything with -g failed for that reason.
+
+R_8051_32 is the plain offset. A distance becomes an ADD (or SET, for ULEB128)
+and a SUB at the same place, as on RISC-V and LoongArch, so that it is right
+after relaxation. Rows of the line table use DW_LNS_fixed_advance_pc for such
+distances, because the special opcodes cannot be relocated. The code of an
+object does not change; only debug sections use the new relocations.
+
+`.long symbol` is now valid in data, so the test for its rejection checks the
+64-bit case.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ lld/ELF/Arch/MCS51.cpp                        | 34 +++++++++
+ lld/test/ELF/mcs51-debug-relax.s              | 55 ++++++++++++++
+ .../llvm/BinaryFormat/ELFRelocs/MCS51.def     | 10 +++
+ llvm/lib/Object/RelocationResolver.cpp        | 23 +++++-
+ .../MCS51/MCTargetDesc/MCS51AsmBackend.cpp    | 75 +++++++++++++++++++
+ .../MCTargetDesc/MCS51ELFObjectWriter.cpp     |  2 +
+ llvm/test/MC/MCS51/debug-relocations.s        | 51 +++++++++++++
+ llvm/test/MC/MCS51/unsupported-data-reloc.s   |  4 +-
+ 8 files changed, 248 insertions(+), 6 deletions(-)
+ create mode 100644 lld/test/ELF/mcs51-debug-relax.s
+ create mode 100644 llvm/test/MC/MCS51/debug-relocations.s
+
+diff --git a/lld/ELF/Arch/MCS51.cpp b/lld/ELF/Arch/MCS51.cpp
+index 203f2a7e5..cc4e46acc 100644
+--- a/lld/ELF/Arch/MCS51.cpp
++++ b/lld/ELF/Arch/MCS51.cpp
+@@ -15,6 +15,7 @@
+ #include "llvm/ADT/SmallVector.h"
+ #include "llvm/BinaryFormat/ELF.h"
+ #include "llvm/Support/Endian.h"
++#include "llvm/Support/LEB128.h"
+ #include <cstring>
+ 
+ using namespace llvm;
+@@ -204,7 +205,15 @@ RelExpr MCS51::getRelExpr(RelType type, const Symbol &, const uint8_t *) const {
+   case R_8051_DPTR16:
+   case R_8051_DPTR16_XDATA:
+   case R_8051_DPTR16_CODE:
++  case R_8051_32:
+     return R_ABS;
++  case R_8051_ADD16:
++  case R_8051_SUB16:
++  case R_8051_ADD32:
++  case R_8051_SUB32:
++  case R_8051_SET_ULEB128:
++  case R_8051_SUB_ULEB128:
++    return RE_RISCV_ADD; // S + A, applied to what the place holds.
+   case R_8051_PCREL8:
+     return R_PC;
+   case R_8051_11:
+@@ -432,6 +441,31 @@ void MCS51::relocate(uint8_t *loc, const Relocation &rel, uint64_t val) const {
+     loc[0] = static_cast<uint8_t>(val >> 8);
+     loc[1] = static_cast<uint8_t>(val);
+     break;
++  case R_8051_32:
++    write32le(loc, val);
++    break;
++  case R_8051_ADD16:
++    write16le(loc, read16le(loc) + val);
++    break;
++  case R_8051_SUB16:
++    write16le(loc, read16le(loc) - val);
++    break;
++  case R_8051_ADD32:
++    write32le(loc, read32le(loc) + val);
++    break;
++  case R_8051_SUB32:
++    write32le(loc, read32le(loc) - val);
++    break;
++  case R_8051_SET_ULEB128:
++  case R_8051_SUB_ULEB128: {
++    // The assembler has made the field wide enough for the distance before
++    // relaxation. The value in between may be wider and wraps around.
++    unsigned size;
++    uint64_t old = decodeULEB128(loc, &size);
++    val = rel.type == R_8051_SET_ULEB128 ? val : old - val;
++    encodeULEB128(val & maskTrailingOnes<uint64_t>(7 * size), loc, size);
++    break;
++  }
+   case R_8051_PCREL8:
+     checkInt(ctx, loc, val, 8, rel);
+     *loc = val;
+diff --git a/lld/test/ELF/mcs51-debug-relax.s b/lld/test/ELF/mcs51-debug-relax.s
+new file mode 100644
+index 000000000..f4eb3e7de
+--- /dev/null
++++ b/lld/test/ELF/mcs51-debug-relax.s
+@@ -0,0 +1,55 @@
++## Debug information describes the code as it is after relaxation, which here
++## replaces one MOV DPTR by INC DPTR and so removes two bytes.
++# RUN: llvm-mc -triple=mcs51 -mattr=+relax -filetype=obj %s -o %t.o
++# RUN: ld.lld -m elf32-mcs51 -Ttext=0x30 --section-start=.data=0x100 -e _start %t.o -o %t
++# RUN: llvm-objdump -d %t | FileCheck %s --check-prefix=CODE
++# RUN: llvm-objdump -s -j .debug_info -j .debug_loclists %t | FileCheck %s
++# RUN: llvm-dwarfdump --debug-line %t | FileCheck %s --check-prefix=LINE
++
++        .text
++        .file   1 "a.c"
++        .globl  _start
++_start:
++        .loc    1 1
++        mov     dptr, #a
++        movx    @dptr, a
++.Lsecond:
++        .loc    1 2
++        mov     dptr, #b
++        movx    @dptr, a
++.Lthird:
++        .loc    1 3
++        ret
++.Lend:
++
++        .data
++a:      .byte   0
++b:      .byte   0
++
++        .section .debug_info,"",@progbits
++        .2byte  .Lthird
++        .4byte  .Lend - _start
++        .2byte  .Lthird - .Lsecond + 0x100
++        .4byte  .debug_str + 5
++        .section .debug_loclists,"",@progbits
++        .uleb128 .Lthird - _start
++        .uleb128 .Lthird - _start + 0x100
++        .section .debug_str,"MS",@progbits,1
++        .asciz  "text"
++        .asciz  "more"
++
++# CODE:      30: {{.*}} mov dptr, #256
++# CODE-NEXT: 33: {{.*}} movx @dptr, a
++# CODE:      34: {{.*}} inc dptr
++# CODE-NEXT: 35: {{.*}} movx @dptr, a
++# CODE:      36: {{.*}} ret
++
++# CHECK:      Contents of section .debug_info:
++# CHECK-NEXT:  0000 36000700 00000201 05000000
++# CHECK:      Contents of section .debug_loclists:
++# CHECK-NEXT:  0000 068602
++
++# LINE:      0x0000000000000030 1 0 1
++# LINE-NEXT: 0x0000000000000034 2 0 1
++# LINE-NEXT: 0x0000000000000036 3 0 1
++# LINE-NEXT: 0x0000000000000037 3 0 1 {{.*}} end_sequence
+diff --git a/llvm/include/llvm/BinaryFormat/ELFRelocs/MCS51.def b/llvm/include/llvm/BinaryFormat/ELFRelocs/MCS51.def
+index afb8ae33e..4164960fe 100644
+--- a/llvm/include/llvm/BinaryFormat/ELFRelocs/MCS51.def
++++ b/llvm/include/llvm/BinaryFormat/ELFRelocs/MCS51.def
+@@ -22,3 +22,13 @@ ELF_RELOC(R_8051_LO8_XDATA, 12)
+ ELF_RELOC(R_8051_HI8_XDATA, 13)
+ ELF_RELOC(R_8051_LO8_CODE, 14)
+ ELF_RELOC(R_8051_HI8_CODE, 15)
++// Little-endian, for the offsets between debug sections.
++ELF_RELOC(R_8051_32, 16)
++// Differences of two labels across linker-relaxable code, for debug
++// information: an ADD (or SET) followed by a SUB at the same place.
++ELF_RELOC(R_8051_ADD16, 17)
++ELF_RELOC(R_8051_SUB16, 18)
++ELF_RELOC(R_8051_ADD32, 19)
++ELF_RELOC(R_8051_SUB32, 20)
++ELF_RELOC(R_8051_SET_ULEB128, 21)
++ELF_RELOC(R_8051_SUB_ULEB128, 22)
+diff --git a/llvm/lib/Object/RelocationResolver.cpp b/llvm/lib/Object/RelocationResolver.cpp
+index 8c2731ab0..7f498a6a5 100644
+--- a/llvm/lib/Object/RelocationResolver.cpp
++++ b/llvm/lib/Object/RelocationResolver.cpp
+@@ -390,13 +390,27 @@ static bool supportsMCS51(uint64_t Type) {
+          Type == ELF::R_8051_DPTR16_XDATA ||
+          Type == ELF::R_8051_DPTR16_CODE ||
+          Type == ELF::R_8051_LO8_XDATA || Type == ELF::R_8051_HI8_XDATA ||
+-         Type == ELF::R_8051_LO8_CODE || Type == ELF::R_8051_HI8_CODE;
++         Type == ELF::R_8051_LO8_CODE || Type == ELF::R_8051_HI8_CODE ||
++         Type == ELF::R_8051_32 || Type == ELF::R_8051_ADD16 ||
++         Type == ELF::R_8051_SUB16 || Type == ELF::R_8051_ADD32 ||
++         Type == ELF::R_8051_SUB32 ||
++         // Nobody resolves these: the field holds the distance already.
++         Type == ELF::R_8051_SET_ULEB128 || Type == ELF::R_8051_SUB_ULEB128;
+ }
+ 
+ static uint64_t resolveMCS51(uint64_t Type, uint64_t Offset, uint64_t S,
+-                             uint64_t,
+-                             int64_t Addend) {
++                             uint64_t LocData, int64_t Addend) {
+   switch (Type) {
++  case ELF::R_8051_32:
++    return (S + Addend) & 0xFFFFFFFF;
++  case ELF::R_8051_ADD16:
++    return (LocData + S + Addend) & 0xffff;
++  case ELF::R_8051_SUB16:
++    return (LocData - (S + Addend)) & 0xffff;
++  case ELF::R_8051_ADD32:
++    return (LocData + S + Addend) & 0xFFFFFFFF;
++  case ELF::R_8051_SUB32:
++    return (LocData - (S + Addend)) & 0xFFFFFFFF;
+   case ELF::R_8051_8:
+   case ELF::R_8051_LO8:
+   case ELF::R_8051_LO8_XDATA:
+@@ -961,9 +975,10 @@ uint64_t resolveRelocation(RelocationResolver Resolver, const RelocationRef &R,
+       if (GetRelSectionType() == ELF::SHT_RELA ||
+           GetRelSectionType() == ELF::SHT_CREL) {
+         Addend = getELFAddend(R);
+-        // LoongArch and RISCV relocations use both LocData and Addend.
++        // LoongArch, MCS-51 and RISCV relocations use both LocData and Addend.
+         if (Obj->getArch() != Triple::loongarch32 &&
+             Obj->getArch() != Triple::loongarch64 &&
++            Obj->getArch() != Triple::mcs51 &&
+             Obj->getArch() != Triple::riscv32 &&
+             Obj->getArch() != Triple::riscv64 &&
+             Obj->getArch() != Triple::riscv32be &&
+diff --git a/llvm/lib/Target/MCS51/MCTargetDesc/MCS51AsmBackend.cpp b/llvm/lib/Target/MCS51/MCTargetDesc/MCS51AsmBackend.cpp
+index 7c4d5915a..69408de72 100644
+--- a/llvm/lib/Target/MCS51/MCTargetDesc/MCS51AsmBackend.cpp
++++ b/llvm/lib/Target/MCS51/MCTargetDesc/MCS51AsmBackend.cpp
+@@ -1,5 +1,6 @@
+ #include "MCS51MCTargetDesc.h"
+ #include "MCS51FixupKinds.h"
++#include "llvm/BinaryFormat/Dwarf.h"
+ #include "llvm/BinaryFormat/ELF.h"
+ #include "llvm/MC/MCAsmBackend.h"
+ #include "llvm/MC/MCAssembler.h"
+@@ -13,6 +14,8 @@
+ #include "llvm/MC/MCTargetOptions.h"
+ #include "llvm/Support/MathExtras.h"
+ #include "llvm/Support/Endian.h"
++#include "llvm/Support/EndianStream.h"
++#include "llvm/Support/LEB128.h"
+ 
+ using namespace llvm;
+ 
+@@ -34,6 +37,35 @@ class MCS51AsmBackend final : public MCAsmBackend {
+     return !Res.getSubSym();
+   }
+ 
++  // Records A - B, which only the linker can compute, as an ADD and a SUB at
++  // the same place. False when the fixup has no such relocations.
++  bool addDifferenceReloc(const MCFragment &F, const MCFixup &Fixup,
++                          const MCValue &Target) {
++    std::pair<unsigned, unsigned> Types;
++    switch (Fixup.getKind()) {
++    case FK_Data_2:
++      Types = {ELF::R_8051_ADD16, ELF::R_8051_SUB16};
++      break;
++    case FK_Data_4:
++      Types = {ELF::R_8051_ADD32, ELF::R_8051_SUB32};
++      break;
++    case FK_Data_leb128:
++      Types = {ELF::R_8051_SET_ULEB128, ELF::R_8051_SUB_ULEB128};
++      break;
++    default:
++      return false;
++    }
++    uint64_t Ignored; // The addends are in the relocations.
++    Asm->getWriter().recordRelocation(
++        F, MCFixup::create(Fixup.getOffset(), nullptr, Types.first),
++        MCValue::get(Target.getAddSym(), nullptr, Target.getConstant()),
++        Ignored);
++    Asm->getWriter().recordRelocation(
++        F, MCFixup::create(Fixup.getOffset(), nullptr, Types.second),
++        MCValue::get(Target.getSubSym()), Ignored);
++    return true;
++  }
++
+ public:
+   MCS51AsmBackend() : MCAsmBackend(endianness::little) {}
+ 
+@@ -90,6 +122,9 @@ public:
+   void applyFixup(const MCFragment &F, const MCFixup &Fixup,
+                   const MCValue &Target, uint8_t *Data, uint64_t Value,
+                   bool IsResolved) override {
++    if (Target.getAddSym() && Target.getSubSym() &&
++        addDifferenceReloc(F, Fixup, Target))
++      return;
+     bool NeedsRelax = Fixup.isLinkerRelaxable() && !Target.isAbsolute();
+     if (NeedsRelax)
+       IsResolved = false;
+@@ -149,6 +184,46 @@ public:
+       Data[I] |= static_cast<uint8_t>(Value >> (I * 8));
+   }
+ 
++  std::pair<bool, bool> relaxLEB128(MCFragment &F,
++                                    int64_t &Value) const override {
++    const MCExpr &Expr = F.getLEBValue();
++    if (F.isLEBSigned() || !Expr.evaluateKnownAbsolute(Value, *Asm))
++      return {false, false};
++    F.setVarFixups({MCFixup::create(0, &Expr, FK_Data_leb128)});
++    return {true, false};
++  }
++
++  // A line table row whose distance from the previous one the linker may
++  // change. The special opcodes cannot be relocated, so the distance goes into
++  // the 16-bit operand of DW_LNS_fixed_advance_pc, enough for any code address.
++  bool relaxDwarfLineAddr(MCFragment &F) const override {
++    int64_t LineDelta = F.getDwarfLineDelta();
++    const MCExpr &AddrDelta = F.getDwarfAddrDelta();
++    int64_t Value;
++    if (AddrDelta.evaluateAsAbsolute(Value, *Asm))
++      return false;
++
++    bool EndSequence = LineDelta == INT64_MAX;
++    SmallVector<char> Data;
++    raw_svector_ostream OS(Data);
++    if (!EndSequence) {
++      OS << uint8_t(dwarf::DW_LNS_advance_line);
++      encodeSLEB128(LineDelta, OS);
++    }
++    OS << uint8_t(dwarf::DW_LNS_fixed_advance_pc);
++    unsigned Offset = OS.tell();
++    support::endian::write<uint16_t>(OS, 0, endianness::little);
++    if (EndSequence)
++      OS << uint8_t(dwarf::DW_LNS_extended_op) << uint8_t(1)
++         << uint8_t(dwarf::DW_LNE_end_sequence);
++    else
++      OS << uint8_t(dwarf::DW_LNS_copy);
++
++    F.setVarContents(Data);
++    F.setVarFixups({MCFixup::create(Offset, &AddrDelta, FK_Data_2)});
++    return true;
++  }
++
+   bool writeNopData(raw_ostream &OS, uint64_t Count,
+                     const MCSubtargetInfo *) const override {
+     while (Count--)
+diff --git a/llvm/lib/Target/MCS51/MCTargetDesc/MCS51ELFObjectWriter.cpp b/llvm/lib/Target/MCS51/MCTargetDesc/MCS51ELFObjectWriter.cpp
+index 534a86ff0..7fdfaf67c 100644
+--- a/llvm/lib/Target/MCS51/MCTargetDesc/MCS51ELFObjectWriter.cpp
++++ b/llvm/lib/Target/MCS51/MCTargetDesc/MCS51ELFObjectWriter.cpp
+@@ -50,6 +50,8 @@ protected:
+     case MCS51::fixup_16:
+     case FK_Data_2:
+       return ELF::R_8051_16;
++    case FK_Data_4:
++      return ELF::R_8051_32;
+     case MCS51::fixup_16_be:
+       return ELF::R_8051_16_BE;
+     case MCS51::fixup_dptr16:
+diff --git a/llvm/test/MC/MCS51/debug-relocations.s b/llvm/test/MC/MCS51/debug-relocations.s
+new file mode 100644
+index 000000000..1616c85f1
+--- /dev/null
++++ b/llvm/test/MC/MCS51/debug-relocations.s
+@@ -0,0 +1,51 @@
++# Offsets between debug sections are 32 bits wide. A distance across an LCALL,
++# which the linker may shorten, is left to the linker as an ADD and a SUB.
++# RUN: llvm-mc -triple=mcs51 -filetype=obj %s -o %t.o
++# RUN: llvm-readobj -r %t.o | FileCheck %s
++# RUN: llvm-dwarfdump --debug-line %t.o | FileCheck %s --check-prefix=LINE
++
++        .text
++        .file   1 "a.c"
++begin:
++        .loc    1 1
++        nop
++        .loc    1 2
++fixed:
++        lcall   callee
++        .loc    1 3
++        ret
++end:
++
++        .section .debug_info,"",@progbits
++        .4byte  .debug_str + 5
++        .4byte  end - begin
++        .2byte  end - begin + 1
++        .4byte  fixed - begin
++        .section .debug_loclists,"",@progbits
++        .uleb128 end - begin
++        .uleb128 fixed - begin
++        .section .debug_str,"MS",@progbits,1
++        .asciz  "text"
++        .asciz  "more"
++
++# CHECK:      Section {{.*}} .rela.debug_info {
++# CHECK-NEXT:   0x0 R_8051_32 .debug_str 0x5
++# CHECK-NEXT:   0x4 R_8051_ADD32 end 0x0
++# CHECK-NEXT:   0x4 R_8051_SUB32 begin 0x0
++# CHECK-NEXT:   0x8 R_8051_ADD16 end 0x1
++# CHECK-NEXT:   0x8 R_8051_SUB16 begin 0x0
++# CHECK-NEXT: }
++# CHECK:      Section {{.*}} .rela.debug_loclists {
++# CHECK-NEXT:   0x0 R_8051_SET_ULEB128 end 0x0
++# CHECK-NEXT:   0x0 R_8051_SUB_ULEB128 begin 0x0
++# CHECK-NEXT: }
++# CHECK:      Section {{.*}} .rela.debug_line {
++# CHECK-NEXT:   R_8051_16 .L{{.*}} 0x0
++# CHECK-NEXT:   0x[[#%X,AT:]] R_8051_ADD16 .L{{.*}} 0x0
++# CHECK-NEXT:   0x[[#AT]] R_8051_SUB16 .L{{.*}} 0x0
++# CHECK-NEXT: }
++
++# LINE:      0x0000000000000000 1 0 1 {{.*}} is_stmt
++# LINE-NEXT: 0x0000000000000001 2 0 1 {{.*}} is_stmt
++# LINE-NEXT: 0x0000000000000004 3 0 1 {{.*}} is_stmt
++# LINE-NEXT: 0x0000000000000005 3 0 1 {{.*}} is_stmt end_sequence
+diff --git a/llvm/test/MC/MCS51/unsupported-data-reloc.s b/llvm/test/MC/MCS51/unsupported-data-reloc.s
+index 05daf2923..605566058 100644
+--- a/llvm/test/MC/MCS51/unsupported-data-reloc.s
++++ b/llvm/test/MC/MCS51/unsupported-data-reloc.s
+@@ -1,4 +1,4 @@
+-# MCS-51 has no 32-bit data relocation; the assembler must diagnose it instead
++# MCS-51 has no 64-bit data relocation; the assembler must diagnose it instead
+ # of emitting an unrelated relocation.
+ # RUN: not llvm-mc -triple=mcs51 -filetype=obj %s -o /dev/null 2>&1 | FileCheck %s
+ 
+@@ -8,4 +8,4 @@ start:
+ end:
+         .data
+ # CHECK: :[[#@LINE+1]]:{{[0-9]+}}: error: unsupported MCS-51 relocation
+-        .long   start
++        .8byte  start

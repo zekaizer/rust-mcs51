@@ -1,0 +1,170 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Luke Lee <zekaizer@gmail.com>
+Date: Sat, 26 Dec 2026 15:13:02 +0900
+Subject: [PATCH] MCS51: Give the registers DWARF numbers
+
+Without numbers the location of every variable in a register was empty, and the
+frame base was too. No standard defines numbers for the 8051. R0-R7 are 0-7 as a
+debugger shows them, and the imaginary registers follow from 32, independent of
+where they are placed in internal RAM.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ llvm/lib/Target/MCS51/MCS51RegisterInfo.td    | 79 ++++++++++---------
+ .../test/CodeGen/8051/debug-info-registers.ll | 39 +++++++++
+ 2 files changed, 80 insertions(+), 38 deletions(-)
+ create mode 100644 llvm/test/CodeGen/8051/debug-info-registers.ll
+
+diff --git a/llvm/lib/Target/MCS51/MCS51RegisterInfo.td b/llvm/lib/Target/MCS51/MCS51RegisterInfo.td
+index 65a7ea319..a06386bea 100644
+--- a/llvm/lib/Target/MCS51/MCS51RegisterInfo.td
++++ b/llvm/lib/Target/MCS51/MCS51RegisterInfo.td
+@@ -8,11 +8,14 @@ let Namespace = "MCS51" in {
+   def sub_hi : SubRegIndex<8, 8>;
+ }
+ 
+-def A    : MCS51Reg<0, "a">;
+-def B    : MCS51Reg<1, "b">;
++// DWARF numbers: 0-7 are R0-R7 of the current bank, 8-13 the registers below,
++// 32 and up the bytes of the imaginary registers, wherever those are placed. A
++// register pair has no number; it is described as two pieces.
++def A    : MCS51Reg<0, "a">, DwarfRegNum<[8]>;
++def B    : MCS51Reg<1, "b">, DwarfRegNum<[9]>;
+ def C    : MCS51Reg<2, "c">;
+-def DPL  : MCS51Reg<4, "dpl">;
+-def DPH  : MCS51Reg<5, "dph">;
++def DPL  : MCS51Reg<4, "dpl">, DwarfRegNum<[10]>;
++def DPH  : MCS51Reg<5, "dph">, DwarfRegNum<[11]>;
+ // DPTR is the pair DPH:DPL. DPL and DPH are not allocatable; they name the
+ // halves for copies and for the direct SFR accesses.
+ def DPTR : RegisterWithSubRegs<"dptr", [DPL, DPH]> {
+@@ -21,19 +24,19 @@ def DPTR : RegisterWithSubRegs<"dptr", [DPL, DPH]> {
+   let SubRegIndices = [sub_lo, sub_hi];
+   let CoveredBySubRegs = 1;
+ }
+-def SP   : MCS51Reg<6, "sp">;
+-def PSW  : MCS51Reg<7, "psw">;
++def SP   : MCS51Reg<6, "sp">, DwarfRegNum<[12]>;
++def PSW  : MCS51Reg<7, "psw">, DwarfRegNum<[13]>;
+ def PC   : MCS51Reg<8, "pc">;
+ // Register-bank encodings are the three-bit n in Rn, unlike the LLVM
+ // register numbers used for A, B, DPTR and the special registers.
+-def R0   : MCS51Reg<0, "r0">;
+-def R1   : MCS51Reg<1, "r1">;
+-def R2   : MCS51Reg<2, "r2">;
+-def R3   : MCS51Reg<3, "r3">;
+-def R4   : MCS51Reg<4, "r4">;
+-def R5   : MCS51Reg<5, "r5">;
+-def R6   : MCS51Reg<6, "r6">;
+-def R7   : MCS51Reg<7, "r7">;
++def R0   : MCS51Reg<0, "r0">, DwarfRegNum<[0]>;
++def R1   : MCS51Reg<1, "r1">, DwarfRegNum<[1]>;
++def R2   : MCS51Reg<2, "r2">, DwarfRegNum<[2]>;
++def R3   : MCS51Reg<3, "r3">, DwarfRegNum<[3]>;
++def R4   : MCS51Reg<4, "r4">, DwarfRegNum<[4]>;
++def R5   : MCS51Reg<5, "r5">, DwarfRegNum<[5]>;
++def R6   : MCS51Reg<6, "r6">, DwarfRegNum<[6]>;
++def R7   : MCS51Reg<7, "r7">, DwarfRegNum<[7]>;
+ 
+ // Register pairs let 16-bit values wait out DPTR clobbers in the callee-saved
+ // registers instead of in stack slots.
+@@ -63,30 +66,30 @@ class MCS51ImagPair<int index, MCS51ImagReg lo, MCS51ImagReg hi>
+   let SubRegIndices = [sub_lo, sub_hi];
+   let CoveredBySubRegs = 1;
+ }
+-def IM0 : MCS51ImagReg<48>;
+-def IM1 : MCS51ImagReg<49>;
+-def IM2 : MCS51ImagReg<50>;
+-def IM3 : MCS51ImagReg<51>;
+-def IM4 : MCS51ImagReg<52>;
+-def IM5 : MCS51ImagReg<53>;
+-def IM6 : MCS51ImagReg<54>;
+-def IM7 : MCS51ImagReg<55>;
+-def IM8 : MCS51ImagReg<56>;
+-def IM9 : MCS51ImagReg<57>;
+-def IM10 : MCS51ImagReg<58>;
+-def IM11 : MCS51ImagReg<59>;
+-def IM12 : MCS51ImagReg<60>;
+-def IM13 : MCS51ImagReg<61>;
+-def IM14 : MCS51ImagReg<62>;
+-def IM15 : MCS51ImagReg<63>;
+-def IM16 : MCS51ImagReg<64>;
+-def IM17 : MCS51ImagReg<65>;
+-def IM18 : MCS51ImagReg<66>;
+-def IM19 : MCS51ImagReg<67>;
+-def IM20 : MCS51ImagReg<68>;
+-def IM21 : MCS51ImagReg<69>;
+-def IM22 : MCS51ImagReg<70>;
+-def IM23 : MCS51ImagReg<71>;
++def IM0 : MCS51ImagReg<48>, DwarfRegNum<[32]>;
++def IM1 : MCS51ImagReg<49>, DwarfRegNum<[33]>;
++def IM2 : MCS51ImagReg<50>, DwarfRegNum<[34]>;
++def IM3 : MCS51ImagReg<51>, DwarfRegNum<[35]>;
++def IM4 : MCS51ImagReg<52>, DwarfRegNum<[36]>;
++def IM5 : MCS51ImagReg<53>, DwarfRegNum<[37]>;
++def IM6 : MCS51ImagReg<54>, DwarfRegNum<[38]>;
++def IM7 : MCS51ImagReg<55>, DwarfRegNum<[39]>;
++def IM8 : MCS51ImagReg<56>, DwarfRegNum<[40]>;
++def IM9 : MCS51ImagReg<57>, DwarfRegNum<[41]>;
++def IM10 : MCS51ImagReg<58>, DwarfRegNum<[42]>;
++def IM11 : MCS51ImagReg<59>, DwarfRegNum<[43]>;
++def IM12 : MCS51ImagReg<60>, DwarfRegNum<[44]>;
++def IM13 : MCS51ImagReg<61>, DwarfRegNum<[45]>;
++def IM14 : MCS51ImagReg<62>, DwarfRegNum<[46]>;
++def IM15 : MCS51ImagReg<63>, DwarfRegNum<[47]>;
++def IM16 : MCS51ImagReg<64>, DwarfRegNum<[48]>;
++def IM17 : MCS51ImagReg<65>, DwarfRegNum<[49]>;
++def IM18 : MCS51ImagReg<66>, DwarfRegNum<[50]>;
++def IM19 : MCS51ImagReg<67>, DwarfRegNum<[51]>;
++def IM20 : MCS51ImagReg<68>, DwarfRegNum<[52]>;
++def IM21 : MCS51ImagReg<69>, DwarfRegNum<[53]>;
++def IM22 : MCS51ImagReg<70>, DwarfRegNum<[54]>;
++def IM23 : MCS51ImagReg<71>, DwarfRegNum<[55]>;
+ def IP0 : MCS51ImagPair<0, IM0, IM1>;
+ def IP1 : MCS51ImagPair<1, IM2, IM3>;
+ def IP2 : MCS51ImagPair<2, IM4, IM5>;
+diff --git a/llvm/test/CodeGen/8051/debug-info-registers.ll b/llvm/test/CodeGen/8051/debug-info-registers.ll
+new file mode 100644
+index 000000000..378ac156d
+--- /dev/null
++++ b/llvm/test/CodeGen/8051/debug-info-registers.ll
+@@ -0,0 +1,39 @@
++; A variable in registers has a location, a register pair as two pieces. The
++; frame base is SP, and a local on the stack is below it.
++; RUN: llc -mtriple=mcs51 -O0 -filetype=obj %s -o %t.o
++; RUN: llvm-dwarfdump --verify %t.o
++; RUN: llvm-dwarfdump --debug-info %t.o | FileCheck %s
++
++; CHECK: DW_AT_frame_base (DW_OP_reg12 SP)
++; CHECK: DW_OP_regx IM0, DW_OP_piece 0x1, DW_OP_regx IM1, DW_OP_piece 0x1
++; CHECK-NEXT: DW_AT_name ("word")
++; CHECK: DW_AT_location (DW_OP_fbreg -3)
++; CHECK-NEXT: DW_AT_name ("local")
++
++target triple = "mcs51"
++
++declare void @use(ptr addrspace(1), i16)
++
++define void @f(i16 %word) !dbg !4 {
++  %local = alloca [4 x i8], addrspace(1)
++    #dbg_value(i16 %word, !8, !DIExpression(), !10)
++    #dbg_declare(ptr addrspace(1) %local, !9, !DIExpression(), !10)
++  call void @use(ptr addrspace(1) %local, i16 %word), !dbg !10
++  ret void, !dbg !10
++}
++
++!llvm.dbg.cu = !{!0}
++!llvm.module.flags = !{!2, !3}
++!0 = distinct !DICompileUnit(language: DW_LANG_C99, file: !1, emissionKind: FullDebug)
++!1 = !DIFile(filename: "f.c", directory: "/")
++!2 = !{i32 7, !"Dwarf Version", i32 5}
++!3 = !{i32 2, !"Debug Info Version", i32 3}
++!4 = distinct !DISubprogram(name: "f", scope: !1, file: !1, line: 1, type: !5, scopeLine: 1, spFlags: DISPFlagDefinition, unit: !0, retainedNodes: !7)
++!5 = !DISubroutineType(types: !6)
++!6 = !{null, !11}
++!7 = !{!8, !9}
++!8 = !DILocalVariable(name: "word", arg: 1, scope: !4, file: !1, line: 1, type: !11)
++!9 = !DILocalVariable(name: "local", scope: !4, file: !1, line: 2, type: !12)
++!10 = !DILocation(line: 3, column: 1, scope: !4)
++!11 = !DIBasicType(name: "word", size: 16, encoding: DW_ATE_unsigned)
++!12 = !DIBasicType(name: "four", size: 32, encoding: DW_ATE_unsigned)

@@ -1,0 +1,88 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Luke Lee <zekaizer@gmail.com>
+Date: Sat, 26 Dec 2026 15:21:21 +0900
+Subject: [PATCH] MCS51: Fail when LTO needs a function that is only left as
+ bitcode
+
+Code generation introduces calls to runtime functions that no input mentions,
+such as __udivsi3 for a division of u32. When an archive has the callee in
+bitcode, lld extracted the member after LTO had run. Nothing compiled it, its
+symbols became defined without a section, and the program called address 0
+without an error.
+
+The reference is an undefined symbol; -u makes the function part of LTO.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ lld/ELF/Driver.cpp                     | 13 +++++++++++
+ lld/test/ELF/lto/mcs51-late-runtime.ll | 30 ++++++++++++++++++++++++++
+ 2 files changed, 43 insertions(+)
+ create mode 100644 lld/test/ELF/lto/mcs51-late-runtime.ll
+
+diff --git a/lld/ELF/Driver.cpp b/lld/ELF/Driver.cpp
+index 50c5b7b51..72a44f35e 100644
+--- a/lld/ELF/Driver.cpp
++++ b/lld/ELF/Driver.cpp
+@@ -2807,6 +2807,7 @@ void LinkerDriver::compileBitcodeFiles(bool skipLinkedOutput) {
+   }
+ 
+   // Compile bitcode files and replace bitcode symbols.
++  const size_t numBitcodeFiles = ctx.bitcodeFiles.size();
+   lto.reset(new BitcodeCompiler(ctx));
+   lto->setBitcodeLibFuncs(bitcodeLibFuncs);
+   for (BitcodeFile *file : ctx.bitcodeFiles)
+@@ -2845,6 +2846,18 @@ void LinkerDriver::compileBitcodeFiles(bool skipLinkedOutput) {
+       }
+     ctx.objectFiles.push_back(obj);
+   }
++
++  // Code generation can introduce calls that no input mentions. When bitcode in
++  // an archive defines the callee, it is extracted only now, too late to be
++  // compiled, and its symbols would resolve to address 0.
++  for (BitcodeFile *file : ArrayRef(ctx.bitcodeFiles).drop_front(numBitcodeFiles))
++    for (Symbol *sym : file->getSymbols())
++      if (sym->file == file && sym->isUsedInRegularObj && sym->referenced)
++        Err(ctx) << "undefined symbol: " << sym
++                 << "\n>>> referenced by code that LTO generated"
++                 << "\n>>> defined in the bitcode " << file
++                 << ", which was not part of LTO; '-u " << sym->getName()
++                 << "' adds it";
+ }
+ 
+ // The --wrap option is a feature to rename symbols so that you can write
+diff --git a/lld/test/ELF/lto/mcs51-late-runtime.ll b/lld/test/ELF/lto/mcs51-late-runtime.ll
+new file mode 100644
+index 000000000..8ad3aa98f
+--- /dev/null
++++ b/lld/test/ELF/lto/mcs51-late-runtime.ll
+@@ -0,0 +1,30 @@
++; The code generator calls __udivsi3 for the division, which no symbol table of
++; the inputs mentions. Bitcode cannot be compiled any more at that point.
++; RUN: rm -rf %t && split-file %s %t && cd %t
++; RUN: llvm-as main.ll -o main.bc
++; RUN: llvm-as builtins.ll -o builtins.bc
++; RUN: llvm-ar rcs builtins.a builtins.bc
++
++;; The link fails, it does not call address 0.
++; RUN: not ld.lld -m elf32-mcs51 main.bc builtins.a -o c 2>&1 | FileCheck %s --check-prefix=ERR
++; ERR: error: undefined symbol: __udivsi3
++; ERR-NEXT: >>> referenced by code that LTO generated
++; ERR-NEXT: >>> defined in the bitcode builtins.a(builtins.bc), which was not part of LTO; '-u __udivsi3' adds it
++; RUN: ld.lld -m elf32-mcs51 -u __udivsi3 main.bc builtins.a -o d
++; RUN: llvm-objdump -d d | FileCheck %s --check-prefix=BC
++; BC: <__udivsi3>:
++; BC-NOT: lcall 0{{$}}
++
++;--- main.ll
++target datalayout = "e-p:16:8-p1:8:8-p2:8:8-p3:8:8-p4:16:8-p5:16:8-p6:8:8-p7:8:8-p8:32:8-A2-i1:8-i8:8-i16:8-i32:8-i64:8-f32:8-f64:8-n8:16"
++target triple = "mcs51"
++define i32 @_start(i32 %x) {
++  %r = udiv i32 %x, 10
++  ret i32 %r
++}
++;--- builtins.ll
++target datalayout = "e-p:16:8-p1:8:8-p2:8:8-p3:8:8-p4:16:8-p5:16:8-p6:8:8-p7:8:8-p8:32:8-A2-i1:8-i8:8-i16:8-i32:8-i64:8-f32:8-f64:8-n8:16"
++target triple = "mcs51"
++define weak hidden i32 @__udivsi3(i32 %a, i32 %b) {
++  ret i32 %a
++}

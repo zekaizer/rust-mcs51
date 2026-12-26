@@ -1,0 +1,121 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Luke Lee <zekaizer@gmail.com>
+Date: Sat, 26 Dec 2026 15:28:09 +0900
+Subject: [PATCH] MCS51: Drop the functions that nothing calls in LTO at -O0
+
+The linker sees the whole program, but at -O0 it compiled every function of the
+bitcode it had taken in, dead or not. That is memory the chip may not have, and
+a library function that this target cannot compile stopped the link of a program
+that never calls it. Higher levels drop dead functions already.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ lld/test/ELF/lto/mcs51-dead-function.ll      | 33 ++++++++++++++++++++
+ llvm/lib/Target/MCS51/CMakeLists.txt         |  2 ++
+ llvm/lib/Target/MCS51/MCS51TargetMachine.cpp | 12 +++++++
+ llvm/lib/Target/MCS51/MCS51TargetMachine.h   |  2 ++
+ 4 files changed, 49 insertions(+)
+ create mode 100644 lld/test/ELF/lto/mcs51-dead-function.ll
+
+diff --git a/lld/test/ELF/lto/mcs51-dead-function.ll b/lld/test/ELF/lto/mcs51-dead-function.ll
+new file mode 100644
+index 000000000..2f6ce3d1a
+--- /dev/null
++++ b/lld/test/ELF/lto/mcs51-dead-function.ll
+@@ -0,0 +1,33 @@
++; A linker that sees the whole program compiles only what the program can
++; reach, at -O0 too. A library holds functions that this target cannot compile,
++; and most programs do not call them.
++; RUN: llvm-as %s -o %t.bc
++; RUN: ld.lld -m elf32-mcs51 --lto-O0 %t.bc -o %t
++; RUN: llvm-nm %t | FileCheck %s
++; CHECK:      T _start
++; CHECK-NEXT: t used
++; CHECK-NOT:  dead
++
++target datalayout = "e-p:16:8-p1:8:8-p2:8:8-p3:8:8-p4:16:8-p5:16:8-p6:8:8-p7:8:8-p8:32:8-A2-i1:8-i8:8-i16:8-i32:8-i64:8-f32:8-f64:8-n8:16"
++target triple = "mcs51"
++
++declare void @llvm.trap()
++
++define void @_start() {
++  call void @used()
++  ret void
++}
++
++define hidden void @used() noinline optnone {
++  call void @llvm.trap()
++  ret void
++}
++
++define hidden void @dead() noinline optnone {
++  call void @dead_too()
++  ret void
++}
++
++define hidden void @dead_too() noinline optnone {
++  ret void
++}
+diff --git a/llvm/lib/Target/MCS51/CMakeLists.txt b/llvm/lib/Target/MCS51/CMakeLists.txt
+index 1f14a4983..528cc93e5 100644
+--- a/llvm/lib/Target/MCS51/CMakeLists.txt
++++ b/llvm/lib/Target/MCS51/CMakeLists.txt
+@@ -50,10 +50,12 @@ add_llvm_target(MCS51CodeGen
+   AsmPrinter
+   CodeGen
+   Core
++  IPO
+   MC
+   InstCombine
+   MCS51Desc
+   MCS51Info
++  Passes
+   SelectionDAG
+   Scalar
+   Support
+diff --git a/llvm/lib/Target/MCS51/MCS51TargetMachine.cpp b/llvm/lib/Target/MCS51/MCS51TargetMachine.cpp
+index a0eca40d6..b097866a1 100644
+--- a/llvm/lib/Target/MCS51/MCS51TargetMachine.cpp
++++ b/llvm/lib/Target/MCS51/MCS51TargetMachine.cpp
+@@ -30,9 +30,11 @@
+ #include "TargetInfo/MCS51TargetInfo.h"
+ #include "llvm/MC/TargetRegistry.h"
+ #include "llvm/PassRegistry.h"
++#include "llvm/Passes/PassBuilder.h"
+ #include "llvm/Support/CommandLine.h"
+ #include "llvm/Support/Compiler.h"
+ #include "llvm/Support/MathExtras.h"
++#include "llvm/Transforms/IPO/GlobalDCE.h"
+ #include "llvm/Transforms/Scalar.h"
+ #include "llvm/Transforms/InstCombine/InstCombine.h"
+ #include "llvm/Transforms/Utils.h"
+@@ -2918,6 +2920,16 @@ bool MCS51TargetMachine::addPassesToEmitFile(
+       PM, Out, DwoOut, FileType, DisableVerify, MMIWP);
+ }
+ 
++// At -O0, LTO keeps the functions that nothing calls. Drop them: a library may
++// hold code that this target cannot compile and the program does not use.
++void MCS51TargetMachine::registerPassBuilderCallbacks(PassBuilder &PB) {
++  PB.registerFullLinkTimeOptimizationLastEPCallback(
++      [](ModulePassManager &MPM, OptimizationLevel Level) {
++        if (Level == OptimizationLevel::O0)
++          MPM.addPass(GlobalDCEPass());
++      });
++}
++
+ TargetTransformInfo
+ MCS51TargetMachine::getTargetTransformInfo(const Function &F) const {
+   return TargetTransformInfo(std::make_unique<MCS51TTIImpl>(this, F));
+diff --git a/llvm/lib/Target/MCS51/MCS51TargetMachine.h b/llvm/lib/Target/MCS51/MCS51TargetMachine.h
+index e1cdd85d5..8085a333e 100644
+--- a/llvm/lib/Target/MCS51/MCS51TargetMachine.h
++++ b/llvm/lib/Target/MCS51/MCS51TargetMachine.h
+@@ -33,6 +33,8 @@ public:
+   createMachineFunctionInfo(BumpPtrAllocator &Allocator, const Function &F,
+                             const TargetSubtargetInfo *STI) const override;
+ 
++  void registerPassBuilderCallbacks(PassBuilder &PB) override;
++
+   bool addPassesToEmitFile(PassManagerBase &PM, raw_pwrite_stream &Out,
+                           raw_pwrite_stream *DwoOut, CodeGenFileType FileType,
+                           bool DisableVerify = true,

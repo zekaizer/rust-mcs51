@@ -1,0 +1,66 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Luke Lee <zekaizer@gmail.com>
+Date: Sat, 26 Dec 2026 15:13:01 +0900
+Subject: [PATCH] MCS51: Leave the labels inside functions out of the symbol
+ table
+
+The assembler keeps .L labels in code that the linker may shorten, and lld copied
+them into the image. llvm-objdump and llvm-symbolizer then took each of them for
+a new function. They are not referred to by name after the link, so drop them,
+as --discard-locals does.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ lld/ELF/Writer.cpp               | 4 ++++
+ lld/test/ELF/mcs51-debug-relax.s | 9 +++++++--
+ 2 files changed, 11 insertions(+), 2 deletions(-)
+
+diff --git a/lld/ELF/Writer.cpp b/lld/ELF/Writer.cpp
+index 2fb62c0b4..5e366c51b 100644
+--- a/lld/ELF/Writer.cpp
++++ b/lld/ELF/Writer.cpp
+@@ -416,8 +416,12 @@ static bool shouldKeepInSymtab(Ctx &ctx, const Defined &sym) {
+   // * --discard-locals is used.
+   // * The symbol is in a SHF_MERGE section, which is normally the reason for
+   //   the assembler keeping the .L symbol.
++  // * The target is MCS-51, whose assembler keeps the labels in code that the
++  //   linker may shorten. A label inside a function would end it for tools
++  //   that take the next symbol for the next function.
+   if (sym.getName().starts_with(".L") &&
+       (ctx.arg.discard == DiscardPolicy::Locals ||
++       ctx.arg.emachine == EM_8051 ||
+        (sym.section && (sym.section->flags & SHF_MERGE))))
+     return false;
+   // If --retain-symbols-file= is specified, keep in .symtab only listed symbols
+diff --git a/lld/test/ELF/mcs51-debug-relax.s b/lld/test/ELF/mcs51-debug-relax.s
+index f4eb3e7de..9c84d1ef9 100644
+--- a/lld/test/ELF/mcs51-debug-relax.s
++++ b/lld/test/ELF/mcs51-debug-relax.s
+@@ -5,6 +5,7 @@
+ # RUN: llvm-objdump -d %t | FileCheck %s --check-prefix=CODE
+ # RUN: llvm-objdump -s -j .debug_info -j .debug_loclists %t | FileCheck %s
+ # RUN: llvm-dwarfdump --debug-line %t | FileCheck %s --check-prefix=LINE
++# RUN: llvm-nm %t | FileCheck %s --check-prefix=SYM --implicit-check-not=.L
+ 
+         .text
+         .file   1 "a.c"
+@@ -40,9 +41,9 @@ b:      .byte   0
+ 
+ # CODE:      30: {{.*}} mov dptr, #256
+ # CODE-NEXT: 33: {{.*}} movx @dptr, a
+-# CODE:      34: {{.*}} inc dptr
++# CODE-NEXT: 34: {{.*}} inc dptr
+ # CODE-NEXT: 35: {{.*}} movx @dptr, a
+-# CODE:      36: {{.*}} ret
++# CODE-NEXT: 36: {{.*}} ret
+ 
+ # CHECK:      Contents of section .debug_info:
+ # CHECK-NEXT:  0000 36000700 00000201 05000000
+@@ -53,3 +54,7 @@ b:      .byte   0
+ # LINE-NEXT: 0x0000000000000034 2 0 1
+ # LINE-NEXT: 0x0000000000000036 3 0 1
+ # LINE-NEXT: 0x0000000000000037 3 0 1 {{.*}} end_sequence
++
++## The labels that the assembler keeps for relaxation do not cut the function
++## into pieces.
++# SYM: T _start

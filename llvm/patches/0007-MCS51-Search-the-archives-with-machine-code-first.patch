@@ -1,0 +1,79 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Luke Lee <zekaizer@gmail.com>
+Date: Sat, 26 Dec 2026 15:21:22 +0900
+Subject: [PATCH] MCS51: Search the archives with machine code first
+
+rustc names compiler_builtins, a library of bitcode, before the archives that a
+program or a target adds. It won over the hand-written runtime library for every
+function that both have: the result was larger, or, for calls that code
+generation introduces, the link failed. Order the members of archives so that
+those in machine code are found first. Nothing changes for a link without
+bitcode in archives.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ lld/ELF/Driver.cpp                     | 13 +++++++++++++
+ lld/test/ELF/lto/mcs51-late-runtime.ll | 20 +++++++++++++++++++-
+ 2 files changed, 32 insertions(+), 1 deletion(-)
+
+diff --git a/lld/ELF/Driver.cpp b/lld/ELF/Driver.cpp
+index 72a44f35e..248686253 100644
+--- a/lld/ELF/Driver.cpp
++++ b/lld/ELF/Driver.cpp
+@@ -3274,6 +3274,19 @@ template <class ELFT> void LinkerDriver::link(opt::InputArgList &args) {
+   for (StringRef name : ctx.arg.undefined)
+     ctx.symtab->addUnusedUndefined(name)->referenced = true;
+ 
++  // An 8051 runtime library in machine code is smaller than the same functions
++  // in the bitcode of Rust's compiler_builtins, which rustc puts in front, and
++  // it can still be extracted for calls that LTO introduces. So machine code
++  // comes first among the members of archives.
++  if (ctx.arg.emachine == EM_8051) {
++    auto isLazyBitcode = [](const std::unique_ptr<InputFile> &f) {
++      return f->lazy && isa<BitcodeFile>(f.get());
++    };
++    std::stable_partition(llvm::find_if(files, isLazyBitcode), files.end(),
++                          [](const std::unique_ptr<InputFile> &f) {
++                            return f->lazy && isa<ELFFileBase>(f.get());
++                          });
++  }
+   parseFiles(ctx, files);
+ 
+   // Create dynamic sections for dynamic linking and static PIE.
+diff --git a/lld/test/ELF/lto/mcs51-late-runtime.ll b/lld/test/ELF/lto/mcs51-late-runtime.ll
+index 8ad3aa98f..aeb0a302a 100644
+--- a/lld/test/ELF/lto/mcs51-late-runtime.ll
++++ b/lld/test/ELF/lto/mcs51-late-runtime.ll
+@@ -3,9 +3,21 @@
+ ; RUN: rm -rf %t && split-file %s %t && cd %t
+ ; RUN: llvm-as main.ll -o main.bc
+ ; RUN: llvm-as builtins.ll -o builtins.bc
++; RUN: llvm-mc -triple=mcs51 -filetype=obj runtime.s -o runtime.o
+ ; RUN: llvm-ar rcs builtins.a builtins.bc
++; RUN: llvm-ar rcs runtime.a runtime.o
+ 
+-;; The link fails, it does not call address 0.
++;; Machine code wins over bitcode, whatever the order of the archives.
++; RUN: ld.lld -m elf32-mcs51 main.bc builtins.a runtime.a -o a
++; RUN: llvm-objdump -d a | FileCheck %s
++; RUN: ld.lld -m elf32-mcs51 runtime.a builtins.a main.bc -o b
++; RUN: llvm-objdump -d b | FileCheck %s
++; CHECK: <__udivsi3>:
++; CHECK-NEXT: mov a, #66
++; CHECK-NEXT: ret
++; CHECK-NOT: lcall 0{{$}}
++
++;; Without it the link fails, it does not call address 0.
+ ; RUN: not ld.lld -m elf32-mcs51 main.bc builtins.a -o c 2>&1 | FileCheck %s --check-prefix=ERR
+ ; ERR: error: undefined symbol: __udivsi3
+ ; ERR-NEXT: >>> referenced by code that LTO generated
+@@ -28,3 +40,9 @@ target triple = "mcs51"
+ define weak hidden i32 @__udivsi3(i32 %a, i32 %b) {
+   ret i32 %a
+ }
++;--- runtime.s
++.section .text.__udivsi3,"ax",@progbits
++.globl __udivsi3
++__udivsi3:
++  mov a, #0x42
++  ret

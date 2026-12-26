@@ -1,0 +1,60 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Luke Lee <zekaizer@gmail.com>
+Date: Sat, 26 Dec 2026 15:21:41 +0900
+Subject: [PATCH] MCS51: Test that a program that does not fit fails to link
+
+The message names the region and the excess, for each of the memories and for the
+initial values that are loaded behind the code.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ lld/test/ELF/mcs51-region-overflow.s | 40 ++++++++++++++++++++++++++++
+ 1 file changed, 40 insertions(+)
+ create mode 100644 lld/test/ELF/mcs51-region-overflow.s
+
+diff --git a/lld/test/ELF/mcs51-region-overflow.s b/lld/test/ELF/mcs51-region-overflow.s
+new file mode 100644
+index 000000000..8f0b69c36
+--- /dev/null
++++ b/lld/test/ELF/mcs51-region-overflow.s
+@@ -0,0 +1,40 @@
++# A program that does not fit fails to link; the message names the region and
++# how many bytes are too many.
++# RUN: rm -rf %t && split-file %s %t && cd %t
++# RUN: llvm-mc -triple=mcs51 -filetype=obj a.s -o a.o
++# RUN: not ld.lld -m elf32-mcs51 -T a.ld a.o -o out 2>&1 | FileCheck %s --implicit-check-not=error:
++# CHECK-DAG: error: section '.text' will not fit in region 'CODE': overflowed by 1 bytes
++# CHECK-DAG: error: section '.bss' will not fit in region 'XRAM': overflowed by 2 bytes
++# CHECK-DAG: error: section '.iram' will not fit in region 'IRAM': overflowed by 3 bytes
++# CHECK-DAG: error: section '.bits' will not fit in region 'BITS': overflowed by 4 bytes
++## The initial values of .data do not fit behind .text.
++# CHECK-DAG: error: section '.data' will not fit in region 'CODE': overflowed by 3 bytes
++# RUN: not ls out
++
++#--- a.s
++.text
++.globl _start
++_start:
++  .zero 17
++.section .mcs51.xdata.init,"aw",@progbits
++  .zero 2
++.section .mcs51.xdata.bss,"aw",@nobits
++  .zero 16
++.section .mcs51.data2.bss,"aw",@nobits
++  .zero 19
++.section .mcs51.bit.bss,"aw",@nobits
++  .zero 20
++#--- a.ld
++MEMORY {
++  CODE (rx) : ORIGIN = 0, LENGTH = 16
++  XRAM (rw) : ORIGIN = 0, LENGTH = 16
++  IRAM (rw) : ORIGIN = 0, LENGTH = 16
++  BITS (rw) : ORIGIN = 0, LENGTH = 16
++}
++SECTIONS {
++  .text : { *(.text) } > CODE
++  .data : { *(.mcs51.xdata.init) } > XRAM AT> CODE
++  .bss (NOLOAD) : { *(.mcs51.xdata.bss) } > XRAM
++  .iram (NOLOAD) : { *(.mcs51.data2.bss) } > IRAM
++  .bits (NOLOAD) : { *(.mcs51.bit.bss) } > BITS
++}
