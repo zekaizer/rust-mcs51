@@ -175,9 +175,13 @@ impl<D: Device> Machine<D> {
     ///
     /// # Panics
     ///
-    /// If `config` has more than 256 bytes of internal RAM, an interrupt above 31 or a [`Bit`] that is none.
+    /// If `config` has more than 256 bytes of internal RAM, an oscillator of 0 Hz, an instruction that takes no time,
+    /// an interrupt above 31 or a [`Bit`] that is none.
     pub fn new(config: Config, device: D) -> Self {
         assert!(config.iram_size <= 256, "an 8051 has at most 256 bytes of internal RAM");
+        assert!(config.oscillator_hz > 0, "an oscillator of 0 Hz gives no time");
+        let lengths = config.cycles.iter().map(|cycles| u32::from(*cycles) * config.clocks_per_cycle);
+        assert!(lengths.min() > Some(0), "an instruction that takes no time never ends a run");
         for interrupt in &config.interrupts {
             assert!(interrupt.number < 32, "the interrupt {} is above 31", interrupt.number);
             for bit in [Some(interrupt.enable), interrupt.priority].into_iter().flatten() {
@@ -388,6 +392,11 @@ mod tests {
         let new = |config| std::panic::catch_unwind(|| Machine::new(config, ()));
         let refuses =
             |iram_size, interrupt| new(Config { iram_size, interrupts: vec![interrupt], ..Config::default() }).is_err();
+        assert!(new(Config { oscillator_hz: 0, ..Config::default() }).is_err());
+        assert!(new(Config { clocks_per_cycle: 0, ..Config::default() }).is_err());
+        let mut cycles = Config::default().cycles;
+        cycles[0x80] = 0;
+        assert!(new(Config { cycles, ..Config::default() }).is_err());
         assert!(!refuses(256, interrupt));
         assert!(refuses(257, interrupt));
         assert!(refuses(256, Interrupt { number: 32, ..interrupt }));
