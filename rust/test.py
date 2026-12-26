@@ -359,6 +359,54 @@ class Crate(unittest.TestCase):
         self.assertEqual((folder / 'app.bin').read_bytes().hex(' '), '75 81 47 02 00 06 75 90 55 80 fe')
 
 
+class Tasks(unittest.TestCase):
+    """`#[mcs51::task]` with the linker, which places the stacks."""
+
+    # OUT gets what each says in its turn: 0x81, 1, 0x82, 2 and so on. Everyone waits in `turns`, which has locals.
+    SOURCE = '''
+        use mcs51::task::Task;
+        #[unsafe(no_mangle)] static mut OUT: [u8; 8] = [0; 8];
+        mcs51::place! { static COUNT: Idata<u8>; }
+        fn turns(first: u8, other: Task<blink>) {
+            let mut numbers = [first; 4];
+            for (number, i) in numbers.iter_mut().zip(0..) { *number += i; }
+            for i in COUNT.read() & 0..4 {
+                let n = COUNT.read();
+                unsafe { (&raw mut OUT).cast::<u8>().add(n.into()).write_volatile(numbers[usize::from(i)]) };
+                COUNT.write(n + 1);
+                unsafe { other.switch() }
+            }
+        }
+        #[mcs51::task]
+        fn blink(main: Task<blink>) -> ! { turns(1, main); loop { unsafe { main.switch() } } }
+        #[mcs51::entry]
+        fn main(blink: Task<blink>) -> ! { turns(0x81, blink); loop {} }'''
+    TURNS = bytes([0x81, 1, 0x82, 2, 0x83, 3, 0x84, 4])
+
+    def build(self, profile):
+        return Crate.project(self, self.SOURCE, profile).build()
+
+    # Waits for the backend (the record `task blink`) and for mcs51-ld (the stack and the section `.mcs51.task.blink`).
+    @unittest.expectedFailure
+    def test_they_take_turns(self):
+        folder = self.build('ram = "idata"\n')
+        self.assertEqual(emulate(folder / 'app.hex', 'OUT', 8), self.TURNS)
+        self.assertRegex((folder / 'app.size').read_text(), r'the task blink needs \d+')
+
+    # Waits for the same, and for places in XDATA that take a task for a caller of its own.
+    @unittest.expectedFailure
+    def test_locals_of_a_function_that_two_of_them_call(self):
+        folder = self.build('')
+        self.assertEqual(simulate_symbol(folder / 'app.hex', 'OUT', 8), self.TURNS)
+
+    # Waits for the same as the first.
+    @unittest.expectedFailure
+    def test_the_stack_that_the_profile_names(self):
+        folder = self.build('ram = "idata"\n[tasks.blink]\nrange = [0xc0, 0xff]\n')
+        self.assertEqual(emulate(folder / 'app.hex', 'OUT', 8), self.TURNS)
+        self.assertRegex((folder / 'app.size').read_text(), r'stack: 64 bytes, 0xc0 to 0xff; the task blink needs \d+')
+
+
 class Linking(unittest.TestCase):
     def project(self, profile, body='out(1);', items=''):
         files = {'src/main.rs': program(body, items)}
