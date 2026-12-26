@@ -1,0 +1,103 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Luke Lee <zekaizer@gmail.com>
+Date: Sat, 26 Dec 2026 15:39:37 +0900
+Subject: [PATCH] MCS51: Do not move volatile reads to an outlined comparison
+
+The outlined comparison of two volatile 32-bit values reads them where the
+comparison is. Accesses between the reads and the comparison came first, and
+operands that were read in the other order changed places.
+
+Outline only when nothing that a device can see comes in between.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ llvm/lib/Target/MCS51/MCS51TargetMachine.cpp  | 14 +++++++
+ .../CodeGen/8051/volatile-compare-order.ll    | 39 +++++++++++++++++++
+ 2 files changed, 53 insertions(+)
+ create mode 100644 llvm/test/CodeGen/8051/volatile-compare-order.ll
+
+diff --git a/llvm/lib/Target/MCS51/MCS51TargetMachine.cpp b/llvm/lib/Target/MCS51/MCS51TargetMachine.cpp
+index 1bf416a18..58f49030e 100644
+--- a/llvm/lib/Target/MCS51/MCS51TargetMachine.cpp
++++ b/llvm/lib/Target/MCS51/MCS51TargetMachine.cpp
+@@ -179,6 +179,15 @@ public:
+     return Helper;
+   }
+ 
++  /// Whether nothing that a device can see comes between two instructions.
++  static bool isNextAccess(const Instruction *From, const Instruction *To) {
++    const Instruction *I = From->getNextNode();
++    while (I && I != To && !I->mayReadOrWriteMemory() &&
++           !I->mayHaveSideEffects())
++      I = I->getNextNode();
++    return I == To;
++  }
++
+   static bool outlineSentinelCompare(Function &F) {
+     if (F.size() != 3)
+       return false;
+@@ -257,7 +266,9 @@ public:
+         return false;
+       Continue = Successor;
+     }
++    // The helper reads RHS only when LHS is not the largest value.
+     if (!Continue || Continue == Entry || Join == Entry ||
++        LHS->getParent() != Entry || RHS->getParent() != Continue ||
+         pred_size(Join) != 2 || Result->getNumIncomingValues() != 2 ||
+         !isa<UncondBrInst>(Continue->getTerminator()) ||
+         cast<UncondBrInst>(Continue->getTerminator())->getSuccessor(0) != Join)
+@@ -337,6 +348,9 @@ public:
+       if (!LHSPtrTy || !RHSPtrTy || LHSPtrTy->getAddressSpace() != 4 ||
+           RHSPtrTy->getAddressSpace() != 4)
+         continue;
++      // The helper reads LHS and then RHS at the place of the comparison.
++      if (!isNextAccess(LHS, RHS) || !isNextAccess(RHS, Cmp))
++        continue;
+ 
+       Function *Helper = getOrCreateHelper(*F.getParent());
+       IRBuilder<> Builder(Cmp);
+diff --git a/llvm/test/CodeGen/8051/volatile-compare-order.ll b/llvm/test/CodeGen/8051/volatile-compare-order.ll
+new file mode 100644
+index 000000000..a668f617a
+--- /dev/null
++++ b/llvm/test/CodeGen/8051/volatile-compare-order.ll
+@@ -0,0 +1,39 @@
++; RUN: llc -mtriple=mcs51 -O2 -verify-machineinstrs < %s | FileCheck %s
++
++; The helper that compares two volatile words reads them itself. It can replace
++; the reads only when they are the last accesses before the comparison, in the
++; order of its operands.
++
++; CHECK-LABEL: between:
++; CHECK-NOT: lcall
++; CHECK-COUNT-8: movx a, @dptr
++; CHECK: movx @dptr, a
++; CHECK-NOT: movx
++; CHECK: ret
++define i1 @between(ptr addrspace(4) %x, ptr addrspace(4) %y) {
++  %a = load volatile i32, ptr addrspace(4) %x, align 1
++  %b = load volatile i32, ptr addrspace(4) %y, align 1
++  store volatile i8 1, ptr addrspace(4) inttoptr (i16 32768 to ptr addrspace(4)), align 1
++  %c = icmp ult i32 %a, %b
++  ret i1 %c
++}
++
++; CHECK-LABEL: swapped:
++; CHECK-NOT: lcall
++; CHECK-COUNT-8: movx a, @dptr
++; CHECK: ret
++define i1 @swapped(ptr addrspace(4) %x, ptr addrspace(4) %y) {
++  %b = load volatile i32, ptr addrspace(4) %y, align 1
++  %a = load volatile i32, ptr addrspace(4) %x, align 1
++  %c = icmp ult i32 %a, %b
++  ret i1 %c
++}
++
++; CHECK-LABEL: adjacent:
++; CHECK: lcall __mcs51_xdata_ult32
++define i1 @adjacent(ptr addrspace(4) %x, ptr addrspace(4) %y) {
++  %a = load volatile i32, ptr addrspace(4) %x, align 1
++  %b = load volatile i32, ptr addrspace(4) %y, align 1
++  %c = icmp ult i32 %a, %b
++  ret i1 %c
++}

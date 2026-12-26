@@ -1,0 +1,270 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Luke Lee <zekaizer@gmail.com>
+Date: Sat, 26 Dec 2026 15:30:26 +0900
+Subject: [PATCH] MCS51: Take interrupt handlers from sections .mcs51.vector.N
+
+rustc has neither an interrupt calling convention nor function attributes
+for this target. It does pass statics through unchanged, and `#[used]` and
+`link_section` are ordinary Rust:
+
+    #[used]
+    #[unsafe(link_section = ".mcs51.vector.1")]
+    static VECTOR: extern "C" fn() = tick;
+
+The function whose address such a constant holds becomes the handler. When
+it has other uses or is defined elsewhere, a new handler calls it. The name
+of the constant stays, as another name of the handler, because rustc uses
+it to get a member of an archive linked.
+
+The section of a vector is kept without the help of the linker script, and
+the number can be up to 31.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ llvm/lib/Target/MCS51/MCS51AsmPrinter.cpp    |  8 +-
+ llvm/lib/Target/MCS51/MCS51Interrupt.cpp     | 77 +++++++++++++++++++-
+ llvm/lib/Target/MCS51/MCS51TargetMachine.cpp |  1 +
+ llvm/lib/Target/MCS51/MCS51TargetMachine.h   |  1 +
+ llvm/test/CodeGen/8051/interrupt-vector.ll   | 77 ++++++++++++++++++++
+ 5 files changed, 160 insertions(+), 4 deletions(-)
+ create mode 100644 llvm/test/CodeGen/8051/interrupt-vector.ll
+
+diff --git a/llvm/lib/Target/MCS51/MCS51AsmPrinter.cpp b/llvm/lib/Target/MCS51/MCS51AsmPrinter.cpp
+index 8bab5c89d..46c7d3321 100644
+--- a/llvm/lib/Target/MCS51/MCS51AsmPrinter.cpp
++++ b/llvm/lib/Target/MCS51/MCS51AsmPrinter.cpp
+@@ -132,15 +132,17 @@ public:
+             "MCS-51 interrupt handlers must reside in common flash");
+       StringRef Vector = F.getFnAttribute("interrupt").getValueAsString();
+       unsigned Number = 0;
+-      if (Vector.getAsInteger(10, Number) || Number > 17)
+-        report_fatal_error("invalid MCS-51 interrupt vector number");
++      if (Vector.getAsInteger(10, Number) || Number > 31)
++        report_fatal_error("'" + F.getName() + "': interrupt '" + Vector +
++                               "' is not a number from 0 to 31",
++                           /*gen_crash_diag=*/false);
+ 
+       MCSection *SavedSection = OutStreamer->getCurrentSectionOnly();
+       SmallString<32> SectionName;
+       raw_svector_ostream(SectionName) << ".mcs51.vector." << Number;
+       MCSection *VectorSection = OutContext.getELFSection(
+           SectionName, ELF::SHT_PROGBITS,
+-          ELF::SHF_ALLOC | ELF::SHF_EXECINSTR);
++          ELF::SHF_ALLOC | ELF::SHF_EXECINSTR | ELF::SHF_GNU_RETAIN);
+       OutStreamer->switchSection(VectorSection);
+       MCInst Jump;
+       Jump.setOpcode(MCS51::LJMP);
+diff --git a/llvm/lib/Target/MCS51/MCS51Interrupt.cpp b/llvm/lib/Target/MCS51/MCS51Interrupt.cpp
+index 324251f94..6bad75e28 100644
+--- a/llvm/lib/Target/MCS51/MCS51Interrupt.cpp
++++ b/llvm/lib/Target/MCS51/MCS51Interrupt.cpp
+@@ -8,6 +8,8 @@
+ //
+ // A function with the attribute "interrupt"="N" serves interrupt N: it returns
+ // with RETI, keeps every register, and the slot of vector N gets a jump to it.
++// A constant that holds the address of an ordinary function in the section
++// .mcs51.vector.N asks for the same, for languages without the attribute.
+ //
+ //===----------------------------------------------------------------------===//
+ 
+@@ -16,12 +18,81 @@
+ #include "llvm/CodeGen/MachineFrameInfo.h"
+ #include "llvm/CodeGen/MachineFunctionPass.h"
+ #include "llvm/CodeGen/MachineInstrBuilder.h"
+-#include "llvm/IR/Function.h"
++#include "llvm/IR/IRBuilder.h"
++#include "llvm/IR/Module.h"
++#include "llvm/Transforms/Utils/ModuleUtils.h"
+ #include <bitset>
+ 
+ using namespace llvm;
+ 
+ namespace {
++class MCS51InterruptVectors final : public ModulePass {
++public:
++  static char ID;
++  MCS51InterruptVectors() : ModulePass(ID) {}
++  StringRef getPassName() const override { return "MCS-51 interrupt vectors"; }
++
++  bool runOnModule(Module &M) override {
++    // The loop replaces llvm.used and removes the constants.
++    SmallVector<GlobalVariable *> Vectors;
++    for (GlobalVariable &GV : M.globals())
++      if (GV.getSection().starts_with(".mcs51.vector.") && !GV.isDeclaration())
++        Vectors.push_back(&GV);
++    for (GlobalVariable *Vector : Vectors) {
++      GlobalVariable &GV = *Vector;
++      StringRef Number = GV.getSection().drop_front(strlen(".mcs51.vector."));
++      Constant *Value = GV.getInitializer();
++      while (Value->getType()->isAggregateType() &&
++             Value->getAggregateElement(0u) && !Value->getAggregateElement(1u))
++        Value = Value->getAggregateElement(0u);
++      auto *Handler = dyn_cast<Function>(Value->stripPointerCastsAndAliases());
++      if (!Handler || !Handler->getReturnType()->isVoidTy() ||
++          Handler->arg_size() || Handler->isVarArg())
++        report_fatal_error("'" + GV.getName() + "' in section " +
++                               GV.getSection() +
++                               " must hold the address of a function without "
++                               "arguments and result",
++                           /*gen_crash_diag=*/false);
++
++      removeFromUsedLists(M, [&](Constant *C) {
++        return C->stripPointerCasts() == &GV;
++      });
++      GV.removeDeadConstantUsers();
++      if (!GV.use_empty())
++        report_fatal_error("'" + GV.getName() + "' in section " +
++                               GV.getSection() + " is not data: the program "
++                               "cannot use it",
++                           /*gen_crash_diag=*/false);
++      GV.setInitializer(nullptr);
++      Value->removeDeadConstantUsers();
++
++      // Nothing else can call a local function without other uses, so it becomes
++      // the handler. Any other stays callable, and the handler calls it.
++      Function *Entry = Handler;
++      if (!Handler->hasLocalLinkage() || !Handler->use_empty()) {
++        Entry = Function::Create(Handler->getFunctionType(),
++                                 GlobalValue::InternalLinkage,
++                                 "__mcs51_interrupt_" + Number, M);
++        Entry->setAttributes(Handler->getAttributes());
++        IRBuilder<> B(BasicBlock::Create(M.getContext(), "", Entry));
++        B.CreateCall(Handler)->setCallingConv(Handler->getCallingConv());
++        B.CreateRetVoid();
++      } else {
++        // Compiled last, it knows what the functions it calls change.
++        M.getFunctionList().splice(M.end(), M.getFunctionList(),
++                                   Handler->getIterator());
++      }
++      Entry->addFnAttr("interrupt", Number);
++      // Another object may name the constant to get this one linked.
++      if (!GV.hasLocalLinkage())
++        GlobalAlias::create(GV.getLinkage(), "", Entry)->takeName(&GV);
++      GV.eraseFromParent();
++    }
++    return !Vectors.empty();
++  }
++};
++char MCS51InterruptVectors::ID = 0;
++
+ /// Direct addresses of registers: R0-R7 of bank 0, the imaginary registers and
+ /// the special function registers that hold compiler state.
+ using RegisterBytes = std::bitset<256>;
+@@ -183,6 +254,10 @@ public:
+ char MCS51InterruptSaves::ID = 0;
+ } // namespace
+ 
++ModulePass *llvm::createMCS51InterruptVectorsPass() {
++  return new MCS51InterruptVectors();
++}
++
+ FunctionPass *llvm::createMCS51InterruptSavesPass() {
+   return new MCS51InterruptSaves();
+ }
+diff --git a/llvm/lib/Target/MCS51/MCS51TargetMachine.cpp b/llvm/lib/Target/MCS51/MCS51TargetMachine.cpp
+index 743015338..90515d2bd 100644
+--- a/llvm/lib/Target/MCS51/MCS51TargetMachine.cpp
++++ b/llvm/lib/Target/MCS51/MCS51TargetMachine.cpp
+@@ -2827,6 +2827,7 @@ public:
+   }
+ 
+   void addIRPasses() override {
++    addPass(createMCS51InterruptVectorsPass());
+     addPass(createMCS51CodeConstantEscapePass());
+     addPass(createMCS51OverlayPass());
+     addPass(createMCS51StackAddressLoweringPass());
+diff --git a/llvm/lib/Target/MCS51/MCS51TargetMachine.h b/llvm/lib/Target/MCS51/MCS51TargetMachine.h
+index 315619dd4..b71923030 100644
+--- a/llvm/lib/Target/MCS51/MCS51TargetMachine.h
++++ b/llvm/lib/Target/MCS51/MCS51TargetMachine.h
+@@ -52,6 +52,7 @@ FunctionPass *createMCS51StackAddressLoweringPass();
+ FunctionPass *createMCS51ClassicStackEscapeDiagnosticPass(bool HasAlias);
+ ModulePass *createMCS51OverlayPass();
+ ModulePass *createMCS51CodeConstantEscapePass();
++ModulePass *createMCS51InterruptVectorsPass();
+ FunctionPass *createMCS51InterruptSavesPass();
+ void initializeMCS51AsmPrinterPass(PassRegistry &PR);
+ void initializeMCS51DAGToDAGISelLegacyPass(PassRegistry &PR);
+diff --git a/llvm/test/CodeGen/8051/interrupt-vector.ll b/llvm/test/CodeGen/8051/interrupt-vector.ll
+new file mode 100644
+index 000000000..4b54fe89b
+--- /dev/null
++++ b/llvm/test/CodeGen/8051/interrupt-vector.ll
+@@ -0,0 +1,77 @@
++; RUN: split-file %s %t
++; RUN: llc -mtriple=mcs51 -verify-machineinstrs -o - %t/good.ll | FileCheck %s
++; RUN: not llc -mtriple=mcs51 -o - %t/arguments.ll 2>&1 | FileCheck %s --check-prefix=ARGUMENTS
++; RUN: not llc -mtriple=mcs51 -o - %t/number.ll 2>&1 | FileCheck %s --check-prefix=NUMBER
++; RUN: not llc -mtriple=mcs51 -o - %t/read.ll 2>&1 | FileCheck %s --check-prefix=READ
++
++; The address of an ordinary function in a section .mcs51.vector.N makes the
++; function the handler of interrupt N.
++
++;--- good.ll
++@v0 = internal constant <{ ptr }> <{ ptr @only }>, section ".mcs51.vector.0"
++@llvm.compiler.used = appending global [4 x ptr] [ptr @v0, ptr @v1, ptr @v2, ptr @v3], section "llvm.metadata"
++@v1 = constant ptr @shared, section ".mcs51.vector.1"
++@v2 = internal constant ptr @shared, section ".mcs51.vector.2"
++@v3 = internal constant ptr @elsewhere, section ".mcs51.vector.31"
++@flag = global i8 0
++
++define internal void @only() {
++  store volatile i8 0, ptr @flag
++  ret void
++}
++define internal void @shared() {
++  store volatile i8 1, ptr @flag
++  ret void
++}
++declare void @elsewhere()
++
++; CHECK-LABEL: shared:
++; CHECK: {{^}} ret{{$}}
++
++; CHECK-LABEL: only:
++; CHECK: reti
++; CHECK: .section .mcs51.vector.0,"axR",@progbits
++; CHECK-NEXT: ljmp only
++
++; CHECK-LABEL: __mcs51_interrupt_1:
++; CHECK: lcall shared
++; CHECK: reti
++; CHECK: .section .mcs51.vector.1,"axR",@progbits
++; CHECK-NEXT: ljmp __mcs51_interrupt_1
++
++; CHECK-LABEL: __mcs51_interrupt_2:
++; CHECK: lcall shared
++; CHECK: reti
++
++; CHECK-LABEL: __mcs51_interrupt_31:
++; CHECK: lcall elsewhere
++; CHECK: reti
++; CHECK: .section .mcs51.vector.31,"axR",@progbits
++
++; Another object can name the constant to get this one linked.
++; CHECK: .globl v1
++; CHECK: v1 = __mcs51_interrupt_1
++
++;--- arguments.ll
++@v = constant ptr @h, section ".mcs51.vector.1"
++define void @h(i8 %x) {
++  ret void
++}
++; ARGUMENTS: 'v' in section .mcs51.vector.1 must hold the address of a function without arguments and result
++
++;--- number.ll
++@v = constant ptr @h, section ".mcs51.vector.32"
++define void @h() {
++  ret void
++}
++; NUMBER: interrupt '32' is not a number from 0 to 31
++
++;--- read.ll
++@v = constant ptr @h, section ".mcs51.vector.1"
++define void @h() {
++  ret void
++}
++define ptr @get() {
++  ret ptr @v
++}
++; READ: 'v' in section .mcs51.vector.1 is not data

@@ -1,0 +1,323 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Luke Lee <zekaizer@gmail.com>
+Date: Sat, 26 Dec 2026 15:18:12 +0900
+Subject: [PATCH] MCS51: Keep a byte result while the frame is released
+
+A function with more than 5 bytes of locals that returned a constant
+returned SP: the constant was loaded before the epilogue, and the epilogue
+releases such a frame through A. A result in a callee-saved register was
+copied to A before the pops, and dead code elimination removed the copy,
+because POP_DIRECT claimed to change A whatever it popped.
+
+Load a constant after the epilogue, let the epilogue keep A when the return
+reads it, and list what a pop changes on the instruction itself.
+
+corpus/cases/ctest: 26211 -> 26185 bytes of code.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ llvm/lib/Target/MCS51/MCS51FrameLowering.cpp  | 75 ++++++++-----------
+ llvm/lib/Target/MCS51/MCS51ISelLowering.cpp   |  8 --
+ llvm/lib/Target/MCS51/MCS51InstrInfo.cpp      | 10 +++
+ llvm/lib/Target/MCS51/MCS51InstrInfo.td       |  5 +-
+ llvm/test/CodeGen/8051/add-i8.c               |  2 -
+ .../CodeGen/8051/interrupt-epilogue-order.c   |  3 +-
+ llvm/test/CodeGen/8051/return-after-frame.ll  | 51 +++++++++++++
+ llvm/test/CodeGen/8051/spill-i8.ll            |  5 +-
+ 8 files changed, 101 insertions(+), 58 deletions(-)
+ create mode 100644 llvm/test/CodeGen/8051/return-after-frame.ll
+
+diff --git a/llvm/lib/Target/MCS51/MCS51FrameLowering.cpp b/llvm/lib/Target/MCS51/MCS51FrameLowering.cpp
+index 68554d8b4..11787bee1 100644
+--- a/llvm/lib/Target/MCS51/MCS51FrameLowering.cpp
++++ b/llvm/lib/Target/MCS51/MCS51FrameLowering.cpp
+@@ -198,14 +198,14 @@ bool MCS51FrameLowering::restoreCalleeSavedRegisters(
+ static void emitStackAdjustment(MachineBasicBlock &MBB,
+                                 MachineBasicBlock::iterator I,
+                                 const TargetInstrInfo &TII, uint64_t Amount,
+-                                bool Deallocate, bool PreserveA = false) {
++                                bool Deallocate, bool ALive = false) {
+   if (Amount > 255)
+     report_fatal_error(
+         "MCS-51 stack frame exceeds 255-byte stack address space");
+ 
+-  // Keep small frames as straight-line INC/DEC instructions. A fixed SFR
+-  // update avoids code growth proportional to larger frames.
+-  if (Amount <= (Deallocate ? 5 : 3)) {
++  // Keep small frames as straight-line INC/DEC instructions. The SFR update of
++  // larger ones takes 6 bytes, and 2 more to keep A.
++  if (Amount <= (ALive ? 4 : 3)) {
+     for (uint64_t N = 0; N != Amount; ++N)
+       BuildMI(MBB, I, DebugLoc(), TII.get(Deallocate ? MCS51::DEC_DIRECT
+                                                      : MCS51::INC_DIRECT))
+@@ -218,6 +218,11 @@ static void emitStackAdjustment(MachineBasicBlock &MBB,
+ 
+   MachineInstr::MIFlag FrameFlag = Deallocate ? MachineInstr::FrameDestroy
+                                               : MachineInstr::FrameSetup;
++  // R0 is free at a return: it neither holds a result nor belongs to the
++  // caller.
++  if (ALive)
++    BuildMI(MBB, I, DebugLoc(), TII.get(MCS51::MOV_RN_A), MCS51::R0)
++        .setMIFlag(FrameFlag);
+   BuildMI(MBB, I, DebugLoc(), TII.get(MCS51::MOV_A_SP), MCS51::A)
+       .setMIFlag(FrameFlag);
+   BuildMI(MBB, I, DebugLoc(), TII.get(MCS51::ADD_A_IMM), MCS51::A)
+@@ -225,22 +230,10 @@ static void emitStackAdjustment(MachineBasicBlock &MBB,
+                          : static_cast<int64_t>(Amount))
+       .setMIFlag(FrameFlag);
+   BuildMI(MBB, I, DebugLoc(), TII.get(MCS51::MOV_SP_A)).setMIFlag(FrameFlag);
+-  if (Deallocate && PreserveA) {
+-    // A may hold the function's return value. After releasing the frame, a
+-    // balanced push/pop preserves A without disturbing the caller's stack.
+-    // FrameDestroy describes the net adjustment even though the balanced
+-    // push/pop leaves SP unchanged.
+-    BuildMI(MBB, I, DebugLoc(), TII.get(MCS51::PUSH_DIRECT))
+-        .addImm(0xe0)
+-        .addReg(MCS51::SP, RegState::ImplicitDefine)
+-        .addReg(MCS51::SP, RegState::Implicit)
+-        .setMIFlag(MachineInstr::FrameDestroy);
+-    BuildMI(MBB, I, DebugLoc(), TII.get(MCS51::POP_DIRECT))
+-        .addImm(0xe0)
+-        .addReg(MCS51::SP, RegState::ImplicitDefine)
+-        .addReg(MCS51::SP, RegState::Implicit)
+-        .setMIFlag(MachineInstr::FrameDestroy);
+-  }
++  if (ALive)
++    BuildMI(MBB, I, DebugLoc(), TII.get(MCS51::MOV_A_RN))
++        .addReg(MCS51::R0, RegState::Kill)
++        .setMIFlag(FrameFlag);
+ }
+ 
+ static SmallVector<unsigned, 40>
+@@ -392,28 +385,26 @@ void MCS51FrameLowering::emitEpilogue(MachineFunction &MF,
+   uint64_t StackSize = MF.getFrameInfo().getStackSize();
+   auto I = MBB.getFirstTerminator();
+   if (I != MBB.end() && I->getOpcode() == MCS51::RET_A &&
+-      I->getNumOperands() && I->getOperand(0).isReg()) {
+-    Register RetReg = I->getOperand(0).getReg();
+-    bool IsSavedReturnReg = RetReg == MCS51::R2 || RetReg == MCS51::R3 ||
+-                            RetReg == MCS51::R4 || RetReg == MCS51::R5 ||
+-                            RetReg == MCS51::R6 || RetReg == MCS51::R7;
+-    if (IsSavedReturnReg) {
+-      MachineBasicBlock::iterator Restore = I;
+-      for (auto It = MBB.begin(); It != I; ++It)
+-        if (It->getFlag(MachineInstr::FrameDestroy)) {
+-          Restore = It;
+-          break;
+-        }
+-      BuildMI(MBB, Restore, I->getDebugLoc(), TII.get(MCS51::MOV_A_RN))
+-          .addReg(RetReg);
+-      BuildMI(MBB, Restore, I->getDebugLoc(), TII.get(MCS51::MOV_RN_A),
+-              MCS51::R0);
+-      I->getOperand(0).setReg(MCS51::R0);
+-    }
++      ((StackSize && StackSize <= 4) ||
++       llvm::any_of(MF.getFrameInfo().getCalleeSavedInfo(),
++                    [&](const CalleeSavedInfo &CS) {
++                      return I->getOperand(0).getReg() == CS.getReg();
++                    }))) {
++    // Load the result into A before the epilogue: its register may get the
++    // value of the caller back, and releasing a small frame leaves A alone.
++    MachineBasicBlock::iterator Restore =
++        std::find_if(MBB.begin(), I, [](const MachineInstr &MI) {
++          return MI.getFlag(MachineInstr::FrameDestroy);
++        });
++    BuildMI(MBB, Restore, I->getDebugLoc(), TII.get(MCS51::MOV_A_RN))
++        .addReg(I->getOperand(0).getReg());
++    auto Ret = BuildMI(MBB, I, I->getDebugLoc(), TII.get(MCS51::RET_NOA))
++                   .addReg(MCS51::A, RegState::Implicit);
++    I->eraseFromParent();
++    I = Ret;
+   }
+-  bool PreserveA = I != MBB.end() && I->getOpcode() == MCS51::RET_A &&
+-                   I->getNumOperands() && I->getOperand(0).isReg() &&
+-                   I->getOperand(0).getReg() == MCS51::A;
++  bool ALive = I != MBB.end() &&
++               I->readsRegister(MCS51::A, MF.getSubtarget().getRegisterInfo());
+   // The frame lies above the pushed callee-saved registers, so it is
+   // released before they are popped.
+   auto Release = I;
+@@ -421,7 +412,7 @@ void MCS51FrameLowering::emitEpilogue(MachineFunction &MF,
+          std::prev(Release)->getFlag(MachineInstr::FrameDestroy))
+     --Release;
+   emitStackAdjustment(MBB, Release, TII, StackSize, /*Deallocate=*/true,
+-                      PreserveA);
++                      ALive);
+   if (MF.getFunction().hasFnAttribute("interrupt")) {
+     // The prologue pushed the callee-saved registers before the interrupt
+     // save set, so the interrupt registers must be popped before the
+diff --git a/llvm/lib/Target/MCS51/MCS51ISelLowering.cpp b/llvm/lib/Target/MCS51/MCS51ISelLowering.cpp
+index 80d5af995..fa6692737 100644
+--- a/llvm/lib/Target/MCS51/MCS51ISelLowering.cpp
++++ b/llvm/lib/Target/MCS51/MCS51ISelLowering.cpp
+@@ -2328,14 +2328,6 @@ MachineBasicBlock *MCS51TargetLowering::emitCustomInserter(
+         return false;
+     return true;
+   };
+-  if (MI.getOpcode() == MCS51::RET_A_IMM) {
+-    BuildMI(*MBB, MII, DL, TII.get(MCS51::MOV_A_IMM), MCS51::A)
+-        .addImm(MI.getOperand(0).getImm());
+-    BuildMI(*MBB, MII, DL, TII.get(MCS51::RET_NOA))
+-        .addReg(MCS51::A, RegState::Implicit);
+-    MI.eraseFromParent();
+-    return MBB;
+-  }
+   if (MI.getOpcode() == MCS51::RET_ZEXT8 ||
+       MI.getOpcode() == MCS51::RET_SEXT8) {
+     Register Value = MI.getOperand(0).getReg();
+diff --git a/llvm/lib/Target/MCS51/MCS51InstrInfo.cpp b/llvm/lib/Target/MCS51/MCS51InstrInfo.cpp
+index a2d040d4a..bff9a00d1 100644
+--- a/llvm/lib/Target/MCS51/MCS51InstrInfo.cpp
++++ b/llvm/lib/Target/MCS51/MCS51InstrInfo.cpp
+@@ -387,6 +387,16 @@ bool MCS51InstrInfo::expandPostRAPseudo(MachineInstr &MI) const {
+     MI.eraseFromParent();
+     return true;
+   }
++  if (Opcode == MCS51::RET_A_IMM) {
++    MachineBasicBlock &MBB = *MI.getParent();
++    const DebugLoc &DL = MI.getDebugLoc();
++    BuildMI(MBB, MI, DL, get(MCS51::MOV_A_IMM), MCS51::A)
++        .addImm(MI.getOperand(0).getImm());
++    BuildMI(MBB, MI, DL, get(MCS51::RET_NOA))
++        .addReg(MCS51::A, RegState::Implicit);
++    MI.eraseFromParent();
++    return true;
++  }
+   if (Opcode == MCS51::RET_A) {
+     MachineBasicBlock &MBB = *MI.getParent();
+     MachineBasicBlock::iterator I = MI.getIterator();
+diff --git a/llvm/lib/Target/MCS51/MCS51InstrInfo.td b/llvm/lib/Target/MCS51/MCS51InstrInfo.td
+index d2d9c4869..ba4406b87 100644
+--- a/llvm/lib/Target/MCS51/MCS51InstrInfo.td
++++ b/llvm/lib/Target/MCS51/MCS51InstrInfo.td
+@@ -319,6 +319,7 @@ def RET_A : Instruction {
+   let isReturn = 1;
+   let isTerminator = 1;
+ }
++// Expanded after the frame is released: releasing it may take A.
+ def RET_A_IMM : Instruction {
+   let Namespace = "MCS51";
+   let OutOperandList = (outs);
+@@ -327,7 +328,6 @@ def RET_A_IMM : Instruction {
+   let Size = 3;
+   let isPseudo = 1;
+   let isCodeGenOnly = 1;
+-  let usesCustomInserter = 1;
+   let isReturn = 1;
+   let isTerminator = 1;
+ }
+@@ -2612,8 +2612,9 @@ def XRL_DIRECT_IMM : MCS51DirectImmInst<0x63, "xrl"> { let mayLoad = 1; }
+ def PUSH_DIRECT : MCS51DirectInst<0xC0, "push"> {
+   let Defs = [SP]; let Uses = [SP];
+ }
++// What a pop changes besides SP is added to each instruction.
+ def POP_DIRECT : MCS51DirectInst<0xD0, "pop"> {
+-  let Defs = [SP, A]; let Uses = [SP];
++  let Defs = [SP]; let Uses = [SP];
+ }
+ // Releases one stack argument byte after a call. DEC SP has the same size as
+ // POP direct but leaves every register untouched.
+diff --git a/llvm/test/CodeGen/8051/add-i8.c b/llvm/test/CodeGen/8051/add-i8.c
+index 485689906..a7e472354 100644
+--- a/llvm/test/CodeGen/8051/add-i8.c
++++ b/llvm/test/CodeGen/8051/add-i8.c
+@@ -4,9 +4,7 @@
+ // CHECK-LABEL: add_one:
+ // CHECK: inc r7
+ // CHECK: mov a, r7
+-// CHECK: mov r0, a
+ // CHECK: pop 7
+-// CHECK: mov a, r0
+ // CHECK: ret
+ unsigned char add_one(unsigned char value) { return value + 1; }
+ 
+diff --git a/llvm/test/CodeGen/8051/interrupt-epilogue-order.c b/llvm/test/CodeGen/8051/interrupt-epilogue-order.c
+index 7d234c6a9..64f3e94f5 100644
+--- a/llvm/test/CodeGen/8051/interrupt-epilogue-order.c
++++ b/llvm/test/CodeGen/8051/interrupt-epilogue-order.c
+@@ -20,7 +20,8 @@ void __attribute__((interrupt(0), noinline)) handler(void) {
+ // CHECK: lcall __mcs51_save_r6
+ // CHECK: push 2
+ // CHECK: mov 129, a
+-// CHECK: dec 129
++// CHECK: add a, #252
++// CHECK-NEXT: mov 129, a
+ // CHECK: pop 55
+ // CHECK: pop 54
+ // CHECK: lcall __mcs51_restore_r6
+diff --git a/llvm/test/CodeGen/8051/return-after-frame.ll b/llvm/test/CodeGen/8051/return-after-frame.ll
+new file mode 100644
+index 000000000..1a78d5535
+--- /dev/null
++++ b/llvm/test/CodeGen/8051/return-after-frame.ll
+@@ -0,0 +1,51 @@
++; RUN: llc -mtriple=mcs51 -verify-machineinstrs -o - %s | FileCheck %s
++
++; Releasing a frame and restoring registers must not change a result in A.
++
++declare void @fill(ptr addrspace(2), i8)
++
++; CHECK-LABEL: constant:
++; CHECK: mov 129, a
++; CHECK: lcall fill
++; CHECK: mov 129, a
++; CHECK: pop 6
++; CHECK-NEXT: mov a, #1
++; CHECK-NEXT: ret
++define i8 @constant() {
++  %buf = alloca [8 x i8], addrspace(2)
++  call void @fill(ptr addrspace(2) %buf, i8 3)
++  ret i8 1
++}
++
++; CHECK-LABEL: value:
++; CHECK: lcall fill
++; CHECK-NEXT: mov a, r2
++; CHECK-NEXT: mov r0, a
++; CHECK-NEXT: mov a, 129
++; CHECK-NEXT: add a, #248
++; CHECK-NEXT: mov 129, a
++; CHECK-NEXT: mov a, r0
++; CHECK-NEXT: pop 7
++; CHECK-NEXT: pop 6
++; CHECK-NEXT: pop 2
++; CHECK-NEXT: ret
++define i8 @value(i8 %x) {
++  %buf = alloca [8 x i8], addrspace(2)
++  call void @fill(ptr addrspace(2) %buf, i8 3)
++  ret i8 %x
++}
++
++; CHECK-LABEL: small_frame:
++; CHECK: lcall fill
++; CHECK-NEXT: mov a, r2
++; CHECK-NEXT: dec 129
++; CHECK-NEXT: dec 129
++; CHECK-NEXT: pop 7
++; CHECK-NEXT: pop 6
++; CHECK-NEXT: pop 2
++; CHECK-NEXT: ret
++define i8 @small_frame(i8 %x) {
++  %buf = alloca [2 x i8], addrspace(2)
++  call void @fill(ptr addrspace(2) %buf, i8 3)
++  ret i8 %x
++}
+diff --git a/llvm/test/CodeGen/8051/spill-i8.ll b/llvm/test/CodeGen/8051/spill-i8.ll
+index f54c186e8..2dd3b11de 100644
+--- a/llvm/test/CodeGen/8051/spill-i8.ll
++++ b/llvm/test/CodeGen/8051/spill-i8.ll
+@@ -47,12 +47,11 @@ entry:
+ ; CHECK: lcall __mcs51_save_r{{[0-7]}}
+ ; CHECK: lcall __mcs51_bankcall_entry_barrier
+ ; CHECK: dec 129
+-; CHECK: lcall __mcs51_restore_r{{[0-7]}}
+-; CHECK: ret
++; CHECK: ljmp __mcs51_return_r{{[0-7]}}
+ 
+ ; Generic MCS-51 uses the same frame and callee-save behavior.
+ ; GENERIC-LABEL: main:
+ ; GENERIC: lcall __mcs51_save_r{{[0-7]}}
+ ; GENERIC: lcall entry_barrier
+ ; GENERIC: dec 129
+-; GENERIC: lcall __mcs51_restore_r{{[0-7]}}
++; GENERIC: ljmp __mcs51_return_r{{[0-7]}}

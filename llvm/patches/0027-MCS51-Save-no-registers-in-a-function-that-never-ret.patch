@@ -1,0 +1,70 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Luke Lee <zekaizer@gmail.com>
+Date: Sat, 26 Dec 2026 15:42:30 +0900
+Subject: [PATCH] MCS51: Save no registers in a function that never returns
+
+Such a function, main for example, never restores them. On this target the
+saves cost stack in internal RAM for as long as the program runs.
+
+LLVM leaves them out for noreturn nounwind functions when the target agrees.
+ctest: 26174 bytes of code before and after.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ llvm/lib/Target/MCS51/MCS51FrameLowering.h |  3 ++
+ llvm/test/CodeGen/8051/noreturn-saves.ll   | 32 ++++++++++++++++++++++
+ 2 files changed, 35 insertions(+)
+ create mode 100644 llvm/test/CodeGen/8051/noreturn-saves.ll
+
+diff --git a/llvm/lib/Target/MCS51/MCS51FrameLowering.h b/llvm/lib/Target/MCS51/MCS51FrameLowering.h
+index 7c280995e..3aec86af0 100644
+--- a/llvm/lib/Target/MCS51/MCS51FrameLowering.h
++++ b/llvm/lib/Target/MCS51/MCS51FrameLowering.h
+@@ -19,6 +19,9 @@ public:
+                                   MachineBasicBlock::iterator MI,
+                                   MutableArrayRef<CalleeSavedInfo> CSI,
+                                   const TargetRegisterInfo *TRI) const override;
++  bool enableCalleeSaveSkip(const MachineFunction &MF) const override {
++    return true;
++  }
+   void emitPrologue(MachineFunction &MF, MachineBasicBlock &MBB) const override;
+   void emitEpilogue(MachineFunction &MF, MachineBasicBlock &MBB) const override;
+   StackOffset getFrameIndexReference(const MachineFunction &MF, int FI,
+diff --git a/llvm/test/CodeGen/8051/noreturn-saves.ll b/llvm/test/CodeGen/8051/noreturn-saves.ll
+new file mode 100644
+index 000000000..ac3b4e8fd
+--- /dev/null
++++ b/llvm/test/CodeGen/8051/noreturn-saves.ll
+@@ -0,0 +1,32 @@
++; RUN: llc -mtriple=mcs51 -O2 -verify-machineinstrs < %s | FileCheck %s
++
++; A function that never returns leaves no register to restore.
++
++declare void @step(i8)
++
++; CHECK-LABEL: main:
++; CHECK-NOT: push
++; CHECK-NOT: __mcs51_save
++; CHECK: lcall step
++define void @main() noreturn nounwind {
++  br label %loop
++loop:
++  %i = phi i8 [ 0, %0 ], [ %next, %loop ]
++  %next = add i8 %i, 1
++  call void @step(i8 %i)
++  br label %loop
++}
++
++; CHECK-LABEL: returns:
++; CHECK: push 7
++define void @returns(i8 %n) nounwind {
++  br label %loop
++loop:
++  %i = phi i8 [ 0, %0 ], [ %next, %loop ]
++  %next = add i8 %i, 1
++  call void @step(i8 %i)
++  %end = icmp eq i8 %next, 9
++  br i1 %end, label %exit, label %loop
++exit:
++  ret void
++}

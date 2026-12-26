@@ -1,0 +1,66 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Luke Lee <zekaizer@gmail.com>
+Date: Sat, 26 Dec 2026 15:19:20 +0900
+Subject: [PATCH] MCS51: Do not trust the alignment of stack objects
+
+SP can have any value, but the alignment of an object was taken as known
+zero bits of its address, and an added offset became an OR. The result was
+a wrong address, and the pattern that keeps frame accesses in IDATA no
+longer matched, so the caller of a function with a hidden result pointer
+read the result from XDATA.
+
+200 random signatures with up to 4 result values, run at -O0 and -O2:
+328 pass before, 400 after.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ llvm/lib/Target/MCS51/MCS51ISelLowering.h     |  5 ++++
+ .../CodeGen/8051/return-hidden-pointer.ll     | 23 +++++++++++++++++++
+ 2 files changed, 28 insertions(+)
+ create mode 100644 llvm/test/CodeGen/8051/return-hidden-pointer.ll
+
+diff --git a/llvm/lib/Target/MCS51/MCS51ISelLowering.h b/llvm/lib/Target/MCS51/MCS51ISelLowering.h
+index 7d85b99bd..8531aec4e 100644
+--- a/llvm/lib/Target/MCS51/MCS51ISelLowering.h
++++ b/llvm/lib/Target/MCS51/MCS51ISelLowering.h
+@@ -63,6 +63,11 @@ public:
+                       const SmallVectorImpl<SDValue> &OutVals,
+                       const SDLoc &DL, SelectionDAG &DAG) const override;
+ 
++  // SP is not aligned, so the address of a stack object has no known zero
++  // bits, whatever the alignment of its type.
++  void computeKnownBitsForStackObjectPointer(KnownBits &, const MachineFunction &,
++                                             Align) const override {}
++
+   MachineBasicBlock *EmitInstrWithCustomInserter(
+       MachineInstr &MI, MachineBasicBlock *MBB) const override;
+ 
+diff --git a/llvm/test/CodeGen/8051/return-hidden-pointer.ll b/llvm/test/CodeGen/8051/return-hidden-pointer.ll
+new file mode 100644
+index 000000000..58ba74b70
+--- /dev/null
++++ b/llvm/test/CodeGen/8051/return-hidden-pointer.ll
+@@ -0,0 +1,23 @@
++; RUN: llc -mtriple=mcs51 -verify-machineinstrs -o - %s | FileCheck %s
++
++; A result that does not fit the registers goes through a stack slot of the
++; caller, which is in IDATA for both sides.
++
++; CHECK-LABEL: hidden:
++; CHECK-NOT: movx
++; CHECK: ret
++define { i32, i32, i32 } @hidden(i32 %a) {
++  %x = insertvalue { i32, i32, i32 } zeroinitializer, i32 %a, 0
++  ret { i32, i32, i32 } %x
++}
++
++; CHECK-LABEL: use_hidden:
++; CHECK: lcall hidden
++; CHECK-NOT: orl
++; CHECK-NOT: movx
++; CHECK: ret
++define i32 @use_hidden(i32 %a) {
++  %r = call { i32, i32, i32 } @hidden(i32 %a)
++  %v = extractvalue { i32, i32, i32 } %r, 2
++  ret i32 %v
++}
