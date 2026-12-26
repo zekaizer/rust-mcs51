@@ -13,6 +13,8 @@
 // RUN: -DBODY=8 => 00 6a
 // RUN: -DBODY=9 => 00 6a
 // RUN: -DBODY=9 -g => 00 6a
+// RUN: -DBODY=10 => 00 6a
+// RUN: -DBODY=11 => 00 6a
 #include "io.h"
 typedef unsigned char u8;
 typedef unsigned int u16;
@@ -155,6 +157,32 @@ static void body(void) {
 #elif BODY == 9 /* a multiplication and a division of bytes, which use B */
 static volatile u8 x = 53, y = 7;
 static void body(void) { DONE = (u8)(x * y) == 0x73 && x / y == 7 && x % y == 4 ? 0x6a : 1; }
+#elif BODY == 10 /* functions that come after the one that calls them */
+static volatile u16 sum;
+static void outer(void), inner(u16);
+static void body(void) { outer(); }
+static __attribute__((noinline)) void outer(void) {
+  sum = 0;
+  for (u8 i = 0; i != 4; ++i) inner(i * 0x101);
+  DONE = sum == 0x606 ? 0x6a : 1;
+}
+static __attribute__((noinline)) void inner(u16 x) { sum += x; }
+#elif BODY == 11 /* two functions that call each other */
+static volatile u16 sum;
+static void odd(u8);
+static __attribute__((noinline)) void even(u8 n) {
+  sum += n * 0x101;
+  if (n) odd(n - 1);
+}
+static __attribute__((noinline)) void odd(u8 n) {
+  sum ^= 0x1234;
+  if (n) even(n - 1);
+}
+static void body(void) {
+  sum = 0;
+  even(6);
+  DONE = sum == 0x1e30 ? 0x6a : 1;
+}
 #endif
 __attribute__((section(".mcs51.vector.0"), used)) static void (*const vector)(void) = body;
 
