@@ -2,7 +2,7 @@
 //! makes `cargo run` work in a firmware project.
 
 use std::error::Error;
-use std::io::{self, Write};
+use std::io::{self, BufWriter, Write};
 use std::path::PathBuf;
 use std::process::ExitCode;
 use std::time::Duration;
@@ -12,13 +12,16 @@ use mcs51_emu::peripherals::Standard8052;
 use mcs51_emu::{Config, Image, Machine, sfr};
 
 const HELP: &str = "\
-usage: mcs51-emu FILE [--time SECONDS]
+usage: mcs51-emu FILE [--time SECONDS] [--dump]
 
 Runs the program in FILE, an ELF file or an Intel HEX file, on an 8052 at 12 MHz with nothing connected to it. What it
 sends over the serial port goes to stdout, everything else to stderr.
 
 The run ends when the program stops, which is when it jumps to itself or sleeps and no interrupt is enabled that could
 wake it. With --time it ends at the latest after so many seconds of the 8052, which are not those of the computer.
+
+With --dump it prints the registers, the highest value of the stack pointer, internal RAM and XDATA at the end, 16 bytes
+in a line with the address of the first one.
 
 The memory of the chip is that of the profile (mcs51.toml) with which mcs51-ld linked the ELF file. Any other file gets
 256 bytes of internal RAM and 64 KiB of XDATA.
@@ -30,7 +33,7 @@ exit status: 0  the program stopped, or the time was over
 
 fn main() -> ExitCode {
     let mut arguments = env::args_os().skip(1);
-    let (mut file, mut limit) = (None, Duration::MAX);
+    let (mut file, mut limit, mut dump) = (None, Duration::MAX, false);
     while let Some(argument) = arguments.next() {
         match argument.to_str() {
             Some("--help") => {
@@ -41,6 +44,7 @@ fn main() -> ExitCode {
                 Some(time) => limit = time,
                 None => return usage(),
             },
+            Some("--dump") => dump = true,
             Some(option) if option.starts_with('-') => return usage(),
             _ if file.is_some() => return usage(),
             _ => file = Some(PathBuf::from(argument)),
@@ -52,7 +56,7 @@ fn main() -> ExitCode {
         Ok(image) => image,
         Err(error) => return cannot_run(&error),
     };
-    match run(&image, limit) {
+    match run(&image, limit, dump) {
         Ok(true) => ExitCode::SUCCESS,
         Ok(false) => ExitCode::FAILURE,
         Err(error) => cannot_run(&error),
@@ -78,7 +82,7 @@ fn cannot_run(error: &(dyn Error + 'static)) -> ExitCode {
 const LAST_BYTE: Duration = Duration::from_millis(100);
 
 /// Runs the program and says on stderr how it ended: `false` with a fault. An error is one of stdout.
-fn run(image: &Image, limit: Duration) -> io::Result<bool> {
+fn run(image: &Image, limit: Duration, dump: bool) -> io::Result<bool> {
     let mut machine = Machine::new(config(image), Standard8052::default());
     machine.load(image);
 
@@ -123,7 +127,23 @@ fn run(image: &Image, limit: Duration) -> io::Result<bool> {
             eprintln!("{machine}");
         }
     }
+    if dump {
+        print_state(&machine)?;
+    }
     Ok(end.is_ok())
+}
+
+fn print_state<D>(machine: &Machine<D>) -> io::Result<()> {
+    let mut out = BufWriter::new(io::stderr().lock());
+    writeln!(out, "{}\nhighest sp={:#04x}", machine.registers(), machine.stack_peak)?;
+    let bytes = |row: &[u8]| row.iter().map(|byte| format!(" {byte:02x}")).collect::<String>();
+    for (row, address) in machine.bus.iram.chunks(16).zip((0..).step_by(16)) {
+        writeln!(out, "iram {address:#04x}:{}", bytes(row))?;
+    }
+    for (row, address) in machine.bus.xdata.chunks(16).zip((0..).step_by(16)) {
+        writeln!(out, "xdata {address:#06x}:{}", bytes(row))?;
+    }
+    out.flush()
 }
 
 /// The 8052 with the memory of the chip, which `mcs51-ld` leaves in the symbols of the ELF file.

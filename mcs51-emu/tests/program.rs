@@ -54,6 +54,31 @@ fn a_time_limit_ends_a_program_that_never_stops() {
 }
 
 #[test]
+fn a_dump_shows_the_state_at_the_end() {
+    let code = [
+        0x90, 0x12, 0x34, // 00: mov dptr, #0x1234
+        0x74, 0x5a, //       03: mov a, #0x5a
+        0xf0, //             05: movx @dptr, a
+        0x78, 0xff, //       06: mov r0, #0xff
+        0xf6, //             08: mov @r0, a
+        0xc0, 0xe0, //       09: push acc
+        0xd0, 0xf0, //       0b: pop b
+        0x80, 0xfe, //       0d: sjmp .
+    ];
+    let output = run("dump.hex", &code, &["--dump"]);
+    let (status, _, messages) = results(&output);
+    assert_eq!(status, Some(0), "{messages}");
+    let line = |start: &str| messages.lines().find(|line| line.starts_with(start)).unwrap_or("");
+    assert!(line("pc=").starts_with("pc=0x000d a=0x5a b=0x5a dptr=0x1234 sp=0x07 "), "{messages}");
+    assert_eq!(line("highest "), "highest sp=0x08", "{messages}");
+    assert!(line("iram 0xf0: ").ends_with(" 5a"), "{messages}");
+    assert!(line("xdata 0x1230: ").split(' ').nth(2 + 4) == Some("5a"), "{messages}");
+    let rows =
+        |start: &str| messages.lines().filter(|line| line.starts_with(start) && line.split(' ').count() == 18).count();
+    assert_eq!((rows("iram "), rows("xdata ")), (0x10, 0x1000));
+}
+
+#[test]
 fn a_fault_shows_the_way_to_it() {
     let code = [
         0x12, 0x00, 0x05, // 00: lcall 5

@@ -21,6 +21,8 @@ everything else to stderr. The toolchain has `mcs51-emu`, and with two lines in 
 runner = "mcs51-emu"
 ```
 
+With `--dump` it prints the registers, internal RAM and XDATA at the end.
+
 **The end.** A program stops when it jumps to itself or sleeps and no interrupt is enabled that could wake it. Most
 firmware never does; then Ctrl-C ends the run, or a limit in seconds of the 8052: `cargo run --release -- --time 2`. The
 emulator does not wait for the clock on the wall: 10 seconds of the 8052 took 0.4 seconds on the computer where this was
