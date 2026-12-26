@@ -1859,10 +1859,10 @@ class Sdcc(unittest.TestCase):
     def link_leaves(self, project):
         return self.link(project, 'main.rel', 'more.rel', 'one.rel', 'two.rel', 'three.rel', '-L', SDCC_LIBRARIES / 'small', '-l', 'mcs51')
 
-    def check_leaves(self, project):
+    def check_leaves(self, project, warning=''):
         """Runs the program and returns its report about OSEG."""
         r = self.link_leaves(project)
-        self.assertEqual((r.returncode, r.stderr), (0, ''))
+        self.assertEqual((r.returncode, r.stderr), (0, warning))
         self.assertEqual(simulate_symbol(project.path / 'app.hex', '_seen', 3), self.LEAVES_GIVE)
         return re.search(r'(?m)^OSEG: .*(\n  .*)*', (project.path / 'app.size').read_text())[0]
 
@@ -1900,7 +1900,9 @@ class Sdcc(unittest.TestCase):
 
     def test_objects_do_not_share_if_the_calls_are_not_known(self):
         body = 'if (a == 200) one(1, 2);'
-        report = self.check_leaves(self.leaves(body=body, profile='[stack]\nsize = 32\n'))
+        warning = 'warning: nothing checks if the program calls functions of C that another context runs too, as the ' \
+                  'linker cannot follow it: a function calls itself: _one -> _one\n'
+        report = self.check_leaves(self.leaves(body=body, profile='[stack]\nsize = 32\n'), warning)
         self.assertRegex(report, r'^OSEG: \d+ bytes for 2 objects. They could share 21, but it is not known what the program calls$')
 
     def test_what_cannot_be_linked_is_an_error(self):

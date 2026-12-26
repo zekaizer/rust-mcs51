@@ -224,7 +224,8 @@ protected = ["_add"]    # the names of the symbols; what only these functions ca
 - Nor does it name `static` variables. The linker takes one for a local if the function always writes it before it reads
   it, or passes its address on. If two contexts may really do that, use `protected`, or declare the variable outside of
   the function without `static`.
-- What the linker cannot follow for the depth of the stack, it does not check here either.
+- What the linker cannot follow for the depth of the stack, it cannot check here either. If the profile gives the size
+  of that stack, the program links with a warning that names the context.
 
 The link also fails if a handler in C gets to Rust, as it does not save the virtual registers. Write such a handler in
 Rust and call the C code from there. `protected` does not change this.

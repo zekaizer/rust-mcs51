@@ -282,11 +282,18 @@ fn conflicts(
     for (name, entry) in search.records.interrupts.iter().filter(|(_, entry)| !called.contains(entry)) {
         handler(search, format!("interrupt {name}"), *entry);
     }
-    let warnings = contexts.iter().filter(|context| context.is_handler).filter_map(|context| {
-        let (name, unknown) = (&context.name, context.unknown.as_ref()?);
-        Some(format!("nothing checks if {name} switches to another task, as the linker cannot follow it: {unknown}"))
+    let warnings = contexts.iter().filter_map(|context| {
+        let unknown = context.unknown.as_ref()?;
+        let dangers = [
+            (context.is_handler && !search.records.switches.is_empty(), "switches to another task"),
+            (contexts.len() > 1 && !layout.is_empty(), "calls functions of C that another context runs too"),
+        ];
+        let dangers = dangers.iter().filter(|(exists, _)| *exists).map(|(_, what)| *what).collect::<Vec<_>>();
+        let the = if context.is_handler { "" } else { "the " };
+        let what = format!("nothing checks if {the}{} {}", context.name, dangers.join(" or "));
+        (!dangers.is_empty()).then(|| format!("{what}, as the linker cannot follow it: {unknown}"))
     });
-    let warnings = if search.records.switches.is_empty() { Vec::new() } else { warnings.collect() };
+    let warnings = warnings.collect();
     let protected = profile.interrupts.protected.iter().flat_map(|name| names.find(name)).collect();
     let nests = need.handlers.as_ref().map_or(true, |handlers| handlers.at_once > 1);
     let all = Contexts::new(search, layout, &protected);
@@ -470,7 +477,7 @@ mod tests {
             layout.add(name, true, &parts, |mark| Some(if mark == "code" { start } else { 0x50 }));
         }
         // The program calls _a and goes on with `rest`. The handler is at 20.
-        let why = |profile: &str, rest: &[u8], handler: &[u8]| {
+        let need = |profile: &str, rest: &[u8], handler: &[u8]| {
             let chunk = |address, bytes: &[u8]| Chunk { address, bytes: bytes.to_vec() };
             let elf = Elf {
                 code: vec![
@@ -482,9 +489,9 @@ mod tests {
                 sections: vec![Section { name: ".vector.1".into(), address: 0x20, size: 3 }],
                 ..Elf::default()
             };
-            let need = Need::of(&elf, &Names::parse(map), &Profile::parse(profile).unwrap(), &layout).unwrap();
-            need.unshared.map(|reason| reason.why)
+            Need::of(&elf, &Names::parse(map), &Profile::parse(profile).unwrap(), &layout).unwrap()
         };
+        let why = |profile: &str, rest: &[u8], handler: &[u8]| need(profile, rest, handler).unshared.map(|r| r.why);
         const CALLS_B: [u8; 4] = [0x12, 0x00, 0x18, 0x32]; // lcall 18; reti
         assert_eq!(why("", &[], &[0x32]), None);
         assert_eq!(
@@ -495,6 +502,13 @@ mod tests {
         // clr a; jmp @a+dptr
         assert_eq!(why("", &[0xe4, 0x73], &[0x32]).unwrap(), "it is not known what the program calls");
         assert_eq!(why("", &[], &[0xe4, 0x73]).unwrap(), "it is not known what the handlers of interrupts call");
+        for (rest, handler, name) in
+            [(&[0xe4, 0x73][..], &[0x32][..], "the program"), (&[], &[0xe4, 0x73], "interrupt 1")]
+        {
+            let [warning] = &need("", rest, handler).warnings[..] else { panic!("{name}") };
+            let what = "calls functions of C that another context runs too, as the linker cannot follow it";
+            assert!(warning.starts_with(&format!("nothing checks if {name} {what}: ")), "{warning}");
+        }
         // The next interrupt can come before the end of the handler: lcall 24; reti; 24: reti
         assert_eq!(why("", &[], &[0x12, 0x00, 0x24, 0x32, 0x32]).unwrap(), "tick lets others in at 0x0020");
     }
