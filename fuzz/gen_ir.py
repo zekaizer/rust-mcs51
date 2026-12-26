@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Random LLVM IR for what C and Rust seldom give the backend: integers of odd widths, phi and select of pointers, pairs as
-return values, volatile access of any width, operations that no optimizer has simplified.
+return values, volatile access of any width, operations that no optimizer has simplified, blocks of bytes between arrays whose
+address space names their memory.
 
     gen_ir.py SEED     a program for corpus/run.py without its RUN line
 
@@ -17,6 +18,7 @@ PAIRS = ['{ i1, i8 }', '{ i1, i16 }', '{ i8, i8 }', '{ i8, i16 }', '{ i16, i1 }'
          '{ i1, i32 }', '{ i16, i8 }', '{ i8, i8, i8 }', '{ i32, i32 }', '{ i16, i16, i16 }', '{ i8, i32 }']
 IN, OUT, ROOM = 0x7D00, 0x7C00, 272
 XDATA = 'ptr addrspace(4)'
+SPACES = {1: 'global', 2: 'global', 4: 'global', 5: 'constant'}     # direct and indirect internal RAM, XDATA, CODE
 HEAD = f'''target triple = "mcs51"
 @pos = internal global i8 0
 define internal void @put(i8 %v) noinline {{
@@ -43,7 +45,11 @@ def hosted(text, vectors, datalayout):
         body += '  call void @run_tests()\n'
     for i in range(256):
         body += f'  %o{i} = load volatile i8, {at(OUT + i)}\n  call void @result(i8 %o{i})\n'
-    return f'target datalayout = "{datalayout}"\n' + text.replace(XDATA, 'ptr') + \
+    text = re.sub(r' addrspace\(\d\)', '', text)
+    text = re.sub(r'@llvm\.mem\w+(?:\.p\d)+', lambda m: re.sub(r'\.p\d', '.p0', m[0]), text)
+    parts = re.split(r'(?m)^(declare .*\n)', text)       # the same intrinsic for two memories is one now
+    text = ''.join(parts[::2]) + ''.join(dict.fromkeys(parts[1::2]))
+    return f'target datalayout = "{datalayout}"\n' + text + \
         f'\n@OUT = global [{ROOM} x i8] zeroinitializer, align 256\ndefine void @result(i8 %v) {{\n  ret void\n}}\n' + \
         f'define i32 @main() {{\n{body}  ret i32 0\n}}\n'
 
@@ -52,7 +58,7 @@ class Program:
     def __init__(self, seed):
         self.r = random.Random(f'ir {seed}')
         self.n = 0
-        self.declared, self.globals, self.funs = {}, [], []
+        self.declared, self.globals, self.named, self.funs = {}, [], [], []
         self.src = self.build()
 
     def p(self, x):
@@ -124,7 +130,7 @@ class Program:
 
     def intrinsic(self, name, ret, *args):
         """A call; `args` are typed operands."""
-        types = ', '.join('ptr' if a.startswith('ptr ') else a.rsplit(' ', 1)[0] for a in args)
+        types = ', '.join(re.match(r'ptr(?: addrspace\(\d\))?(?= )|.*(?= )', a)[0] for a in args)
         self.declared[name] = f'declare {ret} @{name}({types})'
         text = f'call {ret} @{name}({", ".join(args)})'
         return self.emit(text) if ret == 'void' else self.new(ret, text)
@@ -134,7 +140,8 @@ class Program:
     def op(self, depth=1):
         k = self.pick(('arith', 14), ('bits', 10), ('shift', 12), ('div', 5), ('cmp', 10), ('select', 8), ('cast', 8),
                       ('intrinsic', 14), ('overflow', 5), ('memory', 14), ('pointer', 7), ('pair', 4), ('call', 9), ('freeze', 1),
-                      ('vector', 1), ('copy', 3), ('local', 4), ('if', 6 * depth), ('loop', 6 * depth), ('switch', 4 * depth))
+                      ('vector', 1), ('copy', 3), ('block', 12 * bool(self.named)), ('local', 4), ('if', 6 * depth), ('loop', 6 * depth),
+                      ('switch', 4 * depth))
         getattr(self, 'op_' + k)()
 
     def op_arith(self):
@@ -334,6 +341,30 @@ class Program:
             how, source, n = self.r.choice(['memcpy', 'memmove']), f'ptr {source[0]}', self.r.randint(1, size)
         self.intrinsic(f'llvm.{how}.p0.p0.i16', 'void', f'ptr {to[0]}', source, f'i16 {n}', 'i1 false')
 
+    def op_block(self):
+        """memcpy, memmove or memset where a pointer names its memory, then a look at the result."""
+        arrays = [('ptr', g, w // 8 * n, ram) for g, w, n, ram in self.globals] + self.named
+        to = self.r.choice([a for a in arrays if a[3]])
+        source = self.r.choice(self.named if to[0] == 'ptr' else arrays)
+        size = to[2]
+        at = lambda a, k: f'{a[0]} getelementptr (i8, {a[0]} {a[1]}, i16 {k})' if k else f'{a[0]} {a[1]}'
+        mangled = lambda a: 'p' + (re.findall(r'\d', a[0]) or '0')[0]
+        volatile = f'i1 {"true" if self.p(.2) else "false"}'
+        amount = lambda most: self.r.randint(0, most) if self.p(.5) else \
+            self.new('i16', f'and i16 {self.val(16, 0)}, {(1 << most.bit_length() - 1) - 1}')
+        if self.p(.25):
+            k = self.r.randrange(size // 2)
+            n = amount(size - k)
+            self.intrinsic(f'llvm.memset.{mangled(to)}.i16', 'void', at(to, k), f'i8 {self.val(8)}', f'i16 {n}', volatile)
+        else:
+            how, a, b = self.r.choice(['memcpy', 'memmove']), 0, 0
+            if source is to:        # they overlap, one way or the other
+                how, a, b = 'memmove', self.r.randrange(size // 2), self.r.randrange(size // 2)
+            n = amount(min(size, source[2]) - max(a, b))
+            self.intrinsic(f'llvm.{how}.{mangled(to)}.{mangled(source)}.i16', 'void', at(to, a), at(source, b), f'i16 {n}', volatile)
+        w = self.r.choice([w for w in (8, 16, 32) if w // 8 <= size])
+        self.new(f'i{w}', f'load i{w}, {at(to, self.r.randrange(size - w // 8 + 1))}, align 1')
+
     # -- aggregates and calls
 
     def fields(self, ty):
@@ -503,6 +534,14 @@ class Program:
         self.globals.append((g, w, n, ram))
         self.declared[g] = f'{g} = internal {"global" if ram else "constant"} [{n} x i{w}] [{values}]'
 
+    def make_named(self):
+        space = self.r.choice([s for s, kind in SPACES.items() if self.named or kind == 'global'])   # one that can be written
+        n = self.r.choice([3, 5, 8, 12, 16])
+        g, ty = f'@m{len(self.named)}', f'ptr addrspace({space})'
+        self.named.append((ty, g, n, SPACES[space] == 'global'))
+        values = ', '.join(f'i8 {self.const(8)}' for _ in range(n))
+        self.declared[g] = f'{g} = internal addrspace({space}) {SPACES[space]} [{n} x i8] [{values}]'
+
     def make_function(self):
         name = f'@f{len(self.funs)}'
         ret = self.pick((f'i{self.width()}', 6), (self.r.choice(PAIRS), 5), ('void', 1))
@@ -531,6 +570,9 @@ class Program:
         self.functions = []
         for _ in range(self.pick((0, 2), (1, 4), (2, 4), (3, 2))):
             self.make_global()
+        if self.p(.4):
+            for _ in range(self.r.randint(1, 3)):
+                self.make_named()
         written = sum(self.make_function() for _ in range(self.pick((0, 2), (1, 5), (2, 3), (3, 1))))
         self.start([])
         for f in self.funs:
