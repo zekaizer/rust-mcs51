@@ -168,6 +168,11 @@ impl Machine<'_> {
         matches!(register, Ok(Some(register)) if self.priority_registers.contains(&register))
     }
 
+    /// Whether the instruction at `at` calls the function that it names.
+    pub fn is_call(&self, at: u16) -> bool {
+        self.byte(at).is_ok_and(|opcode| opcode == 0x12 || opcode & 0x1f == 0x11)
+    }
+
     /// Whether the instruction at `at` is a jump, and `next` the one behind it.
     pub fn goes_over(&self, at: u16, next: u16) -> bool {
         self.byte(at).is_ok_and(|opcode| {

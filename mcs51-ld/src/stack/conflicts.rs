@@ -109,12 +109,22 @@ impl<'a> Contexts<'a> {
         let mut problems = Vec::new();
         for context in contexts.iter().filter(|context| context.is_handler) {
             if let Some(way) = self.way_to_switch((context.entry, 0)) {
+                let calls = way.as_chunks::<2>().0.iter();
+                let guesses = calls.filter(|[at, _]| !self.search.machine.is_call(*at));
+                let guess = |call: &[u16; 2]| {
+                    let [caller, function] = call.map(|at| self.name(at, names));
+                    format!(
+                        "\n{caller} calls {function} through a pointer, as far as the linker can tell: the program has the \
+                         address of that function, and its parameters and result fit"
+                    )
+                };
                 problems.push(format!(
-                    "{} switches to another task: {}\n\
+                    "{} switches to another task: {}{}\n\
                      A handler runs on the stack of what it interrupts, and must return to it. Set a variable that a task \
                      looks at",
                     context.name,
-                    line(&way).join(" -> ")
+                    line(&way).join(" -> "),
+                    guesses.map(guess).collect::<String>()
                 ));
             }
             if let Some(way) = self.way_to_rust(context.entry) {

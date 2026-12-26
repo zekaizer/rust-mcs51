@@ -625,7 +625,10 @@ mod tests {
         assert_eq!(conflicts("", &[(1, 0x20)], &[]), none);
         for profile in ["", "[interrupts]\nprotected = ['app::f', 'swap']"] {
             let [problem] = &conflicts(profile, &[(1, 0x11), (2, 0x20)], &[])[..] else { panic!() };
-            assert!(problem.starts_with("interrupt 1 switches to another task: app::f -> swap\n"), "{problem}");
+            assert!(
+                problem.starts_with("interrupt 1 switches to another task: app::f -> swap\nA handler"),
+                "{problem}"
+            );
         }
         let [problem] = &conflicts("", &[], &[(0x11, "interrupt rx")])[..] else { panic!() };
         assert!(problem.starts_with("interrupt rx switches to another task: "), "{problem}");

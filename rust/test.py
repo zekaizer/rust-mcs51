@@ -521,6 +521,26 @@ class Tasks(unittest.TestCase):
             message = Crate.project(self, source, profile).rejected()
             self.assertRegex(message, r'interrupt 1 switches to another task: .*\bpoll -> __mcs51_task_swap\n')
 
+    def test_a_handler_with_a_pointer_that_fits_a_switch(self):
+        """`count` never gets the closures that switch. The linker sees only that they have the same type."""
+        source = self.SOURCE.replace('unsafe { other.switch() }', """
+            if n & 1 == 0 { wait(&mut || unsafe { other.switch() }) }
+            else { wait(&mut || { COUNT.write(n + 1); unsafe { other.switch() } }) }""").replace('#[mcs51::entry]', """
+            #[inline(never)]
+            fn wait(f: &mut dyn FnMut()) { COUNT.write(COUNT.read()); f() }
+            #[inline(never)]
+            fn count(f: &mut dyn FnMut()) { COUNT.write(COUNT.read()); f(); f() }
+            #[mcs51::interrupt(TIMER0)]
+            fn tick() {
+                let n = COUNT.read();
+                if n == 77 { count(&mut || COUNT.write(n)) } else { count(&mut || mcs51::reg51::P1.write(n)) }
+            }
+            #[mcs51::entry]""")
+        message = Crate.project(self, source, '').rejected()
+        self.assertRegex(message, r'interrupt 1 switches to another task: \S+ -> \S*count -> \S*turns::\{closure#\d\} -> \S+\n'
+                                  r' *\S*count calls \S*turns::\{closure#\d\} through a pointer, as far as the linker can '
+                                  r'tell: the program has the address of that function, and its parameters and result fit\n')
+
     def test_a_handler_that_the_linker_cannot_follow(self):
         """The profile says how much stack there is, so the program links. The handler could switch unseen."""
         source = self.SOURCE.replace('#[mcs51::entry]', """
