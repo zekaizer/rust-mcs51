@@ -52,6 +52,21 @@ SECTIONS {
   .symtab 0 : { *(.symtab) }
   .strtab 0 : { *(.strtab) }
   .shstrtab 0 : { *(.shstrtab) }
+  /* Debug information of DWARF 2 to 5, which stays in the ELF file. */
+  .debug_abbrev 0 : { *(.debug_abbrev) }
+  .debug_addr 0 : { *(.debug_addr) }
+  .debug_aranges 0 : { *(.debug_aranges) }
+  .debug_frame 0 : { *(.debug_frame) }
+  .debug_info 0 : { *(.debug_info) }
+  .debug_line 0 : { *(.debug_line) }
+  .debug_line_str 0 : { *(.debug_line_str) }
+  .debug_loc 0 : { *(.debug_loc) }
+  .debug_loclists 0 : { *(.debug_loclists) }
+  .debug_names 0 : { *(.debug_names) }
+  .debug_ranges 0 : { *(.debug_ranges) }
+  .debug_rnglists 0 : { *(.debug_rnglists) }
+  .debug_str 0 : { *(.debug_str) }
+  .debug_str_offsets 0 : { *(.debug_str_offsets) }
   .unsupported : { *(.mcs51.pdata* .mcs51.bit*) }
 }
 ASSERT(SIZEOF(.unsupported) == 0, "the start-up code of the simulator tests has nothing for PDATA and bits")
