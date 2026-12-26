@@ -32,6 +32,8 @@ pins! {
 /// assert_eq!(machine.bus.pins.levels(sfr::P3), 0b1111_1011);
 /// ```
 ///
+/// # Panics
+///
 /// Every method panics if the address of the port is below 0x80.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Pins {

@@ -1,6 +1,6 @@
 use std::collections::VecDeque;
 
-use super::{MACHINE_CYCLE, STATE, divide, in_power_down};
+use super::{MACHINE_CYCLE, STATE, check, divide, in_power_down};
 use crate::{Bit, Bus, Device, pins, sfr};
 
 /// Bits of `SCON`.
@@ -138,7 +138,14 @@ struct Transfer {
 
 impl Uart {
     /// A serial port at another place than that of the 8052.
+    ///
+    /// # Panics
+    ///
+    /// If `config` has a register below 0x80, a bit above 7 or a timer above 7.
     pub fn new(config: UartConfig) -> Self {
+        let UartConfig { control, data, double_rate, timer, timer2_receives, timer2_sends, rxd, txd, .. } = config;
+        let bits = [Some(double_rate), Some(rxd), Some(txd), timer2_receives, timer2_sends];
+        check(&[control, data], &bits.into_iter().flatten().collect::<Vec<_>>(), &[timer]);
         Uart { config, ..Uart::default() }
     }
 

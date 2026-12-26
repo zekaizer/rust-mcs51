@@ -1,3 +1,4 @@
+use super::check;
 use crate::{Bus, Device, sfr};
 
 /// Ports: registers that put their bits out on pins and read the levels there. The pins are in [`Bus::pins`].
@@ -25,8 +26,14 @@ pub struct Ports {
 
 impl Ports {
     /// Ports with their registers at `addresses`.
+    ///
+    /// # Panics
+    ///
+    /// If an address is below 0x80.
     pub fn new(addresses: impl Into<Vec<u8>>) -> Self {
-        Ports { addresses: addresses.into() }
+        let addresses = addresses.into();
+        check(&addresses, &[], &[]);
+        Ports { addresses }
     }
 }
 

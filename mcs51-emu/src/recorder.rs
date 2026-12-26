@@ -39,6 +39,19 @@ pub struct Recorder<D> {
 }
 
 /// One access of the program to a register.
+///
+/// ```
+/// use mcs51_emu::{Address, Config, Effect, Image, Machine, Recorder, peripherals::Ports, sfr};
+///
+/// let mut machine = Machine::new(Config::default(), Recorder::new(Ports::default()));
+/// machine.load(&Image::from_binary(0, &[0x00, 0x75, 0x90, 0x01])); // nop ; mov P1, #1
+/// machine.step()?;
+/// machine.step()?;
+/// let access = machine.device.accesses()[0];
+/// assert_eq!((access.clock, access.pc), (36, 1));
+/// assert_eq!(access.effect, Effect::Write(Address::Sfr(sfr::P1), 1));
+/// # Ok::<(), mcs51_emu::Fault>(())
+/// ```
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct Access {
     /// [`Bus::clock`] at the access.
@@ -50,6 +63,13 @@ pub struct Access {
 }
 
 /// An access as the hardware sees it, with the value that it read or wrote.
+///
+/// ```
+/// use mcs51_emu::{Address, Effect};
+///
+/// let effect = Effect::Write(Address::Xdata(4096), 10);
+/// assert_eq!(format!("{effect:?}"), "Write(Xdata(0x1000), 0x0a)");
+/// ```
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
 #[expect(missing_docs, reason = "the names say it")]
 pub enum Effect {

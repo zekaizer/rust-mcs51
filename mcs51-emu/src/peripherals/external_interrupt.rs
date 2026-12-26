@@ -1,4 +1,4 @@
-use super::{falls, in_power_down};
+use super::{check, falls, in_power_down};
 use crate::{Bit, Bus, Device, pins, sfr};
 
 /// An interrupt that a pin requests, by its low level or by its falling edge.
@@ -41,7 +41,12 @@ pub struct ExternalInterruptConfig {
 
 impl ExternalInterrupt {
     /// An interrupt at another place than those of the 8051.
+    ///
+    /// # Panics
+    ///
+    /// If `config` has a register below 0x80, a bit above 7.
     pub fn new(config: ExternalInterruptConfig) -> Self {
+        check(&[], &[config.pin, config.request, config.edge], &[]);
         ExternalInterrupt { config, sampled: false }
     }
 

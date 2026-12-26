@@ -133,7 +133,7 @@ pub use timer2::{Timer2, Timer2Config};
 pub use timers::{Timers, TimersConfig};
 pub use uart::{Uart, UartConfig};
 
-use crate::{Bus, sfr};
+use crate::{Bit, Bus, sfr};
 
 /// Clocks of the oscillator in a machine cycle and in a state, for the parts that count them. The timers of many chips
 /// keep to these even if the processor is faster.
@@ -155,6 +155,19 @@ fn falls(sampled: &mut bool, level: bool) -> bool {
 /// Whether the oscillator stands still. A part that needs it asks for no interrupt then, as that would wake the processor.
 fn in_power_down(bus: &Bus) -> bool {
     bus.sfr[sfr::PCON] & 0x02 != 0
+}
+
+/// Refuses the place of a part that no chip can have, when the test makes the part and not later.
+fn check(registers: &[u8], bits: &[Bit], timers: &[usize]) {
+    for address in registers.iter().chain(bits.iter().map(|bit| &bit.address)) {
+        assert!(*address >= 0x80, "a special function register is at 0x80 or above, not at {address:#04x}");
+    }
+    for bit in bits {
+        assert!(bit.bit < 8, "a register has the bits 0 to 7, not {}", bit.bit);
+    }
+    for timer in timers {
+        assert!(*timer < 8, "the timers are 0 to 7, not {timer}");
+    }
 }
 
 /// Plays the processor and lets time pass, for a device alone.
@@ -199,5 +212,49 @@ impl<D: crate::Device> Bench for crate::Machine<D> {
 
     fn enter_handler(&mut self, number: u8) {
         self.device.enter_interrupt(number, &mut self.bus);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::panic::{UnwindSafe, catch_unwind};
+
+    use super::*;
+    use crate::pins;
+
+    #[test]
+    fn a_part_at_an_impossible_place_is_refused() {
+        fn refuses<T>(make: impl FnOnce() -> T + UnwindSafe) -> bool {
+            catch_unwind(|| drop(make())).is_err()
+        }
+        let (low, wide) = (Bit { address: 0x7f, bit: 0 }, Bit { address: 0x80, bit: 8 });
+        assert!(refuses(|| Ports::new([sfr::P1, 0x7f])));
+        let int0 = ExternalInterruptConfig { pin: pins::INT0, request: pins::INT0, edge: pins::INT0, interrupt: 0 };
+        assert!(!refuses(|| ExternalInterrupt::new(int0)));
+        for bit in [low, wide] {
+            assert!(refuses(|| ExternalInterrupt::new(ExternalInterruptConfig { pin: bit, ..int0 })));
+            assert!(refuses(|| ExternalInterrupt::new(ExternalInterruptConfig { request: bit, ..int0 })));
+            assert!(refuses(|| ExternalInterrupt::new(ExternalInterruptConfig { edge: bit, ..int0 })));
+            assert!(refuses(|| Timers::new(TimersConfig { inputs: [pins::T0, bit], ..Default::default() })));
+            assert!(refuses(|| Timers::new(TimersConfig { gates: [bit, pins::INT1], ..Default::default() })));
+            assert!(refuses(|| Timer2::new(Timer2Config { input: bit, ..Default::default() })));
+            assert!(refuses(|| Timer2::new(Timer2Config { trigger: bit, ..Default::default() })));
+            assert!(refuses(|| Uart::new(UartConfig { double_rate: bit, ..Default::default() })));
+            assert!(refuses(|| Uart::new(UartConfig { timer2_receives: Some(bit), ..Default::default() })));
+            assert!(refuses(|| Uart::new(UartConfig { timer2_sends: Some(bit), ..Default::default() })));
+            assert!(refuses(|| Uart::new(UartConfig { rxd: bit, ..Default::default() })));
+            assert!(refuses(|| Uart::new(UartConfig { txd: bit, ..Default::default() })));
+        }
+        assert!(refuses(|| Timers::new(TimersConfig { control: 0, ..Default::default() })));
+        assert!(refuses(|| Timers::new(TimersConfig { mode: 0, ..Default::default() })));
+        assert!(refuses(|| Timers::new(TimersConfig { low: [0, 0x80], ..Default::default() })));
+        assert!(refuses(|| Timers::new(TimersConfig { high: [0x80, 0], ..Default::default() })));
+        assert!(refuses(|| Timers::new(TimersConfig { numbers: [0, 8], ..Default::default() })));
+        assert!(refuses(|| Timer2::new(Timer2Config { control: 0, ..Default::default() })));
+        assert!(refuses(|| Timer2::new(Timer2Config { capture_low: 0, ..Default::default() })));
+        assert!(refuses(|| Timer2::new(Timer2Config { number: 8, ..Default::default() })));
+        assert!(refuses(|| Uart::new(UartConfig { control: 0, ..Default::default() })));
+        assert!(refuses(|| Uart::new(UartConfig { data: 0, ..Default::default() })));
+        assert!(refuses(|| Uart::new(UartConfig { timer: 8, ..Default::default() })));
     }
 }

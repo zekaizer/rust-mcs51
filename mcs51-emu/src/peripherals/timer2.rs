@@ -1,4 +1,4 @@
-use super::{MACHINE_CYCLE, STATE, divide, falls, in_power_down};
+use super::{MACHINE_CYCLE, STATE, check, divide, falls, in_power_down};
 use crate::{Bit, Bus, Device, pins, sfr};
 
 /// Bits of `T2CON`.
@@ -42,6 +42,24 @@ pub struct Timer2 {
 }
 
 /// Where a [`Timer2`] is in the chip. The default is the 8052.
+///
+/// A chip with a second timer of this kind:
+///
+/// ```
+/// use mcs51_emu::peripherals::{Timer2, Timer2Config};
+///
+/// let timer3 = Timer2::new(Timer2Config {
+///     control: 0xd8,
+///     capture_low: 0xda,
+///     capture_high: 0xdb,
+///     low: 0xdc,
+///     high: 0xdd,
+///     interrupt: 7,
+///     number: 3,
+///     ..Timer2Config::default()
+/// });
+/// let both = (Timer2::default(), timer3);
+/// ```
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Timer2Config {
     /// The address of `T2CON`.
@@ -82,7 +100,13 @@ impl Default for Timer2Config {
 
 impl Timer2 {
     /// A timer at another place than that of the 8052.
+    ///
+    /// # Panics
+    ///
+    /// If `config` has a register below 0x80, a bit above 7 or a number above 7.
     pub fn new(config: Timer2Config) -> Self {
+        let Timer2Config { control, low, high, capture_low, capture_high, input, trigger, number, .. } = config;
+        check(&[control, low, high, capture_low, capture_high], &[input, trigger], &[number]);
         Timer2 { config, ..Timer2::default() }
     }
 

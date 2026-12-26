@@ -1,4 +1,4 @@
-use super::{MACHINE_CYCLE, divide, falls, in_power_down};
+use super::{MACHINE_CYCLE, check, divide, falls, in_power_down};
 use crate::{Bit, Bus, Device, pins, sfr};
 
 /// Bits of `TCON` for timer 0. Those for timer 1 are two places higher.
@@ -41,6 +41,15 @@ pub struct Timers {
 }
 
 /// Where [`Timers`] are in the chip. The default is the 8051. Each pair is for timer 0 and timer 1.
+///
+/// Timers that count edges on other pins:
+///
+/// ```
+/// use mcs51_emu::{Bit, peripherals::{Timers, TimersConfig}, sfr};
+///
+/// let inputs = [Bit { address: sfr::P1, bit: 4 }, Bit { address: sfr::P1, bit: 5 }];
+/// let timers = Timers::new(TimersConfig { inputs, ..TimersConfig::default() });
+/// ```
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct TimersConfig {
     /// The address of `TCON`.
@@ -78,7 +87,13 @@ impl Default for TimersConfig {
 
 impl Timers {
     /// Timers at another place than those of the 8051.
+    ///
+    /// # Panics
+    ///
+    /// If `config` has a register below 0x80, a bit above 7 or a number above 7.
     pub fn new(config: TimersConfig) -> Self {
+        let TimersConfig { control, mode, low, high, inputs, gates, numbers, .. } = config;
+        check(&[control, mode, low[0], low[1], high[0], high[1]], &[inputs, gates].concat(), &numbers);
         Timers { config, ..Timers::default() }
     }
 
