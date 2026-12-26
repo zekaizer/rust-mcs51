@@ -1390,6 +1390,70 @@ class Sdcc(unittest.TestCase):
                 self.with_c(f'void part({memory} const unsigned char *p) {{ p; }}', f'part({pointer}.into());', items % name, ram=ram,
                             dependencies=self.CRATE)
 
+    def test_functions_of_rust_with_the_same_body(self):
+        """The compiler keeps one body. C calls each function with arguments in the variables of its own name."""
+        function = """
+            #[unsafe(%s)] extern "C" fn rust_%d(a: u8, b: u16, c: u8) -> u16 {
+                let mut x = b; for _ in 0..c { x = x.rotate_left(3) ^ a as u16; } x
+            }"""
+        part = '__xdata unsigned int seen[9]; __xdata unsigned char end; void see(unsigned int value) { seen[end++] = value; }'
+
+        def result(a, b, c):
+            for _ in range(c):
+                b = (b << 3 | b >> 13) & 0xffff ^ a
+            return b
+
+        for model in 'small', 'large':
+            for count in 2, 3:
+                for calls_in_rust in (), (1,), (0, 1):
+                    with self.subTest(model=model, count=count, calls_in_rust=calls_in_rust):
+                        names = ['no_mangle' if n % 2 == 0 else f'export_name = "mix_{n}"' for n in range(count)]
+                        in_c = ['mix_%d' % n if n % 2 else 'rust_%d' % n for n in range(count)]
+                        calls = ''.join(f' see({name}({n + 1}, 0x1234, {n + 2}));' for n, name in enumerate(in_c))
+                        c = part + ''.join(f' extern unsigned int {name}(unsigned char a, unsigned int b, unsigned char c);'
+                                           for name in in_c) + f' void part(void) {{{calls} }}'
+                        items = ''.join(function % (name, n) for n, name in enumerate(names))
+                        items += 'unsafe extern "C" { fn part(); fn see(value: u16); }'
+                        body = ''.join(f'see(rust_{n}(core::hint::black_box({n + 5}), 0x4321, 3));' for n in calls_in_rust)
+                        image = self.with_c(c, f'part(); {body} see(7);', items, model)
+                        expected = [result(n + 1, 0x1234, n + 2) for n in range(count)]
+                        expected += [result(n + 5, 0x4321, 3) for n in calls_in_rust] + [7]
+                        self.assertEqual(struct.unpack(f'<{len(expected)}H', self.variable(image, '_seen', 2 * len(expected))),
+                                         tuple(expected))
+
+    def test_an_address_and_a_pointer_with_the_same_body(self):
+        """The compiler keeps one body for these pairs too, but only a pointer has a byte for the memory in C."""
+        items = """unsafe extern "C" { fn part(); fn see(value: usize); }
+            static mut KEPT: usize = 0;
+            static mut VARIABLE: u8 = 0;
+            #[unsafe(no_mangle)] extern "C" fn keep_address(x: usize) { unsafe { see(1); (&raw mut KEPT).write_volatile(x) } }
+            #[unsafe(no_mangle)] extern "C" fn keep_pointer(x: *mut u8) {
+                unsafe { see(1); (&raw mut KEPT).cast::<*mut u8>().write_volatile(x) }
+            }
+            #[unsafe(no_mangle)] extern "C" fn kept_address() -> usize { unsafe { see(2); (&raw const KEPT).read_volatile() } }
+            #[unsafe(no_mangle)] extern "C" fn kept_pointer() -> *mut u8 {
+                unsafe { see(2); (&raw const KEPT).cast::<*mut u8>().read_volatile() }
+            }"""
+        # B has the byte that names the memory. C leaves the one of the other memory there.
+        part = """
+            __xdata unsigned int seen[20]; __xdata unsigned char end; __sfr __at (0xf0) B;
+            void see(unsigned int value) { seen[end++] = value; B = OTHER; }
+            extern void keep_address(unsigned int x); extern unsigned int kept_address(void);
+            extern void keep_pointer(unsigned char *x); extern unsigned char *kept_pointer(void);
+            __%s unsigned char there;
+            void part(void) {
+                keep_address((unsigned int)&there); *kept_pointer() = 5; see(there);
+                keep_pointer(&there + 1); see(kept_address() - (unsigned int)&there);
+            }"""
+        body = """part(); let there = &raw mut VARIABLE;
+            keep_address(there as usize); *kept_pointer() = 6; see(there.read_volatile() as usize);
+            keep_pointer(there.wrapping_add(3)); see(kept_address() - there as usize);"""
+        for ram, other in ('xdata', '0x40'), ('idata', '0x00'):
+            with self.subTest(ram):
+                image = self.with_c(f'#define OTHER {other}\n' + part % ram, body, items, ram=ram)
+                seen = 1, 2, 5, 1, 2, 1, 1, 2, 6, 1, 2, 3
+                self.assertEqual(struct.unpack('<12H', self.variable(image, '_seen', 24)), seen)
+
     def test_enums(self):
         """`#[repr(C)]` has the size and the sign that SDCC chooses."""
         ranges = [(5, 5), (0, 255), (0, 256), (200, 32767), (-1, -1), (-128, 127), (-129, 0), (-1, 128), (-32768, 32767)]
@@ -1750,13 +1814,13 @@ class Sdcc(unittest.TestCase):
             loop {}
         }"""
 
-    def mixed(self, model, how='', in_main='return mix(x, 3);', profile='', source=MIXED):
+    def mixed(self, model, how='', in_main='return mix(x, 3);', in_timer='mix', profile='', source=MIXED):
         p = Crate.project(self, source, profile)
         (p.path / 'part.c').write_text(f"""
             #include <8052.h>
-            extern unsigned char mix(unsigned char a, unsigned char b) {how};
+            extern unsigned char mix(unsigned char a, unsigned char b) {how}, mix_too(unsigned char a, unsigned char b);
             unsigned char in_main(unsigned char x) {{ {in_main} }}
-            unsigned char in_timer(unsigned char x) {{ return mix(x, 100); }}""")
+            unsigned char in_timer(unsigned char x) {{ return {in_timer}(x, 100); }}""")
         (p.path / 'build.rs').write_text(PROFILE_HERE.replace('}\n', """
             println!("cargo::rustc-link-arg={}/part.rel", env!("CARGO_MANIFEST_DIR"));
         }\n"""))
@@ -1780,6 +1844,18 @@ class Sdcc(unittest.TestCase):
                     ('main calls it in Rust', {'source': in_rust})]:
                 with self.subTest(name, model=model):
                     self.assertEqual(self.variable(self.mixed(model, **options).build() / 'app.hex', '_OUT', 2), b'\0\1')
+
+    def test_functions_of_rust_with_the_same_body_that_two_contexts_call_from_c(self):
+        """Each has variables of its own for its arguments."""
+        too = '#[unsafe(no_mangle)] extern "C" fn mix_too(a: u8, b: u8) -> u8 { a.wrapping_add(b) }'
+        for model in 'small', 'large':
+            with self.subTest(model):
+                p = self.mixed(model, in_timer='mix_too', source=self.MIXED + too)
+                self.assertEqual(self.variable(p.build() / 'app.hex', '_OUT', 2), b'\0\1')
+            for name in 'mix', 'mix_too':
+                with self.subTest(name, model=model):
+                    p = self.mixed(model, in_main=f'return {name}(x, 3);', in_timer=name, source=self.MIXED + too)
+                    self.assertIn(f'two contexts can run _{name} at the same time', p.rejected())
 
     # Main and the task `blink` call `part`, which gives 4 * seen + 6. `pause` switches from one to the other.
     TASKS = """
