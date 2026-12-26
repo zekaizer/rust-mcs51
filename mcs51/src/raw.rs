@@ -60,6 +60,10 @@ mod imp {
         #[link_name = "__mcs51_irq_restore"]
         pub fn irq_restore(on: bool);
 
+        #[cfg(feature = "critical-section")]
+        #[link_name = "__mcs51_irq_enable_idle"]
+        pub fn irq_enable_idle();
+
         #[link_name = "__mcs51_nop"]
         pub safe fn nop();
         #[link_name = "__mcs51_delay8"]
@@ -193,6 +197,14 @@ mod imp {
     }
     pub unsafe fn irq_enable() {
         unsafe { bit_write(0xaf, true) }
+    }
+
+    #[cfg(feature = "critical-section")]
+    pub unsafe fn irq_enable_idle() {
+        unsafe {
+            irq_enable();
+            sfr_or(0x87, 1);
+        }
     }
 
     pub fn nop() {}

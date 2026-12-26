@@ -10,6 +10,8 @@ A program says in comments what to expect:
     // AT 20 ms: xdata 7c00 = 05 7f         bytes of XDATA (or `iram`)
     // AT 20 ms: state = Idle               what the processor does
     // AT 20 ms: uart = text\\r\\n            what the serial port has sent begins with this
+    // WHENEVER TF0: P1 = 02                a register at last, whenever this bit is set: before each instruction of the
+                                           first 2 ms, a run for each
     // CODE name: setb 144; ret             the instructions of a function; `jz @2` jumps to the third of them
     // WANT name: setb 144; ret             the same, but the backend is known to do worse; an error once it does not
     // SIZE <= 300                          bytes of program memory, without the start-up
@@ -28,6 +30,7 @@ RUSTC = pathlib.Path(os.environ.get('MCS51_RUSTC', ROOT / 'toolchain/bin/rustc')
 RT = os.environ.get('MCS51_RT', str(ROOT / 'rt/mcs51/libmcs51rt.a'))
 TARGET = pathlib.Path(os.environ.get('CARGO_TARGET_DIR', CRATE / 'target'))
 SFR = {'P0': 0x80, 'P1': 0x90, 'P2': 0xa0, 'P3': 0xb0, 'IE': 0xa8, 'PCON': 0x87}
+BITS = {'TF0': 0x8d}
 
 
 def tool(*cmd, **kw):
@@ -144,7 +147,14 @@ def check(source, ram, work, verbose):
             want, got = bytes([int(m[8], 16)]), bytes([state['sfr'][SFR[m[7]]]])
         if got != want:
             bad.append(f'at {m[1]} ms: want {want if m[2] else want.hex(" ")}\n    got  {got if m[2] else got.hex(" ")}')
-    if 'AT ' not in text:
+    for bit, register, value in re.findall(r'(?m)^// WHENEVER (\w+): (\w+) = (\w+)$', text):
+        r = subprocess.run([TARGET / 'release/mcs51-whenever', elf, f'{BITS[bit]:x}', f'{SFR[register]:x}', value],
+                           capture_output=True, text=True)
+        if r.returncode:
+            bad.append(f'{bit}: {r.stdout}{r.stderr}')
+        elif verbose:
+            print(f'{name}: {bit}: {r.stdout}', end='')
+    if not re.search('// (AT|WHENEVER) ', text):
         bad.append('says nothing to expect at run time')
     return bad
 
@@ -160,6 +170,8 @@ def main():
     if not sources:
         sys.exit('no such program')
     failed = 0
+    tool(RUSTC.parent / 'cargo', 'build', '--quiet', '--offline', '--release', cwd=HERE / 'whenever',
+         env={**os.environ, 'RUSTC': str(RUSTC), 'CARGO_TARGET_DIR': str(TARGET)})
     with tempfile.TemporaryDirectory() as tmp, concurrent.futures.ThreadPoolExecutor(6) as pool:
         support = pathlib.Path(tmp)
         tool(BIN / 'llvm-mc', '-triple=mcs51', '-filetype=obj', HERE / 'support/crt0.s', '-o', support / 'crt0.o')

@@ -100,12 +100,15 @@ unsafe { mcs51::interrupt::enable() };
 
 A critical section clears `EA` and puts it back to what it was, so sections can be nested and used in handlers.
 
+`power::idle_until(|cs| ...)` sleeps until something that a handler does, and misses no interrupt between the check and
+the sleep.
+
 ## Text, time, power, panics
 
 - `uwriteln!(serial, "{value} = 0x{value:04x}")` writes integers, `bool` and `str` to anything that implements
   `fmt::Write`. `core::fmt` does not link once it writes a number, see `fmt`.
 - `delay::cycles::<N>()` takes exactly `N` machine cycles. `Delay<CYCLES>` has milliseconds.
-- `power::idle()` and `power::power_down()`.
+- `power::idle()`, `power::idle_until()` and `power::power_down()`.
 - A panic needs one of: the feature `panic-halt`; `panic_code!(P1 = 0xEE);`, which shows a code first; or a
   `#[panic_handler]`. An index that has to be checked takes 26 bytes in the first program that has one, handler
   included; `get` takes 10.
@@ -133,5 +136,5 @@ A critical section clears `EA` and puts it back to what it was, so sections can 
 `cargo test --features embedded-hal,panic-halt` tests on the host, with simulated memories.
 `sim-tests/run.py` builds the examples and the programs of `sim-tests` for the 8051, with references to XDATA and with
 references to internal RAM, runs them in ucsim, compares instructions, and checks that the programs of `misuse` do not
-build. `XFAIL` in a program names what the backend cannot
-do yet.
+build. Programs that wait for an interrupt also run in `mcs51-emu`, once for each instruction that it can come before.
+`XFAIL` in a program names what the backend cannot do yet.

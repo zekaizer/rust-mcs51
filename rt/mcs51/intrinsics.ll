@@ -114,6 +114,13 @@ keep:
   ret void
 }
 
+; Enables the interrupts and enters idle mode, without a gap: after a write to IE the processor does one more instruction
+; before any interrupt. So one that was pending comes when the processor sleeps already, and wakes it.
+define void @__mcs51_irq_enable_idle() alwaysinline nounwind {
+  call void asm sideeffect "setb 0xaf\0Aorl 0x87, #1", "~{memory}"()
+  ret void
+}
+
 ; Internal RAM, by address.
 
 define i8 @__mcs51_idata_read(i8 %a) alwaysinline nounwind {
