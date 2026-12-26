@@ -50,6 +50,8 @@
 //! Like a raw pointer, the result does not keep the variable alive. A constant or a `static` can only have
 //! [`null`](XdataPtr::null), because nothing has an address before the program is linked.
 //!
+//! Two pointers are equal if they are in C.
+//!
 //! # From and to a handle
 //!
 //! The handles [`Xdata`], [`Idata`] and [`Code`] convert too, with any profile.
@@ -86,7 +88,7 @@
 
 use crate::mem::{Code, Idata, Plain, Xdata};
 use crate::raw;
-use core::marker::PhantomData;
+use core::{fmt, marker::PhantomData, ptr};
 
 macro_rules! pointer {
     ($(#[$meta:meta])* $name:ident($int:ty) = $null:expr) => {
@@ -104,6 +106,8 @@ macro_rules! pointer {
 
         // SAFETY: any number is an address, and using one is unsafe.
         unsafe impl<T> Plain for $name<T> {}
+
+        impl<T> Eq for $name<T> {}
 
         impl<T> $name<T> {
             /// The null pointer of C.
@@ -142,6 +146,24 @@ pointer! {
     GenericPtr([u8; 3]) = [0; 3]
 }
 
+macro_rules! compare_and_print {
+    ($($name:ident)*) => { $(
+        impl<T> PartialEq for $name<T> {
+            #[inline(always)]
+            fn eq(&self, other: &Self) -> bool {
+                self.0 == other.0
+            }
+        }
+
+        impl<T> fmt::Debug for $name<T> {
+            fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                write!(f, "{:#x}", self.0)
+            }
+        }
+    )* };
+}
+compare_and_print!(XdataPtr CodePtr IdataPtr PdataPtr);
+
 /// The conversions between the pointer to a memory and the handle for it.
 macro_rules! named {
     ($name:ident, $handle:ident, $address_of:ident, $($mutable:tt)?) => {
@@ -172,11 +194,27 @@ macro_rules! named {
             }
         }
 
+        impl<T> From<&T> for $name<T> {
+            /// Does not link if the reference leads to another memory. C must not write to the value.
+            #[inline(always)]
+            fn from(reference: &T) -> Self {
+                ptr::from_ref(reference).into()
+            }
+        }
+
         $(impl<T> From<*$mutable T> for $name<T> {
             /// Does not link if the pointer leads to another memory.
             #[inline(always)]
             fn from(pointer: *$mutable T) -> Self {
                 pointer.cast_const().into()
+            }
+        }
+
+        impl<T> From<&$mutable T> for $name<T> {
+            /// Does not link if the reference leads to another memory.
+            #[inline(always)]
+            fn from(reference: &$mutable T) -> Self {
+                ptr::from_mut(reference).into()
             }
         })?
     };
@@ -243,6 +281,22 @@ impl<T> GenericPtr<T> {
     }
 }
 
+impl<T> PartialEq for GenericPtr<T> {
+    /// As in C: the memories have to be the same too, but all null pointers are equal.
+    #[inline(always)]
+    fn eq(&self, other: &Self) -> bool {
+        self.address() == other.address() && (self.address() == 0 || self.0[2] == other.0[2])
+    }
+}
+
+impl<T> fmt::Debug for GenericPtr<T> {
+    /// The highest byte is the memory: `0x801234` is `0x1234` in CODE.
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let [low, high, memory] = self.0;
+        write!(f, "{:#x}", u32::from_le_bytes([low, high, memory, 0]))
+    }
+}
+
 impl<T> From<*const T> for GenericPtr<T> {
     #[inline(always)]
     fn from(pointer: *const T) -> Self {
@@ -254,6 +308,21 @@ impl<T> From<*mut T> for GenericPtr<T> {
     #[inline(always)]
     fn from(pointer: *mut T) -> Self {
         pointer.cast_const().into()
+    }
+}
+
+impl<T> From<&T> for GenericPtr<T> {
+    /// C must not write to the value.
+    #[inline(always)]
+    fn from(reference: &T) -> Self {
+        ptr::from_ref(reference).into()
+    }
+}
+
+impl<T> From<&mut T> for GenericPtr<T> {
+    #[inline(always)]
+    fn from(reference: &mut T) -> Self {
+        ptr::from_mut(reference).into()
     }
 }
 
@@ -275,5 +344,59 @@ impl<T> From<Code<T>> for GenericPtr<T> {
     #[inline(always)]
     fn from(place: Code<T>) -> Self {
         Self::new(place.address(), CODE)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    extern crate std;
+    use super::*;
+
+    /// Has none of the traits.
+    struct Opaque;
+
+    #[derive(Debug, PartialEq, Eq)]
+    #[repr(C)]
+    struct Device {
+        registers: XdataPtr<Opaque>,
+        flags: IdataPtr<Opaque>,
+        table: CodePtr<Opaque>,
+        page: PdataPtr<Opaque>,
+        next: GenericPtr<Opaque>,
+    }
+
+    fn device(at: u8) -> Device {
+        let far = unsafe { Xdata::new(0x1200 | at as u16) };
+        let near = unsafe { Idata::new(at) };
+        let fixed = unsafe { Code::new(0x3400 | at as u16) };
+        Device { registers: far.into(), flags: near.into(), table: fixed.into(), page: far.into(), next: fixed.into() }
+    }
+
+    #[test]
+    fn a_structure_of_pointers_derives_the_traits() {
+        assert!(device(5) == device(5));
+        assert!(device(5) != device(6));
+        assert_eq!(
+            std::format!("{:?}", device(5)),
+            "Device { registers: 0x1205, flags: 0x5, table: 0x3405, page: 0x5, next: 0x803405 }"
+        );
+    }
+
+    #[test]
+    fn generic_pointers_are_equal_as_in_c() {
+        let pointers = |address: u8| -> [GenericPtr<u8>; 3] {
+            unsafe { [Xdata::new(address as u16).into(), Idata::new(address).into(), Code::new(address as u16).into()] }
+        };
+        for (i, a) in pointers(1).into_iter().enumerate() {
+            for (j, b) in pointers(1).into_iter().enumerate() {
+                assert_eq!(a == b, i == j);
+            }
+        }
+        for a in pointers(0) {
+            assert!(pointers(0).into_iter().all(|b| a == b && a == GenericPtr::null()));
+            assert!(pointers(1).into_iter().all(|b| a != b && b != a));
+        }
+        let [low, high] = unsafe { [Xdata::<u8>::new(1), Xdata::new(0x100)] }.map(GenericPtr::from);
+        assert!(low != high);
     }
 }

@@ -1398,6 +1398,39 @@ class Sdcc(unittest.TestCase):
                         21, 22, 23, 4, 21 if ram == 'xdata' else 22, 1, 24, 1, 1, 1, 21, 0, near, 0, 4, 1]
                 self.assertEqual(list(self.variable(image, '_seen', len(seen))), seen)
 
+    def test_pointers_that_name_their_memory_come_from_references(self):
+        """Two generic pointers are equal in Rust if they are in C."""
+        part = """
+            __xdata unsigned char seen[90]; __xdata unsigned char end;
+            void see(unsigned char value) { seen[end++] = value; }
+            struct pair { const unsigned char *a, *b; };
+            void compare(const struct pair *p, unsigned char equal) { see(*p->a); see((p->a == p->b) == equal); }
+            void write(__%s unsigned char *to, __code const unsigned char *from) { *to += *from; }"""
+        items = """use mcs51::{Code, Idata, Xdata, ffi::*};
+            #[derive(Debug, PartialEq, Eq)] #[repr(C)] struct Pair { a: GenericPtr<u8>, b: GenericPtr<u8> }
+            unsafe extern "C" { fn compare(p: &Pair, equal: bool); fn see(value: u8); fn write(to: %s<u8>, from: CodePtr<u8>); }
+            static CONSTANT: u8 = 5;"""
+        body = """
+            let mut variable = 6;
+            write((&mut variable).into(), (&CONSTANT).into());
+            see(variable);
+            let (zero, one) = (core::hint::black_box(0u8), core::hint::black_box(1u8));
+            let same = |at: u8| -> [GenericPtr<u8>; 3] {
+                [Xdata::new(at as u16).into(), Idata::new(at).into(), Code::new(at as u16).into()]
+            };
+            let [[a, b, c], [d, e, f]] = [same(zero), same(one)];
+            let all = [(&variable).into(), (&mut variable).into(), (&CONSTANT).into(), a, b, c, d, e, f, GenericPtr::null()];
+            for a in all { see(all.iter().filter(|b| a == **b).count() as u8); }
+            for a in &all[..3] { for b in all { compare(&Pair { a: *a, b }, *a == b); } }
+            let mut unequal = 0;
+            for a in all { for b in all { if (Pair { a, b }) != (Pair { a: b, b: a }) { unequal += 1; } } }
+            see(unequal); see(99);"""
+        for ram, name in ('xdata', 'XdataPtr'), ('idata', 'IdataPtr'):
+            with self.subTest(ram):
+                image = self.with_c(part % ram, body, items % name, ram=ram, dependencies=self.CRATE)
+                seen = [11, 2, 2, 1, 4, 4, 4, 1, 1, 1, 4, *20 * [11, 1], *10 * [5, 1], 100 - 2 * 2 - 4 * 4 - 4, 99]
+                self.assertEqual(list(self.variable(image, '_seen', len(seen))), seen)
+
     def test_a_pointer_to_the_wrong_memory_does_not_link(self):
         items = """use mcs51::ffi::*;
             unsafe extern "C" { fn part(p: %s<u8>); }
