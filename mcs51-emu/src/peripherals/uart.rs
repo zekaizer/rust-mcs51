@@ -141,11 +141,12 @@ impl Uart {
     ///
     /// # Panics
     ///
-    /// If `config` has a register below 0x80, a bit above 7 or a timer above 7.
+    /// If `config` has a register below 0x80, a bit or a timer above 7 or an interrupt above 31.
     pub fn new(config: UartConfig) -> Self {
-        let UartConfig { control, data, double_rate, timer, timer2_receives, timer2_sends, rxd, txd, .. } = config;
+        let UartConfig { control, data, double_rate, timer, timer2_receives, timer2_sends, rxd, txd, interrupt } =
+            config;
         let bits = [Some(double_rate), Some(rxd), Some(txd), timer2_receives, timer2_sends];
-        check(&[control, data], &bits.into_iter().flatten().collect::<Vec<_>>(), &[timer]);
+        check(&[control, data], &bits.into_iter().flatten().collect::<Vec<_>>(), &[timer], &[interrupt]);
         Uart { config, ..Uart::default() }
     }
 

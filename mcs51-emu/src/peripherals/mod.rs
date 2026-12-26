@@ -158,7 +158,7 @@ fn in_power_down(bus: &Bus) -> bool {
 }
 
 /// Refuses the place of a part that no chip can have, when the test makes the part and not later.
-fn check(registers: &[u8], bits: &[Bit], timers: &[usize]) {
+fn check(registers: &[u8], bits: &[Bit], timers: &[usize], interrupts: &[u8]) {
     for address in registers.iter().chain(bits.iter().map(|bit| &bit.address)) {
         assert!(*address >= 0x80, "a special function register is at 0x80 or above, not at {address:#04x}");
     }
@@ -167,6 +167,9 @@ fn check(registers: &[u8], bits: &[Bit], timers: &[usize]) {
     }
     for timer in timers {
         assert!(*timer < 8, "the timers are 0 to 7, not {timer}");
+    }
+    for interrupt in interrupts {
+        assert!(*interrupt < 32, "the interrupt {interrupt} is above 31");
     }
 }
 
@@ -256,5 +259,10 @@ mod tests {
         assert!(refuses(|| Uart::new(UartConfig { control: 0, ..Default::default() })));
         assert!(refuses(|| Uart::new(UartConfig { data: 0, ..Default::default() })));
         assert!(refuses(|| Uart::new(UartConfig { timer: 8, ..Default::default() })));
+        assert!(refuses(|| ExternalInterrupt::new(ExternalInterruptConfig { interrupt: 32, ..int0 })));
+        assert!(refuses(|| Timers::new(TimersConfig { interrupts: [1, 32], ..Default::default() })));
+        assert!(refuses(|| Timer2::new(Timer2Config { interrupt: 32, ..Default::default() })));
+        assert!(refuses(|| Uart::new(UartConfig { interrupt: 32, ..Default::default() })));
+        assert!(!refuses(|| Uart::new(UartConfig { interrupt: 31, ..Default::default() })));
     }
 }

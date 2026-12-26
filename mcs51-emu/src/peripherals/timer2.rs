@@ -103,10 +103,10 @@ impl Timer2 {
     ///
     /// # Panics
     ///
-    /// If `config` has a register below 0x80, a bit above 7 or a number above 7.
+    /// If `config` has a register below 0x80, a bit or a number above 7 or an interrupt above 31.
     pub fn new(config: Timer2Config) -> Self {
-        let Timer2Config { control, low, high, capture_low, capture_high, input, trigger, number, .. } = config;
-        check(&[control, low, high, capture_low, capture_high], &[input, trigger], &[number]);
+        let Timer2Config { control, low, high, capture_low, capture_high, input, trigger, interrupt, number } = config;
+        check(&[control, low, high, capture_low, capture_high], &[input, trigger], &[number], &[interrupt]);
         Timer2 { config, ..Timer2::default() }
     }
 

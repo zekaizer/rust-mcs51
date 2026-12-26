@@ -90,10 +90,10 @@ impl Timers {
     ///
     /// # Panics
     ///
-    /// If `config` has a register below 0x80, a bit above 7 or a number above 7.
+    /// If `config` has a register below 0x80, a bit or a number above 7 or an interrupt above 31.
     pub fn new(config: TimersConfig) -> Self {
-        let TimersConfig { control, mode, low, high, inputs, gates, numbers, .. } = config;
-        check(&[control, mode, low[0], low[1], high[0], high[1]], &[inputs, gates].concat(), &numbers);
+        let TimersConfig { control, mode, low, high, inputs, gates, interrupts, numbers } = config;
+        check(&[control, mode, low[0], low[1], high[0], high[1]], &[inputs, gates].concat(), &numbers, &interrupts);
         Timers { config, ..Timers::default() }
     }
 

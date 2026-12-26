@@ -44,9 +44,9 @@ impl ExternalInterrupt {
     ///
     /// # Panics
     ///
-    /// If `config` has a register below 0x80, a bit above 7.
+    /// If `config` has a register below 0x80, a bit above 7 or an interrupt above 31.
     pub fn new(config: ExternalInterruptConfig) -> Self {
-        check(&[], &[config.pin, config.request, config.edge], &[]);
+        check(&[], &[config.pin, config.request, config.edge], &[], &[config.interrupt]);
         ExternalInterrupt { config, sampled: false }
     }
 

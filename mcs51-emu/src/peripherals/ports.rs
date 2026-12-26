@@ -32,7 +32,7 @@ impl Ports {
     /// If an address is below 0x80.
     pub fn new(addresses: impl Into<Vec<u8>>) -> Self {
         let addresses = addresses.into();
-        check(&addresses, &[], &[]);
+        check(&addresses, &[], &[], &[]);
         Ports { addresses }
     }
 }
