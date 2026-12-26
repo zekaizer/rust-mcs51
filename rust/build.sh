@@ -6,7 +6,9 @@
 #   lib/rustlib/<host>/codegen-backends/   the codegen backend (rust/backend)
 #   lib/rustlib/<host>/bin/mcs51-ld        the linker that rustc calls (mcs51-ld/)
 #   lib/rustlib/mcs51-unknown-none/        target.json, the prebuilt core, startup code, runtime library, our ld.lld
-#   bin/{rustc,rustdoc,clippy-driver}      rust/launcher.rs, which starts the programs of the same name in libexec/
+#   bin/{cargo,rustc,rustdoc,clippy-driver}
+#                                          rust/launcher.rs, which starts the programs of the same name in libexec/
+#   bin/mcs51-emu                          the emulator that `cargo run` starts (mcs51-emu/)
 #   lib/rustlib/src/rust                   the sources of core, with rust/core.patch
 #
 # Needs llvm/build.sh to have run, the runtime library (MCS51_RT, default rt/mcs51/libmcs51rt.a), clang++, curl and
@@ -71,22 +73,23 @@ RUSTC_BOOTSTRAP=1 "$stage/rust/bin/rustc" --edition 2024 -O -Dwarnings --crate-t
   -L "$stage/rustc-dev/$hostlib/lib" -L "native=$work" -L "native=$stage/rust/lib" \
   -l static:+whole-archive=mcs51target -l "dylib:+verbatim=$libllvm" -l stdc++ -Clink-arg=-Wl,-z,defs
 
-echo "== launcher and linker"
+echo "== launcher, linker and emulator"
 "$stage/rust/bin/rustc" --edition 2024 -O -Dwarnings "$rust/launcher.rs" -o "$work/launcher" --remap-path-prefix "$rust=rust"
 RUSTC=$stage/rust/bin/rustc "$stage/rust/bin/cargo" build --quiet --locked --release --manifest-path "$repo/Cargo.toml" \
-  -p mcs51-ld --target-dir "$work/host"
+  -p mcs51-ld -p mcs51-emu --target-dir "$work/host"
 "$BUILD/bin/llvm-mc" -triple=mcs51 -filetype=obj "$repo/mcs51-ld/startup.s" -o "$work/startup.o"
 
 echo "== $out"
 rm -rf "$out"
 cp -a --reflink=auto "$stage/rust" "$out"
 mkdir -p "$out/libexec" "$out/$hostlib/codegen-backends" "$out/$ourlib/lib/self-contained" "$out/$ourlib/llvm/"{bin,lib}
-for f in rustc rustdoc clippy-driver; do
+for f in cargo rustc rustdoc clippy-driver; do
   mv "$out/bin/$f" "$out/libexec/$f"
   cp "$work/launcher" "$out/bin/$f"
 done
 cp "$work/$backend" "$out/$hostlib/codegen-backends/"
 cp "$work/host/release/mcs51-ld" "$out/$hostlib/bin/"
+cp "$work/host/release/mcs51-emu" "$out/bin/"
 cp "$rust/target.json" "$out/$ourlib/"
 cp "$work/startup.o" "$out/$ourlib/lib/self-contained/"
 # What the crate `mcs51` cannot say in Rust. It stays bitcode, so that ld.lld inlines it.

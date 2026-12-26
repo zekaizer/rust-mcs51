@@ -1,9 +1,11 @@
-//! `rustc`, `rustdoc` and `clippy-driver` in the folder `bin` of the toolchain.
+//! `rustc`, `rustdoc`, `clippy-driver` and `cargo` in the folder `bin` of the toolchain.
 //!
-//! The programs themselves are in `libexec`, unmodified. They find the target in our folder, but read a target file
-//! only with `-Zunstable-options`, and a stable rustc accepts that only with `RUSTC_BOOTSTRAP=1`. This adds both when
-//! the target is ours, and an option that keeps the place of the toolchain out of images, so that nobody has to
+//! The programs themselves are in `libexec`, unmodified. The compilers find the target in our folder, but read a target
+//! file only with `-Zunstable-options`, and a stable rustc accepts that only with `RUSTC_BOOTSTRAP=1`. This adds both
+//! when the target is ours, and an option that keeps the place of the toolchain out of images, so that nobody has to
 //! configure it. Build scripts and procedural macros run on the host and see a plain stable compiler.
+//!
+//! cargo gets the folder `bin` at the end of its search path, where it finds the runner `mcs51-emu`.
 
 use std::os::unix::process::CommandExt;
 use std::process::Command;
@@ -23,7 +25,12 @@ fn main() {
     let path = toolchain.join("libexec").join(name);
     let mut program = Command::new(&path);
     program.args(&args);
-    if ours {
+    if name == "cargo" {
+        // rustup does not put the folder there. At the end it hides nothing: rustup and the user keep their tools.
+        let path = env::var_os("PATH");
+        let folders = path.iter().flat_map(env::split_paths).chain([toolchain.join("bin")]);
+        program.env("PATH", env::join_paths(folders).expect("a folder of a toolchain has no colon in its path"));
+    } else if ours {
         program.arg("-Zunstable-options").env("RUSTC_BOOTSTRAP", "1");
         // Code inlined from `core` keeps the path `/rustc/<commit>`. rustc would replace it with the place of this
         // toolchain, and a panic message would carry that into the image.

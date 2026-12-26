@@ -161,6 +161,10 @@ class Outputs(unittest.TestCase):
             folder = p.build('--release', *features)
             self.assertEqual(results(folder / 'app.hex'), bytes([expected]))
 
+    def test_the_target_can_be_an_argument_of_cargo(self):
+        p = Project(self, {'src/main.rs': program('out(7);'), '.cargo/config.toml': ''})
+        self.assertEqual(results(p.build('--release', '--target', TARGET) / 'app.hex'), b'\7')
+
     def test_examples_have_a_folder_of_their_own(self):
         p = Project(self, {'src/main.rs': program('out(1);'), 'examples/app.rs': program('out(2);')})
         for _ in range(2):
@@ -203,6 +207,29 @@ class Rust(unittest.TestCase):
         """Build scripts and procedural macros are compiled as by the stable release."""
         r = Project(self, {'src/main.rs': program('out(0);'), 'build.rs': '#![feature(rustc_private)]\nfn main() {}'})
         self.assertIn('may not be used on the stable release channel', r.rejected())
+
+
+class Emulator(unittest.TestCase):
+    RUNNER = CONFIG + f'[target.{TARGET}]\nrunner = "mcs51-emu"\n'
+
+    def test_memory_that_the_profile_does_not_have(self):
+        """The profile belongs to another crate, and the program reaches the emulator only as an ELF file."""
+        chip = {'chip/Cargo.toml': '[package]\nname = "chip"\nversion = "0.1.0"\nedition = "2024"\n',
+                'chip/src/lib.rs': '#![no_std]', 'chip/build.rs': PROFILE_HERE,
+                'chip/mcs51.toml': '[xdata]\nranges = [[0, 0x3ff], [0x800, 0xfff]]'}
+        body = 'unsafe { (0x%x as *mut u8).write_volatile(1) }'
+        p = Project(self, {'Cargo.toml': MANIFEST + '[dependencies]\nchip = { path = "chip" }\n',
+                           '.cargo/config.toml': self.RUNNER, **chip})
+        for address, status in [(0x3ff, 0), (0x400, 1), (0x7ff, 1), (0x800, 0), (0xfff, 0), (0x1000, 1)]:
+            with self.subTest(hex(address)):
+                p.write({'src/main.rs': program(body % address) + 'use chip as _;'})
+                r = cargo(p.path, 'run', '--release')
+                self.assertEqual(r.returncode, status, r.stderr)
+                if status:
+                    self.assertRegex(r.stderr, f'error: 0x....: there is no XDATA at 0x{address:04x}\nin main\\+0x')
+        # A HEX file says nothing about the chip.
+        image = p.path / 'target' / TARGET / 'release/app.hex'
+        self.assertEqual(subprocess.run([Project.toolchain / 'bin/mcs51-emu', image]).returncode, 0)
 
 
 class CAbi(unittest.TestCase):
