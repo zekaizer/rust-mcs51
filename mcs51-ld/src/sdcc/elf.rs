@@ -21,6 +21,12 @@ pub const R_DPTR16: u8 = 6;
 pub const R_LO8: u8 = 7;
 pub const R_HI8: u8 = 8;
 
+/// The memory model of SDCC among the settings in the file header. A linker rejects a file that differs from the others,
+/// unless it has none.
+pub const MODEL_SMALL: u32 = 0x0100_0000;
+pub const MODEL_MEDIUM: u32 = 0x0200_0000;
+pub const MODEL_LARGE: u32 = 0x0300_0000;
+
 const EM_8051: u16 = 165;
 
 pub struct Section {
@@ -100,8 +106,8 @@ const SECTION_HEADER: u16 = 40;
 const SYMBOL: u32 = 16;
 const RELOCATION: u32 = 12;
 
-/// The local symbols come first, as ELF wants it.
-pub fn write(sections: &[Section], symbols: &[Symbol]) -> Vec<u8> {
+/// The local symbols come first, as ELF wants it. `flags` are the settings that the code depends on.
+pub fn write(sections: &[Section], symbols: &[Symbol], flags: u32) -> Vec<u8> {
     let mut file = File { bytes: vec![0; HEADER], headers: vec![0; SECTION_HEADER.into()], names: vec![0] };
     for s in sections {
         let header = Header { kind: s.kind, flags: s.flags, size: s.size, align: s.align, ..Header::default() };
@@ -134,7 +140,7 @@ pub fn write(sections: &[Section], symbols: &[Symbol]) -> Vec<u8> {
     let header = Header { kind: SYMTAB, flags: 0, size, link: table + 1, info: locals, align: 4, entry: SYMBOL };
     file.section(".symtab", &bytes, header);
     file.strings(".strtab", &strings);
-    file.finish()
+    file.finish(flags)
 }
 
 #[derive(Default)]
@@ -170,7 +176,7 @@ impl File {
         self.section(name, table, header);
     }
 
-    fn finish(mut self) -> Vec<u8> {
+    fn finish(mut self, flags: u32) -> Vec<u8> {
         // This section has its own name too.
         let mut names = self.names.clone();
         string(&mut names, ".shstrtab");
@@ -182,7 +188,7 @@ impl File {
         let mut header = b"\x7fELF\x01\x01\x01".to_vec();
         header.resize(16, 0);
         header.extend([1, EM_8051].map(u16::to_le_bytes).concat());
-        header.extend([1, 0, 0, headers, 0].map(u32::to_le_bytes).concat());
+        header.extend([1, 0, 0, headers, flags].map(u32::to_le_bytes).concat());
         header.extend([HEADER as u16, 0, 0, SECTION_HEADER, count, count - 1].map(u16::to_le_bytes).concat());
         self.bytes[..HEADER].copy_from_slice(&header);
         self.bytes.extend(self.headers);

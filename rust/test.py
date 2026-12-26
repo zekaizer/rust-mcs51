@@ -1266,8 +1266,8 @@ class Sdcc(unittest.TestCase):
 
         p = self.project({'main.c': main, 'part.c': 'void part(void) {}'})
         self.compile(p, 'part.c', '--model-large')
-        self.assertIn('main.rel is compiled for --model-small, but part.rel for --model-large',
-                      self.link(p, 'main.rel', 'part.rel').stderr)
+        self.assertRegex(self.link(p, 'main.rel', 'part.rel').stderr, 'part.o: the memory model large of SDCC, '
+                         'but .*main.o has the memory model small of SDCC')
         lines = (p.path / 'part.rel').read_text().splitlines()
         p.write({'part.rel': '\n'.join(lines[:-1])})
         self.assertIn(f'error: part.rel:{len(lines) - 1}: the file is not complete', self.link(p, 'main.rel', 'part.rel').stderr)

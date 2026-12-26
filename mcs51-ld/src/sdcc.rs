@@ -112,7 +112,7 @@ impl Objects {
             Ok(object) => (object, None),
             Err(e) => (object::placeholder(&module, &name), Some(problem(e))),
         };
-        let elf = elf::write(&object.sections, &object.symbols);
+        let elf = elf::write(&object.sections, &object.symbols, object.flags);
         self.objects.insert(name, problem.clone().map_or(Ok(object.facts), Err));
         Ok((elf, problem.map_or(Ok(()), Err)))
     }
@@ -126,13 +126,6 @@ impl Objects {
     /// Finds what does not fit together in the linked program.
     pub fn check(&self, elf: &Elf, profile: &Profile) -> Result<(), String> {
         let linked = self.linked(elf)?;
-
-        let mut models = linked.iter().filter_map(|(name, facts)| Some((name, facts.model.as_ref()?)));
-        if let Some((first, model)) = models.next()
-            && let Some((other, another)) = models.find(|(_, another)| *another != model)
-        {
-            return Err(format!("{first} is compiled for --model-{model}, but {other} for --model-{another}"));
-        }
 
         // Many objects define the same registers, and usually nobody else uses that. Then a difference does no harm.
         let mut numbers = BTreeMap::new();
@@ -345,17 +338,6 @@ mod tests {
     fn check(objects: &[(&str, Facts)], sections: &[(&str, u32, u32)]) -> Result<(), String> {
         let (objects, elf) = linked(objects, sections);
         objects.check(&elf, &Profile::parse("[code]\nranges = [[0, 0x7fff]]").unwrap())
-    }
-
-    #[test]
-    fn all_objects_have_one_memory_model() {
-        let model = |name: &str| Facts { model: Some(name.into()), ..Facts::default() };
-        assert_eq!(
-            check(&[("a.rel", model("small")), ("b.rel", Facts::default()), ("c.rel", model("small"))], &[]),
-            Ok(())
-        );
-        let problem = "a.rel is compiled for --model-small, but b.rel for --model-large";
-        assert_eq!(check(&[("a.rel", model("small")), ("b.rel", model("large"))], &[]), Err(problem.into()));
     }
 
     #[test]

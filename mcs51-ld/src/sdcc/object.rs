@@ -8,14 +8,14 @@ use crate::profile::Span;
 pub struct Object {
     pub sections: Vec<elf::Section>,
     pub symbols: Vec<elf::Symbol>,
+    /// The settings that its code depends on, for `ld.lld`.
+    pub flags: u32,
     pub facts: Facts,
 }
 
 /// What the linker has to know about an object beside its sections and symbols.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Facts {
-    /// The memory model. `None` for assembly that does not depend on it.
-    pub model: Option<String>,
     /// The register banks in use.
     pub banks: Vec<u32>,
     /// It uses the byte that all objects of SDCC share for bits in registers.
@@ -41,14 +41,14 @@ pub fn convert(module: &Module, file: &str, number: usize) -> Result<Object, Pro
     let name = if module.name.is_empty() { "asm" } else { &module.name };
     let name = name.replace(|c: char| !c.is_ascii_alphanumeric(), "_");
     let mut converter = Converter { module, name, number, facts: Facts::default(), pieces: vec![], has_main: false };
-    converter.options()?;
+    let flags = converter.options()?;
     for (index, area) in module.areas.iter().enumerate() {
         converter.area(index).map_err(|text| Problem { line: area.line, text })?;
     }
     let table = converter.symbols(file)?;
     let pieces = converter.pieces.iter();
     let sections = pieces.map(|piece| converter.section(piece, &table)).collect::<Result<Vec<_>, _>>()?;
-    Ok(Object { sections, symbols: table.symbols, facts: converter.facts })
+    Ok(Object { sections, symbols: table.symbols, flags, facts: converter.facts })
 }
 
 /// A stand-in for an object that cannot be converted. It has the same symbols, so that the linked program shows whether
@@ -108,14 +108,20 @@ const RETI: u8 = 0x32;
 const MOV_DPTR: u8 = 0x90;
 
 impl Converter<'_> {
-    fn options(&mut self) -> Result<(), Problem> {
+    /// The memory model as a setting for `ld.lld`. Assembly has 0, as it does not depend on it.
+    fn options(&self) -> Result<u32, Problem> {
         let (line, options) = &self.module.options;
         let mut options = options.split_whitespace();
-        self.facts.model = options.clone().find_map(|o| o.strip_prefix("--model-")).map(String::from);
+        let model = match options.clone().find_map(|option| option.strip_prefix("--model-")) {
+            Some("small") => elf::MODEL_SMALL,
+            Some("medium") => elf::MODEL_MEDIUM,
+            Some("large") => elf::MODEL_LARGE,
+            _ => 0,
+        };
         let is_other_chip = |option: &str| option.starts_with("-m") && option != "-mmcs51";
         match options.find(|option| matches!(*option, "--model-huge" | "--xstack") || is_other_chip(option)) {
             Some(option) => Err(Problem { line: *line, text: format!("{option} is not supported") }),
-            None => Ok(()),
+            None => Ok(model),
         }
     }
 
@@ -515,7 +521,6 @@ mod tests {
         let object = converted(&["S _P1 Def000090"], &areas, &[]);
         assert!(object.sections.is_empty());
         let facts = Facts {
-            model: Some("small".into()),
             banks: vec![0, 2],
             bit_bank: true,
             internal: vec![Span::new(0x40, 0x42)],
@@ -656,6 +661,17 @@ mod tests {
             module.options.1 += &format!(" {option}");
             let problem = convert(&module, "a.rel", 7).err().unwrap();
             assert_eq!(problem, Problem { line: 4, text: format!("{option} is not supported") });
+        }
+    }
+
+    #[test]
+    fn the_file_says_the_memory_model() {
+        let models = [("small", 0x0100_0000), ("medium", 0x0200_0000), ("large", 0x0300_0000)];
+        for (options, flags) in [("", 0), ("-mmcs51", 0)].into_iter().chain(models) {
+            let mut module = module(&[], &[], &[]);
+            module.options.1 = if flags == 0 { options.into() } else { format!("-mmcs51 --model-{options}") };
+            assert_eq!(convert(&module, "a.rel", 7).ok().unwrap().flags, flags, "{options}");
+            assert_eq!(elf::write(&[], &[], flags)[36..40], flags.to_le_bytes());
         }
     }
 }
