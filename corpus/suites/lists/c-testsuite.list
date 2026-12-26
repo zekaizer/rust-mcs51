@@ -183,8 +183,8 @@ n/a           00175.c # prints floating point
 pass,pass     00176.c
 pass,pass     00177.c
 n/a           00178.c # prints something else in the interpreter, with a 16-bit int
-pass,fail     00179.c #  # prints \xa0\x05y\x86\xb2\xe0\ngoy\x86\xb2\xe0\n1\n1\n1\n6\ngoy\x86\xb2\xe0!\n1\n1\n1\n1\noy
-pass,fail     00180.c #  # prints \x10\x90y\x91\xc1R\n
+pass,pass     00179.c
+pass,pass     00180.c
 pass,pass     00181.c
 pass,pass     00182.c
 pass,pass     00183.c

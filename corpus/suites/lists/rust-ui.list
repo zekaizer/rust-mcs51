@@ -307,7 +307,7 @@ n/a           async-await/async-drop/async-drop-future-in-sync-context.rs # need
 n/a           async-await/async-drop/async-drop-glue-array.rs # needs an allocator
 n/a           async-await/async-drop/async-drop-glue-generic.rs # needs an allocator
 n/a           async-await/async-drop/async-drop-glue.rs # needs an allocator
-reject,reject async-await/async-drop/async-drop-initial.rs # the compiler does not come to an end # the compiler does not come to an end
+reject,reject async-await/async-drop/async-drop-initial.rs # a pointer into two memories # a pointer into two memories
 n/a           async-await/async-drop/async-drop-middle-drop.rs # needs an allocator
 n/a           async-await/async-drop/async-drop-open.rs # needs an allocator
 pass,pass     async-await/async-drop/async-drop-run-without-feature/async-drop-run-without-feature.rs
@@ -1554,16 +1554,16 @@ pass,pass     eii/linking/codegen_single_crate.rs
 pass,pass     eii/linking/same-symbol.rs
 n/a           eii/linking/track_caller_cross_crate.rs # has no code for a pointer of 16 bits
 reject,reject eii/privacy1.rs # undefined other_crate_privacy1::decl1 # undefined other_crate_privacy1::decl1
-pass,reject   eii/static/cross_crate_decl.rs #  # ld.lld: ld.lld: error: t.elf.lto.o:(function t::main: .text._RNvCsj7pSvAk1K7r_1t4main+0x2)MCS-51 XDATA access 
-pass,reject   eii/static/cross_crate_def.rs#dylib #  # ld.lld: ld.lld: error: t.elf.lto.o:(function t::main: .text._RNvCsj7pSvAk1K7r_1t4main+0x2)MCS-51 XDATA access 
-pass,reject   eii/static/cross_crate_def.rs#rlib #  # ld.lld: ld.lld: error: t.elf.lto.o:(function t::main: .text._RNvCsj7pSvAk1K7r_1t4main+0x2)MCS-51 XDATA access 
+pass,pass     eii/static/cross_crate_decl.rs
+pass,pass     eii/static/cross_crate_def.rs#dylib
+pass,pass     eii/static/cross_crate_def.rs#rlib
 pass,pass     eii/static/default.rs
-pass,reject   eii/static/default_cross_crate.rs#dylib #  # ld.lld: ld.lld: error: t.elf.lto.o:(function t::main: .text._RNvCsj7pSvAk1K7r_1t4main+0x2)MCS-51 XDATA access 
-pass,reject   eii/static/default_cross_crate.rs#rlib #  # ld.lld: ld.lld: error: t.elf.lto.o:(function t::main: .text._RNvCsj7pSvAk1K7r_1t4main+0x2)MCS-51 XDATA access 
-pass,reject   eii/static/default_cross_crate_explicit.rs#dylib-impl #  # ld.lld: ld.lld: error: t.elf.lto.o:(function t::main: .text._RNvCsj7pSvAk1K7r_1t4main+0x2)MCS-51 XDATA access 
-pass,reject   eii/static/default_cross_crate_explicit.rs#rlib #  # ld.lld: ld.lld: error: t.elf.lto.o:(function t::main: .text._RNvCsj7pSvAk1K7r_1t4main+0x2)MCS-51 XDATA access 
+pass,pass     eii/static/default_cross_crate.rs#dylib
+pass,pass     eii/static/default_cross_crate.rs#rlib
+pass,pass     eii/static/default_cross_crate_explicit.rs#dylib-impl
+pass,pass     eii/static/default_cross_crate_explicit.rs#rlib
 pass,pass     eii/static/default_explicit.rs
-pass,reject   eii/static/same_address.rs #  # ld.lld: ld.lld: error: t.elf.lto.o:(function t::main: .text._RNvCsj7pSvAk1K7r_1t4main+0x2)MCS-51 XDATA access 
+pass,pass     eii/static/same_address.rs
 pass,pass     eii/static/simple.rs
 n/a           eii/track_caller.rs # has no code for a pointer of 16 bits
 pass,pass     entry-point/imported_main_from_extern_crate.rs
@@ -3799,7 +3799,7 @@ n/a           traits/typeclasses-eq-example-static.rs # needs an allocator
 n/a           traits/typeclasses-eq-example.rs # needs an allocator
 pass,pass     traits/ufcs-object.rs
 pass,pass     traits/upcast_reorder.rs
-reject,reject traits/virtual-call-parameter-handling.rs # a pointer into two memories # a pointer into two memories
+pass,pass     traits/virtual-call-parameter-handling.rs
 pass,pass     traits/vtable/empty-supertrait-with-nonempty-supersupertrait.rs#run
 pass,pass     traits/vtable/impossible-method.rs#current
 pass,pass     traits/vtable/impossible-method.rs#next

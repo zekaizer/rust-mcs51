@@ -195,7 +195,7 @@ pass,pass     20020916-1.c
 pass,pass     20020920-1.c
 pass,pass     20021010-1.c
 pass,pass     20021010-2.c
-pass,fail     20021011-1.c #  # assertion
+pass,pass     20021011-1.c
 pass,pass     20021015-1.c
 n/a           20021024-1.c # needs an int of 32 bits
 pass,pass     20021111-1.c
@@ -336,7 +336,7 @@ n/a           20050316-1.c # needs an int of 32 bits
 pass,pass     20050316-2.c
 pass,pass     20050316-3.c
 pass,pass     20050410-1.c
-pass,fail     20050502-1.c #  # assertion
+pass,pass     20050502-1.c
 pass,pass     20050502-2.c
 pass,pass     20050604-1.c
 pass,pass     20050607-1.c
@@ -437,7 +437,7 @@ pass,pass     20111212-1.c
 pass,pass     20111227-1.c
 pass,pass     20120105-1.c
 pass,pass     20120111-1.c
-pass,fail     20120207-1.c #  # assertion
+pass,pass     20120207-1.c
 pass,pass     20120427-1.c
 pass,pass     20120427-2.c
 pass,pass     20120615-1.c
@@ -498,7 +498,7 @@ reject,reject 920501-5.c # cannot select brind # cannot select brind
 fail,fail     920501-6.c # does not halt in 2.5 * 10^9 clocks # does not halt in 2.5 * 10^9 clocks
 n/a           920501-7.c # needs functions in functions
 reject,reject 920501-8.c # variable arguments # variable arguments
-pass,fail     920501-9.c #  # assertion
+pass,pass     920501-9.c
 pass,pass     920506-1.c
 pass,pass     920520-1.c
 pass,pass     920603-1.c
@@ -537,7 +537,7 @@ pass,pass     921104-1.c
 pass,pass     921110-1.c
 pass,pass     921112-1.c
 reject,reject 921113-1.c # no runtime function for an operation # no runtime function for an operation
-pass,fail     921117-1.c #  # assertion
+pass,pass     921117-1.c
 pass,pass     921123-1.c
 pass,pass     921123-2.c
 pass,reject   921124-1.c #  # no runtime function for an operation
@@ -713,7 +713,7 @@ pass,pass     980612-1.c
 pass,pass     980617-1.c
 pass,pass     980618-1.c
 pass,pass     980701-1.c
-pass,fail     980707-1.c #  # assertion
+pass,pass     980707-1.c
 reject,reject 980709-1.c # no runtime function for an operation # no runtime function for an operation
 reject,reject 980716-1.c # variable arguments # variable arguments
 pass,pass     980929-1.c
@@ -1205,7 +1205,7 @@ pass,pass     pr44555.c
 n/a           pr44575.c # undefined behaviour: Mismatched byval attribute between callee and callsite. in the interpreter, with a 16-bit int
 reject,reject pr44683.c # no runtime function for an operation # no runtime function for an operation
 pass,pass     pr44828.c
-pass,fail     pr44852.c #  # assertion
+pass,pass     pr44852.c
 pass,pass     pr44858.c
 reject,reject pr44942.c # variable arguments # variable arguments
 pass,pass     pr45034.c
@@ -1604,7 +1604,7 @@ reject,reject stdarg-4.c # variable arguments # variable arguments
 n/a           stkalign.c # assertion in the interpreter, with a 16-bit int
 pass,pass     strcmp-1.c
 pass,pass     strcpy-1.c
-pass,fail     strcpy-2.c #  # assertion
+pass,pass     strcpy-2.c
 pass,reject   strct-pack-1.c #  # no runtime function for an operation
 pass,pass     strct-pack-2.c
 pass,pass     strct-pack-3.c
@@ -1615,9 +1615,9 @@ pass,pass     string-opt-17.c
 pass,pass     string-opt-18.c
 pass,pass     string-opt-5.c
 pass,pass     strlen-1.c
-pass,fail     strlen-2.c #  # assertion
-pass,fail     strlen-3.c #  # assertion
-pass,fail     strlen-4.c #  # assertion
+pass,pass     strlen-2.c
+pass,pass     strlen-3.c
+pass,pass     strlen-4.c
 pass,pass     strlen-5.c
 reject,reject strlen-6.c # a pointer into two memories # a pointer into two memories
 pass,pass     strlen-7.c

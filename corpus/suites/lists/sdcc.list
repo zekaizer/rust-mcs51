@@ -1988,7 +1988,7 @@ pass,pass     bug-2363.c
 pass,pass     bug-2368.c
 pass,pass     bug-2370.c
 pass,pass     bug-2373.c
-pass,fail     bug-2376.c #  # assertion in line 28
+pass,pass     bug-2376.c
 pass,pass     bug-2381.c
 pass,pass     bug-2384.c
 pass,pass     bug-2385.c
@@ -2702,7 +2702,7 @@ pass,pass     gcc-torture-execute-20020916-1.c
 pass,pass     gcc-torture-execute-20020920-1.c
 pass,pass     gcc-torture-execute-20021010-1.c
 pass,pass     gcc-torture-execute-20021010-2.c
-pass,fail     gcc-torture-execute-20021011-1.c #  # assertion in line 33
+pass,pass     gcc-torture-execute-20021011-1.c
 pass,pass     gcc-torture-execute-20021015-1.c
 pass,pass     gcc-torture-execute-20021111-1.c
 pass,pass     gcc-torture-execute-20021118-1.c
@@ -2793,7 +2793,7 @@ pass,pass     gcc-torture-execute-20050131-1.c
 pass,pass     gcc-torture-execute-20050218-1.c
 pass,pass     gcc-torture-execute-20050224-1.c
 pass,pass     gcc-torture-execute-20050410-1.c
-pass,fail     gcc-torture-execute-20050502-1.c #  # assertion in line 56
+pass,pass     gcc-torture-execute-20050502-1.c
 pass,pass     gcc-torture-execute-20050502-2.c
 pass,pass     gcc-torture-execute-20050613-1.c
 pass,pass     gcc-torture-execute-20050713-1.c
@@ -2862,7 +2862,7 @@ pass,pass     gcc-torture-execute-20101025-1.c
 pass,pass     gcc-torture-execute-20111208-1.c
 pass,pass     gcc-torture-execute-20111227-1.c
 pass,pass     gcc-torture-execute-20120111-1.c
-pass,fail     gcc-torture-execute-20120207-1.c #  # assertion in line 34
+pass,pass     gcc-torture-execute-20120207-1.c
 pass,pass     gcc-torture-execute-20120427-1.c
 pass,pass     gcc-torture-execute-20120427-2.c
 pass,pass     gcc-torture-execute-20120615-1.c
@@ -3067,7 +3067,7 @@ pass,pass     gcc-torture-execute-980612-1.c
 pass,pass     gcc-torture-execute-980617-1.c
 pass,pass     gcc-torture-execute-980618-1.c
 pass,pass     gcc-torture-execute-980701-1.c
-pass,fail     gcc-torture-execute-980707-1.c #  # assertion in line 57
+pass,pass     gcc-torture-execute-980707-1.c
 reject,reject gcc-torture-execute-980716-1.c # variable arguments # variable arguments
 pass,pass     gcc-torture-execute-980929-1.c
 pass,pass     gcc-torture-execute-981001-1.c
@@ -3408,9 +3408,9 @@ pass,pass     gcc-torture-execute-string-opt-17.c
 pass,pass     gcc-torture-execute-string-opt-18.c
 pass,pass     gcc-torture-execute-string-opt-5.c
 pass,pass     gcc-torture-execute-strlen-1.c
-pass,fail     gcc-torture-execute-strlen-2.c #  # assertion in line 36
-pass,fail     gcc-torture-execute-strlen-3.c #  # assertion in line 114
-pass,fail     gcc-torture-execute-strlen-4.c #  # assertion in line 161
+pass,pass     gcc-torture-execute-strlen-2.c
+pass,pass     gcc-torture-execute-strlen-3.c
+pass,pass     gcc-torture-execute-strlen-4.c
 pass,pass     gcc-torture-execute-strncmp-1.c
 pass,pass     gcc-torture-execute-struct-cpy-1.c
 pass,pass     gcc-torture-execute-struct-ini-1.c
