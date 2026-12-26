@@ -13,6 +13,8 @@ GENERATOR   program                                  expected output from
     c       C without undefined behaviour            the generator itself; llubi while a case is reduced
     rust    safe Rust, as people write it            the same source, built by MCS51_RUSTC for the host
     ir      LLVM IR that the other two do not reach  llubi, the interpreter of LLVM that stops at undefined behaviour
+    mixed   Rust and C of SDCC that call each other  the generator itself; the virtual registers are 0x08:8 by default,
+                                                     which leaves room for the parameters of C
 
 The same seed gives the same program. A failure is a kind and, where there is one, the message of the compiler without
 numbers and names; equal ones count as one cause. The kinds:
@@ -39,7 +41,7 @@ import argparse, collections, concurrent.futures, os, pathlib, re, shlex, subpro
 import run
 
 sys.path.insert(0, str(run.ROOT / 'fuzz'))
-import gen, gen_ir, gen_rust, reduce
+import gen, gen_ir, gen_mixed, gen_rust, reduce
 
 VECTORS = bytes(gen.VA + gen.VB)
 STORE = run.HERE / 'cases/fuzz'
@@ -174,7 +176,35 @@ class IR:
         return re.sub(r"^; ModuleID.*\n|^source_filename.*\n|^target datalayout.*\n", '', small, flags=re.M).lstrip()
 
 
-GENERATORS = {'c': C, 'rust': Rust, 'ir': IR}
+class Mixed:
+    suffix, levels, comment, registers = '.rs', 'z', '//', (0x08, 8)
+    known = None
+
+    def __init__(self, base):
+        if not run.has_sdcc():
+            raise SystemExit(f'the generator mixed needs SDCC: there is no program sdcc or no {run.SDCC_LIBRARIES}')
+
+    def source(self, seed):
+        return gen_mixed.Program(seed).source()
+
+    def expect(self, text, work):
+        return gen_mixed.expected(text)
+
+    def reduce(self, text, fails, pool, width, log):
+        """Leaves out calls, with the functions on both sides."""
+        i, step = 0, len(gen_mixed.calls(text))
+        while step:
+            numbers = gen_mixed.calls(text)
+            log(f'{len(numbers)} calls')
+            smaller = gen_mixed.without(text, numbers[i:i + step])
+            if len(numbers) > step and i < len(numbers) and fails(smaller):
+                text = smaller
+            elif (i := i + step) >= len(numbers):
+                i, step = 0, step // 2
+        return text
+
+
+GENERATORS = {'c': C, 'rust': Rust, 'ir': IR, 'mixed': Mixed}
 
 
 def cause(message):
@@ -396,7 +426,7 @@ def main():
     ap.add_argument('-j', type=int, default=8)
     ap.add_argument('-O', help='optimization levels; default: 0 and 2 for c and ir, z for rust')
     ap.add_argument('-m', choices=['xdata', 'idata'], default='xdata', help='what plain pointers mean')
-    ap.add_argument('-r', type=run.registers, default=run.REGISTERS, metavar='FIRST:COUNT', help='the virtual registers')
+    ap.add_argument('-r', type=run.registers, metavar='FIRST:COUNT', help='the virtual registers')
     ap.add_argument('--t51', action='store_true', help='build with t51; only for rust')
     ap.add_argument('--like', metavar='CAUSE', help='with a file for SEED: exit 0 if it fails like this, 1 if not')
     ap.add_argument('--ir', action='store_true', help='write the module that the backend gets for one program')
@@ -407,7 +437,7 @@ def main():
     if len(a.seeds) != (1 if a.keep or a.like or a.ir else 2) or a.t51 and (a.generator != 'rust' or a.keep):
         ap.error('wrong arguments')
     levels = a.O or GENERATORS[a.generator].levels
-    run.REGISTERS = a.r
+    run.REGISTERS = a.r or getattr(GENERATORS[a.generator], 'registers', run.REGISTERS)
     with tempfile.TemporaryDirectory() as tmp:
         bench = Bench(a.generator, pathlib.Path(tmp).resolve(), a.m, a.t51)
         if a.ir:

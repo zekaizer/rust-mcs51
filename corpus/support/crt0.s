@@ -1,11 +1,14 @@
 /* Startup for a plain 8052 under ucsim. Stack: from the end of the DATA globals up to 0xff,
    painted with 0xa5 so that the harness can read the high-water mark. */
+.ifndef MCS51_LD    /* else the startup code of mcs51-ld comes before `_main` */
 .section .vectors,"ax"
 .globl reset
 reset:
   ljmp __mcs51_start
 
+.endif
 .section .text.startup,"ax"
+.ifndef MCS51_LD
 .globl __mcs51_start
 __mcs51_start:
   mov dptr, #__stack_start
@@ -91,6 +94,10 @@ __mcs51_start:
 
 /* Same two input vectors and calls as ctest/main.c. The callee-saved bytes R2-R7 and those of the virtual registers after
    the first 8 are set to known values before each call; the harness checks them and SP at the end. */
+.else
+.globl _main
+_main:
+.endif
 .Lrun:
   mov dptr, #vectors_a
   lcall load

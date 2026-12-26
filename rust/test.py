@@ -7,7 +7,6 @@ Needs s51, the simulator of ucsim, and llvm-mc and llc of llvm/build. `cargo` is
 """
 import os
 import pathlib
-import random
 import re
 import shutil
 import struct
@@ -1135,120 +1134,6 @@ class Linking(unittest.TestCase):
 SDCC_LIBRARIES = pathlib.Path('/usr/share/sdcc/lib')
 
 
-class Calls:
-    """Functions with random signatures that C from SDCC and Rust call in each other. Both pass what they get to `record`
-    in C, which must then have `log`."""
-    KINDS = {'u8': 'unsigned char', 'i8': 'signed char', 'u16': 'unsigned int', 'i16': 'int', 'u32': 'unsigned long',
-             'i32': 'long', 'u64': 'unsigned long long', 'f32': 'float', 'bool': '_Bool', '*const u8': 'const char *',
-             'Function': 'function'}
-    RUST = '''
-        type Function = extern "C" fn(u8) -> u8;
-        #[allow(dead_code)] extern "C" fn next(x: u8) -> u8 { x + 1 }
-        #[allow(dead_code)] static mut RAM: [u8; 2] = *b"ab";
-        static mut KEPT: u32 = 0x89abcdef;
-        unsafe extern "C" { fn record(byte: u8); }
-        trait Record { fn record(self); }
-        impl Record for () { fn record(self) {} }
-        impl Record for bool { fn record(self) { u8::from(self).record() } }
-        impl Record for Function { fn record(self) { self(9).record() } }
-        impl Record for *const u8 {
-            fn record(self) { if self.is_null() { b'0' } else { unsafe { self.read_volatile() } }.record() }
-        }
-        macro_rules! numbers { ($($t:ty)*) => { $(impl Record for $t {
-            fn record(self) { for byte in self.to_le_bytes() { unsafe { record(byte) } } }
-        })* } }
-        numbers!(u8 i8 u16 i16 u32 i32 u64 f32);
-        '''
-    C = '''
-        typedef unsigned char (*function)(unsigned char);
-        unsigned char before(unsigned char x) { return x - 1; }
-        __%s char ram[2] = {'A', 'B'};
-        __xdata unsigned char log[1500];
-        __xdata unsigned int end;
-        void record(unsigned char byte) { log[end++] = byte; }
-        static void put(const void *p, unsigned char n) { const unsigned char *b = p; while (n--) record(*b++); }
-        '''
-
-    def __init__(self, seed, ram, count):
-        self.random = random.Random(seed)
-        self.log, self.main, self.rust, self.c = b'', '', self.RUST, self.C % ram
-        for number in range(count):
-            kinds = self.random.choices([*self.KINDS], k=self.random.randrange(5))
-            self.add(number, self.random.choice([None, *self.KINDS]), kinds, self.random.random() < 0.5)
-
-    def value(self, kind, language):
-        """An expression of the language, and what the other one records for its value."""
-        is_rust = language == 'rust'
-        if kind is None:
-            return '', b''
-        if kind == 'Function':
-            return ('next', b'\x0a') if is_rust else ('before', b'\x08')
-        if kind == '*const u8':
-            return self.random.choice([
-                ('core::ptr::null()', b'0'), ('(&raw const RAM).cast()', b'a'), ('(&raw const RAM[1])', b'b'),
-                ('c"xyz".as_ptr().cast()', b'x')] if is_rust else [('0', b'0'), ('ram', b'A'), ('ram + 1', b'B')])
-        if kind == 'bool':
-            value = self.random.random() < 0.5
-            return str(value).lower() if is_rust else str(int(value)), bytes([value])
-        if kind == 'f32':
-            value = self.random.choice([0.0, 1.5, -2.25, 1048576.0])
-            return str(value) if is_rust else f'{value}f', struct.pack('<f', value)
-        data = self.random.randbytes(int(kind[1:]) // 8)
-        value = hex(int.from_bytes(data, 'little'))
-        return f'{value}u{kind[1:]} as {kind}' if is_rust else f'({self.KINDS[kind]}){value}ull', data
-
-    def add(self, number, result, kinds, is_reentrant):
-        parameters = [(kind, f'a{i}') for i, kind in enumerate(kinds)]
-        in_rust = '(' + ', '.join(f'{name}: {kind}' for kind, name in parameters) + ')'
-        in_c = '(' + (', '.join(f'{self.KINDS[kind]} {name}' for kind, name in parameters) or 'void') + ')'
-        in_rust += f' -> {result}' if result else ''
-        in_c += ' __reentrant' if is_reentrant else ''
-        in_c_returns = self.KINDS.get(result, 'void')
-
-        def record(kind, name):
-            return {'*const u8': f"record({name} ? *{name} : '0');", 'Function': f'record({name}(9));'}.get(
-                kind, f'put(&{name}, sizeof {name});')
-
-        def values(language):
-            each = [self.value(kind, language) for kind in kinds]
-            return ', '.join(value for value, _ in each), b''.join(recorded for _, recorded in each)
-
-        def call_from_c(function):
-            call = f'{function}({c_arguments});'
-            return f'{in_c_returns} r = {call} {record(result, "r")}' if result else call
-
-        rust_arguments, from_rust = values('rust')
-        c_arguments, from_c = values('c')
-        rust_result, by_rust = self.value(result, 'rust')
-        c_result, by_c = self.value(result, 'c')
-        record_in_rust = ' '.join(f'{name}.record();' for _, name in parameters)
-        record_in_c = ' '.join(record(*parameter) for parameter in parameters)
-        self.rust += f'''
-            #[allow(unused_unsafe)] #[unsafe(no_mangle)]
-            extern "C" fn rust_{number}{in_rust} {{ {record_in_rust} unsafe {{ {rust_result} }} }}
-            unsafe extern "C" {{ fn c_{number}{in_rust}; fn call_{number}(); }}'''
-        self.c += f'''
-            extern {in_c_returns} rust_{number}{in_c};
-            void call_{number}(void) {{ {call_from_c(f'rust_{number}')} }}
-            {in_c_returns} c_{number}{in_c} {{ {record_in_c} return {c_result}; }}'''
-        # A value that lives across a call shows what the other side may change.
-        self.main += f'''
-            let kept = (&raw const KEPT).read_volatile(); c_{number}({rust_arguments}).record(); kept.record();
-            call_{number}(); rust_{number}({rust_arguments}).record();'''
-        self.log += from_rust + by_c + b'\xef\xcd\xab\x89' + from_c + by_rust + from_rust + by_rust
-        # SDCC takes one argument at most for a pointer to another function.
-        if is_reentrant or len(kinds) < 2:
-            pointer = f'extern "C" fn({", ".join(kinds)})' + (f' -> {result}' if result else '')
-            self.rust += f'''
-            unsafe extern "C" {{ fn pointer_{number}() -> {pointer}; fn call_pointer_{number}(f: {pointer}); }}'''
-            self.c += f'''
-            typedef {in_c_returns} (*type_{number}){in_c};
-            type_{number} pointer_{number}(void) {{ return c_{number}; }}
-            void call_pointer_{number}(type_{number} f) {{ {call_from_c('f')} }}'''
-            self.main += f'\n            pointer_{number}()({rust_arguments}).record(); call_pointer_{number}(rust_{number});'
-            self.log += from_rust + by_c + from_c + by_rust
-
-
 @unittest.skipUnless(shutil.which('sdcc') and SDCC_LIBRARIES.is_dir(), 'needs sdcc')
 class Sdcc(unittest.TestCase):
     """Objects and libraries of SDCC in the link, see docs/sdcc.md."""
@@ -1382,19 +1267,9 @@ class Sdcc(unittest.TestCase):
             'src/main.rs': program('unsafe { part(); out((&raw const SEEN).read_volatile()); }', items), 'build.rs': script})
         self.assertEqual(results(p.build() / 'app.hex'), b'\7')
 
-    def test_calls_in_both_directions(self):
-        for model in 'small', 'large':
-            for ram in 'xdata', 'idata':
-                for seed in range(3):
-                    with self.subTest(model=model, ram=ram, seed=seed):
-                        # Functions that get a pointer to a function call it, so they could call each other.
-                        calls = Calls(seed, ram, 5)
-                        image = self.with_c(calls.c, calls.main, calls.rust, model, ram, stack='size = 60')
-                        self.assertEqual(self.variable(image, '_log', len(calls.log) + 1), calls.log + b'\0')
-
     LIBRARIES = 'mcs51', 'sdcc', 'int', 'long', 'longlong', 'float'
 
-    def with_c(self, part, body, items='', model='small', ram='xdata', libraries=LIBRARIES, stack=''):
+    def with_c(self, part, body, items='', model='small', ram='xdata', libraries=LIBRARIES):
         """A program in Rust with an object and with libraries of SDCC."""
         script = """fn main() {
             println!("cargo::rustc-link-search={}", env!("CARGO_MANIFEST_DIR"));
@@ -1404,7 +1279,7 @@ class Sdcc(unittest.TestCase):
         main = '#[unsafe(no_mangle)] extern "C" fn main() -> ! { unsafe {' + body + '\n} loop {} }'
         p = Project(self, {'part.c': part, 'src/main.rs': HEAD + items + main, 'build.rs': script,
                            'mcs51.toml': f'ram = "{ram}"\n[iram]\nregisters = {{ first = 0x08, count = 8 }}\n'
-                                         f'[xdata]\nranges = [[0, 0xfff]]\n[stack]\n{stack}\n'})
+                                         '[xdata]\nranges = [[0, 0xfff]]\n'})
         self.compile(p, 'part.c', f'--model-{model}')
         return p.build() / 'app.hex'
 

@@ -19,6 +19,13 @@ support/crt0.s at XDATA 0x7D00. It fails as well when it does not halt, runs out
 callee keeps or uses more stack than mcs51-ld computes from its machine code. With debug information (-g,
 -Cdebuginfo=N) it also fails when the DWARF is not valid or the image is not the same without it.
 
+A .rs file can end with a comment that is its other half in C:
+    /* SDCC --model-small --stack-auto
+    C code
+    */
+The options go to sdcc. RAM is `__xdata` or `__idata`, what a plain reference means. MCS51_LD links such a case, with its
+own ld.lld and startup code and the libraries of SDCC for that model. Without SDCC these cases are left out.
+
 Cases reach their input and output through `#include "io.h"` (IN, OUT, put, put16, in16) or `use io::*;` (inp, in16, arr,
 put, put16; the crate has the panic handler). Both name XDATA, so the case does not depend on what a plain pointer means.
 
@@ -38,6 +45,8 @@ LD = os.environ.get('MCS51_LD') or next(map(str, ROOT.glob('toolchain/lib/rustli
 INPUT = bytes.fromhex('7f80ffff0080010000 80fdff2103fa09'.replace(' ', ''))  # the second vector of crt0.s
 DATALAYOUT = ('e-p:16:8-p1:8:8-p2:8:8-p3:8:8-p4:16:8-p5:16:8-p6:8:8-p7:8:8-p8:32:8-A2-'
               'i1:8-i8:8-i16:8-i32:8-i64:8-f32:8-f64:8-n8:16')
+SDCC_LIBRARIES = pathlib.Path('/usr/share/sdcc/lib')
+SDCC_PART = re.compile(r'^/\* SDCC\b(.*)\n((?s:.*))^\*/\s*\Z', re.M)
 LEVELS = {'ll': '02', 'c': '02', 'rs': 'z'}
 EMULATOR = None  # the program mcs51-emu, in place of ucsim
 REGISTERS = (0x30, 24)  # address of the first virtual register, and their number
@@ -149,6 +158,35 @@ def backend(ram):
     return [f'-mcs51-ram={ram}', f'-mcs51-first-register={first}', f'-mcs51-registers={count}']
 
 
+def needs_sdcc(path):
+    return path.suffix == '.rs' and bool(SDCC_PART.search(path.read_text()))
+
+
+def has_sdcc():
+    return bool(shutil.which('sdcc')) and SDCC_LIBRARIES.is_dir()
+
+
+def sdcc_link(source, work, ram):
+    """Compiles the C part of a case and gives the arguments of rustc that link it with mcs51-ld, or None if there is none."""
+    part = SDCC_PART.search(source.read_text())
+    if not part:
+        return None
+    options = part[1].split()
+    (work / 'part.c').write_text(f'#define RAM __{ram}\n{part[2]}')
+    tool(['sdcc', '-mmcs51', '-c', *options, 'part.c'], work)
+    tool([BIN / 'llvm-mc', '-triple=mcs51', '-filetype=obj', '-defsym=MCS51_LD=1', HERE / 'support/crt0.s', '-o', 'crt0.o'], work)
+    first, count = REGISTERS
+    # Calls through pointers to functions that take a pointer to a function look like a recursion, so the depth of the
+    # stack is set.
+    (work / 'mcs51.toml').write_text(f'ram = "{ram}"\n[iram]\nregisters = {{ first = {first}, count = {count} }}\n'
+                                     '[xdata]\nranges = [[0x0100, 0x7aff]]\n[stack]\nsize = 60\n')
+    model = next(o for o in options if o.startswith('--model-')).removeprefix('--model-')
+    libraries = SDCC_LIBRARIES / (model + '-stack-auto' * ('--stack-auto' in options))
+    return [f'-Clinker={LD}', *(f'-Clink-arg={a}' for a in [
+        'crt0.o', 'io.bc', 'part.rel', '-L.', f'-L{libraries}', *(f'-l{name}' for name in ['mcs51', 'sdcc', 'int', 'long', 'longlong', 'float']),
+        f'--defsym=__mcs51_registers_end={first + count}'])]
+
+
 def build(source, work, level, args=(), ram='xdata', interrupts=False):
     """Builds the image work/t.elf and work/t.ihx from a .ll, .c or .rs file. `ram` is what plain pointers mean."""
     work.mkdir(parents=True, exist_ok=True)
@@ -168,10 +206,12 @@ def build(source, work, level, args=(), ram='xdata', interrupts=False):
         rustc = [RUSTC, '-Zunstable-options', '--edition=2024', '--target=mcs51-unknown-none', f'-Copt-level={level}',
                  '-Cpanic=abort', '-Awarnings', '-Ccodegen-units=1']
         tool([*rustc, '--crate-type=rlib', HERE / 'support/io.rs', '-o', 'libio.rlib'], work, env=env)
-        flags = [f'-Clink-arg={a}' for a in ['-melf32-mcs51', *(f'-mllvm={o}' for o in backend(ram)), crt0, 'io.bc', *link]]
-        # RT comes before the crates: compiler_builtins has a memcpy too, and lld takes the first one.
-        tool([*rustc, '-Clto=fat', f'-Clinker={BIN / "ld.lld"}', f'-Zpre-link-arg={runtime()}', *flags,
-              '--extern=io=libio.rlib', *args, source, '-o', 't.elf'], work, env=env)
+        flags = sdcc_link(source, work, ram)
+        if flags is None:
+            # RT comes before the crates: compiler_builtins has a memcpy too, and lld takes the first one.
+            flags = [f'-Clinker={BIN / "ld.lld"}', f'-Zpre-link-arg={runtime()}', *(
+                f'-Clink-arg={a}' for a in ['-melf32-mcs51', *(f'-mllvm={o}' for o in backend(ram)), crt0, 'io.bc', *link])]
+        tool([*rustc, '-Clto=fat', *flags, '--extern=io=libio.rlib', *args, source, '-o', 't.elf'], work, env=env)
     else:
         ir = source
         if source.suffix == '.c':
@@ -249,15 +289,20 @@ def symbols(work):
     return sym
 
 
+def stack_start(sym):
+    """In xdata.ld, or in the script of mcs51-ld."""
+    return sym.get('__stack_start', sym.get('__mcs51_stack_start')) & 0xff
+
+
 def stack_overflow(need, sym):
-    size = 0x100 - (sym['__stack_start'] & 0xff)
+    size = 0x100 - stack_start(sym)
     return f'stack needs {need} bytes, but there are {size}' if need and need > size else ''
 
 
 def simulate(work, timeout=20):
     """Runs the image work/t.elf, which is also work/t.ihx, until `halt`."""
     sym = symbols(work)
-    start = sym['__stack_start'] & 0xff
+    start = stack_start(sym)
     rom = sum(int(m[1]) for m in re.finditer(r'(?m)^\.(?:vectors|vector\.\d+|text|data|idata) +(\d+)',
                                              tool([BIN / 'llvm-size', '-A', 't.elf'], work)))
     need = stack_need(work)
@@ -339,8 +384,8 @@ def main():
     ap.add_argument('-r', type=registers, default=REGISTERS, metavar='FIRST:COUNT', help='place and number of the virtual registers')
     ap.add_argument('-k', type=pathlib.Path, help='keep the work files here')
     ap.add_argument('--interrupts', action='store_true',
-                    help='run an interrupt handler after every instruction; leaves out interrupt-*, and ops/*.ll, '
-                         'which would take up to an hour each: ops/arithmetic.rs calls most of the runtime library')
+                    help='run an interrupt handler after every instruction; leaves out interrupt-*, cases with SDCC, and '
+                         'ops/*.ll, which would take up to an hour each: ops/arithmetic.rs calls most of the runtime library')
     ap.add_argument('--emulator', help='run the cases on this mcs51-emu in place of ucsim')
     ap.add_argument('paths', nargs='*', type=pathlib.Path, default=[HERE / 'cases'])
     a = ap.parse_args()
@@ -349,7 +394,10 @@ def main():
         EMULATOR = os.path.abspath(shutil.which(a.emulator) or ap.error(f'there is no program {a.emulator}'))
     files = sorted(f.resolve() for p in a.paths
                    for f in ([p] if p.is_file() else p.rglob('*')) if f.suffix in ('.ll', '.c', '.rs')
-                   and not (a.interrupts and (f.name.startswith('interrupt-') or f.match('ops/*.ll'))))
+                   and not (a.interrupts and (f.name.startswith('interrupt-') or f.match('ops/*.ll') or needs_sdcc(f))))
+    if not has_sdcc() and (without := [f for f in files if needs_sdcc(f)]):
+        print(f'{len(without)} files need SDCC, which is not here: no program sdcc or no {SDCC_LIBRARIES}')
+        files = [f for f in files if f not in without]
     todo = [(c, l, r) for f in files for c in cases(f) for r in c.rams if a.m in (r, 'both')
             for l in a.O or c.levels or LEVELS[f.suffix[1:]] if l in (c.levels or l)]
     if not todo:
