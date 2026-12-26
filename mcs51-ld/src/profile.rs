@@ -1,5 +1,6 @@
 //! The profile of a chip, a file `mcs51.toml`. `default.toml` describes every key.
 
+use std::collections::BTreeMap;
 use std::fmt;
 
 use serde::Deserialize;
@@ -12,6 +13,8 @@ pub struct Profile {
     pub xdata: Xdata,
     pub iram: Iram,
     pub stack: Stack,
+    /// By name.
+    pub tasks: BTreeMap<String, Task>,
     pub startup: Startup,
     pub interrupts: Interrupts,
     pub budget: Budget,
@@ -54,6 +57,14 @@ pub struct Registers {
 #[derive(Clone, Debug, Default, PartialEq, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct Stack {
+    pub range: Option<Span>,
+    pub size: Option<u8>,
+}
+
+/// The stack of a task. A profile has one of the two keys.
+#[derive(Clone, Debug, Default, PartialEq, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct Task {
     pub range: Option<Span>,
     pub size: Option<u8>,
 }
@@ -133,6 +144,7 @@ impl Default for Profile {
             xdata: Xdata::default(),
             iram: Iram::default(),
             stack: Stack::default(),
+            tasks: BTreeMap::new(),
             startup: Startup::default(),
             interrupts: Interrupts::default(),
             budget: Budget::default(),
@@ -212,18 +224,30 @@ impl Profile {
             ));
         }
 
-        if let Some(stack) = self.stack.range {
-            let mut free = ranges.iter().flat_map(|r| r.without(registers.span()));
-            if !free.any(|r| r.contains(stack)) {
-                return Err(format!(
-                    "[stack] {stack} is not within the ranges of [iram] without the virtual registers"
-                ));
+        for (name, task) in &self.tasks {
+            let bytes = match (task.range, task.size) {
+                (Some(range), None) => range.end - range.start,
+                (None, Some(size)) => size.into(),
+                _ => return Err(format!("[tasks.{name}] needs either a range or a size")),
+            };
+            if bytes < 2 {
+                return Err(format!("[tasks.{name}] a task needs at least 2 bytes, for the address where it begins"));
             }
         }
+        let mut free = ranges;
+        cut(&mut free, registers.span());
+        for (table, stack) in self.fixed_stacks() {
+            if !free.iter().any(|r| r.contains(stack)) {
+                return Err(format!(
+                    "{table} {stack} is not within the ranges of [iram] without the virtual registers and other stacks"
+                ));
+            }
+            cut(&mut free, stack);
+        }
 
-        if self.iram_for_variables().len() > MAX_RANGES {
+        if free.len() > MAX_RANGES {
             return Err(format!(
-                "[iram] has more than {MAX_RANGES} ranges without the virtual registers and the stack"
+                "[iram] has more than {MAX_RANGES} ranges without the virtual registers and the stacks"
             ));
         }
 
@@ -260,14 +284,23 @@ impl Profile {
         first + u32::from(number) * u32::from(self.interrupts.step)
     }
 
-    /// Internal RAM for variables: the ranges without the virtual registers and without a stack at a fixed place.
+    /// Internal RAM for variables: the ranges without the virtual registers and without the stacks at fixed places.
     pub fn iram_for_variables(&self) -> Vec<Span> {
-        let nothing = Span::new(0, 0);
         let mut free = self.iram.ranges();
-        for hole in [self.iram.registers.span(), self.stack.range.unwrap_or(nothing)] {
-            free = free.into_iter().flat_map(|r| r.without(hole)).collect();
-        }
+        cut(&mut free, self.iram.registers.span());
+        self.fixed_stacks().for_each(|(_, stack)| cut(&mut free, stack));
         free
+    }
+
+    /// The fixed place of the stack of a task, if it has one.
+    pub fn task_range(&self, name: &str) -> Option<Span> {
+        self.tasks.get(name)?.range
+    }
+
+    /// The stacks that have a range in the profile, with the name of its table.
+    fn fixed_stacks(&self) -> impl Iterator<Item = (String, Span)> {
+        let tasks = self.tasks.iter().filter_map(|(name, task)| Some((format!("[tasks.{name}]"), task.range?)));
+        self.stack.range.map(|range| ("[stack]".into(), range)).into_iter().chain(tasks)
     }
 }
 
@@ -285,6 +318,11 @@ impl Registers {
     pub fn span(self) -> Span {
         Span::new(self.first.into(), u32::from(self.first) + u32::from(self.count))
     }
+}
+
+/// Takes `hole` out of `ranges`.
+fn cut(ranges: &mut Vec<Span>, hole: Span) {
+    *ranges = ranges.iter().flat_map(|r| r.without(hole)).collect();
 }
 
 fn ascending(table: &str, ranges: &[Span]) -> Result<(), String> {
@@ -342,6 +380,14 @@ mod tests {
             ("[iram]\nregisters = { first = 0x00, count = 8 }", "not within the ranges"),
             ("[iram]\nregisters = { first = 0x70, count = 24 }", "below 0x80"),
             ("[stack]\nrange = [0x40, 0x7f]", "[stack]"),
+            ("[tasks.a]", "[tasks.a] needs either a range or a size"),
+            ("[tasks.a]\nrange = [0x80, 0x8f]\nsize = 16", "[tasks.a] needs either a range or a size"),
+            ("[tasks.a]\nrange = [0x40, 0x4f]", "[tasks.a] 0x0040 to 0x004f is not within"),
+            ("[tasks.a]\nrange = [0x80, 0x8f]\n[stack]\nrange = [0x8f, 0xff]", "[tasks.a] 0x0080 to 0x008f is not"),
+            ("[tasks.a]\nrange = [0x80, 0x8f]\n[tasks.b]\nrange = [0x88, 0x8a]", "[tasks.b] 0x0088 to 0x008a is not"),
+            ("[tasks.a]\nsize = 1", "[tasks.a] a task needs at least 2 bytes"),
+            ("[tasks.a]\nrange = [0x80, 0x80]", "[tasks.a] a task needs at least 2 bytes"),
+            ("[tasks.a]\nsise = 9", "unknown field"),
             ("[interrupts]\nstep = 2", "3 bytes"),
             ("[interrupts]\nfirst = 2", "[interrupts]"),
             ("[interrupts]\npriorities = 0", "at least one"),
@@ -372,6 +418,10 @@ mod tests {
         assert_eq!(
             free("[stack]\nrange = [0x80, 0xbf]"),
             [Span::new(0x08, 0x30), Span::new(0x48, 0x80), Span::new(0xc0, 0x100)]
+        );
+        assert_eq!(
+            free("[stack]\nrange = [0xc0, 0xff]\n[tasks.a]\nrange = [0x80, 0x9f]\n[tasks.b]\nsize = 30"),
+            [Span::new(0x08, 0x30), Span::new(0x48, 0x80), Span::new(0xa0, 0xc0)]
         );
         assert_eq!(free("[iram]\nsize = 128\nranges = [[0x30, 0x5f]]"), [Span::new(0x48, 0x60)]);
         assert_eq!(free("[iram]\nsize = 128\nregisters = { first = 0x08, count = 8 }"), [Span::new(0x10, 0x80)]);

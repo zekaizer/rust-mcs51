@@ -17,7 +17,7 @@ mod report;
 mod script;
 mod stack;
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode, Stdio};
 use std::{env, fs};
@@ -51,7 +51,6 @@ fn link(args: Vec<String>) -> Result<(), String> {
     }
     let output = PathBuf::from(values(&args, "-o").next().ok_or("rustc passed no output file (-o)")?);
     let (profile, origin) = find_profile(values(&args, "-L"))?;
-    let part = |extension| output.with_extension(extension);
 
     let ram = match profile.ram {
         Ram::Xdata => "-mcs51-ram=xdata",
@@ -64,52 +63,103 @@ fn link(args: Vec<String>) -> Result<(), String> {
         count => format!("libmcs51rt-{count}.a"),
     };
     let root = target_root()?;
-    let mut lld = Command::new(root.join("llvm/bin/ld.lld"));
-    // Symbols say where calls through pointers go. The image has none of them anyway.
-    lld.args(args.iter().map(|arg| if arg == "--strip-all" { "--strip-debug" } else { arg }))
-        .args(["-m", "elf32-mcs51", "--gc-sections"])
-        // What a plain reference means and where locals live.
-        .args(["-mllvm", ram])
-        .args(["-mllvm", &format!("-mcs51-first-register={}", registers.first)])
-        .args(["-mllvm", &format!("-mcs51-registers={}", registers.count)])
-        .arg("-T")
-        .arg(part("ld"))
-        .arg(format!("-Map={}", part("map").display()))
-        .args(["startup.o", &runtime].map(|f| root.join("lib/self-contained").join(f)))
-        .stdout(Stdio::inherit());
-    if profile.code.ranges.len() > 1 || profile.xdata().len() > 1 || profile.iram_for_variables().len() > 1 {
-        // What does not fit in one range goes to the next.
-        lld.arg("--enable-non-contiguous-regions");
-    }
-
-    // Only the linked program shows whether a step of the startup code has something to do. If one has not, link again
-    // without it.
-    let mut startup = script::startup(&profile);
-    let elf = loop {
-        write(&part("ld"), script::generate(&profile, &origin, &startup))?;
-        let result = lld.output().map_err(|e| format!("{}: {e}", lld.get_program().display()))?;
-        let messages = String::from_utf8_lossy(&result.stderr);
-        eprint!("{messages}");
-        if !result.status.success() {
-            return Err(what_does_not_fit(&messages, &part("map"))
-                .unwrap_or_else(|| format!("ld.lld failed ({})", result.status)));
+    let command = || {
+        let mut lld = Command::new(root.join("llvm/bin/ld.lld"));
+        // Symbols say where calls through pointers go. The image has none of them anyway.
+        lld.args(args.iter().map(|arg| if arg == "--strip-all" { "--strip-debug" } else { arg }))
+            .args(["-m", "elf32-mcs51", "--gc-sections"])
+            // What a plain reference means and where locals live.
+            .args(["-mllvm", ram])
+            .args(["-mllvm", &format!("-mcs51-first-register={}", registers.first)])
+            .args(["-mllvm", &format!("-mcs51-registers={}", registers.count)])
+            .arg("-T")
+            .arg(output.with_extension("ld"))
+            .arg(format!("-Map={}", output.with_extension("map").display()))
+            .args(["startup.o", &runtime].map(|f| root.join("lib/self-contained").join(f)))
+            .stdout(Stdio::inherit());
+        if profile.code.ranges.len() > 1 || profile.xdata().len() > 1 || profile.iram_for_variables().len() > 1 {
+            // What does not fit in one range goes to the next.
+            lld.arg("--enable-non-contiguous-regions");
         }
-        let elf = Elf::parse(&read(&output)?).ok_or("ld.lld wrote a file that is not a 32-bit ELF file")?;
-        let all = startup.len();
-        startup.retain(|step| step.is_needed(&elf));
-        if startup.len() == all {
-            break elf;
-        }
+        lld
     };
-
-    let outputs = finish(&profile, &elf, &output);
-    if outputs.is_err() {
+    let outputs =
+        run_linker(&profile, &origin, &output, command).and_then(|(elf, need)| finish(&profile, &elf, need, &output));
+    if outputs.is_err() && output.exists() {
         // An ELF file that breaks a rule of the profile must not be taken for a good one.
         fs::remove_file(&output).map_err(|e| format!("{}: {e}", output.display()))?;
     }
     outputs?;
     cargo::copy_to_profile_directory(&output, ["hex", "bin", "map", "size"])
         .map_err(|e| format!("cannot copy the output files: {e}"))
+}
+
+/// Runs `ld.lld`, which `command` makes, until the linker script fits the program. Only the linked program shows which
+/// steps of the startup code have something to do, which tasks there are and how much stack each of them needs.
+fn run_linker(
+    profile: &Profile,
+    origin: &str,
+    output: &Path,
+    command: impl Fn() -> Command,
+) -> Result<(Elf, Need), String> {
+    let mut startup = script::startup(profile);
+    let mut tasks = BTreeMap::new();
+    let mut is_first = true;
+    loop {
+        write(&output.with_extension("ld"), script::generate(profile, origin, &startup, &tasks))?;
+        let mut lld = command();
+        if is_first {
+            // The program may use the symbols for the stacks of its tasks. The next link has them, and rejects the
+            // program if it still misses a symbol.
+            lld.arg("--warn-unresolved-symbols");
+        }
+        let result = lld.output().map_err(|e| format!("{}: {e}", lld.get_program().display()))?;
+        let messages = String::from_utf8_lossy(&result.stderr);
+        if !result.status.success() {
+            eprint!("{messages}");
+            return Err(what_does_not_fit(&messages, &output.with_extension("map"))
+                .unwrap_or_else(|| format!("ld.lld failed ({})", result.status)));
+        }
+        let elf = Elf::parse(&read(output)?).ok_or("ld.lld wrote a file that is not a 32-bit ELF file")?;
+        let need = Need::of(&elf, &names(output)?, profile)?;
+
+        let all = startup.len();
+        startup.retain(|step| step.is_needed(&elf));
+        let misses_symbols = is_first && messages.contains("undefined symbol: ");
+        is_first = false;
+        if !grow_stacks(&mut tasks, &need, &elf, profile)? && startup.len() == all && !misses_symbols {
+            eprint!("{messages}");
+            return Ok((elf, need));
+        }
+    }
+}
+
+/// Gives the stack of each task the bytes that it needs in this program, or those of the profile. False if it has them
+/// already. No stack gets smaller, so this comes to an end even if a place changes what the program does.
+fn grow_stacks(tasks: &mut BTreeMap<String, u32>, need: &Need, elf: &Elf, profile: &Profile) -> Result<bool, String> {
+    let mut has_grown = false;
+    for (context, bytes) in need.stacks() {
+        let Context::Task(name) = context else { continue };
+        let claim = profile.tasks.get(name).and_then(|task| task.size);
+        // `finish` rejects the program if nobody knows how much it is.
+        let bytes = claim.map_or(bytes.unwrap_or(0), u32::from);
+        if tasks.get(name).is_none_or(|size| bytes > *size) {
+            tasks.insert(name.clone(), bytes);
+            has_grown = true;
+        }
+    }
+
+    let placed = tasks.iter().filter(|(name, _)| profile.task_range(name).is_none());
+    let room = script::room_for_stacks(profile, elf);
+    if placed.clone().map(|(_, size)| size).sum::<u32>() > room.end - room.start {
+        let sizes = placed.map(|(name, size)| format!("{name} {size}")).collect::<Vec<_>>().join(", ");
+        return Err(format!(
+            "the stacks of the tasks do not fit in the internal RAM that the variables leave, {}. Their bytes: {sizes}\n{}",
+            report::internal(room),
+            need.chains(|context| *context != Context::Program).trim_end()
+        ));
+    }
+    Ok(has_grown)
 }
 
 /// What the report says about the stack, for a program that is linked already. The map must be beside it. As for a link,
@@ -121,7 +171,12 @@ fn print_stack(file: &Path, directories: &[String]) -> Result<(), String> {
     let mut unknown = Vec::new();
     for (context, bytes) in need.stacks() {
         match bytes {
-            Ok(bytes) => println!("the {context} needs {bytes} bytes of stack"),
+            Ok(bytes) => {
+                // corpus/run.py reads the line of the program to its end.
+                let place = script::stack(&profile, &elf, context).filter(|_| *context != Context::Program);
+                let place = place.map_or(String::new(), |place| format!(" and has {}", report::internal(place)));
+                println!("the {context} needs {bytes} bytes of stack{place}");
+            }
             Err(reason) if *context == Context::Program => unknown.push(reason.into()),
             Err(reason) => unknown.push(format!("{context}: {reason}")),
         }
@@ -147,12 +202,12 @@ fn what_does_not_fit(messages: &str, map: &Path) -> Option<String> {
 }
 
 /// Checks the linked program and writes the files made from it.
-fn finish(profile: &Profile, elf: &Elf, output: &Path) -> Result<(), String> {
+fn finish(profile: &Profile, elf: &Elf, need: Need, output: &Path) -> Result<(), String> {
     if let Some(s) = elf.sections.iter().find(|s| !script::has_place_for(&s.name)) {
         return Err(format!("the profile gives no place to the section {} ({} bytes)", s.name, s.size));
     }
-    let usage = Usage::of(elf, profile, Need::of(elf, &names(output)?, profile)?);
-    let problems = usage.over_budget(profile).into_iter().chain(usage.stack_problem(profile)).collect::<Vec<_>>();
+    let usage = Usage::of(elf, profile, need);
+    let problems = usage.over_budget(profile).into_iter().chain(usage.stack_problems(profile)).collect::<Vec<_>>();
     if !problems.is_empty() {
         return Err(problems.join("\nerror: "));
     }

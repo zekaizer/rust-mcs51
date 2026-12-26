@@ -1,9 +1,11 @@
 //! The linker script that a profile stands for.
 
+use std::collections::BTreeMap;
 use std::fmt::Write;
 
 use crate::elf::Elf;
 use crate::profile::{JUMP, Profile, Span};
+use crate::stack::Context;
 
 /// Output sections. `numbered` gives those for the second range of a memory and later ones a name of their own.
 const RESET: &str = ".reset";
@@ -58,8 +60,9 @@ pub fn startup(profile: &Profile) -> Vec<Step> {
     steps
 }
 
-/// The linker script for `profile`, whose origin the first line names, with these steps of the startup code.
-pub fn generate(profile: &Profile, origin: &str, startup: &[Step]) -> String {
+/// The linker script for `profile`, whose origin the first line names, with these steps of the startup code and with
+/// this many bytes for the stack of each task.
+pub fn generate(profile: &Profile, origin: &str, startup: &[Step], tasks: &BTreeMap<String, u32>) -> String {
     let mut script = Script { text: String::new(), asserts: String::new() };
     // No object may touch two addresses: at 0 a reference would be null, and an end at 0x10000 does not fit in a
     // pointer. In CODE, 0 is the place of the reset vector.
@@ -92,7 +95,7 @@ pub fn generate(profile: &Profile, origin: &str, startup: &[Step]) -> String {
     script.vectors(profile, code[0].start, startup);
     script.code(profile, code.len(), startup);
     script.xdata(profile, xdata.len(), code.len() - 1);
-    script.iram(profile, &iram, code.len() - 1);
+    script.iram(profile, &iram, code.len() - 1, tasks);
     script.line("}");
     script.text + &script.asserts
 }
@@ -106,17 +109,27 @@ pub fn has_place_for(section: &str) -> bool {
     [RESET, VECTOR, TEXT, DATA, BSS, LOCALS, IRAM].iter().any(|s| section.starts_with(s))
 }
 
-/// The place of the stack: as in the profile, or what the variables left of the last range of internal RAM. `None` if
-/// only whoever starts the image knows it.
-pub fn stack(profile: &Profile, elf: &Elf) -> Option<Span> {
-    let left = || {
-        let ranges = profile.iram_for_variables();
-        let last = ranges.last().copied().unwrap_or(Span::new(0, 0));
-        let names = [IRAM_DATA, IRAM].map(|s| numbered(s, ranges.len() - 1));
-        let variables = elf.sections.iter().filter(|s| names.contains(&s.name));
-        Span::new(variables.map(|s| s.address + s.size).max().unwrap_or(last.start), last.end)
+/// What the variables left of the last range of internal RAM. The stacks without a range in the profile are here.
+pub fn room_for_stacks(profile: &Profile, elf: &Elf) -> Span {
+    let ranges = profile.iram_for_variables();
+    let Some(last) = ranges.last() else { return Span::new(0, 0) };
+    let names = [IRAM_DATA, IRAM].map(|s| numbered(s, ranges.len() - 1));
+    let variables = elf.sections.iter().filter(|s| names.contains(&s.name));
+    Span::new(variables.map(|s| s.address + s.size).max().unwrap_or(last.start), last.end)
+}
+
+/// The place of the stack of `context`. `None` if only whoever starts the image knows it, or if another linker script
+/// made the image.
+pub fn stack(profile: &Profile, elf: &Elf, context: &Context) -> Option<Span> {
+    let place = |name: &str| {
+        let [start, end] = ["start", "end"].map(|end| elf.symbols.get(&format!("__mcs51_{name}stack_{end}")).copied());
+        Some(Span::new(start?, end?))
     };
-    profile.stack.range.or_else(|| profile.startup.stack.then(left))
+    match context {
+        Context::Program if profile.stack.range.is_some() => profile.stack.range,
+        Context::Program => place("").filter(|_| profile.startup.stack),
+        Context::Task(name) => place(&format!("task_{name}_")),
+    }
 }
 
 /// The interrupts that have a handler, each with the address of its vector.
@@ -232,7 +245,7 @@ impl Script {
     }
 
     /// Variables that need the short instructions for the first 128 bytes come first.
-    fn iram(&mut self, profile: &Profile, ranges: &[Span], last_code: usize) {
+    fn iram(&mut self, profile: &Profile, ranges: &[Span], last_code: usize, tasks: &BTreeMap<String, u32>) {
         for i in 0..ranges.len() {
             let [data, section] = [IRAM_DATA, IRAM].map(|s| numbered(s, i));
             self.line(&format!(
@@ -260,20 +273,39 @@ impl Script {
                 );
             }
         }
-        let (start, end) = match (profile.stack.range, ranges.last()) {
-            (Some(range), _) => (format!("{:#x}", range.start), range.end),
-            (None, Some(last)) => (format!("__mcs51_iram_{}_end", ranges.len() - 1), last.end),
-            (None, None) => ("0".into(), 0),
+        self.stacks(profile, ranges, tasks);
+        self.line("  .unsupported (NOLOAD) : { *(.mcs51.pdata* .mcs51.bit*) } > UNSUPPORTED");
+        self.assert("SIZEOF(.unsupported) == 0", "a variable is in PDATA or in bits: the startup code cannot do it");
+    }
+
+    /// The stacks of the tasks follow the variables, and that of the program follows them.
+    fn stacks(&mut self, profile: &Profile, ranges: &[Span], tasks: &BTreeMap<String, u32>) {
+        let mut place = |name: &str, start: &str, end: &str| {
+            self.line(&format!("  __mcs51_{name}stack_start = {start};\n  __mcs51_{name}stack_end = {end};"));
         };
-        self.line(&format!("  __mcs51_stack_start = {start};\n  __mcs51_stack_end = {end:#x};"));
+        let fixed = |range: Span| [range.start, range.end].map(|address| format!("{address:#x}"));
+        let (mut next, end) = match ranges.last() {
+            Some(last) => (format!("__mcs51_iram_{}_end", ranges.len() - 1), last.end),
+            None => ("0".into(), 0),
+        };
+        for (task, size) in tasks {
+            let name = format!("task_{task}_");
+            if let Some(range) = profile.task_range(task) {
+                let [start, end] = fixed(range);
+                place(&name, &start, &end);
+            } else {
+                place(&name, &next, &format!("__mcs51_{name}stack_start + {size}"));
+                next = format!("__mcs51_{name}stack_end");
+            }
+        }
+        let [start, end] = profile.stack.range.map_or_else(|| [next, format!("{end:#x}")], fixed);
+        place("", &start, &end);
         if let Some(size) = profile.stack.size.filter(|_| profile.startup.stack) {
             self.assert(
                 &format!("__mcs51_stack_end - __mcs51_stack_start >= {size}"),
                 &format!("less than {size} bytes of internal RAM are left for the stack"),
             );
         }
-        self.line("  .unsupported (NOLOAD) : { *(.mcs51.pdata* .mcs51.bit*) } > UNSUPPORTED");
-        self.assert("SIZEOF(.unsupported) == 0", "a variable is in PDATA or in bits: the startup code cannot do it");
     }
 }
 
@@ -284,7 +316,7 @@ mod tests {
     #[test]
     fn the_image_says_which_memory_the_chip_has() {
         let profile = "[iram]\nsize = 128\n[xdata]\nranges = [[0x0000, 0x07ff], [0xfff0, 0xffff]]";
-        let script = generate(&Profile::parse(profile).unwrap(), "a test", &[]);
+        let script = generate(&Profile::parse(profile).unwrap(), "a test", &[], &BTreeMap::new());
         for symbol in [
             "__mcs51_iram_size = 0x80;",
             "__mcs51_xdata_0_first = 0x0;",
@@ -294,5 +326,59 @@ mod tests {
         ] {
             assert!(script.contains(symbol), "{symbol} is not in {script}");
         }
+    }
+
+    /// The assignments of the script to symbols for stacks.
+    fn stacks(profile: &str, tasks: &[(&str, u32)]) -> Vec<String> {
+        let tasks = tasks.iter().map(|(name, size)| (name.to_string(), *size)).collect();
+        let script = generate(&Profile::parse(profile).unwrap(), "a test", &[], &tasks);
+        let is_stack = |line: &&str| line.contains("_stack_") && line.contains(" = ") && !line.contains("ASSERT");
+        script.lines().filter(is_stack).map(|line| line.trim().to_string()).collect()
+    }
+
+    #[test]
+    fn the_stacks_follow_the_variables() {
+        assert_eq!(stacks("", &[]), ["__mcs51_stack_start = __mcs51_iram_1_end;", "__mcs51_stack_end = 0x100;"]);
+        assert_eq!(
+            stacks("[tasks.b]\nrange = [0x08, 0x17]", &[("c", 30), ("b", 9), ("a", 20)]),
+            [
+                "__mcs51_task_a_stack_start = __mcs51_iram_1_end;",
+                "__mcs51_task_a_stack_end = __mcs51_task_a_stack_start + 20;",
+                "__mcs51_task_b_stack_start = 0x8;",
+                "__mcs51_task_b_stack_end = 0x18;",
+                "__mcs51_task_c_stack_start = __mcs51_task_a_stack_end;",
+                "__mcs51_task_c_stack_end = __mcs51_task_c_stack_start + 30;",
+                "__mcs51_stack_start = __mcs51_task_c_stack_end;",
+                "__mcs51_stack_end = 0x100;",
+            ]
+        );
+        assert_eq!(
+            stacks("[stack]\nrange = [0xc0, 0xff]", &[("a", 20)]),
+            [
+                "__mcs51_task_a_stack_start = __mcs51_iram_1_end;",
+                "__mcs51_task_a_stack_end = __mcs51_task_a_stack_start + 20;",
+                "__mcs51_stack_start = 0xc0;",
+                "__mcs51_stack_end = 0x100;",
+            ]
+        );
+    }
+
+    #[test]
+    fn the_image_says_where_the_stacks_are() {
+        let symbols = [
+            ("__mcs51_task_a_stack_start", 0x50),
+            ("__mcs51_task_a_stack_end", 0x64),
+            ("__mcs51_stack_start", 0x64),
+            ("__mcs51_stack_end", 0x100),
+        ];
+        let elf = Elf { symbols: symbols.map(|(name, value)| (name.into(), value)).into(), ..Elf::default() };
+        let place = |profile, context| stack(&Profile::parse(profile).unwrap(), &elf, &context);
+        assert_eq!(place("", Context::Task("a".into())), Some(Span::new(0x50, 0x64)));
+        assert_eq!(place("", Context::Task("b".into())), None);
+        assert_eq!(place("", Context::Program), Some(Span::new(0x64, 0x100)));
+        // The symbols then have the place that the startup code would give the stack.
+        assert_eq!(place("[startup]\nstack = false", Context::Program), None);
+        let fixed = "[startup]\nstack = false\n[stack]\nrange = [0xc0, 0xff]";
+        assert_eq!(place(fixed, Context::Program), Some(Span::new(0xc0, 0x100)));
     }
 }

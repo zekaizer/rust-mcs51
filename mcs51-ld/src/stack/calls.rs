@@ -39,8 +39,8 @@ pub fn read(elf: &Elf) -> Result<Records, String> {
         let (address, text, next) = split_record(rest).ok_or("the section .mcs51.calls is damaged")?;
         rest = next;
         if address == 0 {
-            // The linker writes this for a function that it left out. CODE never has a function there: the startup code or
-            // the jump to it comes first.
+            // The linker writes this for a function that it left out. CODE never has a function there: the startup code
+            // or the jump to it comes first.
             continue;
         }
         let unknown = || format!("the record \"{text}\" in .mcs51.calls has no meaning");

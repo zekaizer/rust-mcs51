@@ -116,12 +116,16 @@ The compiler uses 24 bytes of internal RAM like registers. `registers = { first 
 at another place and gives 16 of them back to the program. The code gets larger, in `corpus/cases/ctest` by 2.3 % with 8
 and by 0.1 % with 16.
 
-The build fails when the program and its interrupt handlers can need more stack than there is, and names the chain of
-calls. The linker follows the machine code of the whole image for that, so it covers assembly and the startup code too.
-It cannot tell the depth of a recursion, of code outside of the image such as a ROM, or of code that moves the stack
-pointer to a place it has computed. Such a program needs `[stack] size` in the profile. A call through a pointer counts
-as a call of every function with the same signature whose address the program takes; a function pointer that the program
-makes from a number at run time goes unnoticed.
+The build fails when a stack is too small for the calls and the interrupt handlers on it, and names the chain of calls.
+The program has one stack and each task has another (`docs/contexts.md`). The linker makes the stacks of the tasks as
+large as they must be and puts them behind the variables; the program gets the rest. `hello.size` shows them all.
+
+The linker follows the machine code of the whole image for that, so it covers assembly and the startup code too. It
+cannot tell the depth of a recursion, of code outside of the image such as a ROM, or of code that moves the stack
+pointer to a place it has computed. Such a program needs `[stack] size` in the profile, and such a task `[tasks.NAME]
+size`. A call through a pointer counts as a call of every function with the same signature whose address the program
+takes, but not of the function that a task begins with. Two things go unnoticed: a function pointer that the program
+makes from a number at run time, and what an interrupt entry outside of the image saves before it calls a function in it.
 
 The file is beside the `Cargo.toml` of the crate of the chip, or of the firmware if there is no such crate, and a
 `build.rs` there says so, as other embedded crates do for `memory.x`:

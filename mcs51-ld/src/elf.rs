@@ -1,5 +1,7 @@
 //! What the output files need from the ELF file that `ld.lld` wrote.
 
+use std::collections::BTreeMap;
+
 pub struct Section {
     pub name: String,
     pub address: u32,
@@ -22,6 +24,8 @@ pub struct Elf {
     pub entry: u16,
     /// The functions whose address the program uses for more than a call or a jump, as our `ld.lld` marks them.
     pub address_taken: Vec<u16>,
+    /// The symbols of the linker script and of the runtime library, whose names begin with `__mcs51_`.
+    pub symbols: BTreeMap<String, u32>,
     /// What the compiler says about calls through pointers, see [`crate::stack`].
     pub calls: Vec<u8>,
 }
@@ -57,18 +61,30 @@ impl Elf {
         }
 
         let headers = table(32, 46, 48)?.collect::<Vec<_>>();
+        let text_at = |at: u32| {
+            let text = file.get(at as usize..)?;
+            Some(String::from_utf8_lossy(&text[..text.iter().position(|b| *b == 0)?]).into_owned())
+        };
         let names = u32_at(headers.get(usize::from(u16_at(50)?))? + 16)?;
         let (mut sections, mut code) = (Vec::new(), Vec::new());
-        let (mut address_taken, mut calls) = (Vec::new(), Vec::new());
-        for header in headers {
+        let (mut address_taken, mut symbols, mut calls) = (Vec::new(), BTreeMap::new(), Vec::new());
+        for &header in &headers {
             let size = u32_at(header + 20)?;
-            let name = file.get((names + u32_at(header)?) as usize..)?;
-            let name = String::from_utf8_lossy(&name[..name.iter().position(|b| *b == 0)?]).into_owned();
+            let name = text_at(names + u32_at(header)?)?;
             let contents = || file.get(u32_at(header + 16)? as usize..)?.get(..size as usize);
             if u32_at(header + 4)? == SHT_SYMTAB {
-                let (symbols, _) = contents()?.as_chunks::<16>();
-                let marks = symbols.iter().filter(|symbol| symbol[12] & 15 == STT_MCS51_ADDRESS);
+                let (table, _) = contents()?.as_chunks::<16>();
+                let marks = table.iter().filter(|symbol| symbol[12] & 15 == STT_MCS51_ADDRESS);
                 address_taken.extend(marks.map(|symbol| u16::from_le_bytes([symbol[4], symbol[5]])));
+
+                let names = u32_at(headers.get(u32_at(header + 24)? as usize)? + 16)?;
+                for symbol in table {
+                    let [name, value] = [0, 4].map(|at| u32::from_le_bytes(std::array::from_fn(|i| symbol[at + i])));
+                    let name = text_at(names + name)?;
+                    if name.starts_with("__mcs51_") {
+                        symbols.insert(name, value);
+                    }
+                }
             }
             if name == CALLS {
                 calls = contents()?.to_vec();
@@ -85,6 +101,6 @@ impl Elf {
             }
         }
         code.sort_by_key(|c| c.address);
-        Some(Elf { sections, code, entry: u32_at(24)? as u16, address_taken, calls })
+        Some(Elf { sections, code, entry: u32_at(24)? as u16, address_taken, symbols, calls })
     }
 }

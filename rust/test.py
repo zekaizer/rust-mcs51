@@ -120,16 +120,20 @@ def results(image):
     return simulate(image, at['OUT'], count) if count else b''
 
 
-def emulate(image, name, size):
-    """`size` bytes of internal RAM from the variable `name` when the program stops. mcs51-emu takes the memory of the chip
-    from the ELF file beside `image`: using any other is an error, and RAM starts with any contents."""
+def internal_ram(image):
+    """Internal RAM when the program stops. mcs51-emu takes the memory of the chip from the ELF file beside `image`: using
+    any other is an error, and RAM starts with any contents."""
     r = subprocess.run([Project.toolchain / 'bin/mcs51-emu', '--dump', image.with_suffix('.elf')], text=True,
                        capture_output=True, timeout=60)
     if r.returncode:
         raise AssertionError(r.stderr)
-    iram = bytes.fromhex(''.join(re.findall(r'(?m)^iram 0x\w+: (.*)$', r.stderr)))
+    return bytes.fromhex(''.join(re.findall(r'(?m)^iram 0x\w+: (.*)$', r.stderr)))
+
+
+def emulate(image, name, size):
+    """`size` bytes of internal RAM from the variable `name` when the program stops."""
     at = symbols(image)[name]
-    return iram[at:at + size]
+    return internal_ram(image)[at:at + size]
 
 
 def code(image):
@@ -613,6 +617,197 @@ class Linking(unittest.TestCase):
         self.assertLess(depths['interrupt 0'], depths['interrupt 1'])
         self.assertLess(depths['interrupt 1'], depths['interrupt 3'])
         self.assertEqual(needs, depths['program'] + depths['interrupt 1'] + depths['interrupt 3'])
+
+    # Two tasks, `blink` and `send`, take turns with `run`, and timers 0 and 1 interrupt them all the time. Each handler and
+    # each task stays a while at its deepest place, so that the interrupts come there too.
+    TASKS = '''
+        .section .mcs51.data1.bss,"aw",@nobits
+        waiting: .space 2               ; the stack pointers of the two that wait, the next one first
+        .section .text.swap,"ax"
+        swap:
+          mov a, waiting
+          mov waiting, waiting + 1
+          mov waiting + 1, sp
+          mov sp, a
+          ret
+        .section .mcs51.calls,"",@progbits
+          .short swap
+          .asciz "switch 2"
+          .short blink
+          .asciz "task blink"
+          .short send
+          .asciz "task send"
+        .section .text.wait,"ax"
+        wait:                           ; about 500 cycles
+          mov r7, #250
+        1:
+          djnz r7, 1b
+          ret
+        .section .text.blink,"ax"
+        blink:
+          push b
+          lcall wait
+          pop b
+          lcall swap
+          sjmp blink
+        .section .text.send,"ax"
+        send:
+          lcall frame
+          sjmp send
+        frame:
+          push b
+          push b
+          push b
+          lcall wait
+          lcall swap
+          pop b
+          pop b
+          pop b
+          ret
+        .section .text.prepare,"ax"
+        prepare:                        ; puts DPTR on the new stack from R0 on
+          mov @r0, dpl
+          inc r0
+          mov @r0, dph
+          ret
+        .section .text.run,"ax"
+        .globl run
+        run:
+          mov r0, #__mcs51_task_blink_stack_start
+        1:
+          mov @r0, #0xa5
+          inc r0
+          cjne r0, #__mcs51_task_send_stack_end, 1b
+          mov r0, sp
+        2:
+          inc r0
+          mov @r0, #0xa5
+          cjne r0, #0xff, 2b
+          mov r0, #__mcs51_task_blink_stack_start
+          mov dptr, #blink
+          lcall prepare
+          mov waiting, r0
+          mov r0, #__mcs51_task_send_stack_start
+          mov dptr, #send
+          lcall prepare
+          mov waiting + 1, r0
+          mov 0x89, #0x22               ; TMOD: both reload themselves
+          mov 0x8c, #-37                ; TH0
+          mov 0x8d, #-101               ; TH1
+          mov b, #0
+          PRIORITY
+          mov 0xa8, #0x8a               ; IE: EA, ET1, ET0
+          orl 0x88, #0x50               ; TCON: TR1, TR0
+          mov r6, #200
+        3:
+          push 6
+          push 6
+          lcall wait
+          lcall swap
+          pop 6
+          pop 6
+          djnz r6, 3b
+          mov 0xa8, #0
+          ret
+        .section .mcs51.vector.1,"axR"
+          ljmp tick
+        .section .text.tick,"ax"
+        tick:
+          push psw
+          push 0xe0
+          pop 0xe0
+          pop psw
+          reti
+        .section .mcs51.vector.3,"axR"
+          ljmp tock
+        .section .text.tock,"ax"
+        tock:
+          push psw
+          push 0xe0
+          push b
+          mov a, #20
+        1:
+          djnz 0xe0, 1b
+          pop b
+          pop 0xe0
+          pop psw
+          reti'''
+
+    def with_tasks(self, profile='', assembly=TASKS, priority='orl 0xb8, #2    ; IP: PT0'):
+        return self.with_assembly(assembly.replace('PRIORITY', priority), profile, 'out(0); unsafe { run() }',
+                                  'unsafe extern "C" { fn run(); }')
+
+    def stacks(self, folder):
+        """What the report says of each stack: the bytes that it needs, and its first and last address."""
+        found = re.findall(r'(?m)^stack: \d+ bytes, (0x..) to (0x..); the (.*) needs (\d+)$', (folder / 'app.size').read_text())
+        return {what: (int(needs), int(first, 16), int(last, 16)) for first, last, what, needs in found}
+
+    def used(self, folder):
+        """The bytes of each stack that the program has written to."""
+        ram = internal_ram(folder / 'app.hex')
+        return {what: len(ram[first:last + 1].rstrip(b'\xa5')) for what, (_, first, last) in self.stacks(folder).items()}
+
+    def test_the_stacks_of_tasks(self):
+        """They follow the variables, by name, each as large as it must be. That of the program has the rest."""
+        folder = self.with_tasks().build()
+        stacks = self.stacks(folder)
+        # The return address of the interrupts included: tock 5, tick 4 on top of it.
+        self.assertEqual({what: needs for what, (needs, _, _) in stacks.items()},
+                         {'program': 2 + 2 + 2 + 9, 'task blink': 1 + 2 + 9, 'task send': 2 + 3 + 2 + 9})
+        self.assertEqual({what: (first, last) for what, (_, first, last) in stacks.items()},
+                         {'task blink': (0x48, 0x53), 'task send': (0x54, 0x63), 'program': (0x64, 0xff)})
+        self.assertEqual(self.used(folder), {what: needs for what, (needs, _, _) in stacks.items()})
+        _, chains = self.report(folder)
+        self.assertEqual(chains, {'program': {'run': 4, 'wait': 2}, 'task blink': {'blink': 1, 'wait': 2},
+                                  'task send': {'frame': 5, 'wait': 2}, 'interrupt 1': {'tick': 4}, 'interrupt 3': {'tock': 5}})
+        shown = subprocess.run([Project.toolchain / 'lib/rustlib/x86_64-unknown-linux-gnu/bin/mcs51-ld', '--stack',
+                                folder / 'app.elf'], text=True, capture_output=True, check=True).stdout
+        self.assertIn('the program needs 15 bytes of stack\nthe task blink needs 12 bytes of stack and has 12 bytes, 0x48 to 0x53\n',
+                      shown)
+
+    def test_the_place_of_a_stack_in_the_profile(self):
+        folder = self.with_tasks('[tasks.send]\nrange = [0x08, 0x27]\n[stack]\nrange = [0xe0, 0xff]',
+                                 self.TASKS.replace('#__mcs51_task_send_stack_end', '#__mcs51_task_blink_stack_end')).build()
+        self.assertEqual({what: (first, last) for what, (_, first, last) in self.stacks(folder).items()},
+                         {'task blink': (0x48, 0x53), 'task send': (0x08, 0x27), 'program': (0xe0, 0xff)})
+        message = self.with_tasks('[tasks.send]\nrange = [0x08, 0x16]').rejected()
+        self.assertIn('the task send needs 16 bytes of stack, but there are only 15 bytes, 0x08 to 0x16\n',
+                      message)
+        self.assertIn('  7  task send\n', message)
+        self.assertNotIn('  task blink\n', message)
+
+    def test_a_task_of_unknown_depth_needs_a_claim(self):
+        assembly = self.TASKS.replace('lcall frame', 'lcall send')
+        message = self.with_tasks('', assembly).rejected()
+        self.assertIn('it is not known how much stack the task send needs: a function calls itself: send -> send\n', message)
+        self.assertIn('[tasks.send] size', message)
+        folder = self.with_tasks('[tasks.send]\nsize = 50', assembly).build()
+        self.assertIn('stack: 50 bytes, 0x54 to 0x85; it is not known how much the task send needs: a function calls itself',
+                      (folder / 'app.size').read_text())
+        # The profile can ask for more than the program needs, but not for less.
+        folder = self.with_tasks('[tasks.send]\nsize = 50').build()
+        self.assertEqual(self.stacks(folder)['task send'], (16, 0x54, 0x85))
+        self.assertIn('the task send needs 16 bytes of stack, but there are only 15 bytes',
+                      self.with_tasks('[tasks.send]\nsize = 15').rejected())
+
+    def test_stacks_that_do_not_fit(self):
+        """There are 16 bytes from 0x48 on, or 32."""
+        for last, message in [
+                (0x57, 'the stacks of the tasks do not fit in the internal RAM that the variables leave, 16 bytes, 0x48 to 0x57. '
+                       'Their bytes: blink 12, send 16\n'),
+                (0x67, 'the program needs 15 bytes of stack, but there are only 4 bytes, 0x64 to 0x67, behind the stacks of the '
+                       'tasks: blink 12, send 16\n')]:
+            with self.subTest(hex(last)):
+                self.assertIn(message, self.with_tasks(f'[iram]\nranges = [[0x08, {last}]]').rejected())
+
+    def test_a_task_that_is_not_in_the_program(self):
+        message = self.with_tasks('[tasks.blnk]\nsize = 20').rejected()
+        self.assertIn('the profile has [tasks.blnk], but the program has only these tasks: blink, send', message)
+        self.assertIn('the profile has [tasks.blink], but the program has no tasks', self.project('[tasks.blink]\nsize = 20').rejected())
+        # The other way round: the program uses the stack of a task that it does not name.
+        message = self.with_tasks('', self.TASKS.replace('"task send"', '"task sent"')).rejected()
+        self.assertIn('undefined symbol: __mcs51_task_send_stack_start', message)
+        self.assertNotIn('undefined symbol: __mcs51_task_blink_stack_start', message)
 
     def test_the_profile_of_a_dependency(self):
         """The usual case: the crate of the chip brings the profile."""
