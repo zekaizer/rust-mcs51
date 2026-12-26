@@ -32,14 +32,22 @@ SECTIONS {
   /* The virtual registers end here. */
   .idata __mcs51_registers_end : {
     __mcs51_idata_start = .;
-    *(.mcs51.data1 .mcs51.data1.init.* .mcs51.data2 .mcs51.data2.init.*)
+    *(.mcs51.data1 .mcs51.data1.init.*)
+    __direct_data_end = .;
+    *(.mcs51.data2 .mcs51.data2.init.*)
     __mcs51_idata_end = .;
   } > DATA_RAM AT> CODE
   __mcs51_idata_load = LOADADDR(.idata);
   .ibss (NOLOAD) : {
-    *(.mcs51.data1.bss .mcs51.data1.bss.* .mcs51.data2.bss .mcs51.data2.bss.*)
+    *(.mcs51.data1.bss .mcs51.data1.bss.*)
+    __direct_bss_end = .;
+    *(.mcs51.data2.bss .mcs51.data2.bss.*)
     __stack_start = .;
   } > DATA_RAM
   .unsupported : { *(.mcs51.pdata* .mcs51.bit*) }
 }
 ASSERT(SIZEOF(.unsupported) == 0, "PDATA or BIT globals: startup code does not handle them")
+/* From 0x80, a direct address is a special function register. */
+ASSERT((__direct_data_end <= 0x80 || __direct_data_end == ADDR(.idata))
+       && (__direct_bss_end <= 0x80 || __direct_bss_end == ADDR(.ibss)),
+       "the variables with direct addresses do not fit below 0x80 in internal RAM")
