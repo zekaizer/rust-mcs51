@@ -25,7 +25,9 @@
 //! what it was, so sections can be nested and used in handlers.
 //!
 //! Some things need no critical section: a single bit or byte that one side only writes and the other only reads, such
-//! as a flag in [`SfrBit`](crate::SfrBit) or one byte in [`Idata`](crate::Idata).
+//! as a flag in [`SfrBit`](crate::SfrBit), one byte in [`Idata`](crate::Idata), or an `AtomicBool`, `AtomicU8` or
+//! `AtomicI8` of `core`. The atomic types have `load` and `store` only: a change such as `fetch_add` is more than one
+//! instruction and does not compile.
 
 use crate::raw;
 use crate::reg51::EA;

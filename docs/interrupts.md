@@ -60,8 +60,9 @@ count and why.
 
 ## What the program must do
 
-- Data that a handler shares with other code needs a critical section, except for single volatile bytes. An access to
-  more than one byte is more than one instruction.
+- Data that a handler shares with other code needs a critical section, except for single bytes: volatile ones, or
+  `AtomicU8`, `AtomicI8` and `AtomicBool`. Those have `load` and `store` only, one instruction each. An access to more
+  than one byte, or a change such as `fetch_add`, is more than one instruction.
 - A volatile read, a change and a volatile write of a special function register stay three steps, because an instruction
   such as `inc P1` reads the latch and not the pins. The crate has functions for the single instruction.
 

@@ -13,6 +13,7 @@ A program says in comments what to expect:
     // WHENEVER TF0: P1 = 02                a register at last, whenever this bit is set: before each instruction of the
                                            first 2 ms, a run for each
     // CODE name: setb 144; ret             the instructions of a function; `jz @2` jumps to the third of them
+    // CODE(xdata) name: movx a, @dptr; ret only where a reference means XDATA (or `idata`)
     // WANT name: setb 144; ret             the same, but the backend is known to do worse; an error once it does not
     // SIZE <= 300                          bytes of program memory, without the start-up
     // REJECT: text                         the build fails with a message that contains the text
@@ -123,7 +124,7 @@ def check(source, ram, work, verbose):
     if (m := re.search(r'(?m)^// SIZE <= (\d+)', text)) and size > int(m[1]):
         bad.append(f'{size} bytes, more than {m[1]}')
     code = functions(elf)
-    for kind, function, want in re.findall(r'(?m)^ *// (CODE|WANT) (\w+): (.*)$', text):
+    for kind, function, want in re.findall(rf'(?m)^ *// (CODE|WANT)(?:\({ram}\))? (\w+): (.*)$', text):
         got = '; '.join(code.get(function, ['no such function']))
         if kind == 'CODE' and got != want:
             bad.append(f'{function}: want {want}\n    got  {got}')

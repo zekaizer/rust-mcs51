@@ -10,7 +10,7 @@
   "linker": "mcs51-ld",
   "linker-flavor": "gnu-lld",
   "llvm-target": "mcs51",
-  "max-atomic-width": 0,
+  "max-atomic-width": 8,
   "metadata": {
     "description": "8051 (MCS-51) microcontrollers",
     "host_tools": false,

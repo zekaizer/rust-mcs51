@@ -99,7 +99,8 @@ ET0.set();
 unsafe { mcs51::interrupt::enable() };
 ```
 
-A critical section clears `EA` and puts it back to what it was, so sections can be nested and used in handlers.
+A critical section clears `EA` and puts it back to what it was, so sections can be nested and used in handlers. A byte
+that one side writes and the other reads needs none: `AtomicU8`, `AtomicI8` and `AtomicBool` have `load` and `store`.
 
 `power::idle_until(|cs| ...)` sleeps until something that a handler does, and misses no interrupt between the check and
 the sleep.
