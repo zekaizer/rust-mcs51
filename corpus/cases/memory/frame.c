@@ -6,9 +6,9 @@ NOINLINE static uint8_t fill(uint8_t *a, uint8_t n) {
     return a[n - 1];
 }
 void run_tests(void) {
-    uint8_t a[100], b[100];
-    fill(a, 100);
-    fill(b, 100);
+    uint8_t a[122], b[122];
+    fill(a, 122);
+    fill(b, 122);
     put(a[5]);
     put(b[3]);
 }

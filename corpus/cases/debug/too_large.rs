@@ -21,7 +21,7 @@ static mut BIG: [u8; 0x7b00] = [0; 0x7b00];
 static mut BIG: [u8; 128] = [0; 128];
 #[cfg(internal)]
 #[unsafe(link_section = ".mcs51.data2.bss")]
-static mut MORE: [u8; 72] = [0; 72];
+static mut MORE: [u8; 120] = [0; 120];
 
 #[unsafe(no_mangle)]
 pub extern "C" fn run_tests() {
