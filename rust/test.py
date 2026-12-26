@@ -3,7 +3,7 @@
 
 usage: rust/test.py [-t FOLDER] [unittest arguments, such as -k PATTERN]
   -t FOLDER  test this toolchain. Without it, rust/build.sh makes two new ones first (what it needs, it says itself).
-Needs s51, the simulator of ucsim, and llvm-mc of llvm/build. `cargo` is started from the folder itself, so rustup stays as it is.
+Needs s51, the simulator of ucsim, and llvm-mc and llc of llvm/build. `cargo` is started from the folder itself, so rustup stays as it is.
 """
 import os
 import pathlib
@@ -18,7 +18,7 @@ import unittest
 RUST = pathlib.Path(__file__).resolve().parent
 REPO = RUST.parent
 TARGET = 'mcs51-unknown-none'
-MC = pathlib.Path(os.environ.get('MCS51_BIN', REPO / 'llvm/build/bin')) / 'llvm-mc'
+BIN = pathlib.Path(os.environ.get('MCS51_BIN', REPO / 'llvm/build/bin'))
 
 MANIFEST = '[package]\nname = "app"\nversion = "0.1.0"\nedition = "2024"\n[features]\nother = []\n[workspace]\n' \
            '[profile.release]\nopt-level = "z"\n'
@@ -452,9 +452,11 @@ class Linking(unittest.TestCase):
         self.assertEqual(sorted(symbols(folder / 'app.hex')[f'D{i}'] for i in range(3)), [0x01, 0x29, 0x200])
 
     def with_assembly(self, assembly, *args):
+        return self.with_object([BIN / 'llvm-mc', '-triple=mcs51'], assembly, *args)
+
+    def with_object(self, tool, source, *args):
         p = self.project(*args)
-        (p.path / 'part.s').write_text(assembly)
-        subprocess.run([MC, '-triple=mcs51', '-filetype=obj', 'part.s', '-o', 'part.o'], cwd=p.path, check=True)
+        subprocess.run([*tool, '-filetype=obj', '-o', 'part.o'], cwd=p.path, input=source, text=True, check=True)
         link = f'    println!("cargo::rustc-link-arg={p.path}/part.o");\n'
         p.write({'build.rs': PROFILE_HERE.replace('}\n', link + '}\n')})
         return p
@@ -465,6 +467,37 @@ class Linking(unittest.TestCase):
         self.assertEqual([a for a in used if a < 0x0e], [0, 1, 2, 0x0b, 0x0c, 0x0d])
         self.assertEqual((used[0], used[0x0b], used[used[0x0c] << 8 | used[0x0d]]), (0x02, 0x02, 0x32))
         self.assertIn('[interrupts] count = 1', self.with_assembly(assembly, '[interrupts]\ncount = 1').rejected())
+
+    def test_code_compiled_for_other_settings_is_an_error(self):
+        """Such code would look for its arguments in other registers, or for bytes in another memory."""
+        source = '''target triple = "mcs51"
+            define i16 @triple(i16 %a, i16 %b) {
+              %x = mul i16 %a, 3
+              %y = add i16 %x, %b
+              ret i16 %y
+            }
+            define i8 @second(ptr %p) {
+              %q = getelementptr i8, ptr %p, i16 1
+              %b = load i8, ptr %q
+              ret i8 %b
+            }'''
+        body = '''
+            let bytes = core::hint::black_box([7u8, 8, 9]);
+            for b in unsafe { triple(100, 7) }.to_le_bytes() { out(b); }
+            out(unsafe { second(bytes.as_ptr()) });'''
+        items = 'unsafe extern "Rust" { fn triple(a: u16, b: u16) -> u16; fn second(p: *const u8) -> u8; }'
+
+        def linked(ram, first, count):
+            llc = [BIN / 'llc', f'-mcs51-ram={ram}', f'-mcs51-first-register={first}', f'-mcs51-registers={count}']
+            return self.with_object(llc, source, '[iram]\nregisters = { first = 0x40, count = 16 }', body, items)
+
+        self.assertEqual(results(linked('xdata', 0x40, 16).build() / 'app.hex'), bytes([307 & 255, 307 >> 8, 8]))
+        for settings, message in [
+                (('xdata', 0x30, 16), 'virtual registers at 0x30, but the program has virtual registers at 0x40'),
+                (('xdata', 0x40, 8), '8 virtual registers, but the program has 16 virtual registers'),
+                (('idata', 0x40, 16), 'plain pointers into internal RAM, but the program has plain pointers into XDATA')]:
+            with self.subTest(settings):
+                self.assertIn('part.o: ' + message, linked(*settings).rejected())
 
     def test_variables_in_internal_ram_are_cleared(self):
         """One in each of the two places that the virtual registers leave."""

@@ -116,6 +116,9 @@ The compiler uses 24 bytes of internal RAM like registers. `registers = { first 
 at another place and gives 16 of them back to the program. The code gets larger, in `corpus/cases/ctest` by 2.3 % with 8
 and by 0.1 % with 16.
 
+Machine code from our LLVM that goes into the link, such as an object from `llc`, must have been compiled for the same
+`ram` and `registers`. Otherwise the build fails and names the object.
+
 The build fails when a stack is too small for the calls and the interrupt handlers on it, and names the chain of calls.
 The program has one stack and each task has another (`docs/contexts.md`). The linker makes the stacks of the tasks as
 large as they must be and puts them behind the variables; the program gets the rest. `hello.size` shows them all.
