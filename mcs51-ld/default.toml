@@ -24,11 +24,14 @@ ranges = [[0x08, 0xff]]
 # Bytes that the compiler uses like registers.
 registers = { first = 0x30, count = 24 }
 
+# The link computes how much stack the program and its interrupt handlers need, and fails if it is more than there is.
+# The report `name.size` shows the functions that take it. With [startup] stack = false it can compare only with a range.
 [stack]
 # Default: from the last variable in internal RAM to the end of the last range of [iram].
 # range = [0x80, 0xff]
-# The link fails if less than this is left for the stack.
-size = 32
+# The link also fails if it cannot tell how much the program needs, for example because a function calls itself. State
+# here how much that is, if you know it. Then so much must be left for the stack, and nothing checks whether it is enough.
+# size = 100
 
 # What happens before `main`. A step that is off is the task of whoever starts the image. A step with nothing to do
 # takes no code. Variables of the macro `place!` of the crate `mcs51` count as statics here.

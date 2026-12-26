@@ -14,6 +14,7 @@ mod image;
 mod profile;
 mod report;
 mod script;
+mod stack;
 
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
@@ -23,11 +24,17 @@ use std::{env, fs};
 use elf::Elf;
 use profile::Profile;
 use report::Usage;
+use stack::{Names, Need};
 
 const PROFILE: &str = "mcs51.toml";
 
 fn main() -> ExitCode {
-    match link(env::args().skip(1).collect()) {
+    let args = env::args().skip(1).collect::<Vec<_>>();
+    let result = match &args[..] {
+        [option, elf] if option == "--stack" => print_stack(Path::new(elf)),
+        _ => link(args),
+    };
+    match result {
         Ok(()) => ExitCode::SUCCESS,
         Err(message) => {
             eprintln!("error: {message}");
@@ -46,7 +53,8 @@ fn link(args: Vec<String>) -> Result<(), String> {
 
     let root = target_root()?;
     let mut lld = Command::new(root.join("llvm/bin/ld.lld"));
-    lld.args(&args)
+    // Symbols say where calls through pointers go. The image has none of them anyway.
+    lld.args(args.iter().map(|arg| if arg == "--strip-all" { "--strip-debug" } else { arg }))
         .args(["-m", "elf32-mcs51", "--gc-sections"])
         // What a plain reference means and where locals live. `Profile::check` rejects the other RAM.
         .args(["-mllvm", "-mcs51-ram=xdata"])
@@ -68,8 +76,7 @@ fn link(args: Vec<String>) -> Result<(), String> {
         if !result.success() {
             return Err(format!("ld.lld failed ({result})"));
         }
-        let file = fs::read(&output).map_err(|e| format!("{}: {e}", output.display()))?;
-        let elf = Elf::parse(&file).ok_or("ld.lld wrote a file that is not a 32-bit ELF file")?;
+        let elf = Elf::parse(&read(&output)?).ok_or("ld.lld wrote a file that is not a 32-bit ELF file")?;
         let all = startup.len();
         startup.retain(|step| step.is_needed(&elf));
         if startup.len() == all {
@@ -87,15 +94,28 @@ fn link(args: Vec<String>) -> Result<(), String> {
         .map_err(|e| format!("cannot copy the output files: {e}"))
 }
 
+/// What the report says about the stack, for a program that is linked already. The map must be beside it.
+fn print_stack(file: &Path) -> Result<(), String> {
+    let elf = Elf::parse(&read(file)?).ok_or("this is not a 32-bit ELF file")?;
+    let need = Need::of(&elf, &names(file)?, &Profile::default())?;
+    print!("the program needs {} bytes of stack\n{}", need.bytes(), need.chains());
+    Ok(())
+}
+
+/// The names of the functions in the program `file`.
+fn names(file: &Path) -> Result<Names, String> {
+    Ok(Names::parse(&String::from_utf8_lossy(&read(&file.with_extension("map"))?)))
+}
+
 /// Checks the linked program and writes the files made from it.
 fn finish(profile: &Profile, elf: &Elf, output: &Path) -> Result<(), String> {
     if let Some(s) = elf.sections.iter().find(|s| !script::has_place_for(&s.name)) {
         return Err(format!("the profile gives no place to the section {} ({} bytes)", s.name, s.size));
     }
-    let usage = Usage::of(elf, profile);
-    let over = usage.over_budget(profile);
-    if !over.is_empty() {
-        return Err(over.join("\nerror: "));
+    let usage = Usage::of(elf, profile, Need::of(elf, &names(output)?, profile));
+    let problems = usage.over_budget(profile).into_iter().chain(usage.stack_problem(profile)).collect::<Vec<_>>();
+    if !problems.is_empty() {
+        return Err(problems.join("\nerror: "));
     }
     write(&output.with_extension("hex"), image::hex(&elf.code))?;
     write(&output.with_extension("bin"), image::binary(&elf.code, profile.code.ranges[0].start))?;
@@ -135,6 +155,10 @@ fn target_root() -> Result<PathBuf, String> {
     let program = env::current_exe().map_err(|e| format!("cannot find the toolchain: {e}"))?;
     let rustlib = program.ancestors().nth(3).ok_or("mcs51-ld is not in a toolchain")?;
     Ok(rustlib.join("mcs51-unknown-none"))
+}
+
+fn read(path: &Path) -> Result<Vec<u8>, String> {
+    fs::read(path).map_err(|e| format!("{}: {e}", path.display()))
 }
 
 fn write(path: &Path, contents: impl AsRef<[u8]>) -> Result<(), String> {

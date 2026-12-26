@@ -91,14 +91,22 @@ pub fn has_place_for(section: &str) -> bool {
     [RESET, VECTOR, TEXT, DATA, BSS, LOCALS, IRAM].iter().any(|s| section.starts_with(s))
 }
 
-/// The place of the stack: as in the profile, or what the variables left of the last range of internal RAM.
-pub fn stack(profile: &Profile, elf: &Elf) -> Span {
-    profile.stack.range.unwrap_or_else(|| {
+/// The place of the stack: as in the profile, or what the variables left of the last range of internal RAM. `None` if
+/// only whoever starts the image knows it.
+pub fn stack(profile: &Profile, elf: &Elf) -> Option<Span> {
+    let left = || {
         let ranges = profile.iram_for_variables();
         let last = ranges.last().copied().unwrap_or(Span::new(0, 0));
         let below = elf.sections.iter().find(|s| s.name == numbered(IRAM, ranges.len() - 1));
         Span::new(below.map_or(last.start, |s| s.address + s.size), last.end)
-    })
+    };
+    profile.stack.range.or_else(|| profile.startup.stack.then(left))
+}
+
+/// The interrupts that have a handler, each with the address of its vector.
+pub fn handlers(elf: &Elf) -> impl Iterator<Item = (u8, u16)> {
+    let number = |section: &str| section.strip_prefix(VECTOR)?.strip_prefix('.')?.parse().ok();
+    elf.sections.iter().filter_map(move |s| Some((number(&s.name)?, s.address as u16)))
 }
 
 struct Script {
@@ -236,10 +244,10 @@ impl Script {
             (None, None) => ("0".into(), 0),
         };
         self.line(&format!("  __mcs51_stack_start = {start};\n  __mcs51_stack_end = {end:#x};"));
-        if profile.startup.stack {
+        if let Some(size) = profile.stack.size.filter(|_| profile.startup.stack) {
             self.assert(
-                &format!("__mcs51_stack_end - __mcs51_stack_start >= {}", profile.stack.size),
-                &format!("less than {} bytes of internal RAM are left for the stack", profile.stack.size),
+                &format!("__mcs51_stack_end - __mcs51_stack_start >= {size}"),
+                &format!("less than {size} bytes of internal RAM are left for the stack"),
             );
         }
         self.line(

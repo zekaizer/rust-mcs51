@@ -458,6 +458,88 @@ class Linking(unittest.TestCase):
         items = '#[used] #[unsafe(link_section = ".special")] static S: u8 = 1;'
         self.assertIn('no place to the section .special', self.project(None, items=items).rejected())
 
+    def report(self, folder):
+        """What the program needs of the stack, and the functions of the deepest chains with the bytes of each."""
+        text = (folder / 'app.size').read_text()
+        needs = int(re.search(r'(?m)^stack: .*; the program needs (\d+)$', text)[1])
+        chains = {}
+        for what, functions in re.findall(r'(?m)^ {1,4}\d+  (.*)\n((?: {5,8}\d+  .*\n)*)', text):
+            chains[what] = {name: int(n) for n, name in re.findall(r'(\d+)  (.*)', functions)}
+        return needs, chains
+
+    def test_the_stack_that_a_chain_of_calls_needs(self):
+        items = '''
+            #[inline(never)] fn outer(x: u8) -> u8 { middle(x) ^ x }
+            #[inline(never)] fn middle(x: u8) -> u8 { if x == 9 { deep(x) + 1 } else { x } }
+            #[inline(never)] fn deep(x: u8) -> u8 { out(x); out(x ^ 1); x }'''
+        body = 'let x = unsafe { (&raw const COUNT).read_volatile() }; out(outer(x));'
+        needs, chains = self.report(self.project('', body, items).build())
+        chain = chains['program']
+        self.assertEqual([name for name in chain if name.startswith('app::')],
+                         ['app::outer', 'app::middle', 'app::deep', 'app::out'])
+        self.assertEqual(sum(chain.values()), needs)
+
+        enough = f'[stack]\nrange = [0x80, {0x80 + needs - 1}]'
+        self.assertEqual(results(self.project(enough, body, items).build() / 'app.hex'), b'\0')
+        message = self.project(f'[stack]\nrange = [0x80, {0x80 + needs - 2}]', body, items).rejected()
+        self.assertIn(f'the program needs {needs} bytes of stack, but there are only {needs - 1} bytes', message)
+        self.assertRegex(message, r'(?s)\d  app::outer\n.*\d  app::middle\n.*\d  app::deep\n.*\d  app::out\n')
+
+    def test_a_recursion_needs_a_claim(self):
+        items = '#[inline(never)] fn walk(n: u8) { if n > 0 { out(n); walk(n - 1); out(n); } }'
+        body = 'walk(unsafe { (&raw const COUNT).read_volatile() } + 3);'
+        message = self.project('', body, items).rejected()
+        self.assertIn('a function calls itself: app::walk -> app::walk', message)
+        self.assertIn('[stack] size', message)
+        folder = self.project('[stack]\nsize = 80', body, items).build()
+        self.assertIn('it is not known how much the program needs: a function calls itself: app::walk',
+                      (folder / 'app.size').read_text())
+        self.assertEqual(results(folder / 'app.hex'), b'\3\2\1\1\2\3')
+
+    def test_the_stack_of_calls_through_pointers(self):
+        items = '''
+            #[allow(dead_code)]
+            trait Shape { fn area(&self) -> u8; fn name(&self, at: u16) -> u8; }
+            struct Flat(u8);
+            struct Round(u8);
+            impl Shape for Flat {
+                fn area(&self) -> u8 { self.0 }
+                fn name(&self, at: u16) -> u8 { b"flat"[at as usize & 3] }
+            }
+            impl Shape for Round {
+                fn area(&self) -> u8 { half(self.0) }
+                fn name(&self, at: u16) -> u8 { recursive(at as u8) }
+            }
+            #[inline(never)] fn half(x: u8) -> u8 { out(x); x / 2 }
+            #[inline(never)] fn recursive(x: u8) -> u8 { if x > 0 { out(x); recursive(x - 1); out(x); } x }
+            #[inline(never)] fn total(shapes: &[&dyn Shape]) -> u8 { shapes.iter().map(|s| s.area()).sum() }'''
+        shapes = 'let shapes: [&dyn Shape; 2] = [&Flat(3), &Round(8)];'
+        folder = self.project('', f'{shapes} out(total(&shapes));', items).build()
+        self.assertEqual(results(folder / 'app.hex'), b'\x08\x07')
+        needs, chains = self.report(folder)
+        # The deeper one of the two, but not `name`, which has another signature.
+        self.assertEqual([name.rsplit('::', 1)[-1] for name in chains['program'] if 'app::' in name],
+                         ['total', 'area', 'half', 'out'])
+        message = self.project('', f'{shapes} out(total(&shapes) + shapes[COUNT as usize].name(1));'.replace(
+            'COUNT', 'unsafe { (&raw const COUNT).read_volatile() }'), items).rejected()
+        self.assertIn('app::recursive -> app::recursive', message)
+
+    def test_the_stack_of_interrupt_handlers(self):
+        """One handler of each priority can run at once: the program needs the two deepest."""
+        items = ''.join(f'''
+            extern "C" fn handler{n}() {{ {body} }}
+            #[used] #[unsafe(link_section = ".mcs51.vector.{n}")]
+            static VECTOR{n}: extern "C" fn() = handler{n};''' for n, body in [
+                (0, 'unsafe { (&raw mut OUT).cast::<u8>().write_volatile(1) }'), (1, 'out(1)'), (3, 'step()')])
+        items += '#[inline(never)] fn step() { out(2); out(3); }'
+        needs, chains = self.report(self.project('', items=items).build())
+        depths = {what: sum(chain.values()) for what, chain in chains.items()}
+        self.assertEqual(depths.keys(), {'program', 'interrupt 0', 'interrupt 1', 'interrupt 3'})
+        self.assertIn('app::step', chains['interrupt 3'])
+        self.assertLess(depths['interrupt 0'], depths['interrupt 1'])
+        self.assertLess(depths['interrupt 1'], depths['interrupt 3'])
+        self.assertEqual(needs, depths['program'] + depths['interrupt 1'] + depths['interrupt 3'])
+
     def test_the_profile_of_a_dependency(self):
         """The usual case: the crate of the chip brings the profile."""
         chip = {'chip/Cargo.toml': '[package]\nname = "chip"\nversion = "0.1.0"\nedition = "2024"\n',

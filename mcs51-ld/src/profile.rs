@@ -51,11 +51,11 @@ pub struct Registers {
     count: u8,
 }
 
-#[derive(Clone, Debug, PartialEq, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct Stack {
     pub range: Option<Span>,
-    pub size: u8,
+    pub size: Option<u8>,
 }
 
 #[derive(Clone, Debug, PartialEq, Deserialize)]
@@ -142,12 +142,6 @@ impl Default for Profile {
 impl Default for Iram {
     fn default() -> Iram {
         Iram { size: 256, ranges: None, registers: Registers { first: 0x30, count: 24 } }
-    }
-}
-
-impl Default for Stack {
-    fn default() -> Stack {
-        Stack { range: None, size: 32 }
     }
 }
 
@@ -275,7 +269,7 @@ impl Registers {
         self.count.into()
     }
 
-    fn span(self) -> Span {
+    pub fn span(self) -> Span {
         Span::new(self.first.into(), u32::from(self.first) + self.count())
     }
 }

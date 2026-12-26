@@ -47,12 +47,14 @@ interrupt in use, on most chips at 3 + 8 * N:
 
 The link fails when a handler has no slot, or when there are two for one interrupt.
 
+The stack needs room for handlers on top of the deepest place of the program. `mcs51-ld` computes it: for each handler 2
+bytes for the return address, the saved registers and what it calls. It does not know the priorities that the program
+sets, so it counts the two deepest handlers, as if they had different ones.
+
 ## What the program must do
 
 - Data that a handler shares with other code needs a critical section, except for single volatile bytes. An access to
   more than one byte is more than one instruction.
-- The stack needs room for a handler on top of the deepest place of the program: 2 bytes for the return address, the
-  saved registers and the stack of the handler. With two priorities, room for one handler of each.
 - A volatile read, a change and a volatile write of a special function register stay three steps, because an instruction
   such as `inc P1` reads the latch and not the pins. The crate has functions for the single instruction.
 

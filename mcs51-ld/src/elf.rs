@@ -12,16 +12,27 @@ pub struct Chunk {
     pub bytes: Vec<u8>,
 }
 
+#[derive(Default)]
 pub struct Elf {
     /// The sections that take memory.
     pub sections: Vec<Section>,
     /// The contents of CODE, by address.
     pub code: Vec<Chunk>,
+    /// The first instruction.
+    pub entry: u16,
+    /// The functions whose address the program uses for more than a call or a jump, as our `ld.lld` marks them.
+    pub address_taken: Vec<u16>,
+    /// What the compiler says about calls through pointers, see [`crate::stack`].
+    pub calls: Vec<u8>,
 }
 
+const CALLS: &str = ".mcs51.calls";
 const PT_LOAD: u32 = 1;
 const SHF_ALLOC: u32 = 2;
+const SHT_SYMTAB: u32 = 2;
 const SHT_NOBITS: u32 = 8;
+/// The type of the symbols for `address_taken`, the first one for the use of a processor.
+const STT_MCS51_ADDRESS: u8 = 13;
 
 impl Elf {
     /// Reads a 32-bit little-endian ELF file. `None` if it is something else or damaged.
@@ -48,22 +59,32 @@ impl Elf {
         let headers = table(32, 46, 48)?.collect::<Vec<_>>();
         let names = u32_at(headers.get(usize::from(u16_at(50)?))? + 16)?;
         let (mut sections, mut code) = (Vec::new(), Vec::new());
+        let (mut address_taken, mut calls) = (Vec::new(), Vec::new());
         for header in headers {
             let size = u32_at(header + 20)?;
+            let name = file.get((names + u32_at(header)?) as usize..)?;
+            let name = String::from_utf8_lossy(&name[..name.iter().position(|b| *b == 0)?]).into_owned();
+            let contents = || file.get(u32_at(header + 16)? as usize..)?.get(..size as usize);
+            if u32_at(header + 4)? == SHT_SYMTAB {
+                let (symbols, _) = contents()?.as_chunks::<16>();
+                let marks = symbols.iter().filter(|symbol| symbol[12] & 15 == STT_MCS51_ADDRESS);
+                address_taken.extend(marks.map(|symbol| u16::from_le_bytes([symbol[4], symbol[5]])));
+            }
+            if name == CALLS {
+                calls = contents()?.to_vec();
+            }
             if u32_at(header + 8)? & SHF_ALLOC == 0 || size == 0 {
                 continue;
             }
-            let name = file.get((names + u32_at(header)?) as usize..)?;
-            let name = String::from_utf8_lossy(&name[..name.iter().position(|b| *b == 0)?]).into_owned();
             sections.push(Section { name, address: u32_at(header + 12)?, size });
             if u32_at(header + 4)? != SHT_NOBITS {
                 let offset = u32_at(header + 16)?;
                 let (place, address) = segments.iter().find(|(place, _)| place.contains(&offset))?;
-                let bytes = file.get(offset as usize..)?.get(..size as usize)?.to_vec();
+                let bytes = contents()?.to_vec();
                 code.push(Chunk { address: address + offset - place.start, bytes });
             }
         }
         code.sort_by_key(|c| c.address);
-        Some(Elf { sections, code })
+        Some(Elf { sections, code, entry: u32_at(24)? as u16, address_taken, calls })
     }
 }

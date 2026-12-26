@@ -5,6 +5,7 @@ use std::fmt::Write;
 use crate::elf::Elf;
 use crate::profile::{Profile, Span};
 use crate::script::{self, BSS, DATA, IRAM, LOCALS};
+use crate::stack::Need;
 
 pub struct Usage {
     program: u32,
@@ -12,15 +13,24 @@ pub struct Usage {
     statics: u32,
     locals: u32,
     variables: u32,
-    /// None if whoever starts the image sets the stack pointer.
+    /// `None` if only whoever starts the image knows the place.
     stack: Option<Span>,
+    /// The error says why it is not known.
+    stack_need: Result<Need, String>,
+}
+
+fn internal(Span { start, end }: Span) -> String {
+    if start == end {
+        return "0 bytes".into();
+    }
+    format!("{} bytes, {start:#04x} to {:#04x}", end - start, end - 1)
 }
 
 /// R0 to R7.
 const BANK: u32 = 8;
 
 impl Usage {
-    pub fn of(elf: &Elf, profile: &Profile) -> Usage {
+    pub fn of(elf: &Elf, profile: &Profile, stack_need: Result<Need, String>) -> Usage {
         let sum = |part: &str| elf.sections.iter().filter(|s| s.name.starts_with(part)).map(|s| s.size).sum::<u32>();
         let code = elf.code.iter().map(|c| c.bytes.len() as u32).sum::<u32>();
         Usage {
@@ -29,7 +39,8 @@ impl Usage {
             statics: sum(DATA) + sum(BSS),
             locals: sum(LOCALS),
             variables: sum(IRAM),
-            stack: profile.startup.stack.then(|| script::stack(profile, elf)),
+            stack: script::stack(profile, elf),
+            stack_need,
         }
     }
 
@@ -40,6 +51,24 @@ impl Usage {
             ("XDATA", self.statics + self.locals, size(&profile.xdata.ranges), profile.budget.xdata),
             ("IRAM", BANK + profile.iram.registers.count() + self.variables, profile.iram.size(), profile.budget.iram),
         ]
+    }
+
+    /// Why the program may not fit in the stack.
+    pub fn stack_problem(&self, profile: &Profile) -> Option<String> {
+        let place = self.stack?;
+        match &self.stack_need {
+            Ok(need) if need.bytes() > place.end - place.start => Some(format!(
+                "the program needs {} bytes of stack, but there are only {}\n{}",
+                need.bytes(),
+                internal(place),
+                need.chains().trim_end()
+            )),
+            Err(reason) if profile.stack.size.is_none() => Some(format!(
+                "it is not known how much stack the program needs: {reason}\nIf you know it, say it with [stack] size in \
+                 mcs51.toml: then so much must be left, and nothing checks if it is enough"
+            )),
+            _ => None,
+        }
     }
 
     /// One message for each budget that the program exceeds.
@@ -63,15 +92,10 @@ impl Usage {
             let budget = budget.map_or("-".into(), |b| b.to_string());
             writeln!(out, "{memory:6} {used:6}  {budget:>6}  {exists:6}  {parts}").unwrap();
         }
-        match self.stack {
-            Some(stack) => writeln!(
-                out,
-                "stack: {} bytes, {:#04x} to {:#04x}",
-                stack.end - stack.start,
-                stack.start,
-                stack.end - 1
-            ),
-            None => writeln!(out, "stack: set by whoever starts the image"),
+        let place = self.stack.map_or("set by whoever starts the image".into(), internal);
+        match &self.stack_need {
+            Ok(need) => write!(out, "stack: {place}; the program needs {}\n{}", need.bytes(), need.chains()),
+            Err(reason) => writeln!(out, "stack: {place}; it is not known how much the program needs: {reason}"),
         }
         .unwrap();
         out

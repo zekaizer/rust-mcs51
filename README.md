@@ -28,7 +28,7 @@ Compiles Rust into firmware images for chips with an 8051 (MCS-51) core.
 ## Status
 
 The `mcs51` target builds images of programs whose references mean XDATA. References to internal RAM compile, but do not
-link yet: the startup code cannot fill it. Nothing checks yet whether the deepest chain of calls fits the stack.
+link yet: the startup code cannot fill it.
 `docs/adr/0002`, `0003` and `0004` decide the structure; `docs/interrupts.md` describes interrupts. The older `t51`, a
 translator that borrows the msp430 target of the stock `rustc`, stays until its tests pass on the new target; the last
 part of this file describes it.
@@ -70,7 +70,7 @@ target = "mcs51-unknown-none"
 | `hello.hex` | Intel HEX |
 | `hello.bin` | the same from the first byte of CODE on, gaps filled with 0xff |
 | `hello.elf`, `hello.map` | for tools and for reading addresses |
-| `hello.size` | how much of each memory is in use, and the room for the stack |
+| `hello.size` | how much of each memory is in use, the room for the stack, and the calls that need most of it |
 
 The crate `mcs51/` has registers, interrupts and the start of the program.
 
@@ -103,6 +103,13 @@ ranges = [[0x0000, 0x1fcf], [0x2000, 0x7fff]]   # a hole for the registers of th
 [budget]
 code = 0x6000
 ```
+
+The build fails when the program and its interrupt handlers can need more stack than there is, and names the chain of
+calls. The linker follows the machine code of the whole image for that, so it covers assembly and the startup code too.
+It cannot tell the depth of a recursion, of code outside of the image such as a ROM, or of code that moves the stack
+pointer to a place it has computed. Such a program needs `[stack] size` in the profile. A call through a pointer counts
+as a call of every function with the same signature whose address the program takes; a function pointer that the program
+makes from a number at run time goes unnoticed.
 
 The file is beside the `Cargo.toml` of the crate of the chip, or of the firmware if there is no such crate, and a
 `build.rs` there says so, as other embedded crates do for `memory.x`:
