@@ -4,7 +4,8 @@
 # A range is [first, last], both included. Ranges are in ascending order and do not touch what the program must leave
 # alone: a hole is the space between two ranges.
 
-# The RAM that a plain reference means, "xdata" or "idata" (internal RAM). Statics and locals live there too.
+# The RAM that a plain reference means, "xdata" or "idata" (internal RAM). Statics and locals live there too: in internal
+# RAM, locals are on the stack. A chip without XDATA needs "idata".
 ram = "xdata"
 
 [code]
@@ -12,6 +13,8 @@ ranges = [[0x0000, 0xffff]]
 
 # RAM that the program may use for its statics and locals, at most 8 ranges. Nothing is put at the addresses 0 and
 # 0xffff: a reference is never null, and the end of an object has an address too.
+# With ram = "idata" the default is none; a chip that has XDATA nevertheless says here where. Only the variables that ask
+# for it by name are there, such as those of the macro `place!`.
 [xdata]
 ranges = [[0x0000, 0xffff]]
 

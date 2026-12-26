@@ -24,7 +24,7 @@ use std::{env, fs};
 
 use elf::Elf;
 use map::Names;
-use profile::Profile;
+use profile::{Profile, Ram};
 use report::Usage;
 use stack::Need;
 
@@ -53,19 +53,23 @@ fn link(args: Vec<String>) -> Result<(), String> {
     let (profile, origin) = find_profile(values(&args, "-L"))?;
     let part = |extension| output.with_extension(extension);
 
+    let ram = match profile.ram {
+        Ram::Xdata => "-mcs51-ram=xdata",
+        Ram::Idata => "-mcs51-ram=idata",
+    };
     let root = target_root()?;
     let mut lld = Command::new(root.join("llvm/bin/ld.lld"));
     // Symbols say where calls through pointers go. The image has none of them anyway.
     lld.args(args.iter().map(|arg| if arg == "--strip-all" { "--strip-debug" } else { arg }))
         .args(["-m", "elf32-mcs51", "--gc-sections"])
-        // What a plain reference means and where locals live. `Profile::check` rejects the other RAM.
-        .args(["-mllvm", "-mcs51-ram=xdata"])
+        // What a plain reference means and where locals live.
+        .args(["-mllvm", ram])
         .arg("-T")
         .arg(part("ld"))
         .arg(format!("-Map={}", part("map").display()))
         .args(["startup.o", "libmcs51rt.a"].map(|f| root.join("lib/self-contained").join(f)))
         .stdout(Stdio::inherit());
-    if profile.code.ranges.len() > 1 || profile.xdata.ranges.len() > 1 || profile.iram_for_variables().len() > 1 {
+    if profile.code.ranges.len() > 1 || profile.xdata().len() > 1 || profile.iram_for_variables().len() > 1 {
         // What does not fit in one range goes to the next.
         lld.arg("--enable-non-contiguous-regions");
     }

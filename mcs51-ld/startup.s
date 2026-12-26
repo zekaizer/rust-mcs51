@@ -28,8 +28,19 @@
   lcall __mcs51_clear
 .endr
 
-/* One for each range of internal RAM for variables. An end at 0x100 is 0 in R0 too. */
+/* One pair for each range of internal RAM for variables. An end at 0x100 is 0 in R0 too. */
 .irp i, 0, 1, 2, 3, 4, 5, 6, 7
+.section .mcs51.start.copy_iram.\i,"ax"
+  mov dptr, #__mcs51_copy_iram_\i\()_load
+  mov r0, #__mcs51_copy_iram_\i\()_start_lo
+1:
+  clr a
+  movc a, @a+dptr
+  mov @r0, a
+  inc dptr
+  inc r0
+  cjne r0, #__mcs51_copy_iram_\i\()_end_lo, 1b
+
 .section .mcs51.start.clear_iram.\i,"ax"
   mov r0, #__mcs51_clear_iram_\i\()_start_lo
   clr a

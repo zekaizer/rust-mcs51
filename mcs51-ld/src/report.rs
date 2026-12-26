@@ -4,7 +4,7 @@ use std::fmt::Write;
 
 use crate::elf::Elf;
 use crate::profile::{Profile, Span};
-use crate::script::{self, BSS, DATA, IRAM, LOCALS};
+use crate::script::{self, BSS, DATA, IRAM, IRAM_DATA, LOCALS};
 use crate::stack::Need;
 
 pub struct Usage {
@@ -33,9 +33,10 @@ impl Usage {
     pub fn of(elf: &Elf, profile: &Profile, stack_need: Result<Need, String>) -> Usage {
         let sum = |part: &str| elf.sections.iter().filter(|s| s.name.starts_with(part)).map(|s| s.size).sum::<u32>();
         let code = elf.code.iter().map(|c| c.bytes.len() as u32).sum::<u32>();
+        let initial_values = sum(DATA) + sum(IRAM_DATA);
         Usage {
-            program: code - sum(DATA),
-            initial_values: sum(DATA),
+            program: code - initial_values,
+            initial_values,
             statics: sum(DATA) + sum(BSS),
             locals: sum(LOCALS),
             variables: sum(IRAM),
@@ -48,7 +49,7 @@ impl Usage {
         let size = |ranges: &[Span]| ranges.iter().map(|r| r.end - r.start).sum::<u32>();
         [
             ("CODE", self.program + self.initial_values, size(&profile.code.ranges), profile.budget.code),
-            ("XDATA", self.statics + self.locals, size(&profile.xdata.ranges), profile.budget.xdata),
+            ("XDATA", self.statics + self.locals, size(&profile.xdata()), profile.budget.xdata),
             ("IRAM", BANK + profile.iram.registers.count() + self.variables, profile.iram.size(), profile.budget.iram),
         ]
     }

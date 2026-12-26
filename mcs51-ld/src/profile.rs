@@ -30,10 +30,10 @@ pub struct Code {
     pub ranges: Vec<Span>,
 }
 
-#[derive(Clone, Debug, PartialEq, Deserialize)]
-#[serde(deny_unknown_fields)]
+#[derive(Clone, Debug, Default, PartialEq, Deserialize)]
+#[serde(default, deny_unknown_fields)]
 pub struct Xdata {
-    pub ranges: Vec<Span>,
+    ranges: Option<Vec<Span>>,
 }
 
 #[derive(Clone, Debug, PartialEq, Deserialize)]
@@ -130,7 +130,7 @@ impl Default for Profile {
         Profile {
             ram: Ram::Xdata,
             code: Code { ranges: vec![Span::new(0, 0x1_0000)] },
-            xdata: Xdata { ranges: vec![Span::new(0, 0x1_0000)] },
+            xdata: Xdata::default(),
             iram: Iram::default(),
             stack: Stack::default(),
             startup: Startup::default(),
@@ -173,20 +173,19 @@ impl Profile {
     }
 
     fn check(&self) -> Result<(), String> {
-        if self.ram == Ram::Idata {
-            return Err("ram = \"idata\": the startup code cannot do this yet".into());
-        }
-
         ascending("code", &self.code.ranges)?;
         if self.code.ranges.is_empty() {
             return Err("[code] has no ranges".into());
         }
 
-        ascending("xdata", &self.xdata.ranges)?;
-        if self.xdata.ranges.is_empty() {
-            return Err("ram = \"xdata\" needs at least one range in [xdata]".into());
+        let xdata = self.xdata();
+        ascending("xdata", &xdata)?;
+        if self.ram == Ram::Xdata && xdata.is_empty() {
+            return Err(
+                "ram = \"xdata\" needs at least one range in [xdata]; a chip without XDATA has ram = \"idata\"".into(),
+            );
         }
-        if self.xdata.ranges.len() > MAX_RANGES {
+        if xdata.len() > MAX_RANGES {
             return Err(format!("[xdata] has more than {MAX_RANGES} ranges"));
         }
 
@@ -239,6 +238,14 @@ impl Profile {
             }
         }
         Ok(())
+    }
+
+    /// XDATA for variables. Empty for a chip that has none.
+    pub fn xdata(&self) -> Vec<Span> {
+        self.xdata.ranges.clone().unwrap_or_else(|| match self.ram {
+            Ram::Xdata => vec![Span::new(0, 0x1_0000)],
+            Ram::Idata => vec![],
+        })
     }
 
     /// The address of the vector of interrupt `number`.
@@ -296,6 +303,7 @@ mod tests {
     #[test]
     fn the_documented_defaults_are_the_real_ones() {
         let mut documented = Profile::parse(include_str!("../default.toml")).unwrap();
+        assert_eq!(documented.xdata.ranges.take(), Some(Profile::default().xdata()));
         assert_eq!(documented.iram.ranges.take(), Some(Iram::default().ranges()));
         assert_eq!(documented.interrupts.first.take(), Some(Profile::default().vector(0) as u16));
         assert_eq!(documented, Profile::default());
@@ -334,10 +342,17 @@ mod tests {
             ("[interrupts]\nfirst = 2", "[interrupts]"),
             ("[interrupts]\npriorities = 0", "at least one"),
             ("[code]\nranges = [[0, 0x1f]]", "[interrupts]"),
-            ("ram = \"idata\"", "yet"),
         ] {
             assert!(error(text).contains(part), "{text}: {}", error(text));
         }
+    }
+
+    #[test]
+    fn a_chip_with_references_to_internal_ram_has_xdata_only_if_the_profile_says_so() {
+        let xdata = |text| Profile::parse(text).unwrap().xdata();
+        assert_eq!(xdata("ram = \"idata\""), []);
+        assert_eq!(xdata("ram = \"idata\"\n[xdata]\nranges = []"), []);
+        assert_eq!(xdata("ram = \"idata\"\n[xdata]\nranges = [[0, 0xff]]"), [Span::new(0, 0x100)]);
     }
 
     #[test]

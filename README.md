@@ -27,8 +27,7 @@ Compiles Rust into firmware images for chips with an 8051 (MCS-51) core.
 
 ## Status
 
-The `mcs51` target builds images of programs whose references mean XDATA. References to internal RAM compile, but do not
-link yet: the startup code cannot fill it.
+The `mcs51` target builds images for chips with XDATA and for chips that have only internal RAM.
 `docs/adr/0002`, `0003` and `0004` decide the structure; `docs/interrupts.md` describes interrupts. The older `t51`, a
 translator that borrows the msp430 target of the stock `rustc`, stays until its tests pass on the new target; the last
 part of this file describes it.
@@ -102,6 +101,15 @@ ranges = [[0x0000, 0x1fcf], [0x2000, 0x7fff]]   # a hole for the registers of th
 
 [budget]
 code = 0x6000
+```
+
+A chip with 128 bytes of RAM and nothing else needs three lines. References then mean internal RAM, and locals are on the
+stack:
+
+```toml
+ram = "idata"
+[iram]
+size = 128
 ```
 
 The build fails when the program and its interrupt handlers can need more stack than there is, and names the chain of

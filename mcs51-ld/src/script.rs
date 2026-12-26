@@ -12,6 +12,7 @@ const TEXT: &str = ".text";
 pub const DATA: &str = ".data";
 pub const BSS: &str = ".bss";
 pub const LOCALS: &str = ".locals";
+pub const IRAM_DATA: &str = ".iram.data";
 pub const IRAM: &str = ".iram";
 
 /// Patterns for the sections that the backend, the runtime library and other objects use.
@@ -21,6 +22,12 @@ const DATA_SECTIONS: &str = "*(.data .data.* .mcs51.xdata.init .mcs51.xdata.init
 /// Locals at fixed places. Nothing expects them to be cleared, so they stay apart from the statics.
 const LOCALS_SECTIONS: &str = "*(.bss.mcs51.overlay .mcs51.xdata.bss.__mcs51_locals)";
 const BSS_SECTIONS: &str = "*(.bss .bss.* .mcs51.xdata.bss .mcs51.xdata.bss.* COMMON)";
+const IRAM_DIRECT_DATA_SECTIONS: &str = "*(.mcs51.data1 .mcs51.data1.init .mcs51.data1.init.*)";
+const IRAM_DATA_SECTIONS: &str = "*(.mcs51.data2 .mcs51.data2.init .mcs51.data2.init.*)";
+const IRAM_DIRECT_SECTIONS: &str = "*(.mcs51.data1.bss .mcs51.data1.bss.*)";
+const IRAM_SECTIONS: &str = "*(.mcs51.data2.bss .mcs51.data2.bss.*)";
+
+const NO_COPY: &str = "a static has an initial value, but the profile has [startup] copy = false";
 
 /// A part of the startup code: the input section `.mcs51.start.<name>`.
 pub struct Step {
@@ -43,9 +50,11 @@ pub fn startup(profile: &Profile) -> Vec<Step> {
     let mut each = |wanted: bool, name: &str, section: &str, ranges: usize| {
         steps.extend((0..ranges).filter(|_| wanted).map(|i| step(format!("{name}.{i}"), vec![numbered(section, i)])));
     };
-    each(profile.startup.copy, "copy", DATA, profile.xdata.ranges.len());
-    each(profile.startup.clear, "clear", BSS, profile.xdata.ranges.len());
-    each(profile.startup.clear, "clear_iram", IRAM, profile.iram_for_variables().len());
+    let (xdata, iram) = (profile.xdata().len(), profile.iram_for_variables().len());
+    each(profile.startup.copy, "copy", DATA, xdata);
+    each(profile.startup.clear, "clear", BSS, xdata);
+    each(profile.startup.copy, "copy_iram", IRAM_DATA, iram);
+    each(profile.startup.clear, "clear_iram", IRAM, iram);
     steps
 }
 
@@ -56,7 +65,11 @@ pub fn generate(profile: &Profile, origin: &str, startup: &[Step]) -> String {
     // pointer. In CODE, 0 is the place of the reset vector.
     let usable = |first| move |r: &Span| Span::new(r.start.max(first), r.end.min(0xffff));
     let code = profile.code.ranges.iter().map(usable(0)).collect::<Vec<_>>();
-    let xdata = profile.xdata.ranges.iter().map(usable(1)).collect::<Vec<_>>();
+    let mut xdata = profile.xdata().iter().map(usable(1)).collect::<Vec<_>>();
+    if xdata.is_empty() {
+        // A variable in XDATA then does not fit, like one that is too large.
+        xdata.push(Span::new(1, 1));
+    }
     let iram = profile.iram_for_variables();
 
     script.line(&format!("/* Made by mcs51-ld from {origin}. */"));
@@ -77,7 +90,7 @@ pub fn generate(profile: &Profile, origin: &str, startup: &[Step]) -> String {
     script.vectors(profile, code[0].start, startup);
     script.code(profile, code.len(), startup);
     script.xdata(profile, xdata.len(), code.len() - 1);
-    script.iram(profile, &iram);
+    script.iram(profile, &iram, code.len() - 1);
     script.line("}");
     script.text + &script.asserts
 }
@@ -97,8 +110,9 @@ pub fn stack(profile: &Profile, elf: &Elf) -> Option<Span> {
     let left = || {
         let ranges = profile.iram_for_variables();
         let last = ranges.last().copied().unwrap_or(Span::new(0, 0));
-        let below = elf.sections.iter().find(|s| s.name == numbered(IRAM, ranges.len() - 1));
-        Span::new(below.map_or(last.start, |s| s.address + s.size), last.end)
+        let names = [IRAM_DATA, IRAM].map(|s| numbered(s, ranges.len() - 1));
+        let variables = elf.sections.iter().filter(|s| names.contains(&s.name));
+        Span::new(variables.map(|s| s.address + s.size).max().unwrap_or(last.start), last.end)
     };
     profile.stack.range.or_else(|| profile.startup.stack.then(left))
 }
@@ -127,7 +141,7 @@ impl Script {
     /// The memory of the chip as symbols, for the program `mcs51-emu`: cargo gives it no more than the ELF file.
     fn chip(&mut self, profile: &Profile) {
         self.line(&format!("__mcs51_iram_size = {:#x};", profile.iram.size()));
-        for (i, r) in profile.xdata.ranges.iter().enumerate() {
+        for (i, r) in profile.xdata().iter().enumerate() {
             self.line(&format!("__mcs51_xdata_{i}_first = {:#x};", r.start));
             self.line(&format!("__mcs51_xdata_{i}_last = {:#x};", r.end - 1));
         }
@@ -193,10 +207,7 @@ impl Script {
             self.byte_symbols(&format!("__mcs51_copy_{i}_load"), &format!("LOADADDR({data})"));
             self.bounds(&format!("__mcs51_clear_{i}"), &bss);
             if !profile.startup.copy {
-                self.assert(
-                    &format!("SIZEOF({data}) == 0"),
-                    "a static has an initial value, but the profile has [startup] copy = false",
-                );
+                self.assert(&format!("SIZEOF({data}) == 0"), NO_COPY);
             }
             if !profile.startup.clear {
                 self.assert(
@@ -219,18 +230,27 @@ impl Script {
     }
 
     /// Variables that need the short instructions for the first 128 bytes come first.
-    fn iram(&mut self, profile: &Profile, ranges: &[Span]) {
+    fn iram(&mut self, profile: &Profile, ranges: &[Span], last_code: usize) {
         for i in 0..ranges.len() {
-            let section = numbered(IRAM, i);
+            let [data, section] = [IRAM_DATA, IRAM].map(|s| numbered(s, i));
             self.line(&format!(
-                "  {section} (NOLOAD) : {{\n    *(.mcs51.data1.bss)\n    __mcs51_direct_{i}_end = .;\n    \
-                 *(.mcs51.data2.bss)\n    __mcs51_iram_{i}_end = .;\n  }} > IRAM{i}"
+                "  {data} : {{\n    {IRAM_DIRECT_DATA_SECTIONS}\n    __mcs51_direct_data_{i}_end = .;\n    \
+                 {IRAM_DATA_SECTIONS}\n  }} > IRAM{i} AT> CODE{last_code}\n  \
+                 {section} (NOLOAD) : {{\n    {IRAM_DIRECT_SECTIONS}\n    __mcs51_direct_{i}_end = .;\n    \
+                 {IRAM_SECTIONS}\n    __mcs51_iram_{i}_end = .;\n  }} > IRAM{i}"
             ));
-            self.assert(
-                &format!("__mcs51_direct_{i}_end <= 0x80 || SIZEOF({section}) == 0"),
-                "the variables with direct addresses do not fit below 0x80 in internal RAM",
-            );
+            for (end, section) in [("direct_data", &data), ("direct", &section)] {
+                self.assert(
+                    &format!("__mcs51_{end}_{i}_end <= 0x80 || __mcs51_{end}_{i}_end == ADDR({section})"),
+                    "the variables with direct addresses do not fit below 0x80 in internal RAM",
+                );
+            }
+            self.bounds(&format!("__mcs51_copy_iram_{i}"), &data);
+            self.line(&format!("  __mcs51_copy_iram_{i}_load = LOADADDR({data});"));
             self.bounds(&format!("__mcs51_clear_iram_{i}"), &section);
+            if !profile.startup.copy {
+                self.assert(&format!("SIZEOF({data}) == 0"), NO_COPY);
+            }
             if !profile.startup.clear {
                 self.assert(
                     &format!("SIZEOF({section}) == 0"),
@@ -250,14 +270,8 @@ impl Script {
                 &format!("less than {size} bytes of internal RAM are left for the stack"),
             );
         }
-        self.line(
-            "  .unsupported (NOLOAD) : { *(.mcs51.data1 .mcs51.data1.init* .mcs51.data2 .mcs51.data2.init* .mcs51.pdata* \
-             .mcs51.bit*) } > UNSUPPORTED",
-        );
-        self.assert(
-            "SIZEOF(.unsupported) == 0",
-            "a variable is in PDATA or in bits, or has an initial value in internal RAM: the startup code cannot do it",
-        );
+        self.line("  .unsupported (NOLOAD) : { *(.mcs51.pdata* .mcs51.bit*) } > UNSUPPORTED");
+        self.assert("SIZEOF(.unsupported) == 0", "a variable is in PDATA or in bits: the startup code cannot do it");
     }
 }
 

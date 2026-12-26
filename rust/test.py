@@ -115,6 +115,18 @@ def results(image):
     return simulate(image, at['OUT'], count) if count else b''
 
 
+def emulate(image, name, size):
+    """`size` bytes of internal RAM from the variable `name` when the program stops. mcs51-emu takes the memory of the chip
+    from the ELF file beside `image`: using any other is an error, and RAM starts with any contents."""
+    r = subprocess.run([Project.toolchain / 'bin/mcs51-emu', '--dump', image.with_suffix('.elf')], text=True,
+                       capture_output=True, timeout=60)
+    if r.returncode:
+        raise AssertionError(r.stderr)
+    iram = bytes.fromhex(''.join(re.findall(r'(?m)^iram 0x\w+: (.*)$', r.stderr)))
+    at = symbols(image)[name]
+    return iram[at:at + size]
+
+
 def code(image):
     """The bytes of an Intel HEX file by address."""
     out = {}
@@ -149,6 +161,15 @@ class Hello(unittest.TestCase):
 
     def test_dev(self):
         self.greets('dev')
+
+    def test_on_a_chip_with_nothing_but_128_bytes(self):
+        """The same package with another profile."""
+        files = {f: (REPO / 'examples/hello' / f).read_text() for f in ('src/main.rs', 'build.rs', '.cargo/config.toml')}
+        manifest = (REPO / 'examples/hello/Cargo.toml').read_text()
+        files['Cargo.toml'] = re.sub(r'(?m)^(members|default-members) = .*\n', '', manifest).replace('../../mcs51', f'{REPO}/mcs51')
+        p = Project(self, {**files, 'mcs51.toml': InternalRam.SMALL + '[code]\nranges = [[0, 0x0fff]]\n'})
+        r = cargo(p.path, 'run', '--release')
+        self.assertEqual((r.returncode, r.stdout), (0, 'Hello, 8051!\n'), r.stderr)
 
     def test_cargo_run(self):
         r, _ = self.cargo('run', '--locked', '--release')
@@ -415,8 +436,7 @@ class Linking(unittest.TestCase):
                       self.with_assembly(assembly, '[startup]\nclear = false', body, items).rejected())
 
     def test_memories_without_a_place_are_an_error(self):
-        for section in ['.mcs51.pdata.bss,"awR",@nobits', '.mcs51.bit.bss,"awR",@nobits', '.mcs51.data2,"awR"',
-                        '.mcs51.data1.init,"awR"']:
+        for section in ['.mcs51.pdata.bss,"awR",@nobits', '.mcs51.bit.bss,"awR",@nobits']:
             with self.subTest(section):
                 p = self.with_assembly(f'.section {section}\n.space 1\n', '')
                 self.assertIn('the startup code cannot do it', p.rejected())
@@ -441,7 +461,8 @@ class Linking(unittest.TestCase):
         self.assertIn('needs to be cleared', self.project('[startup]\nclear = false').rejected())
         items = '#[unsafe(no_mangle)] static mut SET: u8 = 5;'
         body = 'out(unsafe { (&raw const SET).read_volatile() });'
-        self.assertIn('has an initial value', self.project('[startup]\ncopy = false', body, items).rejected())
+        for ram in ('', 'ram = "idata"\n'):
+            self.assertIn('has an initial value', self.project(ram + '[startup]\ncopy = false', body, items).rejected())
 
     def test_what_does_not_fit_is_an_error(self):
         for profile, message in [
@@ -451,7 +472,7 @@ class Linking(unittest.TestCase):
                 ('[budget]\ncode = 50', 'more than its budget'),
                 ('[budget]\nxdata = 32', 'the program takes 33 bytes of XDATA, 1 more than its budget'),
                 ('[budget]\niram = 31', 'the program takes 32 bytes of IRAM, 1 more than its budget'),
-                ('ram = "idata"', 'the startup code cannot do this yet'),
+                ('[xdata]\nranges = []', 'a chip without XDATA has ram = "idata"'),
                 ('[code]\nstart = 0', 'unknown field `start`')]:
             with self.subTest(profile):
                 self.assertIn(message, self.project(profile).rejected())
@@ -554,6 +575,114 @@ class Linking(unittest.TestCase):
         r = cargo(p.path, 'build', '--release')
         self.assertNotEqual(r.returncode, 0)
         self.assertIn('two profiles', r.stderr)
+
+
+class InternalRam(unittest.TestCase):
+    """`ram = "idata"`: a chip without XDATA."""
+    SMALL = 'ram = "idata"\n[iram]\nsize = 128\n'
+
+    def project(self, profile, source):
+        return Project(self, {'src/main.rs': source, 'build.rs': PROFILE_HERE, 'mcs51.toml': profile})
+
+    def run_program(self, *args, profile=SMALL):
+        """What a `program` passed to `out`, and the folder with the image."""
+        folder = self.project(profile, program(*args)).build()
+        return emulate(folder / 'app.hex', 'OUT', emulate(folder / 'app.hex', 'COUNT', 1)[0]), folder
+
+    def test_statics_locals_and_references(self):
+        found, folder = self.run_program('''
+            let mut a = [1u8, 2, 3];
+            add(&mut a, unsafe { (&raw const SET).read_volatile() });
+            add(unsafe { &mut *(&raw mut CLEAR) }, a[2]);
+            for x in a { out(x); }
+            for x in unsafe { (&raw const CLEAR).read_volatile() } { out(x); }
+            for x in TABLE { out(x); }''', '''
+            static mut SET: u8 = 5;
+            static mut CLEAR: [u8; 4] = [0; 4];
+            static TABLE: [u8; 2] = [0x77, 0x88];
+            #[inline(never)] fn add(to: &mut [u8], n: u8) { for x in to { *x += n; } }''')
+        self.assertEqual(found, bytes([6, 7, 8, 8, 8, 8, 8, 0x77, 0x88]))
+        size = (folder / 'app.size').read_text()
+        self.assertRegex(size, r'IRAM +70 +- +128  R0 to R7 8, virtual registers 24, variables 38\n')
+        self.assertRegex(size, r'XDATA +0 +- +0 ')
+        self.assertIn('initial values 1\n', size)
+
+    def test_variables_on_both_sides_of_the_registers(self):
+        """Neither the values nor the zeros fit in one of the two places."""
+        items = ''.join(f'''
+            #[unsafe(no_mangle)] static mut D{i}: [u8; 10] = [{i + 1}; 10];
+            #[unsafe(no_mangle)] static mut B{i}: [u8; 3] = [0; 3];''' for i in range(3))
+        body = ''.join(f'''unsafe {{
+            out((&raw const D{i}).read_volatile()[9]);
+            out((&raw const B{i}).read_volatile()[2]);
+            (&raw mut B{i}).cast::<u8>().add(2).write_volatile(1);
+        }}''' for i in range(3))
+        found, folder = self.run_program(body, items, profile='ram = "idata"\n[iram]\nranges = [[0x10, 0x27], [0x30, 0xff]]')
+        self.assertEqual(found, bytes([1, 0, 2, 0, 3, 0]))
+        at = [a for name, a in symbols(folder / 'app.hex').items() if re.fullmatch('[BD][0-2]', name)]
+        self.assertTrue(min(at) == 0x10 and max(at) >= 0x48, at)
+
+    def test_all_of_256_bytes(self):
+        """The variables and the stack go on above 0x7f."""
+        found, folder = self.run_program(
+            'unsafe { (&raw mut A).cast::<u8>().add(99).write_volatile(7); out((&raw const A).read_volatile()[99]); }',
+            '#[unsafe(no_mangle)] static mut A: [u8; 100] = [3; 100];', profile='ram = "idata"')
+        self.assertEqual(found, b'\7')
+        self.assertRegex((folder / 'app.size').read_text(), 'stack: [0-9]+ bytes, 0x[bcd][0-9a-f] to 0xff')
+
+    def test_an_interrupt_handler(self):
+        """It shares a static with `main` and calls a function with a local."""
+        found, _ = self.run_program('''
+            unsafe {
+                bit_write(0x89, 1);                 // TMOD: timer 0 with 16 bits
+                bit_write(0xa8, 0x82);              // IE: EA, ET0
+                bit_write(0x88, 0x30);              // TCON: TF0, TR0
+            }
+            while unsafe { (&raw const TICKS).read_volatile() } < 3 {}
+            unsafe { bit_write(0xa8, 0) };
+            out(unsafe { (&raw const TICKS).read_volatile() });''', '''
+            unsafe extern "C" {
+                #[link_name = "__mcs51_sfr_write"]
+                fn bit_write(const_address: u8, value: u8);
+            }
+            static mut TICKS: u8 = 1;
+            extern "C" fn tick() {
+                let mut step = [1u8];
+                double(&mut step);
+                unsafe {
+                    let n = (&raw const TICKS).read_volatile();
+                    (&raw mut TICKS).write_volatile(n + step[0]);
+                    bit_write(0x88, 0x10);
+                }
+            }
+            #[inline(never)] fn double(x: &mut [u8; 1]) { x[0] *= 2; }
+            #[used] #[unsafe(link_section = ".mcs51.vector.1")] static VECTOR: extern "C" fn() = tick;''')
+        self.assertEqual(found, b'\3')
+
+    def test_what_does_not_fit_is_named(self):
+        for size, message in [(60, 'in the internal RAM of the profile. The largest, in bytes: BUFFER 60, OUT 32, COUNT 1'), (129, 'an object in internal RAM can have')]:
+            source = program('out(0); unsafe { (&raw mut BUFFER).cast::<u8>().write_volatile(1); }',
+                             f'#[unsafe(no_mangle)] static mut BUFFER: [u8; {size}] = [0; {size}];')
+            with self.subTest(size):
+                self.assertIn(message, self.project(self.SMALL, source).rejected())
+        self.assertIn('less than 90 bytes of internal RAM are left for the stack',
+                      self.project(self.SMALL + '[stack]\nsize = 90', program('out(1);')).rejected())
+
+    def test_no_place_in_xdata(self):
+        """A chip that has some may still use it, by name."""
+        source = HEAD + '''
+            #[unsafe(no_mangle)] #[unsafe(link_section = ".mcs51.xdata.bss")] static mut FRAME: [u8; 4] = [0; 4];
+            #[unsafe(no_mangle)] extern "C" fn main() -> ! { unsafe { (&raw mut FRAME).write_volatile([1; 4]) }; loop {} }'''
+        self.assertIn('in the XDATA of the profile. The largest, in bytes: FRAME 4', self.project(self.SMALL, source).rejected())
+        folder = self.project(self.SMALL + '[xdata]\nranges = [[0x100, 0x1ff]]', source).build()
+        self.assertEqual(simulate(folder / 'app.hex', 0x100, 4), b'\1\1\1\1')
+
+    def test_xdata_that_the_chip_does_not_have(self):
+        p = self.project('ram = "idata"', program('out(0); unsafe { __mcs51_xdata_write(0x1234, 1) }',
+                                                  'unsafe extern "C" { fn __mcs51_xdata_write(a: u16, v: u8); }'))
+        r = subprocess.run([Project.toolchain / 'bin/mcs51-emu', p.build() / 'app.elf'], text=True, capture_output=True)
+        self.assertEqual(r.returncode, 1)
+        self.assertIn('there is no XDATA at 0x1234', r.stderr)
 
 
 class Commands(unittest.TestCase):
