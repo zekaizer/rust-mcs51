@@ -1,4 +1,7 @@
+use std::fmt;
+
 use crate::machine::Code;
+use crate::sfr;
 
 /// What a device can reach besides itself.
 pub struct Bus {
@@ -9,12 +12,13 @@ pub struct Bus {
     pub xdata: Box<[u8; 0x1_0000]>,
     /// Internal RAM. The upper half is what indirect addresses reach.
     pub iram: [u8; 0x100],
-    /// The special function registers from 0x80 up, as the processor wrote them. Index with `address - 0x80`.
-    pub sfr: [u8; 0x80],
+    /// The special function registers as the processor wrote them, by address.
+    pub sfr: sfr::Registers,
     /// Clocks of the oscillator since the last reset, up to the start of the current instruction.
     pub clock: u64,
     /// The address of the current instruction.
     pub pc: u16,
+    /// The message of the first call of [`Bus::fail`].
     pub(crate) failure: Option<String>,
 }
 
@@ -26,13 +30,26 @@ impl Bus {
     }
 }
 
+/// Without the memories, which would fill the screen.
+impl fmt::Debug for Bus {
+    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+        let Bus { sfr, clock, pc, failure, .. } = self;
+        f.debug_struct("Bus")
+            .field("pc", &format_args!("{pc:#06x}"))
+            .field("clock", clock)
+            .field("sfr", &format_args!("{sfr:02x?}"))
+            .field("failure", failure)
+            .finish_non_exhaustive()
+    }
+}
+
 /// Hardware around the processor.
 ///
 /// Every method has a default that does nothing. `None` and `false` mean that the address is not one of this device;
 /// the access then goes to the next device and in the end to the plain memory in [`Bus`].
 ///
 /// A pair of devices is a device: the first one is asked first. A chip with many parts is best a struct with a field for
-/// each part, so that a test can look at them by name.
+/// each part, so that a test can look at them by name. `&mut D` and `Box<dyn Device>` are devices as well.
 #[allow(unused_variables)]
 pub trait Device {
     /// The processor and its registers have just been reset.
@@ -85,6 +102,51 @@ pub trait Device {
 
 /// No hardware at all.
 impl Device for () {}
+
+/// Passes every call on to `**self`.
+macro_rules! forward {
+    ($($owner:ty),*) => { $(
+        impl<D: Device + ?Sized> Device for $owner {
+            fn reset(&mut self, bus: &mut Bus) {
+                (**self).reset(bus);
+            }
+
+            fn read_xdata(&mut self, address: u16, bus: &mut Bus) -> Option<u8> {
+                (**self).read_xdata(address, bus)
+            }
+
+            fn write_xdata(&mut self, address: u16, value: u8, bus: &mut Bus) -> bool {
+                (**self).write_xdata(address, value, bus)
+            }
+
+            fn read_sfr(&mut self, address: u8, latch: bool, bus: &mut Bus) -> Option<u8> {
+                (**self).read_sfr(address, latch, bus)
+            }
+
+            fn write_sfr(&mut self, address: u8, value: u8, bus: &mut Bus) -> bool {
+                (**self).write_sfr(address, value, bus)
+            }
+
+            fn advance(&mut self, clocks: u32, bus: &mut Bus) {
+                (**self).advance(clocks, bus);
+            }
+
+            fn interrupts(&self, bus: &Bus) -> u32 {
+                (**self).interrupts(bus)
+            }
+
+            fn enter_interrupt(&mut self, number: u8, bus: &mut Bus) {
+                (**self).enter_interrupt(number, bus);
+            }
+
+            fn code_address(&self, address: u16, bus: &Bus) -> Option<usize> {
+                (**self).code_address(address, bus)
+            }
+        }
+    )* };
+}
+
+forward!(&mut D, Box<D>);
 
 impl<A: Device, B: Device> Device for (A, B) {
     fn reset(&mut self, bus: &mut Bus) {
@@ -160,6 +222,17 @@ mod tests {
         assert_eq!([8, 9, 10].map(|address| device.write_xdata(address, 5, bus)), [true, true, false]);
         assert_eq!((device.0.0.1, device.0.1.1, device.1.1), (5, 5, 3));
         assert_eq!(device.interrupts(bus), 1 << 5 | 1 << 3);
+    }
+
+    #[test]
+    fn a_device_works_borrowed_and_boxed() {
+        let mut register = Register(8, 1);
+        let mut machine = Machine::new(Config::default(), &mut register);
+        assert!(machine.device.write_xdata(8, 7, &mut machine.bus));
+        assert_eq!(register.1, 7);
+        let boxed: Box<dyn Device> = Box::new(register);
+        let mut machine = Machine::new(Config::default(), boxed);
+        assert_eq!(machine.device.read_xdata(8, &mut machine.bus), Some(7));
     }
 
     #[test]

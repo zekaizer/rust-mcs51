@@ -7,7 +7,7 @@ pub const CYCLES: [u8; 256] = [1; 256];
 
 /// Sets the registers to their values after a reset.
 pub fn reset<D: Device>(machine: &mut Machine<D>) {
-    machine.bus.sfr = [0; 0x80];
+    machine.bus.sfr = Default::default();
     machine.pc = 0;
 }
 

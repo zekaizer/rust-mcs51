@@ -4,9 +4,13 @@ use std::ops::RangeInclusive;
 use crate::{Bus, Device, Image, cpu};
 
 /// An 8051 with a device around it.
+#[derive(Debug)]
 pub struct Machine<D> {
+    /// The memories.
     pub bus: Bus,
+    /// The hardware around the processor.
     pub device: D,
+    /// What kind of 8051 it is.
     pub config: Config,
     /// The address of the next instruction.
     pub pc: u16,
@@ -34,21 +38,25 @@ pub struct Config {
 pub struct Interrupt {
     /// Its handler is at `8 * number + 3`.
     pub number: u8,
+    /// Lets the interrupt through while it is 1.
     pub enable: Bit,
-    /// `None`: always of low priority.
+    /// High priority while it is 1. `None`: always low.
     pub priority: Option<Bit>,
 }
 
 /// One bit of a special function register.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Bit {
+    /// The address of the register.
     pub address: u8,
+    /// 0 for the lowest bit.
     pub bit: u8,
 }
 
 /// Why a run cannot go on. `pc` is the address of the instruction that did it.
 #[derive(Clone, Debug, PartialEq, Eq)]
 #[non_exhaustive]
+#[expect(missing_docs, reason = "the text above says what `pc` is, each variant what `address` is")]
 pub enum Fault {
     /// No image put anything at the address of the instruction, or at one that it reads with `movc`.
     NoCode { pc: u16, address: u16 },
@@ -63,6 +71,7 @@ pub enum Fault {
 }
 
 /// Program memory. It knows which bytes an image has set.
+#[derive(Clone)]
 pub struct Code {
     bytes: Vec<Option<u8>>,
 }
@@ -76,7 +85,7 @@ impl<D: Device> Machine<D> {
                 code: Code { bytes: Vec::new() },
                 xdata: Box::new(std::array::from_fn(noise)),
                 iram: std::array::from_fn(noise),
-                sfr: [0; 0x80],
+                sfr: Default::default(),
                 clock: 0,
                 pc: 0,
                 failure: None,
@@ -158,6 +167,7 @@ impl Code {
         *self.bytes.get(address)?
     }
 
+    /// Sets the bytes from `address` on.
     pub fn write(&mut self, address: usize, bytes: &[u8]) {
         let end = address + bytes.len();
         if self.bytes.len() < end {
@@ -166,6 +176,14 @@ impl Code {
         for (place, byte) in self.bytes[address..end].iter_mut().zip(bytes) {
             *place = Some(*byte);
         }
+    }
+}
+
+/// Only how much there is.
+impl fmt::Debug for Code {
+    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+        let set = self.bytes.iter().flatten().count();
+        f.debug_struct("Code").field("bytes_set", &set).finish_non_exhaustive()
     }
 }
 

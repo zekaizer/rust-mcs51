@@ -7,12 +7,18 @@
 //!
 //! The machine is stricter than a chip. What a program can only do by mistake, such as executing memory that holds no
 //! code or using XDATA that the chip does not have, ends the run with a [`Fault`].
+//!
+//! The library knows nothing of the compiler: it runs an [`Image`] of any toolchain for the 8051.
+
+#![forbid(unsafe_code)]
+#![warn(missing_docs, missing_debug_implementations)]
 
 mod cpu;
 mod device;
 mod image;
 mod machine;
 pub mod peripherals;
+pub mod sfr;
 
 pub use device::{Bus, Device};
 pub use image::Image;
