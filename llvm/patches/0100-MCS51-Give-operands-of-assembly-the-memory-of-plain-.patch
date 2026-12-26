@@ -1,0 +1,213 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Luke Lee <zekaizer@gmail.com>
+Date: Sun, 27 Dec 2026 02:57:45 +0900
+Subject: [PATCH] MCS51: Give operands of assembly the memory of plain pointers
+
+With plain pointers into internal RAM, a memory operand was @dptr, which
+leads to XDATA, and the result of "=*r" was stored there. The memory model
+rewrites the address of such an operand now as it does for loads and stores,
+and reports an address outside of internal RAM.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ llvm/lib/Target/MCS51/MCS51MemoryModel.cpp |  30 ++++-
+ llvm/test/CodeGen/8051/memory-model-asm.ll | 128 +++++++++++++++++++++
+ 2 files changed, 157 insertions(+), 1 deletion(-)
+ create mode 100644 llvm/test/CodeGen/8051/memory-model-asm.ll
+
+diff --git a/llvm/lib/Target/MCS51/MCS51MemoryModel.cpp b/llvm/lib/Target/MCS51/MCS51MemoryModel.cpp
+index 81bf00874..d28be90cf 100644
+--- a/llvm/lib/Target/MCS51/MCS51MemoryModel.cpp
++++ b/llvm/lib/Target/MCS51/MCS51MemoryModel.cpp
+@@ -181,6 +181,7 @@ private:
+   void placeLocals();
+   void rewriteAccesses();
+   void rewriteCompares();
++  void rewriteAsmOperand(CallBase &Call, unsigned N, unsigned Memory);
+   void rewriteBlockOperation(CallBase &Call, unsigned DstMemory,
+                              unsigned SrcMemory);
+   void moveGlobals();
+@@ -616,7 +617,13 @@ void MemoryModel::forEachAccess(Function &F,
+       Add(I, 0, true);
+       if (isa<MemTransferInst>(I))
+         Add(I, 1, false);
+-    } else if (auto *Call = dyn_cast<CallBase>(&I)) {
++    } else if (auto *Call = dyn_cast<CallBase>(&I);
++               Call && Call->isInlineAsm()) {
++      // check() lets it have RAM only, whether it writes or not.
++      for (unsigned N = 0; N != Call->arg_size(); ++N)
++        if (Call->paramHasAttr(N, Attribute::ElementType))
++          Add(I, N, false);
++    } else if (Call) {
+       MemoryFunction Kind = getMemoryFunction(*Call);
+       if (Kind == MemoryFunction::None)
+         continue;
+@@ -1430,6 +1437,23 @@ void MemoryModel::rewriteBlockOperation(CallBase &Call, unsigned DstMemory,
+   Call.eraseFromParent();
+ }
+ 
++// Instruction selection chooses @dptr or @r0 for operand N by the type of its
++// address.
++void MemoryModel::rewriteAsmOperand(CallBase &Call, unsigned N,
++                                    unsigned Memory) {
++  Call.setArgOperand(N, inMemory(Call.getArgOperand(N), Memory, Call));
++  SmallVector<Type *, 8> Types;
++  for (const Use &Actual : Call.args())
++    Types.push_back(Actual->getType());
++  auto *Ty = FunctionType::get(Call.getType(), Types, /*isVarArg=*/false);
++  auto *Asm = cast<InlineAsm>(Call.getCalledOperand());
++  Call.mutateFunctionType(Ty);
++  Call.setCalledOperand(InlineAsm::get(
++      Ty, Asm->getAsmString(), Asm->getConstraintString(),
++      Asm->hasSideEffects(), Asm->isAlignStack(), Asm->getDialect(),
++      Asm->canThrow()));
++}
++
+ void MemoryModel::rewriteAccesses() {
+   // Decide first: the rewriting makes values that the analysis has not seen.
+   SmallVector<std::pair<Access, unsigned>, 0> Accesses;
+@@ -1441,6 +1465,10 @@ void MemoryModel::rewriteAccesses() {
+   SmallMapVector<CallBase *, std::pair<unsigned, unsigned>, 8> Blocks;
+   for (auto [A, Memory] : Accesses) {
+     if (auto *Call = dyn_cast<CallBase>(A.I)) {
++      if (Call->isInlineAsm()) {
++        rewriteAsmOperand(*Call, A.Operand, Memory);
++        continue;
++      }
+       auto &[Dst, Src] = Blocks[Call];
+       (A.Operand ? Src : Dst) = Memory;
+       continue;
+diff --git a/llvm/test/CodeGen/8051/memory-model-asm.ll b/llvm/test/CodeGen/8051/memory-model-asm.ll
+new file mode 100644
+index 000000000..705aeb57d
+--- /dev/null
++++ b/llvm/test/CodeGen/8051/memory-model-asm.ll
+@@ -0,0 +1,128 @@
++; RUN: split-file %s %t
++; RUN: llc -mtriple=mcs51 -O2 -mcs51-ram=xdata -verify-machineinstrs -o - %t/ram.ll | FileCheck %s --check-prefixes=CHECK,XDATA
++; RUN: llc -mtriple=mcs51 -O2 -mcs51-ram=idata -verify-machineinstrs -o - %t/ram.ll | FileCheck %s --check-prefixes=CHECK,IDATA
++; RUN: not llc -mtriple=mcs51 -O2 -mcs51-ram=xdata -o /dev/null %t/code.ll 2>&1 | FileCheck %s --check-prefix=CODE -DRAM=XDATA
++; RUN: not llc -mtriple=mcs51 -O2 -mcs51-ram=idata -o /dev/null %t/code.ll 2>&1 | FileCheck %s --check-prefix=CODE "-DRAM=internal RAM"
++; RUN: not llc -mtriple=mcs51 -O2 -mcs51-ram=idata -o /dev/null %t/outside.ll 2>&1 | FileCheck %s --check-prefix=OUTSIDE
++
++; A memory operand of inline assembly has the memory that plain pointers mean.
++
++;--- ram.ll
++target datalayout = "e-p:16:8-p1:8:8-p2:8:8-p3:8:8-p4:16:8-p5:16:8-p6:8:8-p7:8:8-p8:32:8-A2-i1:8-i8:8-i16:8-i32:8-i64:8-f32:8-f64:8-n8:16"
++target triple = "mcs51"
++
++@g = global [4 x i8] zeroinitializer
++@x = addrspace(4) global i8 0
++@i = addrspace(2) global i8 0
++
++; CHECK-LABEL: input:
++; XDATA: ; use @dptr{{$}}
++; IDATA: mov [[R:r[01]]], #g
++; IDATA: ; use @[[R]]{{$}}
++define void @input() {
++  call void asm sideeffect "; use $0", "*m"(ptr elementtype(i8) @g)
++  ret void
++}
++
++; CHECK-LABEL: output:
++; XDATA: ; use @dptr{{$}}
++; IDATA: ; use @r{{[01]$}}
++define void @output() {
++  call void asm sideeffect "; use $0", "=*m"(ptr elementtype(i8) @g)
++  ret void
++}
++
++; CHECK-LABEL: both:
++; XDATA: ; use @dptr{{$}}
++; IDATA: ; use @r{{[01]$}}
++define void @both(i8 %n) {
++  %q = getelementptr i8, ptr @g, i8 %n
++  call void asm sideeffect "; use $0", "=*m,*m"(ptr elementtype(i8) %q, ptr elementtype(i8) %q)
++  ret void
++}
++
++; CHECK-LABEL: local:
++; XDATA: ; use @dptr{{$}}
++; IDATA: ; use @r{{[01]$}}
++; IDATA: mov a, @r
++define i8 @local() {
++  %l = alloca i8, align 1, addrspace(2)
++  %p = addrspacecast ptr addrspace(2) %l to ptr
++  call void asm sideeffect "; use $0", "=*m"(ptr elementtype(i8) %p)
++  %v = load i8, ptr %p
++  ret i8 %v
++}
++
++; An aggregate that may be in a register or in memory.
++; CHECK-LABEL: either:
++; XDATA: ; use @dptr{{$}}
++; IDATA: ; use @r{{[01]$}}
++define void @either() {
++  call void asm sideeffect "; use $0", "*rm"(ptr elementtype(i8) @g)
++  ret void
++}
++
++; The result is stored behind the pointer.
++; CHECK-LABEL: stored:
++; CHECK: ; use r
++; XDATA: #xdata16(g)
++; XDATA: movx @dptr, a
++; IDATA-NOT: movx
++; IDATA: ret
++define void @stored() {
++  call void asm sideeffect "; use $0", "=*r"(ptr elementtype(i8) @g)
++  ret void
++}
++
++; A pointer that says which memory it means keeps it.
++; CHECK-LABEL: explicit:
++; CHECK: ; use @dptr @r{{[01]$}}
++define void @explicit() {
++  call void asm sideeffect "; use $0 $1", "*m,*m"(ptr addrspace(4) elementtype(i8) @x, ptr addrspace(2) elementtype(i8) @i)
++  ret void
++}
++
++; CHECK-LABEL: jumps:
++; XDATA: ; use @dptr{{$}}
++; IDATA: ; use @r{{[01]$}}
++define void @jumps() {
++  callbr void asm sideeffect "; use $0", "*m,!i"(ptr elementtype(i8) @g)
++      to label %next [label %other]
++next:
++  ret void
++other:
++  ret void
++}
++
++;--- code.ll
++target datalayout = "e-p:16:8-p1:8:8-p2:8:8-p3:8:8-p4:16:8-p5:16:8-p6:8:8-p7:8:8-p8:32:8-A2-i1:8-i8:8-i16:8-i32:8-i64:8-f32:8-f64:8-n8:16"
++target triple = "mcs51"
++
++@ram = global i8 0
++@table = constant [2 x i8] c"\01\02"
++
++; CODE: error: in 'constant': passes a plain pointer to constant 'table' in CODE to code outside the program, which expects [[RAM]]
++define void @constant() {
++  call void asm sideeffect "; use $0", "*m"(ptr elementtype(i8) @table)
++  ret void
++}
++
++; CODE: error: in 'one_of_two': a plain pointer can mean constant 'table' in CODE or static 'ram' in [[RAM]]; it must have one memory
++define void @one_of_two(i1 %c) {
++  %p = select i1 %c, ptr @ram, ptr @table
++  store ptr %p, ptr @kept
++  %l = load volatile ptr, ptr @kept
++  call void asm sideeffect "; use $0", "*m"(ptr elementtype(i8) %l)
++  ret void
++}
++@kept = internal global ptr null
++
++;--- outside.ll
++target datalayout = "e-p:16:8-p1:8:8-p2:8:8-p3:8:8-p4:16:8-p5:16:8-p6:8:8-p7:8:8-p8:32:8-A2-i1:8-i8:8-i16:8-i32:8-i64:8-f32:8-f64:8-n8:16"
++target triple = "mcs51"
++
++; OUTSIDE: error: in 'fixed': address 0x8000 is outside of internal RAM, which plain pointers mean in this program
++define void @fixed() {
++  call void asm sideeffect "; use $0", "=*m"(ptr elementtype(i8) inttoptr (i16 32768 to ptr))
++  ret void
++}
