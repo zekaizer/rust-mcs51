@@ -97,7 +97,9 @@ adds the byte in a call and removes it:
 - A pointer that names its memory, such as `__xdata char *`, is another type. It has 2 bytes in C and no equivalent
   here. For `__xdata` or `__code`, a `u16` with the address is passed in the same way.
 
-**Enums.** SDCC gives an `enum` one byte if its values fit. `#[repr(C)]` has 2 bytes: use `#[repr(u8)]`.
+**Enums.** `#[repr(C)]` is that of SDCC: one byte if the values fit, with a sign only if one of them is negative, or
+else two. A value above 32767 does not compile, because it is an `isize` in Rust. SDCC takes those up to 65535 in two
+bytes, unless one is negative, and any other in four: use `#[repr(u16)]`, `#[repr(u32)]` or `#[repr(i32)]`.
 
 ## Where the arguments are
 

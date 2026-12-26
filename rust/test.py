@@ -1428,6 +1428,27 @@ class Sdcc(unittest.TestCase):
                 self.assertEqual(self.variable(self.with_c(part % ram, 'part();', items, ram=ram), '_seen', 4), b'\5\6\0\0')
                 self.assertEqual(self.variable(self.with_c(part % other, 'part();', items, ram=ram), '_seen', 4), bytes(4))
 
+    def test_enums(self):
+        """`#[repr(C)]` has the size and the sign that SDCC chooses."""
+        ranges = [(5, 5), (0, 255), (0, 256), (200, 32767), (-1, -1), (-128, 127), (-129, 0), (-1, 128), (-32768, 32767)]
+        part, items, body, seen = '__xdata long seen[60]; __xdata unsigned char end;', '', '', []
+        for n, values in enumerate(ranges):
+            names = [f'V{n}_{i}' for i in range(len(set(values)))]
+            both = '{ ' + ', '.join(f'{name} = {value}' for name, value in zip(names, values)) + ' }'
+            part += f"""
+                enum e{n} {both};
+                void see{n}(enum e{n} e, const enum e{n} *p, unsigned char size) {{
+                    seen[end++] = e; seen[end++] = *p; seen[end++] = size == sizeof e;
+                }}"""
+            items += f"""
+                #[derive(Clone, Copy)] #[repr(C)] enum E{n} {both}
+                unsafe extern "C" {{ fn see{n}(e: E{n}, p: &E{n}, size: u8); }}"""
+            for name, value in zip(names, values):
+                body += f'see{n}(E{n}::{name}, &E{n}::{name}, size_of::<E{n}>() as u8);'
+                seen += [value, value, 1]
+        image = self.with_c(part, body, items)
+        self.assertEqual(struct.unpack(f'<{len(seen)}l', self.variable(image, '_seen', 4 * len(seen))), tuple(seen))
+
     def test_parameters_that_rust_cannot_pass(self):
         for c, message in [('__bit a, unsigned char b', r'the first argument of _f is a structure or a __bit in C: _f_PARM_1 '),
                            ('struct { char c; } a, unsigned char b', 'the first argument of _f is a structure or a __bit '),
