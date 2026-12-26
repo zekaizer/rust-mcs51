@@ -1,9 +1,8 @@
 // An interrupt whose entry and exit are assembly, which calls a function of the program. The locals of what it reaches
-// must not share a place with those of the code it interrupts (R4). The compiler sees only a function that code outside
-// the program can call, and takes it for a part of the main program.
+// must not share a place with those of the code it interrupts (R4). Only the name in .mcs51.interrupt.tick tells the
+// compiler that an interrupt calls the function, and keeps it in the image.
 // Expected: 01 when the program got what it gets without interrupts, 01 when the interrupt came at least 255 times.
-// XFAIL(xdata): => 01 01
-// RUN(idata): => 01 01
+// RUN: => 01 01
 #include "io.h"
 typedef unsigned char u8;
 
@@ -52,6 +51,8 @@ static __attribute__((noinline)) u8 sum(u8 seed) {
 void on_tick(void) {
   if (sum(0x5c) && ticks != 255) ++ticks;
 }
+
+__attribute__((used, section(".mcs51.interrupt.tick"))) static void (*const tick)(void) = on_tick;
 
 void run_tests(void) {
   u8 want = sum(IN[0]), same = 1;

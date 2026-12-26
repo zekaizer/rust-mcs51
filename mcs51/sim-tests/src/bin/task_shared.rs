@@ -2,7 +2,6 @@
 #![no_std]
 #![no_main]
 // AT 5 ms: xdata 7c00 = 11 21 12 22 13 23
-// XFAIL(xdata): want 11 21 12 22 13 23
 
 use mcs51::reg51::P1;
 use mcs51::task::Task;
