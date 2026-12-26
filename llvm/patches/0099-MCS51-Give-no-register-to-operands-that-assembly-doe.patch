@@ -1,0 +1,286 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Luke Lee <zekaizer@gmail.com>
+Date: Sun, 27 Dec 2026 02:57:20 +0900
+Subject: [PATCH] MCS51: Give no register to operands that assembly does not
+ name
+
+asm("" : "+m"(x), "+m"(y)) only says that x and y change. In internal RAM
+each address needed R0, the only register that can hold it, and the
+statement was refused. In XDATA the addresses went through DPTR for nothing.
+
+The text of such a statement needs no address, so the operand gets none, as
+the unused parts of an address on other targets.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ llvm/lib/Target/MCS51/CMakeLists.txt          |   1 +
+ llvm/lib/Target/MCS51/MCS51AsmOperands.cpp    | 104 ++++++++++++++++++
+ llvm/lib/Target/MCS51/MCS51ISelDAGToDAG.cpp   |   5 +
+ llvm/lib/Target/MCS51/MCS51TargetMachine.cpp  |   1 +
+ llvm/lib/Target/MCS51/MCS51TargetMachine.h    |   1 +
+ .../8051/inline-asm-unnamed-operands.ll       |  93 ++++++++++++++++
+ 6 files changed, 205 insertions(+)
+ create mode 100644 llvm/lib/Target/MCS51/MCS51AsmOperands.cpp
+ create mode 100644 llvm/test/CodeGen/8051/inline-asm-unnamed-operands.ll
+
+diff --git a/llvm/lib/Target/MCS51/CMakeLists.txt b/llvm/lib/Target/MCS51/CMakeLists.txt
+index 8ef72c139..e2387ded9 100644
+--- a/llvm/lib/Target/MCS51/CMakeLists.txt
++++ b/llvm/lib/Target/MCS51/CMakeLists.txt
+@@ -29,6 +29,7 @@ set_source_files_properties(mcs51-runtime.c PROPERTIES HEADER_FILE_ONLY TRUE)
+ 
+ add_llvm_target(MCS51CodeGen
+   MCS51AlignLocals.cpp
++  MCS51AsmOperands.cpp
+   MCS51AsmPrinter.cpp
+   MCS51FrameLowering.cpp
+   MCS51CodeConstantEscape.cpp
+diff --git a/llvm/lib/Target/MCS51/MCS51AsmOperands.cpp b/llvm/lib/Target/MCS51/MCS51AsmOperands.cpp
+new file mode 100644
+index 000000000..f450d3667
+--- /dev/null
++++ b/llvm/lib/Target/MCS51/MCS51AsmOperands.cpp
+@@ -0,0 +1,104 @@
++//===- MCS51AsmOperands.cpp - operands of inline assembly -----------------===//
++//
++// Part of the LLVM Project, under the Apache License v2.0 with LLVM Exceptions.
++// See https://llvm.org/LICENSE.txt for license information.
++// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
++//
++//===----------------------------------------------------------------------===//
++//
++// A memory operand that the text of a statement does not name only says which
++// memory the statement accesses. It loses its address, and with that its
++// register.
++//
++//===----------------------------------------------------------------------===//
++
++#include "MCS51.h"
++#include "MCS51TargetMachine.h"
++#include "llvm/ADT/SmallSet.h"
++#include "llvm/CodeGen/TargetLowering.h"
++#include "llvm/CodeGen/TargetPassConfig.h"
++#include "llvm/CodeGen/TargetSubtargetInfo.h"
++#include "llvm/IR/InlineAsm.h"
++#include "llvm/IR/InstIterator.h"
++#include "llvm/Pass.h"
++
++using namespace llvm;
++
++namespace {
++class MCS51AsmOperands final : public FunctionPass {
++public:
++  static char ID;
++  MCS51AsmOperands() : FunctionPass(ID) {}
++
++  StringRef getPassName() const override {
++    return "MCS-51 operands of inline assembly";
++  }
++
++  void getAnalysisUsage(AnalysisUsage &AU) const override {
++    AU.addRequired<TargetPassConfig>();
++    AU.setPreservesCFG();
++  }
++
++  bool runOnFunction(Function &F) override {
++    const TargetSubtargetInfo &STI = *getAnalysis<TargetPassConfig>()
++                                          .getTM<TargetMachine>()
++                                          .getSubtargetImpl(F);
++    bool Changed = false;
++    for (Instruction &I : instructions(F))
++      if (auto *Call = dyn_cast<CallBase>(&I); Call && Call->isInlineAsm())
++        Changed |= dropUnnamedAddresses(*Call, STI);
++    return Changed;
++  }
++
++private:
++  // Instruction selection gives no register to an undefined address.
++  static bool dropUnnamedAddresses(CallBase &Call,
++                                   const TargetSubtargetInfo &STI) {
++    const TargetLowering &TLI = *STI.getTargetLowering();
++    const SmallSet<unsigned, 8> Named = getNamedOperands(
++        cast<InlineAsm>(Call.getCalledOperand())->getAsmString());
++    bool Changed = false;
++    unsigned NextArg = 0;
++    for (auto [N, Info] : llvm::enumerate(TLI.ParseConstraints(
++             Call.getDataLayout(), STI.getRegisterInfo(), Call))) {
++      if (!Info.hasArg())
++        continue;
++      unsigned Arg = NextArg++;
++      TLI.ComputeConstraintToUse(Info, SDValue());
++      if (!Info.isIndirect || Info.isMatchingInputConstraint() ||
++          Info.ConstraintType != TargetLowering::C_Memory)
++        continue;
++      auto *Ty = cast<PointerType>(Info.CallOperandVal->getType());
++      if (!Named.contains(N))
++        Call.setArgOperand(Arg, PoisonValue::get(Ty));
++      else if (isa<UndefValue>(Info.CallOperandVal->stripPointerCasts()))
++        Call.setArgOperand(Arg, ConstantPointerNull::get(Ty));
++      else
++        continue;
++      Changed = true;
++    }
++    return Changed;
++  }
++
++  // $0 and ${0:c} name operand 0, $$ is a dollar sign.
++  static SmallSet<unsigned, 8> getNamedOperands(StringRef Text) {
++    SmallSet<unsigned, 8> Named;
++    for (size_t At; (At = Text.find('$')) != StringRef::npos;) {
++      Text = Text.drop_front(At + 1);
++      if (Text.consume_front("$"))
++        continue;
++      Text.consume_front("{");
++      unsigned N;
++      if (!Text.consumeInteger(10, N))
++        Named.insert(N);
++    }
++    return Named;
++  }
++};
++} // namespace
++
++char MCS51AsmOperands::ID = 0;
++
++FunctionPass *llvm::createMCS51AsmOperandsPass() {
++  return new MCS51AsmOperands();
++}
+diff --git a/llvm/lib/Target/MCS51/MCS51ISelDAGToDAG.cpp b/llvm/lib/Target/MCS51/MCS51ISelDAGToDAG.cpp
+index d24ccef98..e5bbafb44 100644
+--- a/llvm/lib/Target/MCS51/MCS51ISelDAGToDAG.cpp
++++ b/llvm/lib/Target/MCS51/MCS51ISelDAGToDAG.cpp
+@@ -1042,6 +1042,11 @@ bool MCS51DAGToDAGISel::SelectInlineAsmMemoryOperand(
+     std::vector<SDValue> &OutOps) {
+   if (ConstraintCode != InlineAsm::ConstraintCode::m)
+     return true;
++  // The text does not name the operand, see MCS51AsmOperands.cpp.
++  if (Op.isUndef()) {
++    OutOps.push_back(CurDAG->getRegister(Register(), Op.getValueType()));
++    return false;
++  }
+   if (Op.getValueType() == MVT::i16) {
+     OutOps.push_back(Op);
+     return false;
+diff --git a/llvm/lib/Target/MCS51/MCS51TargetMachine.cpp b/llvm/lib/Target/MCS51/MCS51TargetMachine.cpp
+index 6e958eeb1..95aaa4f23 100644
+--- a/llvm/lib/Target/MCS51/MCS51TargetMachine.cpp
++++ b/llvm/lib/Target/MCS51/MCS51TargetMachine.cpp
+@@ -3041,6 +3041,7 @@ public:
+     // the split accesses back into a select of bit addresses.
+     addPass(new MCS51SplitBitSelectAccess());
+     addPass(createMCS51AlignLocalsPass());
++    addPass(createMCS51AsmOperandsPass());
+     return false;
+   }
+ 
+diff --git a/llvm/lib/Target/MCS51/MCS51TargetMachine.h b/llvm/lib/Target/MCS51/MCS51TargetMachine.h
+index 6f68bbd88..3cbd6e7ff 100644
+--- a/llvm/lib/Target/MCS51/MCS51TargetMachine.h
++++ b/llvm/lib/Target/MCS51/MCS51TargetMachine.h
+@@ -68,6 +68,7 @@ private:
+ 
+ FunctionPass *createMCS51ISelDag(MCS51TargetMachine &TM, CodeGenOptLevel OL);
+ FunctionPass *createMCS51AlignLocalsPass();
++FunctionPass *createMCS51AsmOperandsPass();
+ FunctionPass *createMCS51GenericPointerLoweringPass();
+ FunctionPass *createMCS51StackAddressLoweringPass();
+ FunctionPass *createMCS51ClassicStackEscapeDiagnosticPass(bool HasAlias);
+diff --git a/llvm/test/CodeGen/8051/inline-asm-unnamed-operands.ll b/llvm/test/CodeGen/8051/inline-asm-unnamed-operands.ll
+new file mode 100644
+index 000000000..8e96be9fa
+--- /dev/null
++++ b/llvm/test/CodeGen/8051/inline-asm-unnamed-operands.ll
+@@ -0,0 +1,93 @@
++; RUN: split-file %s %t
++; RUN: llc -mtriple=mcs51 -O0 -verify-machineinstrs -o - %t/unnamed.ll | FileCheck %t/unnamed.ll
++; RUN: llc -mtriple=mcs51 -O2 -verify-machineinstrs -o - %t/unnamed.ll | FileCheck %t/unnamed.ll
++; RUN: llc -mtriple=mcs51 -O2 -mcs51-ram=xdata -verify-machineinstrs -o - %t/unnamed.ll | FileCheck %t/unnamed.ll
++; RUN: llc -mtriple=mcs51 -O2 -verify-machineinstrs -o - %t/named.ll | FileCheck %t/named.ll
++
++; An operand that the text does not name says which memory changes. It needs no
++; register, so there may be several.
++
++;--- unnamed.ll
++target datalayout = "e-p:16:8-p1:8:8-p2:8:8-p3:8:8-p4:16:8-p5:16:8-p6:8:8-p7:8:8-p8:32:8-A2-i1:8-i8:8-i16:8-i32:8-i64:8-f32:8-f64:8-n8:16"
++target triple = "mcs51"
++
++; CHECK-LABEL: unnamed:
++; CHECK-NEXT: ; %bb.0:
++; CHECK-NEXT: ;APP
++; CHECK-NEXT: ; costs $1
++; CHECK-NEXT: ;NO_APP
++; CHECK-NEXT: ret
++define void @unnamed(ptr addrspace(4) %p, ptr addrspace(4) %q) {
++  call void asm sideeffect "; costs $$1", "=*m,=*m,*m,*m"(ptr addrspace(4) elementtype(i8) %p, ptr addrspace(4) elementtype(i8) %q, ptr addrspace(4) elementtype(i8) %p, ptr addrspace(4) elementtype(i8) %q)
++  ret void
++}
++
++; CHECK-LABEL: unnamed_internal:
++; CHECK-NEXT: ; %bb.0:
++; CHECK-NEXT: ;APP
++; CHECK-NEXT: ;NO_APP
++; CHECK-NEXT: ret
++define void @unnamed_internal(ptr addrspace(2) %p, ptr addrspace(2) %q) {
++  call void asm sideeffect "", "=*m,=*m,*m,*m"(ptr addrspace(2) elementtype(i8) %p, ptr addrspace(2) elementtype(i8) %q, ptr addrspace(2) elementtype(i8) %p, ptr addrspace(2) elementtype(i8) %q)
++  ret void
++}
++
++; CHECK-LABEL: unnamed_and_register:
++; CHECK: ; use dptr
++define void @unnamed_and_register(i16 %v, ptr addrspace(4) %p) {
++  call void asm sideeffect "; use $1", "=*m,d"(ptr addrspace(4) elementtype(i8) %p, i16 %v)
++  ret void
++}
++
++; CHECK-LABEL: unnamed_clobber:
++; CHECK: ; use DPTR
++define void @unnamed_clobber(ptr addrspace(4) %p) {
++  call void asm sideeffect "; use DPTR", "=*m,~{dptr}"(ptr addrspace(4) elementtype(i8) %p)
++  ret void
++}
++
++@one = external addrspace(4) global i8
++
++; The statement still reads and writes the memory.
++; CHECK-LABEL: barrier:
++; CHECK: movx @dptr, a
++; CHECK: ;APP
++; CHECK: movx a, @dptr
++define i8 @barrier(i8 %v) {
++  store i8 %v, ptr addrspace(4) @one
++  call void asm "", "=*m,*m"(ptr addrspace(4) elementtype(i8) @one, ptr addrspace(4) elementtype(i8) @one)
++  %w = load i8, ptr addrspace(4) @one
++  ret i8 %w
++}
++
++; CHECK-LABEL: code:
++; CHECK: ;APP
++define void @code(ptr addrspace(5) %c) {
++  call void asm sideeffect "", "*m"(ptr addrspace(5) elementtype(i8) %c)
++  ret void
++}
++
++;--- named.ll
++target datalayout = "e-p:16:8-p1:8:8-p2:8:8-p3:8:8-p4:16:8-p5:16:8-p6:8:8-p7:8:8-p8:32:8-A2-i1:8-i8:8-i16:8-i32:8-i64:8-f32:8-f64:8-n8:16"
++target triple = "mcs51"
++
++@one = external addrspace(4) global i8
++@other = external addrspace(4) global i8
++
++; CHECK-LABEL: one_named:
++; CHECK-NOT: other
++; CHECK: #xlo8(one)
++; CHECK-NOT: other
++; CHECK: ; use @dptr
++define void @one_named() {
++  call void asm sideeffect "; use ${0}", "*m,*m"(ptr addrspace(4) elementtype(i8) @one, ptr addrspace(4) elementtype(i8) @other)
++  ret void
++}
++
++; Any address does for one that is undefined.
++; CHECK-LABEL: undefined:
++; CHECK: ; use @dptr
++define void @undefined() {
++  call void asm sideeffect "; use $0", "*m"(ptr addrspace(4) elementtype(i8) poison)
++  ret void
++}
