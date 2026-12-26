@@ -18,8 +18,10 @@ mod device;
 mod image;
 mod machine;
 pub mod peripherals;
+mod registers;
 pub mod sfr;
 
 pub use device::{Bus, Device};
 pub use image::Image;
 pub use machine::{Bit, Config, Fault, Interrupt, Machine};
+pub use registers::Registers;
