@@ -1,5 +1,5 @@
-//! Finds functions of C that two contexts can run at the same time although their parameters or locals have fixed
-//! places, handlers in C that get to Rust, and handlers that switch to another task.
+//! Finds functions that two contexts can run at the same time although C has their parameters or locals at fixed places,
+//! handlers in C that get to Rust, and handlers that switch to another task.
 
 use std::collections::btree_map::Entry;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
@@ -8,7 +8,7 @@ use super::search::Search;
 use super::sharing::Loss;
 use super::trace::{Access, Frame, Id, Step, Trace};
 use crate::map::Names;
-use crate::sdcc::{Layout, Place, Shared, Variable, short};
+use crate::sdcc::{Layout, Memory, Place, Shared, Variable, short};
 
 /// Code that others can interrupt.
 pub struct Context {
@@ -43,6 +43,8 @@ pub struct Contexts<'a> {
     protected: &'a BTreeSet<u16>,
     /// The first instructions of functions: those with a symbol, and those that something calls.
     functions: BTreeSet<u16>,
+    /// The functions of Rust that C passes arguments to in variables. Rust itself calls another one, which has the body.
+    called: BTreeSet<u16>,
     /// The frames in which another task can go on.
     waiting: BTreeSet<Id>,
 }
@@ -64,6 +66,12 @@ struct Site {
     reads: bool,
 }
 
+const COMPILE: &str = "\nCompile such a function as __reentrant, or call it only in critical sections and add it to \
+                       [interrupts] protected in mcs51.toml";
+const DECLARE: &str = "\nDeclare such a function as __reentrant in C, or call it only in critical sections and add it to \
+                       [interrupts] protected in mcs51.toml";
+const NO_SWITCH: &str = "\nNo task may switch to another one in such a function";
+
 /// Which frames and instructions count.
 #[derive(Clone, Copy, PartialEq)]
 enum Scope {
@@ -79,7 +87,9 @@ impl<'a> Contexts<'a> {
     pub fn new(search: &'a Search, layout: &'a Layout, protected: &'a BTreeSet<u16>, names: &Names) -> Contexts<'a> {
         let called = search.traces.values().flat_map(|trace| trace.frames.iter().map(|frame| frame.function));
         let functions = called.chain(names.functions()).collect();
-        let mut contexts = Contexts { search, layout, protected, functions, waiting: BTreeSet::new() };
+        let called = layout.called.iter().flat_map(|name| names.find(name));
+        let called = called.filter(|function| layout.code(*function).is_none()).collect();
+        let mut contexts = Contexts { search, layout, protected, functions, called, waiting: BTreeSet::new() };
         let frames = || {
             let frames = |(entry, trace): (&u16, &'a Trace)| {
                 let entry = *entry;
@@ -154,7 +164,7 @@ impl<'a> Contexts<'a> {
             ));
         }
 
-        let mut known = BTreeSet::new();
+        let (mut known, mut cures) = (BTreeSet::new(), BTreeSet::new());
         let (mut shared, mut avoidable) = (Vec::new(), None);
         for Conflict { sides, is_shared } in self.conflicts(contexts, nests) {
             let chains = sides.each_ref().map(|(_, chain)| line(chain));
@@ -165,7 +175,9 @@ impl<'a> Contexts<'a> {
                 continue;
             }
             let [a, b] = &functions;
+            let is_rust = sides[0].1.last().is_some_and(|function| self.called.contains(function));
             let (what, but) = match a == b {
+                true if is_rust => (a.clone(), "C passes its arguments at a fixed place"),
                 true => (a.clone(), "its parameters or locals have a fixed place"),
                 false => (format!("{a} and {b}"), "these have parameters or locals at the same place"),
             };
@@ -180,15 +192,15 @@ impl<'a> Contexts<'a> {
             }
             shared.push(format!("{what}, but {but}{sides}"));
             known.insert((functions, takes_turns));
+            // Only a function of C can go on with other values after a switch.
+            cures.insert(match (takes_turns, is_rust) {
+                (true, _) => NO_SWITCH,
+                (false, true) => DECLARE,
+                (false, false) => COMPILE,
+            });
         }
         if let Some(last) = shared.last_mut() {
-            if known.iter().any(|(_, takes_turns)| !takes_turns) {
-                *last += "\nCompile such a function as __reentrant, or call it only in critical sections and add it to \
-                          [interrupts] protected in mcs51.toml";
-            }
-            if known.iter().any(|(_, takes_turns)| *takes_turns) {
-                *last += "\nNo task may switch to another one in such a function";
-            }
+            cures.into_iter().for_each(|cure| *last += cure);
         }
         problems.extend(shared);
         (problems, avoidable)
@@ -435,7 +447,11 @@ impl<'a> Contexts<'a> {
             };
             Some((variable, at?, read.is_some()))
         };
-        places.into_iter().filter_map(site).collect()
+        // Such a function reads its arguments before it calls anything, and C writes them after all other calls. So no
+        // other task goes on between the two. The function stands for the variables.
+        let called = self.called.intersection(steps).filter(|_| scope != Scope::Waiting);
+        let called = called.map(|function| (Variable::Parameter((Memory::Code, *function)), *function, true));
+        places.into_iter().filter_map(site).chain(called).collect()
     }
 }
 
@@ -462,7 +478,7 @@ mod tests {
     use super::*;
     use crate::elf::Chunk;
     use crate::profile::Span;
-    use crate::sdcc::{Memory, Part};
+    use crate::sdcc::Part;
     use crate::stack::calls::Records;
     use crate::stack::machine::Machine;
 
@@ -648,6 +664,53 @@ mod tests {
         let layout = layout(&[(0, true)], &[]);
         assert_eq!(conflicts(&[], &layout, &[calls, jumps, reads]), BTreeSet::from([[0x31, 0x31]]));
         assert_eq!(conflicts(&[0x30], &layout, &[calls, jumps, reads]), BTreeSet::new());
+    }
+
+    #[test]
+    fn a_function_of_rust_with_arguments_from_c() {
+        // lcall 20; sjmp .; 10: lcall 28; reti; 28: ljmp 90
+        let calls: Code = &[(0x00, "12 00 20 80 fe"), (0x10, "12 00 28 32"), (0x28, "02 00 90"), (0x90, "22")];
+        let symbol = |at, name| format!("{at:8x} {at:8x} {:8x}     1 CODE {:24}{name}\n", 1, "");
+        let names = Names::parse(&[symbol(0x60, "_c"), symbol(0x90, "_g")].concat());
+        let part = |mark: &str, outside| Part {
+            section: String::new(),
+            mark: mark.into(),
+            memory: Memory::Code,
+            size: 0x80,
+            is_overlay: false,
+            symbols: Vec::new(),
+            variables: Vec::new(),
+            outside,
+        };
+        let conflicts = |variable: &str, protected: &[u16], code: Code| {
+            let mut layout = Layout::default();
+            layout.add("a.rel", true, &[part("code", vec![(0x21, variable.into())])], |_| Some(0));
+            let records = Records { switches: [(0x40, 2)].into(), ..Records::default() };
+            with(records, &layout, &[calls, code], |search| {
+                search.function(0x10).unwrap();
+                let protected = protected.iter().copied().collect();
+                let contexts = Contexts::new(search, &layout, &protected, &names);
+                let found = |second| {
+                    let conflicts = contexts.conflicts(&[context(0x00, false), second], false);
+                    conflicts.into_iter().map(|conflict| conflict.sides.map(|(_, chain)| chain)).collect::<Vec<_>>()
+                };
+                (found(context(0x10, true)), found(context(0x10, false)))
+            })
+        };
+        // lcall 90; ret
+        let direct: Code = &[(0x20, "12 00 90 22")];
+        let sides = [vec![0x00, 0x20, 0x20, 0x90, 0x90], vec![0x10, 0x28, 0x90]];
+        // Tasks change places only elsewhere.
+        assert_eq!(conflicts("_g_PARM_2", &[], direct), (vec![sides], vec![]));
+        assert_eq!(conflicts("_g_PARM_2", &[0x90], direct), (vec![], vec![]));
+        // It has its arguments in registers or on the stack.
+        assert_eq!(conflicts("_h_PARM_2", &[], direct), (vec![], vec![]));
+        // A function of C says itself what it reads: 20: lcall 60; ret; 28: ljmp 60
+        let in_c: Code = &[(0x20, "12 00 60 22"), (0x28, "02 00 60"), (0x60, "22")];
+        assert_eq!(conflicts("_c_PARM_2", &[], in_c), (vec![], vec![]));
+        // 90: lcall 40; ret
+        let waits: Code = &[(0x20, "12 00 90 22"), (0x90, "12 00 40 22"), (0x40, "c5 81 22")];
+        assert!(conflicts("_g_PARM_2", &[], waits).1.is_empty());
     }
 
     #[test]

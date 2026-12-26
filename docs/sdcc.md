@@ -115,7 +115,7 @@ stack. Never take the address of a C function that has more parameters and is no
 compiler then makes a second entrance for it.
 
 A function in Rust with such variables is not reentrant for C: C code that a handler runs and C code that `main` runs
-must not both call it. The linker does not check this. Direct calls in Rust do not use the variables.
+must not both call it. The link fails if they do, see "Contexts". Direct calls in Rust do not use the variables.
 
 ## What becomes of each area
 
@@ -210,6 +210,9 @@ written until it returns, and say so in the profile:
 protected = ["_add"]    # the names of the symbols; what only these functions call counts as protected too
 ```
 
+- The same holds for a function in Rust that C code in both contexts calls, if it has more than one parameter. Declare it
+  as `__reentrant` in C, or use `protected`. Such a function has read its arguments before it does anything else, so
+  tasks may share it, and wait in it.
 - Handlers interrupt the program and the tasks, and other handlers if the program sets priorities. Tasks take turns, so
   between them only the functions count from which a task can go on to another. There `protected` changes nothing.
 - A function that is `__reentrant` finds its locals on the stack through `_bp`, and a switch does not keep that. So the

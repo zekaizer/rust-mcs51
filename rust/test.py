@@ -1747,6 +1747,57 @@ class Sdcc(unittest.TestCase):
         self.assertIn('two contexts can run _part at the same time', message)
         self.assertRegex(message, r'\n *program: .*main.* -> _part\n *interrupt 1: \w+ -> _part\n')
 
+    # Main and a timer call `mix` through C. Main counts its wrong sums.
+    MIXED = """
+        use mcs51::reg51::*;
+        unsafe extern "C" { fn in_main(x: u8) -> u8; fn in_timer(x: u8) -> u8; }
+        #[unsafe(no_mangle)] extern "C" fn mix(a: u8, b: u8) -> u8 { a.wrapping_add(b) }
+        #[unsafe(no_mangle)] static mut OUT: [u8; 2] = [0; 2];
+        #[mcs51::interrupt(TIMER0)]
+        fn tick() { TH0.write(0xfe); unsafe { in_timer(9) }; }
+        #[mcs51::entry]
+        fn main() -> ! {
+            TMOD.write(1); TH0.write(0xfe); TR0.set(); ET0.set();
+            unsafe { EA.set() }
+            let mut wrong = 0u8;
+            for _ in 0..20 { for i in 0..200u8 {
+                if unsafe { in_main(i) } != i.wrapping_add(3) { wrong = wrong.saturating_add(1) }
+            } }
+            unsafe { EA.clear(); (&raw mut OUT).write_volatile([wrong, 1]) }
+            loop {}
+        }"""
+
+    def mixed(self, model, how='', in_main='return mix(x, 3);', profile='', source=MIXED):
+        p = Crate.project(self, source, profile)
+        (p.path / 'part.c').write_text(f"""
+            #include <8052.h>
+            extern unsigned char mix(unsigned char a, unsigned char b) {how};
+            unsigned char in_main(unsigned char x) {{ {in_main} }}
+            unsigned char in_timer(unsigned char x) {{ return mix(x, 100); }}""")
+        (p.path / 'build.rs').write_text(PROFILE_HERE.replace('}\n', """
+            println!("cargo::rustc-link-arg={}/part.rel", env!("CARGO_MANIFEST_DIR"));
+        }\n"""))
+        self.compile(p, 'part.c', f'--model-{model}')
+        return p
+
+    def test_a_function_of_rust_that_two_contexts_call_from_c(self):
+        """C passes the second argument in a variable."""
+        in_rust = self.MIXED.replace('unsafe { in_main(i) }', 'mix(i, 3)').replace('fn in_main(x: u8) -> u8;', '')
+        for model in 'small', 'large':
+            with self.subTest(model):
+                self.assertRegex(self.mixed(model).rejected(),
+                                 r'error: two contexts can run _mix at the same time, but C passes its arguments at a fixed '
+                                 r'place\n *program: .*main.* -> _in_main -> _mix\n *interrupt 1: .* -> _in_timer -> _mix\n'
+                                 r' *Declare such a function as __reentrant in C, or call it only in critical sections and '
+                                 r'add it to \[interrupts\] protected in mcs51\.toml\n')
+            critical = 'unsigned char sum; EA = 0; sum = mix(x, 3); EA = 1; return sum;'
+            for name, options in [
+                    ('reentrant', {'how': '__reentrant'}),
+                    ('protected', {'in_main': critical, 'profile': '[interrupts]\nprotected = ["_mix"]\n'}),
+                    ('main calls it in Rust', {'source': in_rust})]:
+                with self.subTest(name, model=model):
+                    self.assertEqual(self.variable(self.mixed(model, **options).build() / 'app.hex', '_OUT', 2), b'\0\1')
+
     # Main and the task `blink` call `part`, which gives 4 * seen + 6. `pause` switches from one to the other.
     TASKS = """
         use mcs51::task::Task;
@@ -1778,14 +1829,14 @@ class Sdcc(unittest.TestCase):
             for (seen = i = 0; i < 4; i++) seen += t[i];
         }"""
 
-    def tasks(self, body, profile='', source=TASKS, options=()):
+    def tasks(self, body, profile='', source=TASKS, options=(), model='small'):
         p = Crate.project(self, source, profile)
         (p.path / 'part.c').write_text(f'extern void pause(void); __xdata unsigned char seen; void part(void) {body}')
         (p.path / 'build.rs').write_text(PROFILE_HERE.replace('}\n', """
             println!("cargo::rustc-link-arg={}/part.rel", env!("CARGO_MANIFEST_DIR"));
-            println!("cargo::rustc-link-search=%s/small");
+            println!("cargo::rustc-link-search=%s");
             println!("cargo::rustc-link-lib=sdcc");
-        }\n""" % SDCC_LIBRARIES))
+        }\n""" % (SDCC_LIBRARIES / model)))
         self.compile(p, 'part.c', *options)
         return p
 
@@ -1820,6 +1871,16 @@ class Sdcc(unittest.TestCase):
             p = self.tasks('__reentrant { unsigned char n = seen; pause(); seen = 4 * n + 6; }')
             self.assertNotIn('_bp', (p.path / 'part.asm').read_text())
             self.check_tasks(p)
+
+    def test_a_function_of_rust_in_which_tasks_wait(self):
+        """It has read what C passes it before the other task can go on."""
+        waits = '{ extern unsigned char mix(unsigned char a, unsigned char b); seen = mix(seen, seen); }'
+        source = self.TASKS + """
+            #[unsafe(no_mangle)]
+            extern "C" fn mix(a: u8, b: u8) -> u8 { pause(); 3 * a + b + 6 }"""
+        for model in 'small', 'large':
+            with self.subTest(model):
+                self.check_tasks(self.tasks(waits, source=source, options=[f'--model-{model}'], model=model))
 
     def test_a_handler_in_c_that_calls_rust(self):
         """It does not save the registers of Rust."""

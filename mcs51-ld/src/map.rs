@@ -48,12 +48,12 @@ pub fn variables<'a>(map: &'a str, memory: &str) -> Vec<(&'a str, u32)> {
     found
 }
 
-/// The names of functions by address. Code without a symbol has the name of its section.
-pub struct Names(BTreeMap<u32, String>);
+/// The names of functions by address. Code without a symbol has the name of its section. The last one is what messages use.
+pub struct Names(BTreeMap<u32, Vec<String>>);
 
 impl Names {
     pub fn parse(map: &str) -> Names {
-        let mut names = BTreeMap::new();
+        let mut names = BTreeMap::<_, Vec<_>>::new();
         for entry in map.lines().filter_map(entry).filter(|entry| entry.memory == "CODE") {
             let name = match entry.name {
                 // Labels within functions, and what this program adds to objects of SDCC.
@@ -64,14 +64,14 @@ impl Names {
                     None => continue,
                 },
             };
-            names.insert(entry.address, name.to_string());
+            names.entry(entry.address).or_default().push(name.to_string());
         }
         Names(names)
     }
 
     /// The places that have this name.
     pub fn find(&self, name: &str) -> impl Iterator<Item = u16> {
-        self.0.iter().filter(move |(_, other)| *other == name).map(|(address, _)| *address as u16)
+        self.0.iter().filter(move |(_, names)| names.iter().any(|other| other == name)).map(|(at, _)| *at as u16)
     }
 
     /// Where each function with a symbol begins.
@@ -91,7 +91,7 @@ impl Names {
 
     /// The same, and where it begins.
     pub fn before(&self, address: u16) -> Option<(u16, &str)> {
-        self.0.range(..=u32::from(address)).next_back().map(|(start, name)| (*start as u16, &**name))
+        self.0.range(..=u32::from(address)).next_back().map(|(start, names)| (*start as u16, &*names[names.len() - 1]))
     }
 }
 
@@ -108,6 +108,7 @@ mod tests {
        0        0        3     1 CODE                 startup.o:(.mcs51.start.stack)
        3        3        3     1 CODE                 startup.o:(.mcs51.start.main)
        6        6       12     1 CODE                 demo.elf.lto.o:(.text._RNvC4demo5parse)
+       6        6       12     1 CODE                         alias
        6        6       12     1 CODE                         demo::parse::<u8, 3>
       10       10        0     1 CODE                         .L0 
       18       18        3     1 CODE                 delay.o:(.text)
@@ -124,6 +125,9 @@ mod tests {
             (0x1c, "delay"),
         ] {
             assert_eq!(names.at(address), name);
+        }
+        for name in ["demo::parse::<u8, 3>", "alias"] {
+            assert_eq!(names.find(name).collect::<Vec<_>>(), [0x06]);
         }
     }
 

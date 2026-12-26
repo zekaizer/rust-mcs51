@@ -1,6 +1,6 @@
 //! The variables of C in the linked program, for the question whether two functions use the same ones.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use super::object::Part;
 use super::rel::Memory;
@@ -17,6 +17,8 @@ pub struct Layout {
     /// The variables whose address code contains, by the place of that address in CODE. An address in two halves has two
     /// entries.
     addresses: BTreeMap<u16, Place>,
+    /// The functions that code passes arguments to in variables of another object, by their symbols.
+    pub called: BTreeSet<String>,
     /// The variable `_bp`. A function with its locals on the stack finds them through it.
     pub frame_pointer: Option<Place>,
     /// The bytes that several objects share.
@@ -100,6 +102,8 @@ impl Layout {
                     shared.targets.insert(at, Target::Variable(shared.objects.len(), address));
                 }
             }
+            let functions = part.outside.iter().filter(|_| is_code).filter_map(|(_, name)| function(name));
+            self.called.extend(functions.map(String::from));
             if let Some(shared) = self.shared.as_mut().filter(|_| is_code) {
                 let symbols = part.outside.iter().map(|(at, name)| ((start + at) as u16, Target::Symbol(name.clone())));
                 shared.targets.extend(symbols);
