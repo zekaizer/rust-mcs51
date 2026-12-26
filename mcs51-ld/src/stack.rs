@@ -4,8 +4,10 @@
 //! assembly are all alike.
 
 mod calls;
+mod conflicts;
 mod machine;
 mod search;
+mod trace;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::{self, Write};
@@ -14,6 +16,8 @@ use crate::elf::Elf;
 use crate::map::Names;
 use crate::profile::Profile;
 use crate::script;
+use crate::sdcc::Layout;
+use conflicts::Contexts;
 use machine::Machine;
 use search::{Link, Search, Unknown, Why};
 
@@ -39,6 +43,8 @@ impl fmt::Display for Context {
 pub struct Need {
     contexts: BTreeMap<Context, Result<Chain, String>>,
     handlers: Result<Handlers, String>,
+    /// What goes wrong where contexts share functions of C.
+    pub conflicts: Vec<String>,
 }
 
 /// The handlers of interrupts. They run on the stack that is in use when the interrupt comes.
@@ -87,8 +93,8 @@ impl Handlers {
 }
 
 impl Need {
-    /// The error is about what the program says of itself.
-    pub fn of(elf: &Elf, names: &Names, profile: &Profile) -> Result<Need, String> {
+    /// `layout` is that of the objects of SDCC. The error is about what the program says of itself.
+    pub fn of(elf: &Elf, names: &Names, profile: &Profile, layout: &Layout) -> Result<Need, String> {
         let machine = Machine {
             code: &elf.code,
             registers: profile.iram.registers.span(),
@@ -98,18 +104,22 @@ impl Need {
         // Assembly can have a table of functions.
         labels.retain(|label| !names.has(*label));
         let records = calls::read(elf, &labels)?;
-        let mut search = Search::new(machine, elf.entry, &records);
+        let search = |detours| {
+            let mut search = Search::new(machine, elf.entry, &records);
+            search.detours = detours;
+            search.layout = Some(layout).filter(|layout| !layout.is_empty());
+            search
+        };
+        let mut finder = search(BTreeSet::new());
         let chain = |links: Vec<Link>| Chain::new(&links, names);
         let open = |unknown| explain(&unknown, names);
         let detours = script::handlers(elf).map(|(number, vector)| {
-            search.find_detours(vector).map_err(|unknown| format!("interrupt {number}: {}", open(unknown)))
+            finder.find_detours(vector).map_err(|unknown| format!("interrupt {number}: {}", open(unknown)))
         });
         let detours = detours.collect::<Result<Vec<_>, _>>();
         let pairs = detours.iter().flatten().flatten().copied().collect::<BTreeSet<_>>();
-        if !pairs.is_empty() {
-            search = Search::new(machine, elf.entry, &records);
-            search.detours = pairs;
-        }
+        // What a search has found depends on the detours.
+        let mut search = if pairs.is_empty() { finder } else { search(pairs) };
 
         let mut contexts = BTreeMap::from([(Context::Program, search.program().map(chain).map_err(open))]);
         for (name, entry) in &records.tasks {
@@ -150,7 +160,12 @@ impl Need {
             }
             Ok(Handlers { chains, at_once, reason })
         };
-        Ok(Need { handlers: handlers(), contexts })
+        let handlers = handlers();
+        let conflicts = match search.layout {
+            Some(layout) => conflicts(&mut search, layout, elf, names, profile, &handlers),
+            None => Vec::new(),
+        };
+        Ok(Need { contexts, handlers, conflicts })
     }
 
     /// Each context with the bytes that its stack needs, those of the handlers that can run at once included.
@@ -210,6 +225,35 @@ fn priorities(
     (all, format!("one for each priority, as {reason}"))
 }
 
+/// What goes wrong where contexts share functions of C.
+fn conflicts(
+    search: &mut Search,
+    layout: &Layout,
+    elf: &Elf,
+    names: &Names,
+    profile: &Profile,
+    handlers: &Result<Handlers, String>,
+) -> Vec<String> {
+    let context = |name, entry, is_handler| conflicts::Context { name, entry, is_handler };
+    let tasks = search.records.tasks.iter().map(|(name, entry)| context(format!("task {name}"), *entry, false));
+    let mut contexts = vec![context("program".into(), elf.entry, false)];
+    contexts.extend(tasks);
+    let mut called = BTreeSet::new();
+    for (number, vector) in script::handlers(elf) {
+        // The search for the depth ends at the first handler that is not clear.
+        _ = search.function(vector);
+        called.extend(search.interrupts(vector));
+        contexts.push(context(format!("interrupt {number}"), vector, true));
+    }
+    for (name, entry) in search.records.interrupts.iter().filter(|(_, entry)| !called.contains(entry)) {
+        _ = search.function(*entry);
+        contexts.push(context(format!("interrupt {name}"), *entry, true));
+    }
+    let protected = profile.interrupts.protected.iter().flat_map(|name| names.find(name)).collect();
+    let nests = handlers.as_ref().map_or(true, |handlers| handlers.at_once > 1);
+    Contexts::new(search, layout, &protected).problems(&contexts, nests, names)
+}
+
 fn explain(unknown: &Unknown, names: &Names) -> String {
     let at = unknown.at;
     let path = unknown.path.iter().map(|function| names.at(*function)).collect::<Vec<_>>();
@@ -247,6 +291,7 @@ fn explain(unknown: &Unknown, names: &Names) -> String {
 mod tests {
     use super::*;
     use crate::elf::{Chunk, Section};
+    use crate::sdcc::{Memory, Part};
 
     const MAP: &str = "
        0        0        3     1 CODE                 startup.o:(.mcs51.start.stack)
@@ -295,7 +340,7 @@ mod tests {
         let calls =
             records.iter().flat_map(|(address, text)| [&[*address, 0], text.as_bytes(), &[0]].concat()).collect();
         let elf = Elf { code, sections, calls, ..Elf::default() };
-        Need::of(&elf, &Names::parse(MAP), &Profile::parse(profile).unwrap()).unwrap()
+        Need::of(&elf, &Names::parse(MAP), &Profile::parse(profile).unwrap(), &Layout::default()).unwrap()
     }
 
     /// The bytes for each context, by its name.
@@ -305,6 +350,44 @@ mod tests {
 
     fn program(need: &Need) -> Result<u32, &str> {
         need.stacks().next().unwrap().1
+    }
+
+    #[test]
+    fn contexts_that_share_a_function_of_c() {
+        let map = "
+      10       10        5     1 CODE                 0-c.o:(.text.c.CSEG)
+      10       10        5     1 CODE                         _add
+      20       20        4     1 CODE                 app.o:(.text.tick)
+      20       20        4     1 CODE                         tick
+";
+        let chunk = |address, bytes: &[u8]| Chunk { address, bytes: bytes.to_vec() };
+        let elf = Elf {
+            code: vec![
+                chunk(0x00, &[0x12, 0x00, 0x10, 0x80, 0xfe]), // lcall 10; sjmp .
+                chunk(0x10, &[0x8f, 0x50, 0xe5, 0x50, 0x22]), // mov 50, r7; mov a, 50; ret
+                chunk(0x20, &[0x12, 0x00, 0x10, 0x32]),       // lcall 10; reti
+            ],
+            sections: vec![Section { name: ".vector.1".into(), address: 0x20, size: 3 }],
+            ..Elf::default()
+        };
+        let part = |mark: &str, memory, size| Part {
+            mark: mark.into(),
+            memory,
+            size,
+            is_overlay: false,
+            symbols: Vec::new(),
+            variables: Vec::new(),
+        };
+        let mut layout = Layout::default();
+        let parts = [part("code", Memory::Code, 5), part("data", Memory::Data, 1)];
+        layout.add("c.rel", true, &parts, |mark| Some(if mark == "code" { 0x10 } else { 0x50 }));
+        let conflicts = |profile: &str| {
+            Need::of(&elf, &Names::parse(map), &Profile::parse(profile).unwrap(), &layout).unwrap().conflicts
+        };
+        let [conflict] = &conflicts("")[..] else { panic!("{:?}", conflicts("")) };
+        assert!(conflict.starts_with("two contexts can run _add at the same time"), "{conflict}");
+        assert!(conflict.contains("\n  interrupt 1: tick -> _add\n"), "{conflict}");
+        assert_eq!(conflicts("[interrupts]\nprotected = ['_add']"), <[&str; 0]>::default());
     }
 
     const PUSHES: [u8; 5] = [0xc0, 0xe0, 0xd0, 0xe0, 0x22];

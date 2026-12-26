@@ -3,6 +3,8 @@
 
 use std::collections::BTreeMap;
 
+use crate::sdcc::MARK;
+
 /// A line of the map about a part of the program.
 struct Entry<'a> {
     address: u32,
@@ -54,8 +56,8 @@ impl Names {
         let mut names = BTreeMap::new();
         for entry in map.lines().filter_map(entry).filter(|entry| entry.memory == "CODE") {
             let name = match entry.name {
-                // Labels within functions.
-                Name::Symbol(symbol) if symbol.starts_with(".L") => continue,
+                // Labels within functions, and what this program adds to objects of SDCC.
+                Name::Symbol(symbol) if symbol.starts_with(".L") || symbol.starts_with(MARK) => continue,
                 Name::Symbol(symbol) => symbol,
                 Name::Input(input) => match input.rsplit_once(":(") {
                     Some((_, section)) => section.trim_end_matches(')'),
@@ -67,6 +69,11 @@ impl Names {
         Names(names)
     }
 
+    /// The places that have this name.
+    pub fn find(&self, name: &str) -> impl Iterator<Item = u16> {
+        self.0.iter().filter(move |(_, other)| *other == name).map(|(address, _)| *address as u16)
+    }
+
     /// Whether something with a name begins at `address`.
     pub fn has(&self, address: u16) -> bool {
         self.0.contains_key(&address.into())
@@ -74,7 +81,12 @@ impl Names {
 
     /// The function with the instruction at `address`.
     pub fn at(&self, address: u16) -> &str {
-        self.0.range(..=u32::from(address)).next_back().map_or("?", |(_, name)| name)
+        self.before(address).map_or("?", |(_, name)| name)
+    }
+
+    /// The same, and where it begins.
+    pub fn before(&self, address: u16) -> Option<(u16, &str)> {
+        self.0.range(..=u32::from(address)).next_back().map(|(start, name)| (*start as u16, &**name))
     }
 }
 

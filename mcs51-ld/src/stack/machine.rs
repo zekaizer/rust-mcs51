@@ -168,6 +168,13 @@ impl Machine<'_> {
         matches!(register, Ok(Some(register)) if self.priority_registers.contains(&register))
     }
 
+    /// Whether the instruction at `at` is a jump, and `next` the one behind it.
+    pub fn goes_over(&self, at: u16, next: u16) -> bool {
+        self.byte(at).is_ok_and(|opcode| {
+            (matches!(opcode, 0x02 | 0x80) || opcode & 0x1f == 0x01) && at.wrapping_add(length(opcode)) == next
+        })
+    }
+
     /// Where a jump goes that takes the halves of its address from one table each. The two tables are next to each
     /// other, so their distance is their size. `None` if they are not: pointers are in one table, half beside half.
     fn split_table(&self, high: u16, low: u16) -> Option<Vec<u16>> {
@@ -245,7 +252,7 @@ impl Machine<'_> {
 }
 
 /// The number of bytes of an instruction.
-fn length(opcode: u8) -> u16 {
+pub fn length(opcode: u8) -> u16 {
     match opcode {
         0x02 | 0x12 | 0x10 | 0x20 | 0x30 | 0x43 | 0x53 | 0x63 | 0x75 | 0x85 | 0x90 | 0xb4..=0xbf | 0xd5 => 3,
         0x24 | 0x34 | 0x44 | 0x54 | 0x64 | 0x74 | 0x94 => 2,
@@ -343,6 +350,17 @@ impl State {
     pub fn called_from(mut self, back: [Byte; 2]) -> State {
         self.stack.extend([0, -1].into_iter().zip(back));
         self
+    }
+
+    /// What DPTR has, if that is known.
+    pub fn dptr(&self) -> Option<u16> {
+        let [high, low] = [DPH, DPL].map(|register| self.read(Place::Direct(register)).value());
+        Some(u16::from_be_bytes([high?, low?]))
+    }
+
+    /// The same for the register of this number.
+    pub fn value(&self, register: u8) -> Option<u8> {
+        self.read(Place::Register(register)).value()
     }
 
     /// The same state at another place of the program.

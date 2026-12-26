@@ -87,6 +87,42 @@ The link computes the depth of the stack for C as it does for Rust, `--stack-aut
 
 What the linker cannot follow is an error that says where. `[stack] size` in the profile replaces the computation.
 
+## Contexts
+
+A function in C that is not `__reentrant` has its parameters after the first one, and locals, at fixed places. The link
+fails if a context (`docs/contexts.md`) can interrupt it there and runs it as well, or runs another function that has
+its own at the same place in `OSEG`:
+
+```
+error: two contexts can run _add at the same time, but its parameters or locals have a fixed place
+  program: _main -> _add
+  interrupt 1: _timer -> _add
+```
+
+Compile the function as `__reentrant`, or call it only while interrupts are off, from before the first parameter is
+written until it returns, and say so in the profile:
+
+```toml
+[interrupts]
+protected = ["_add"]    # the names of the symbols; what only these functions call counts as protected too
+```
+
+- Handlers interrupt the program and the tasks, and other handlers if the program sets priorities. Tasks take turns, so
+  between them only the functions count from which a task can go on to another.
+- This holds for the libraries of SDCC too. Those in its folders `*-stack-auto` are for objects compiled with
+  `--stack-auto`.
+- The linker does not know when interrupts are on. A function that `main` calls before it turns them on, and a handler
+  later, is an error until it is `protected`.
+- An object does not name `static` functions. The message gives the address of one instead, and `protected` cannot name
+  it: leave out `static`.
+- Nor does it name `static` variables. The linker takes one for a local if the function always writes it before it reads
+  it, or passes its address on. If two contexts may really do that, use `protected`, or declare the variable outside of
+  the function without `static`.
+- What the linker cannot follow for the depth of the stack, it does not check here either.
+
+The link also fails if a handler in C gets to Rust, as it does not save the virtual registers. Write such a handler in
+Rust and call the C code from there. `protected` does not change this.
+
 ## Fixed addresses in CODE and XDATA
 
 The linker does not move other things out of the way. Leave a hole in the profile:
@@ -114,11 +150,8 @@ member. Not supported are
 
 ## What the linker does not check
 
-Nothing warns about these things. The first two will become errors (ADR 0006); an object file does not say the others.
+Nothing warns about these things, as an object file does not say them.
 
-- **A C function that two contexts call**, such as `main` and a handler (`docs/contexts.md`). Its locals and its
-  parameters after the first one have fixed places unless it is `__reentrant`. This also holds for the libraries of SDCC.
-- **A handler in C that calls Rust.** It does not save the virtual registers.
 - **Variables without an initial value at a fixed address.** The file has only a number, as for a register. Leave a hole
   for them in `[iram]` or `[xdata]`. The startup code does not clear them.
 - **`--stack-auto`.** It changes where a function finds its parameters after the first one. Caller and function need the

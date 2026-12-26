@@ -29,11 +29,33 @@ pub struct Facts {
     pub numbers: Vec<(String, u32)>,
     /// Symbols of other objects that it uses.
     pub uses: Vec<String>,
+    /// It comes from a C compiler, not from an assembler.
+    pub is_c: bool,
+    /// The sections, in the order of the ELF file.
+    pub parts: Vec<Part>,
+}
+
+/// What the file says about the variables in a section and in its code.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Part {
+    /// The symbol at its beginning.
+    pub mark: String,
+    pub memory: Memory,
+    pub size: u32,
+    /// Functions that do not call each other have their parameters and locals at the same places.
+    pub is_overlay: bool,
+    /// The places of the symbols that other objects can use, and whether each is the parameter of a function.
+    pub symbols: Vec<(u32, bool)>,
+    /// Where the address of a variable of this object is, or a half of it: the part with the variable, and its place there.
+    pub variables: Vec<(u32, usize, u32)>,
 }
 
 /// Symbols for the shared byte: its address, and that of its first bit.
 pub const BIT_BANK: &str = "__mcs51_bit_bank";
 pub const BIT_BANK_BITS: &str = "__mcs51_bit_bank_bits";
+
+/// The names of the symbols at the beginning of each section begin with this.
+pub const MARK: &str = "__mcs51_sdcc_";
 
 /// `file` is what messages call the object, and `number` tells it from all others.
 pub fn convert(module: &Module, file: &str, number: usize) -> Result<Object, Problem> {
@@ -42,10 +64,12 @@ pub fn convert(module: &Module, file: &str, number: usize) -> Result<Object, Pro
     let name = name.replace(|c: char| !c.is_ascii_alphanumeric(), "_");
     let mut converter = Converter { module, name, number, facts: Facts::default(), pieces: vec![], has_main: false };
     let flags = converter.options()?;
+    converter.facts.is_c = flags != 0;
     for (index, area) in module.areas.iter().enumerate() {
         converter.area(index).map_err(|text| Problem { line: area.line, text })?;
     }
     let table = converter.symbols(file)?;
+    converter.facts.parts = (0..converter.pieces.len()).map(|index| converter.part(index)).collect();
     let pieces = converter.pieces.iter();
     let sections = pieces.map(|piece| converter.section(piece, &table)).collect::<Result<Vec<_>, _>>()?;
     Ok(Object { sections, symbols: table.symbols, flags, facts: converter.facts })
@@ -282,6 +306,7 @@ impl Converter<'_> {
     fn symbols(&mut self, file: &str) -> Result<Table, Problem> {
         let mut symbols = vec![elf::Symbol::file(file)];
         symbols.extend((0..self.pieces.len()).map(elf::Symbol::section));
+        symbols.extend((0..self.pieces.len()).map(|section| elf::Symbol::mark(&self.mark(section), section)));
         let mut by_index = Vec::new();
         let defined = |this: &Self, name: &str, section: usize, at| {
             let is_function = this.pieces[section].flags & EXECUTE != 0;
@@ -330,6 +355,44 @@ impl Converter<'_> {
             symbols.extend([BIT_BANK, BIT_BANK_BITS].map(elf::Symbol::outside));
         }
         Ok(Table { symbols, by_index, bit_bank })
+    }
+
+    /// The name of a symbol that no other object has.
+    fn mark(&self, section: usize) -> String {
+        format!("{MARK}{}_{section}", self.number)
+    }
+
+    fn part(&self, index: usize) -> Part {
+        let piece = &self.pieces[index];
+        let area = &self.module.areas[piece.area];
+        // Two symbols are the same place: `main` and `_main`.
+        let symbols = self.module.symbols.iter().filter(|s| !is_debug(s)).filter_map(|s| match s.place {
+            Place::Area(area, address) => {
+                let (_, at) = self.find(area, address).filter(|(section, _)| *section == index)?;
+                Some((at, is_parameter(&s.name)))
+            }
+            _ => None,
+        });
+        let variables = self.relocations(piece).flat_map(|relocation| {
+            let (area, offset) = match relocation.target {
+                Target::Area(area) => (area, 0),
+                Target::Symbol(symbol) => match self.module.symbols[symbol].place {
+                    Place::Area(area, offset) => (area, offset as i32),
+                    _ => return None,
+                },
+            };
+            let (section, at) = self.find(area, u32::try_from(offset + relocation.addend).ok()?)?;
+            let is_ram = self.pieces[section].flags & EXECUTE == 0;
+            is_ram.then_some((relocation.offset - piece.range.start, section, at))
+        });
+        Part {
+            mark: self.mark(index),
+            memory: area.memory,
+            size: piece.range.end - piece.range.start,
+            is_overlay: area.overlay,
+            symbols: symbols.collect(),
+            variables: variables.collect(),
+        }
     }
 
     fn relocations(&self, piece: &Piece) -> impl Iterator<Item = &Relocation> {
@@ -444,6 +507,11 @@ impl Converter<'_> {
     }
 }
 
+/// SDCC calls the parameters of `f` after the first one `_f_PARM_2` and so on.
+fn is_parameter(symbol: &str) -> bool {
+    symbol.rsplit_once("_PARM_").is_some_and(|(_, number)| number.parse::<u8>().is_ok())
+}
+
 /// `sdcc --debug` describes the source in symbols such as `G$main$0$0`. No name in C has this character.
 fn is_debug(symbol: &Symbol) -> bool {
     symbol.name.contains('$')
@@ -521,6 +589,7 @@ mod tests {
         let object = converted(&["S _P1 Def000090"], &areas, &[]);
         assert!(object.sections.is_empty());
         let facts = Facts {
+            is_c: true,
             banks: vec![0, 2],
             bit_bank: true,
             internal: vec![Span::new(0x40, 0x42)],
@@ -617,7 +686,7 @@ mod tests {
         let sections = object.sections.iter().map(|s| (&*s.name, s.size, s.align)).collect::<Vec<_>>();
         assert_eq!(sections, [(".mcs51.vector.1", 3, 1), (".text.a_b.HOME", 3, 8), (".text.a_b.CSEG", 2, 1)]);
         assert_eq!(relocations(&object, ".mcs51.vector.1"), [(elf::R_16_BE, 1, ".text.a_b.CSEG", 1)]);
-        let symbols = object.symbols[4..].iter().map(elf::Symbol::name).collect::<Vec<_>>();
+        let symbols = object.symbols[7..].iter().map(elf::Symbol::name).collect::<Vec<_>>();
         assert_eq!(symbols, ["__sdcc_program_startup", "main", "_main", "_isr"]);
         assert_eq!(object.facts.uses, <[&str; 0]>::default());
     }

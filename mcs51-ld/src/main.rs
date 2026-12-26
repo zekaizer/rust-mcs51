@@ -29,7 +29,7 @@ use elf::Elf;
 use map::Names;
 use profile::{Profile, Ram};
 use report::Usage;
-use sdcc::{FIXED_CODE, Objects, Places};
+use sdcc::{FIXED_CODE, Layout, Objects, Places};
 use stack::{Context, Need};
 
 const PROFILE: &str = "mcs51.toml";
@@ -137,7 +137,7 @@ fn run_linker(
             startup = script::startup(profile);
             continue;
         }
-        let need = Need::of(&elf, &names(output)?, profile)?;
+        let need = Need::of(&elf, &names(output)?, profile, &objects.layout(&elf)?)?;
 
         let all = startup.len();
         startup.retain(|step| step.is_needed(&elf));
@@ -183,7 +183,7 @@ fn grow_stacks(tasks: &mut BTreeMap<String, u32>, need: &Need, elf: &Elf, profil
 fn print_stack(file: &Path, directories: &[String]) -> Result<(), String> {
     let (profile, _) = find_profile(values(directories, "-L"))?;
     let elf = Elf::parse(&read(file)?).ok_or("this is not a 32-bit ELF file")?;
-    let need = Need::of(&elf, &names(file)?, &profile)?;
+    let need = Need::of(&elf, &names(file)?, &profile, &Layout::default())?;
     let mut unknown = Vec::new();
     for (context, bytes) in need.stacks() {
         match bytes {
@@ -225,8 +225,9 @@ fn finish(profile: &Profile, elf: &Elf, need: Need, output: &Path) -> Result<(),
     if let Some(s) = elf.sections.iter().find(|s| !script::has_place_for(&s.name)) {
         return Err(format!("the profile gives no place to the section {} ({} bytes)", s.name, s.size));
     }
+    let mut problems = need.conflicts.clone();
     let usage = Usage::of(elf, profile, need);
-    let problems = usage.over_budget(profile).into_iter().chain(usage.stack_problems(profile)).collect::<Vec<_>>();
+    problems.extend(usage.over_budget(profile).into_iter().chain(usage.stack_problems(profile)));
     if !problems.is_empty() {
         return Err(problems.join("\nerror: "));
     }

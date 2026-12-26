@@ -24,7 +24,8 @@ pub struct Elf {
     pub entry: u16,
     /// The functions whose address the program uses for more than a call or a jump, as our `ld.lld` marks them.
     pub address_taken: Vec<u16>,
-    /// The symbols of the linker script and of the runtime library, whose names begin with `__mcs51_`.
+    /// The symbols of the linker script, of the runtime library and at the sections of SDCC, whose names begin with
+    /// `__mcs51_`.
     pub symbols: BTreeMap<String, u32>,
     /// What the compiler says about calls through pointers, see [`crate::stack`].
     pub calls: Vec<u8>,

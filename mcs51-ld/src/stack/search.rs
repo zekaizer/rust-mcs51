@@ -7,6 +7,8 @@ use std::rc::Rc;
 use super::calls::Records;
 use super::machine::Byte::{ReturnAddress, Stacked};
 use super::machine::{Byte, Caller, Machine, Next, State};
+use super::trace::{Callee, Trace};
+use crate::sdcc::Layout;
 
 /// Bytes that a call and an interrupt put on the stack.
 const RETURN_ADDRESS: i16 = 2;
@@ -112,12 +114,14 @@ struct Peak {
 
 /// A call that a walk follows with the values of the caller, instead of taking what is known of the function.
 #[derive(Clone, PartialEq, Eq, Hash)]
-struct Call {
-    function: u16,
+pub struct Call {
+    pub function: u16,
     at: u16,
     /// SP before the return address.
     sp: i16,
     back: u16,
+    /// It goes over a jump that `back` has. So it only puts that address on the stack, and `function` is none.
+    pub is_address: bool,
 }
 
 /// The return address of a function that nobody knows, high and low.
@@ -139,12 +143,16 @@ pub struct Search<'a> {
     program: u16,
     /// The program gives the stack pointer a fixed value at its start.
     has_place: bool,
-    records: &'a Records,
+    pub records: &'a Records,
     /// An instruction that sets the priority of an interrupt. What follows the place where a search ended without an
     /// answer is not known.
     pub sets_priority: Option<u16>,
     /// A switch goes where nothing can follow it.
     pub has_lost_switch: bool,
+    /// The variables of C. `None` if nobody asks who uses them.
+    pub layout: Option<&'a Layout>,
+    /// What the walks went through, by where they began. A walk without an answer has a part of it.
+    pub traces: HashMap<u16, Trace>,
     /// The functions that are done.
     functions: HashMap<u16, Result<Rc<Function>, Unknown>>,
     /// The functions that wait for one that they call, the outermost first.
@@ -164,6 +172,8 @@ impl<'a> Search<'a> {
             records,
             sets_priority: None,
             has_lost_switch: false,
+            layout: None,
+            traces: HashMap::new(),
             functions: HashMap::new(),
             open: Vec::new(),
             detours: BTreeSet::new(),
@@ -328,8 +338,16 @@ impl<'a> Search<'a> {
     /// The same if the return address is `back`.
     fn walk_from(&mut self, entry: u16, kind: Kind, back: [Byte; 2]) -> Result<Function, Unknown> {
         self.open.push(entry);
-        let result = Walk::new(entry, self, kind, back, false).run(self).or_else(|unknown| match unknown.why {
-            why if why.depends_on_caller() => Walk::new(entry, self, kind, back, true).run(self).map_err(|_| unknown),
+        let mut attempt = |is_detailed| {
+            let mut walk = Walk::new(entry, self, kind, back, is_detailed);
+            let result = walk.run(self);
+            if back == FROM_ANYWHERE {
+                self.traces.insert(entry, std::mem::take(&mut walk.trace));
+            }
+            result.map(|()| Function::from(walk))
+        };
+        let result = attempt(false).or_else(|unknown| match unknown.why {
+            why if why.depends_on_caller() => attempt(true).map_err(|_| unknown),
             _ => Err(unknown),
         });
         self.open.pop();
@@ -363,6 +381,22 @@ struct Walk {
     ends_in_reti: bool,
     lets_in: Option<u16>,
     detour: Option<Detour>,
+    trace: Trace,
+}
+
+impl From<Walk> for Function {
+    fn from(walk: Walk) -> Function {
+        Function {
+            peak: walk.peak,
+            ends: walk.ends,
+            interrupts: walk.interrupts,
+            has_place: walk.start.is_some(),
+            restart: walk.restart,
+            ends_in_reti: walk.ends_in_reti,
+            lets_in: walk.lets_in,
+            detour: walk.detour,
+        }
+    }
 }
 
 impl Walk {
@@ -383,14 +417,19 @@ impl Walk {
             ends_in_reti: false,
             lets_in: None,
             detour: None,
+            trace: Trace::default(),
         }
     }
 
-    fn run(mut self, search: &mut Search) -> Result<Function, Unknown> {
+    fn run(&mut self, search: &mut Search) -> Result<(), Unknown> {
         let mut patience = PATIENCE;
         while let Some((mut state, calls)) = self.waiting.pop() {
+            let frame = search.layout.map(|layout| (self.trace.frame(self.entry, &calls), layout));
             loop {
                 let (at, mut height) = (state.pc, state.sp);
+                if let Some((frame, layout)) = frame {
+                    self.trace.frames[frame].visit(&state, &search.machine, layout);
+                }
                 search.note_priority(at);
                 let unknown = |why| Unknown { why, at, path: path(search, &calls) };
                 patience = patience.checked_sub(1).ok_or_else(|| unknown(Why::Patience))?;
@@ -398,6 +437,7 @@ impl Walk {
                     self.interrupts.insert(at);
                 }
                 for (_, to) in search.detours.range((at, 0)..=(at, u16::MAX)) {
+                    self.note_step(search, at, *to, &calls);
                     self.go(at, state.moved_to(*to), calls.clone());
                 }
                 if let Some(bytes) = search.records.switches.get(&at) {
@@ -429,9 +469,13 @@ impl Walk {
                     self.reach(height.max(state.sp), at, &calls, None);
                 }
                 match next {
-                    Next::On => continue,
+                    Next::On => {
+                        self.note_step(search, at, state.pc, &calls);
+                        continue;
+                    }
                     Next::To(targets) => {
                         for pc in targets {
+                            self.note_step(search, at, pc, &calls);
                             self.go(at, state.moved_to(pc), calls.clone());
                         }
                     }
@@ -446,16 +490,22 @@ impl Walk {
                 break;
             }
         }
-        Ok(Function {
-            peak: self.peak,
-            ends: self.ends,
-            interrupts: self.interrupts,
-            has_place: self.start.is_some(),
-            restart: self.restart,
-            ends_in_reti: self.ends_in_reti,
-            lets_in: self.lets_in,
-            detour: self.detour,
-        })
+        Ok(())
+    }
+
+    /// Notes that the program can go from `at` to `next` within the function of `calls`.
+    fn note_step(&mut self, search: &Search, at: u16, next: u16, calls: &[Call]) {
+        if search.layout.is_some() {
+            let frame = self.trace.frame(self.entry, calls);
+            self.trace.frames[frame].follow(at, next);
+        }
+    }
+
+    fn note_call(&mut self, search: &Search, at: u16, calls: &[Call], callee: Callee) {
+        if search.layout.is_some() {
+            let frame = self.trace.frame(self.entry, calls);
+            self.trace.frames[frame].calls.insert((at, callee));
+        }
     }
 
     /// Goes through each of the functions that a call through a pointer can reach.
@@ -491,12 +541,15 @@ impl Walk {
         let mut path = path(search, calls);
         if let Some(first) = path.iter().position(|open| *open == function) {
             path.push(function);
+            self.note_call(search, at, calls, Callee::Function(function));
             return Err(Unknown { why: Why::Recursion, at, path: path.split_off(first) });
         }
 
-        if !self.is_detailed {
+        let is_address = search.layout.is_some() && search.machine.goes_over(state.pc, function);
+        if !self.is_detailed && !is_address {
             match search.summary(function) {
                 Ok(known) if known.detour.is_none() => {
+                    self.note_call(search, at, calls, Callee::Function(function));
                     self.restart = self.restart.or(known.restart);
                     self.interrupts.extend(&known.interrupts);
                     self.lets_in = self.lets_in.or(known.lets_in).or(known.ends_in_reti.then_some(at));
@@ -507,13 +560,23 @@ impl Walk {
                     }
                     return Ok(());
                 }
-                Err(unknown) if !unknown.why.depends_on_caller() => return Err(unknown),
+                Err(unknown) if !unknown.why.depends_on_caller() => {
+                    self.note_call(search, at, calls, Callee::Function(function));
+                    return Err(unknown);
+                }
                 // Only its caller knows where it goes.
                 Ok(_) | Err(_) => {}
             }
         }
+        let caller = calls;
         let mut calls = calls.to_vec();
-        calls.push(Call { function, at, sp, back: state.pc });
+        calls.push(Call { function, at, sp, back: state.pc, is_address });
+        if is_address {
+            self.note_step(search, at, function, &calls);
+        } else if search.layout.is_some() {
+            let callee = Callee::Frame(self.trace.frame(self.entry, &calls));
+            self.note_call(search, at, caller, callee);
+        }
         self.reach(state.sp, function, &calls, None);
         self.go(at, state.moved_to(function), calls);
         Ok(())
@@ -576,7 +639,10 @@ impl Walk {
             self.lets_in = self.lets_in.or(is_reti.then_some(at));
             state.pc = u16::from_be_bytes([high, low]);
             let returned = calls.iter().rposition(|call| call.back == state.pc).unwrap_or(calls.len());
-            self.go(at, state, calls[..returned].to_vec());
+            let (rest, done) = calls.split_at(returned);
+            let from = done.iter().find(|call| !call.is_address).map_or(at, |call| call.at);
+            self.note_step(search, from, state.pc, rest);
+            self.go(at, state, rest.to_vec());
         } else if !is_reti && search.is_pointer(to) {
             self.enter_unlisted(search, at, &state, calls)?;
         } else {

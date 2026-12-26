@@ -1247,6 +1247,77 @@ class Sdcc(unittest.TestCase):
                     highest = re.search(r'highest sp=(0x..)', r.stderr)[1]
                     self.assertEqual(int(highest, 16) + 1 - int(stack[1], 16), int(stack[2]))
 
+    # A timer calls the same function as `main`.
+    SHARED = """
+        #include <8052.h>
+        __xdata unsigned int seen;
+        __xdata unsigned int other;
+        %s
+        void timer(void) __interrupt(1) { other = add(1, other); }
+        void main(void) {
+            unsigned int sum = 0, i;
+            TMOD = 2; TR0 = 1; ET0 = 1; EA = 1;
+            for (i = 0; i < 100; i++) { %s }
+            EA = 0; seen = sum;
+            while (1);
+        }"""
+    ADD = 'unsigned int add(unsigned char a, unsigned int b) %s { return a + b; }'
+    HINT = 'Compile such a function as __reentrant, or call it only in critical sections and add it to [interrupts] ' \
+           'protected in mcs51.toml\n'
+
+    def test_a_c_function_that_two_contexts_call(self):
+        fixed, call = self.ADD % '', 'sum = add(3, sum);'
+        for model in ['small', 'large']:
+            for name, items, body, profile, message in [
+                    ('fixed places', fixed, call, '',
+                     'error: two contexts can run _add at the same time, but its parameters or locals have a fixed place\n'
+                     '  program: _main -> _add\n  interrupt 1: _timer -> _add\n' + self.HINT),
+                    ('reentrant', self.ADD % '__reentrant', call, '', ''),
+                    ('protected', fixed, 'EA = 0; sum = add(3, sum); EA = 1;', '[interrupts]\nprotected = ["_add"]', ''),
+                    ('a static variable', 'unsigned int add(unsigned char a, unsigned int b) __reentrant\n'
+                     '{ static unsigned char calls; calls++; return a + b; }', call, '', '')]:
+                with self.subTest(f'{name}, {model}'):
+                    p = self.project({'main.c': self.SHARED % (items, body)}, {'mcs51.toml': profile})
+                    self.compile(p, 'main.c', f'--model-{model}')
+                    r = self.link(p, 'main.rel', '-L', SDCC_LIBRARIES / model, '-l', 'mcs51', '-l', 'sdcc')
+                    self.assertEqual(r.stderr, message)
+                    if not message:
+                        self.assertEqual(simulate_symbol(p.path / 'app.hex', '_seen', 2), bytes([300 & 255, 300 >> 8]))
+
+    def test_rust_contexts_in_a_function_of_c(self):
+        """The same for a C function that two contexts in Rust call."""
+        part = """
+            __xdata unsigned char seen;
+            void part(void) { unsigned char i, sum[4]; for (i = 0; i < 4; i++) sum[i] = i; seen = sum[seen & 3]; }"""
+        script = PROFILE_HERE.replace('}\n', """
+            println!("cargo::rustc-link-arg={}/part.rel", env!("CARGO_MANIFEST_DIR"));
+        }\n""")
+        items = """
+            unsafe extern "C" { #[link_name = "_part"] fn part(); }
+            #[mcs51::interrupt(TIMER0)] fn tick() { unsafe { part() } }"""
+        p = self.project({'part.c': part}, {'src/main.rs': program('unsafe { part() } out(0);', items), 'build.rs': script,
+                                            'Cargo.toml': MANIFEST + f'[dependencies]\nmcs51 = {{ path = "{REPO}/mcs51", default-features = false }}\n'})
+        message = p.rejected()
+        self.assertIn('two contexts can run _part at the same time', message)
+        self.assertRegex(message, r'\n *program: .*main.* -> _part\n *interrupt 1: \w+ -> _part\n')
+
+    def test_a_handler_in_c_that_calls_rust(self):
+        """It does not save the registers of Rust."""
+        main = """
+            #include <8052.h>
+            extern void from_rust(void);
+            __xdata unsigned char seen[10];
+            static void called(void) { from_rust(); }
+            void timer(void) __interrupt(1) { called(); }
+            void main(void) { while (1); }"""
+        library = HEAD.replace('#![no_main]\n', '') + self.ITEMS.replace('#[link_name = "_part"] fn part();', '')
+        p = self.project({'main.c': main}, {
+            'Cargo.toml': MANIFEST + '[lib]\ncrate-type = ["staticlib"]\npath = "lib.rs"\n', 'lib.rs': library})
+        r = self.link(p, 'main.rel', p.build() / 'libapp.a', '-L', SDCC_LIBRARIES / 'small', '-l', 'mcs51')
+        self.assertRegex(r.stderr, r'^error: the handler of interrupt 1 is in C and gets to Rust, whose registers it does '
+                                   r'not save: _timer -> a static function in main.rel \(0x\w+\) -> _from_rust\n')
+        self.assertFalse((p.path / 'app.elf').exists())
+
     def test_what_cannot_be_linked_is_an_error(self):
         main = 'extern void part(void); void main(void) { part(); while (1); }\n'
         for part, profile, message in [

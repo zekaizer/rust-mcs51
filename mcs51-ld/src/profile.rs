@@ -88,6 +88,7 @@ pub struct Interrupts {
     step: u16,
     pub priorities: u8,
     priority_registers: Option<Vec<u8>>,
+    pub protected: Vec<String>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Deserialize)]
@@ -175,7 +176,7 @@ impl Default for Startup {
 
 impl Default for Interrupts {
     fn default() -> Interrupts {
-        Interrupts { count: 6, first: None, step: 8, priorities: 2, priority_registers: None }
+        Interrupts { count: 6, first: None, step: 8, priorities: 2, priority_registers: None, protected: Vec::new() }
     }
 }
 

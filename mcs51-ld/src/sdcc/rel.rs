@@ -59,7 +59,7 @@ pub struct Area {
     pub relocations: Vec<Relocation>,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Memory {
     Code,
     /// Internal RAM. The flags do not tell the first 128 bytes from the others.

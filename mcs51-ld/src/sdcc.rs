@@ -6,6 +6,7 @@
 
 mod archive;
 mod elf;
+mod layout;
 mod object;
 mod rel;
 
@@ -20,6 +21,12 @@ use crate::script::{BITS, BSS, DATA, LOCALS};
 use archive::Member;
 use object::Facts;
 use rel::Module;
+
+pub use layout::{Layout, Place, Variable};
+pub use object::MARK;
+#[cfg(test)]
+pub use object::Part;
+pub use rel::Memory;
 
 /// The objects of SDCC on the command line and in its libraries.
 #[derive(Default)]
@@ -155,6 +162,15 @@ impl Objects {
             }
         }
         Ok(())
+    }
+
+    /// Where the sections of the objects are in the linked program.
+    pub fn layout(&self, elf: &Elf) -> Result<Layout, String> {
+        let mut layout = Layout::default();
+        for (name, facts) in self.linked(elf)? {
+            layout.add(name, facts.is_c, &facts.parts, |mark| elf.symbols.get(mark).copied());
+        }
+        Ok(layout)
     }
 
     /// Internal RAM that the linked program needs at places of its own. `profile` is the one without any of these.

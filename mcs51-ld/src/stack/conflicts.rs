@@ -1,0 +1,568 @@
+//! Finds functions of C that two contexts can run at the same time although their parameters or locals have fixed
+//! places, and handlers in C that get to Rust.
+
+use std::collections::btree_map::Entry;
+use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
+
+use super::search::Search;
+use super::trace::{Access, Callee, Frame, Trace};
+use crate::map::Names;
+use crate::sdcc::{Layout, Place, Variable};
+
+/// Code that others can interrupt.
+pub struct Context {
+    /// What messages call it.
+    pub name: String,
+    /// Its first instruction.
+    pub entry: u16,
+    /// It interrupts others, wherever they are. Tasks and the program only take turns, where one calls a switch.
+    pub is_handler: bool,
+}
+
+/// Two contexts that use the same variable.
+#[derive(Debug, PartialEq, Eq)]
+pub struct Conflict {
+    /// Indices of the contexts. For each one the instructions that lead there: a call, the first one of the function that
+    /// it calls, a call in that function or in one that it jumps to, and so on. The last one uses the variable.
+    pub sides: [(usize, Vec<u16>); 2],
+}
+
+/// Everything that a search knows, for the questions below.
+pub struct Contexts<'a> {
+    traces: &'a HashMap<u16, Trace>,
+    layout: &'a Layout,
+    /// The functions that no other context can interrupt.
+    protected: &'a BTreeSet<u16>,
+    /// The frames in which another task can go on.
+    waiting: BTreeSet<Id>,
+}
+
+/// A frame: where its walk began, and its index there.
+type Id = (u16, usize);
+
+/// The frames that a context gets to, each with the call that leads there.
+type Reached = BTreeMap<Id, Option<(Id, u16)>>;
+
+/// The frames of a context, and where they use variables, by function.
+struct Uses {
+    reached: Reached,
+    sites: BTreeMap<Variable, BTreeMap<u16, Site>>,
+}
+
+/// The first instruction in a frame that reads a variable, or the first one that writes it if none reads it.
+#[derive(Clone, Copy)]
+struct Site {
+    frame: Id,
+    at: u16,
+    reads: bool,
+}
+
+/// Which frames and instructions count.
+#[derive(Clone, Copy, PartialEq)]
+enum Scope {
+    /// All of them.
+    Any,
+    /// Those that read what another context can have changed.
+    Interrupted,
+    /// Those of them where another task can go on.
+    Waiting,
+}
+
+impl<'a> Contexts<'a> {
+    pub fn new(search: &'a Search, layout: &'a Layout, protected: &'a BTreeSet<u16>) -> Contexts<'a> {
+        let mut contexts = Contexts { traces: &search.traces, layout, protected, waiting: BTreeSet::new() };
+        let frames = || {
+            let frames = |(entry, trace): (&u16, &'a Trace)| {
+                let entry = *entry;
+                trace.frames.iter().enumerate().map(move |(index, frame)| ((entry, index), frame))
+            };
+            search.traces.iter().flat_map(frames)
+        };
+        loop {
+            let waits = |(id, frame): &(Id, &Frame)| {
+                let is_switch = |at: &u16| search.records.switches.contains_key(at);
+                let mut callees = frame.calls.iter().map(|(_, callee)| target(*id, *callee));
+                frame.steps.keys().any(is_switch)
+                    || callees.any(|callee| is_switch(&callee.0) || contexts.waiting.contains(&callee))
+            };
+            let waiting = frames().filter(waits).map(|(id, _)| id).collect::<BTreeSet<_>>();
+            if waiting.len() == contexts.waiting.len() {
+                return contexts;
+            }
+            contexts.waiting = waiting;
+        }
+    }
+
+    /// What is wrong, in words. `nests` says that a handler can interrupt another one.
+    pub fn problems(&self, contexts: &[Context], nests: bool, names: &Names) -> Vec<String> {
+        let line = |chain: &[u16]| {
+            let mut functions = chain.iter().map(|at| self.name(*at, names)).collect::<Vec<_>>();
+            functions.dedup();
+            functions
+        };
+        let mut problems = Vec::new();
+        for context in contexts.iter().filter(|context| context.is_handler) {
+            if let Some(way) = self.way_to_rust(context.entry) {
+                problems.push(format!(
+                    "the handler of {} is in C and gets to Rust, whose registers it does not save: {}\n\
+                     Write the handler in Rust, and call the rest of the C code from there",
+                    context.name,
+                    line(&way).join(" -> ")
+                ));
+            }
+        }
+
+        let mut known = BTreeSet::new();
+        let mut shared = Vec::new();
+        for Conflict { sides } in self.conflicts(contexts, nests) {
+            let chains = sides.each_ref().map(|(_, chain)| line(chain));
+            let mut functions = chains.each_ref().map(|chain| chain[chain.len() - 1].clone());
+            functions.sort_unstable();
+            if known.contains(&functions) {
+                continue;
+            }
+            let [a, b] = &functions;
+            let what = match a == b {
+                true => format!(
+                    "two contexts can run {a} at the same time, but its parameters or locals have a fixed place"
+                ),
+                false => format!(
+                    "two contexts can run {a} and {b} at the same time, but these have parameters or locals at the same place"
+                ),
+            };
+            let sides = sides.iter().zip(&chains);
+            let sides =
+                sides.map(|((index, _), chain)| format!("\n  {}: {}", contexts[*index].name, chain.join(" -> ")));
+            shared.push(what + &sides.collect::<String>());
+            known.insert(functions);
+        }
+        if let Some(last) = shared.last_mut() {
+            *last += "\nCompile such a function as __reentrant, or call it only in critical sections and add it to [interrupts] \
+                      protected in mcs51.toml";
+        }
+        problems.extend(shared);
+        problems
+    }
+
+    /// The function with the instruction at `at`. An object of SDCC has no symbol for one that is `static`.
+    fn name(&self, at: u16, names: &Names) -> String {
+        let (start, name) = names.before(at).unwrap_or((0, "?"));
+        let functions = self.traces.values().flat_map(|trace| trace.frames.iter().map(|frame| frame.function));
+        let function = functions.filter(|function| (start..=at).contains(function)).max();
+        match (function, self.layout.code(at)) {
+            (Some(function), Some(code)) if function > start || name.starts_with('.') => {
+                let object = code.object.rsplit('/').next().unwrap_or_default();
+                format!("a static function in {object} ({function:#06x})")
+            }
+            _ => name.into(),
+        }
+    }
+
+    /// Two contexts that use the same variable, for each function that both of them run. If they run different ones with an
+    /// overlay, that is one conflict. `nests` says that a handler can interrupt another one.
+    pub fn conflicts(&self, contexts: &[Context], nests: bool) -> Vec<Conflict> {
+        let uses = |scope| contexts.iter().map(|context| self.uses(context.entry, scope)).collect::<Vec<_>>();
+        let [any, interrupted, waiting] = [Scope::Any, Scope::Interrupted, Scope::Waiting].map(uses);
+        let mut conflicts = Vec::new();
+        for (first, one) in contexts.iter().enumerate() {
+            for (second, other) in contexts.iter().enumerate().filter(|(second, _)| *second != first) {
+                // The first one is where the second one takes over.
+                let victims = match (one.is_handler, other.is_handler) {
+                    (false, false) => &waiting[first],
+                    (false, true) => &interrupted[first],
+                    (true, true) if nests => &interrupted[first],
+                    (true, _) => continue,
+                };
+                for (variable, sites) in &victims.sites {
+                    let Some(others) = any[second].sites.get(variable) else { continue };
+                    let shared = sites.iter().filter_map(|(function, site)| Some((site, others.get(function)?)));
+                    let mut pairs = shared.collect::<Vec<_>>();
+                    if pairs.is_empty() && matches!(variable, Variable::Overlay(_)) {
+                        // One of the other pairs is enough: there can be many, and the cure is the same.
+                        // Who only writes a parameter has passed it to the function that has it.
+                        let other = others.values().find(|site| site.reads).or(others.values().next());
+                        pairs.extend(sites.values().next().zip(other));
+                    }
+                    conflicts.extend(pairs.into_iter().map(|(site, other)| {
+                        let mut sides = [
+                            (first, self.chain(&victims.reached, site.frame, site.at)),
+                            (second, self.chain(&any[second].reached, other.frame, other.at)),
+                        ];
+                        sides.sort_unstable();
+                        Conflict { sides }
+                    }));
+                }
+            }
+        }
+        conflicts
+    }
+
+    /// Where the handler at `entry` gets to code that is not from SDCC, if the handler itself is in C. The instructions
+    /// are as in [`Conflict`].
+    pub fn way_to_rust(&self, entry: u16) -> Option<Vec<u16>> {
+        let (reached, order) = self.reach(entry, &BTreeSet::new());
+        let first = &self.frame((entry, 0))?.steps;
+        let is_rust = |at: &u16| self.layout.code(*at).is_none();
+        // The vector can come from Rust. It has a jump to the handler.
+        let handler = first.get(&entry)?.next.first().filter(|_| is_rust(&entry)).unwrap_or(&entry);
+        if !self.layout.code(*handler)?.is_c {
+            return None;
+        }
+        order.iter().find_map(|id| {
+            let at = *self.steps(*id, &BTreeSet::new()).iter().find(|at| is_rust(at) && **at != entry)?;
+            Some(self.chain(&reached, *id, at))
+        })
+    }
+
+    /// The way to an instruction in a frame, as in [`Conflict`].
+    fn chain(&self, reached: &Reached, mut id: Id, at: u16) -> Vec<u16> {
+        let mut chain = vec![at];
+        while let Some(Some((caller, at))) = reached.get(&id) {
+            chain.extend(self.frame(id).map(|frame| frame.function));
+            chain.push(*at);
+            id = *caller;
+        }
+        chain.reverse();
+        chain
+    }
+
+    fn frame(&self, (entry, index): Id) -> Option<&Frame> {
+        self.traces.get(&entry)?.frames.get(index)
+    }
+
+    /// The instructions of a frame, without the functions that it jumps to if they are among `leave_out`.
+    fn steps(&self, id: Id, leave_out: &BTreeSet<u16>) -> BTreeSet<u16> {
+        let Some(frame) = self.frame(id) else { return BTreeSet::new() };
+        let mut found = BTreeSet::from([frame.function]);
+        let mut waiting = vec![frame.function];
+        while let Some(at) = waiting.pop() {
+            let next = frame.steps.get(&at).into_iter().flat_map(|step| &step.next);
+            waiting.extend(next.filter(|next| !leave_out.contains(next) && found.insert(**next)));
+        }
+        found
+    }
+
+    /// The frames that run from `entry` on, and their order by the number of calls.
+    fn reach(&self, entry: u16, leave_out: &BTreeSet<u16>) -> (Reached, Vec<Id>) {
+        let (mut reached, mut order) = (Reached::from([((entry, 0), None)]), Vec::new());
+        let mut waiting = VecDeque::from([(entry, 0)]);
+        while let Some(id) = waiting.pop_front() {
+            let Some(frame) = self.frame(id) else { continue };
+            order.push(id);
+            let steps = self.steps(id, leave_out);
+            for (at, callee) in frame.calls.iter().filter(|(at, _)| steps.contains(at)) {
+                let callee = target(id, *callee);
+                let is_left_out = self.frame(callee).is_some_and(|frame| leave_out.contains(&frame.function));
+                if let Entry::Vacant(place) = reached.entry(callee)
+                    && !is_left_out
+                {
+                    place.insert(Some((id, *at)));
+                    waiting.push_back(callee);
+                }
+            }
+        }
+        (reached, order)
+    }
+
+    fn uses(&self, entry: u16, scope: Scope) -> Uses {
+        let nothing = BTreeSet::new();
+        let leave_out = if scope == Scope::Any { &nothing } else { self.protected };
+        let (reached, order) = self.reach(entry, leave_out);
+        let mut sites = BTreeMap::<_, BTreeMap<_, _>>::new();
+        for id in order {
+            let Some(frame) = self.frame(id).filter(|_| scope != Scope::Waiting || self.waiting.contains(&id)) else {
+                continue;
+            };
+            for (variable, at, reads) in self.sites(frame, &self.steps(id, leave_out), scope) {
+                let site = Site { frame: id, at, reads };
+                let first = sites.entry(variable).or_default().entry(frame.function).or_insert(site);
+                if reads && !first.reads {
+                    *first = site;
+                }
+            }
+        }
+        Uses { reached, sites }
+    }
+
+    /// The parameters and locals that these `steps` of a frame use, each with the instruction for a [`Site`] and whether it
+    /// reads.
+    fn sites(&self, frame: &Frame, steps: &BTreeSet<u16>, scope: Scope) -> Vec<(Variable, u16, bool)> {
+        let mut places = BTreeMap::<Place, Vec<(u16, Access)>>::new();
+        for (at, step) in frame.steps.iter().filter(|(at, _)| steps.contains(at)) {
+            step.uses.iter().for_each(|(place, access)| places.entry(*place).or_default().push((*at, *access)));
+        }
+        let site = |(place, uses): (Place, Vec<(u16, Access)>)| {
+            let first = |access: &[Access]| uses.iter().find(|(_, a)| access.contains(a)).map(|(at, _)| *at);
+            let passed = first(&[Access::Address]);
+            let read = passed.or(first(&[Access::Read, Access::Change]));
+            let written = first(&[Access::Write, Access::Change]);
+            let variable = self.layout.variable(place)?;
+            let at = match variable {
+                Variable::Overlay(_) | Variable::Parameter(_) if scope == Scope::Any => read.or(written),
+                Variable::Overlay(_) | Variable::Parameter(_) => read,
+                // Only a static variable has a value before the function gives it one.
+                Variable::Unnamed(_) => passed.or(read.filter(|_| written.is_some() && !arrives(frame, &uses))),
+            };
+            Some((variable, at?, read.is_some()))
+        };
+        places.into_iter().filter_map(site).collect()
+    }
+}
+
+/// Whether what a variable has when the function begins gets to one of its `uses`.
+fn arrives(frame: &Frame, uses: &[(u16, Access)]) -> bool {
+    // The first use of an instruction counts, and that is a read.
+    let uses = uses.iter().rev().copied().collect::<BTreeMap<_, _>>();
+    let (mut waiting, mut seen) = (vec![frame.function], BTreeSet::from([frame.function]));
+    while let Some(at) = waiting.pop() {
+        match uses.get(&at) {
+            Some(Access::Read | Access::Change) => return true,
+            Some(Access::Write) => {}
+            Some(Access::Address) | None => {
+                let next = frame.steps.get(&at).into_iter().flat_map(|step| &step.next);
+                waiting.extend(next.filter(|next| seen.insert(**next)));
+            }
+        }
+    }
+    false
+}
+
+/// The frame that a call in the frame `caller` leads to.
+fn target(caller: Id, callee: Callee) -> Id {
+    match callee {
+        Callee::Function(entry) => (entry, 0),
+        Callee::Frame(index) => (caller.0, index),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::elf::Chunk;
+    use crate::profile::Span;
+    use crate::sdcc::{Memory, Part};
+    use crate::stack::calls::Records;
+    use crate::stack::machine::Machine;
+
+    /// Code by address, in hexadecimal.
+    type Code<'a> = &'a [(u16, &'a str)];
+
+    /// The function at 20 for the program at 00 and the handler at 10.
+    const BOTH: Code = &[(0x00, "12 00 20 80 fe"), (0x10, "12 00 20 32")];
+    /// Internal RAM of C: variables from 50 on, and the parameters and locals of several functions from 58 on.
+    const VARIABLES: u16 = 0x50;
+    const OVERLAY: u16 = 0x58;
+
+    fn image(code: &[Code]) -> Vec<Chunk> {
+        let mut bytes = vec![0; 0x100];
+        for (at, text) in code.concat() {
+            let digits = text.split_whitespace().map(|byte| u8::from_str_radix(byte, 16).unwrap());
+            digits.enumerate().for_each(|(i, byte)| bytes[usize::from(at) + i] = byte);
+        }
+        vec![Chunk { address: 0, bytes }]
+    }
+
+    /// All code below 80 comes from C. `symbols` are those of the variables, `addresses` the places in CODE with the
+    /// address of the first one.
+    fn layout(symbols: &[(u32, bool)], addresses: &[u32]) -> Layout {
+        let part = |mark: &str, memory, size| Part {
+            mark: mark.into(),
+            memory,
+            size,
+            is_overlay: mark == "overlay",
+            symbols: Vec::new(),
+            variables: Vec::new(),
+        };
+        let variables = addresses.iter().map(|at| (*at, 1, 0)).collect();
+        let parts = [
+            Part { variables, ..part("code", Memory::Code, 0x80) },
+            Part { symbols: symbols.to_vec(), ..part("variables", Memory::Data, 8) },
+            part("overlay", Memory::Data, 4),
+        ];
+        let mut layout = Layout::default();
+        layout.add("a.rel", true, &parts, |mark| match mark {
+            "code" => Some(0),
+            "variables" => Some(VARIABLES.into()),
+            _ => Some(OVERLAY.into()),
+        });
+        layout
+    }
+
+    fn with<T>(records: Records, layout: &Layout, code: &[Code], ask: impl FnOnce(&mut Search) -> T) -> T {
+        let image = image(code);
+        let machine = Machine { code: &image, registers: Span::new(0x30, 0x48), priority_registers: &[] };
+        let mut search = Search::new(machine, 0, &records);
+        search.layout = Some(layout);
+        search.program().unwrap();
+        ask(&mut search)
+    }
+
+    /// The instructions of the program and of the handler at 10 that use the same variable.
+    fn conflicts(protected: &[u16], layout: &Layout, code: &[Code]) -> BTreeSet<[u16; 2]> {
+        let contexts =
+            [(0x00, false), (0x10, true)].map(|(entry, is_handler)| Context { name: String::new(), entry, is_handler });
+        with(Records::default(), layout, code, |search| {
+            search.function(0x10).unwrap();
+            let protected = protected.iter().copied().collect();
+            let contexts = Contexts::new(search, layout, &protected).conflicts(&contexts, false);
+            contexts.iter().map(|conflict| conflict.sides.each_ref().map(|(_, chain)| chain[chain.len() - 1])).collect()
+        })
+    }
+
+    #[test]
+    fn two_contexts_in_a_function_with_locals_at_fixed_places() {
+        let plain = layout(&[], &[]);
+        // mov 50, r7; nop; mov a, 50; ret
+        assert_eq!(conflicts(&[], &plain, &[BOTH, &[(0x20, "8f 50 00 e5 50 22")]]), BTreeSet::from([[0x23, 0x23]]));
+        // push 7; pop 7; ret
+        assert_eq!(conflicts(&[], &plain, &[BOTH, &[(0x20, "c0 07 d0 07 22")]]), BTreeSet::new());
+        // It has the value from before, so it is no local: inc 50; mov a, 50; ret
+        assert_eq!(conflicts(&[], &plain, &[BOTH, &[(0x20, "05 50 e5 50 22")]]), BTreeSet::new());
+        // jz 24; mov 50, r7; 24: mov a, 50; ret
+        assert_eq!(conflicts(&[], &plain, &[BOTH, &[(0x20, "60 02 8f 50 e5 50 22")]]), BTreeSet::new());
+        // Nothing reads it.
+        assert_eq!(conflicts(&[], &plain, &[BOTH, &[(0x20, "8f 50 22")]]), BTreeSet::new());
+        // A handler of the same function that nothing interrupts.
+        assert_eq!(conflicts(&[0x20], &plain, &[BOTH, &[(0x20, "8f 50 e5 50 22")]]), BTreeSet::new());
+    }
+
+    #[test]
+    fn symbols_say_what_is_a_parameter_and_what_is_no_local() {
+        // mov a, 50; ret
+        let reads = &[(0x20, "e5 50 22")];
+        assert_eq!(conflicts(&[], &layout(&[(0, true)], &[]), &[BOTH, reads]), BTreeSet::from([[0x20, 0x20]]));
+        assert_eq!(conflicts(&[], &layout(&[(0, false)], &[]), &[BOTH, reads]), BTreeSet::new());
+        // mov 50, r7; mov a, 50; ret
+        let writes = &[(0x20, "8f 50 e5 50 22")];
+        assert_eq!(conflicts(&[], &layout(&[(0, false)], &[]), &[BOTH, writes]), BTreeSet::new());
+    }
+
+    #[test]
+    fn a_variable_whose_address_goes_to_another_function() {
+        let layout = layout(&[], &[0x21]);
+        // mov r0, #50; lcall 30; ret; 30: mov @r0, #1; ret
+        assert_eq!(
+            conflicts(&[], &layout, &[BOTH, &[(0x20, "78 50 12 00 30 22"), (0x30, "76 01 22")]]),
+            BTreeSet::from([[0x20, 0x20]])
+        );
+        // mov r0, #50; clr a; add a, @r0; ret
+        assert_eq!(conflicts(&[], &layout, &[BOTH, &[(0x20, "78 50 e4 26 22")]]), BTreeSet::new());
+        // mov r0, #50; mov @r0, a; nop; mov a, @r0; ret
+        assert_eq!(conflicts(&[], &layout, &[BOTH, &[(0x20, "78 50 f6 00 e6 22")]]), BTreeSet::from([[0x24, 0x24]]));
+    }
+
+    #[test]
+    fn two_functions_with_their_locals_at_the_same_place() {
+        let layout = layout(&[], &[]);
+        let two: Code = &[(0x00, "12 00 20 80 fe"), (0x10, "12 00 28 32")];
+        // 20: mov 58, r7; mov a, 58; ret; 28: mov 59, r7; mov a, 59; ret
+        assert_eq!(
+            conflicts(&[], &layout, &[two, &[(0x20, "8f 58 e5 58 22"), (0x28, "8f 59 e5 59 22")]]),
+            BTreeSet::from([[0x22, 0x2a]])
+        );
+        // Elsewhere only a static variable has two functions.
+        let functions: Code = &[(0x20, "8f 50 e5 50 22"), (0x28, "8f 50 e5 50 22")];
+        assert_eq!(conflicts(&[], &layout, &[two, functions]), BTreeSet::new());
+        // A function that both run says more: lcall 28; lcall 20; sjmp .
+        let shared: Code = &[(0x00, "12 00 28 12 00 20 80 fe"), (0x10, "12 00 20 32")];
+        assert_eq!(
+            conflicts(&[], &layout, &[shared, &[(0x20, "8f 58 e5 58 22"), (0x28, "8f 59 e5 59 22")]]),
+            BTreeSet::from([[0x22, 0x22]])
+        );
+        // The handler writes the parameter of 28. That function has it, not the handler.
+        let passes: Code = &[(0x00, "12 00 20 80 fe"), (0x10, "75 58 01 12 00 28 32")];
+        assert_eq!(
+            conflicts(&[], &layout, &[passes, &[(0x20, "8f 58 e5 58 22"), (0x28, "e5 58 22")]]),
+            BTreeSet::from([[0x22, 0x28]])
+        );
+        // The program has written the parameter for a function that is protected.
+        let calls: Code = &[(0x00, "75 58 01 12 00 20 80 fe"), (0x10, "12 00 28 32")];
+        let functions: Code = &[(0x20, "e5 58 22"), (0x28, "8f 59 e5 59 22")];
+        assert_eq!(conflicts(&[], &layout, &[calls, functions]), BTreeSet::from([[0x20, 0x2a]]));
+        assert_eq!(conflicts(&[0x20], &layout, &[calls, functions]), BTreeSet::new());
+    }
+
+    #[test]
+    fn a_handler_does_harm_only_to_what_it_interrupts() {
+        let layout = layout(&[], &[]);
+        // ret; mov 59, r7; mov a, 59; ret
+        let functions: Code = &[(0x20, "22"), (0x28, "8f 59 e5 59 22")];
+        // Nobody reads the parameter that the program writes: mov 58, #1; lcall 20; sjmp .
+        let program: Code = &[(0x00, "75 58 01 12 00 20 80 fe"), (0x10, "12 00 28 32")];
+        assert_eq!(conflicts(&[], &layout, &[program, functions]), BTreeSet::new());
+        // The handler does the same, to a local of the program.
+        let handler: Code = &[(0x00, "12 00 28 80 fe"), (0x10, "75 58 01 12 00 20 32")];
+        assert_eq!(conflicts(&[], &layout, &[handler, functions]), BTreeSet::from([[0x2a, 0x10]]));
+        // The function of the handler is protected, but the one that it interrupts is not.
+        let functions: Code = &[(0x20, "8f 58 e5 58 22"), (0x28, "8f 59 e5 59 22")];
+        let both: Code = &[(0x00, "12 00 20 12 00 28 80 fe"), (0x10, "12 00 20 32")];
+        assert_eq!(conflicts(&[0x20], &layout, &[both, functions]), BTreeSet::from([[0x2a, 0x22]]));
+        assert_eq!(conflicts(&[0x20, 0x28], &layout, &[both, functions]), BTreeSet::new());
+    }
+
+    #[test]
+    fn all_functions_that_two_contexts_run() {
+        // lcall 20; lcall 28; and so on
+        let both: Code = &[(0x00, "12 00 20 12 00 28 80 fe"), (0x10, "12 00 20 12 00 28 32")];
+        let functions: Code = &[(0x20, "8f 58 e5 58 22"), (0x28, "8f 59 e5 59 22")];
+        let expected = BTreeSet::from([[0x22, 0x22], [0x2a, 0x2a]]);
+        assert_eq!(conflicts(&[], &layout(&[], &[]), &[both, functions]), expected);
+    }
+
+    #[test]
+    fn a_function_that_begins_behind_an_address() {
+        // What SDCC makes of `pointer(x)`: lcall 28; sjmp 30; 28: push; push; mov dpl, 50; ret; 30: ret
+        let code: Code = &[(0x20, "8f 50 00 12 00 28 80 06"), (0x28, "c0 51 c0 52 85 50 82 22"), (0x30, "22")];
+        let records = Records { unlisted: BTreeSet::from([0x40]), ..Records::default() };
+        let layout = layout(&[], &[]);
+        let contexts =
+            [(0x00, false), (0x10, true)].map(|(entry, is_handler)| Context { name: String::new(), entry, is_handler });
+        with(records, &layout, &[BOTH, code, &[(0x40, "22")]], |search| {
+            search.function(0x10).unwrap();
+            let protected = BTreeSet::new();
+            let conflicts = Contexts::new(search, &layout, &protected).conflicts(&contexts, false);
+            assert_eq!(conflicts, [Conflict { sides: [(0, vec![0x00, 0x20, 0x2c]), (1, vec![0x10, 0x20, 0x2c])] }]);
+        });
+    }
+
+    #[test]
+    fn tasks_change_places_only_at_a_switch() {
+        let contexts = [0x00, 0x10].map(|entry| Context { name: String::new(), entry, is_handler: false });
+        let tasks: Code = &[(0x00, "12 00 20 80 fe"), (0x10, "12 00 20 80 fb"), (0x40, "c5 81 22")];
+        let is_fine = |code: Code| {
+            let records = Records { switches: HashMap::from([(0x40, 2)]), ..Records::default() };
+            let layout = layout(&[], &[]);
+            with(records, &layout, &[tasks, code], |search| {
+                search.task(0x10).unwrap();
+                let protected = BTreeSet::new();
+                Contexts::new(search, &layout, &protected).conflicts(&contexts, false).is_empty()
+            })
+        };
+        // mov 50, r7; mov a, 50; ret
+        assert!(is_fine(&[(0x20, "8f 50 e5 50 22")]));
+        // mov 50, r7; lcall 40; mov a, 50; ret
+        assert!(!is_fine(&[(0x20, "8f 50 12 00 40 e5 50 22")]));
+        // The same through another function: mov 50, r7; lcall 28; mov a, 50; ret; 28: ljmp 40
+        assert!(!is_fine(&[(0x20, "8f 50 12 00 28 e5 50 22"), (0x28, "02 00 40")]));
+    }
+
+    #[test]
+    fn a_handler_in_c_that_gets_to_rust() {
+        let way = |code: Code| {
+            let layout = layout(&[], &[]);
+            with(Records::default(), &layout, &[&[(0x00, "00 80 fe")], code], |search| {
+                search.function(0x90).unwrap();
+                let protected = BTreeSet::new();
+                Contexts::new(search, &layout, &protected).way_to_rust(0x90)
+            })
+        };
+        // The vector at 90 is from Rust.
+        assert_eq!(way(&[(0x90, "02 00 10"), (0x10, "12 00 20 32"), (0x20, "22")]), None);
+        assert_eq!(
+            way(&[(0x90, "02 00 10"), (0x10, "12 00 20 32"), (0x20, "02 00 a0"), (0xa0, "22")]),
+            Some(vec![0x10, 0x20, 0xa0])
+        );
+        // A handler in Rust can call C, and this Rust.
+        assert_eq!(way(&[(0x90, "02 00 a0"), (0xa0, "12 00 20 32"), (0x20, "22")]), None);
+    }
+}

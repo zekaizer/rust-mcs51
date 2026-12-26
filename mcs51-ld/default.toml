@@ -76,6 +76,10 @@ priorities = 2
 # [] if a program can set a level in another way too, such as with movx. The default is IP and, for the many successors of
 # the 8052 that have it, IPH. If count, first, step or priorities is not as here, the default is [].
 priority_registers = [0xb7, 0xb8]
+# Functions of SDCC that the program calls only while no interrupt can come. The names are those of the symbols, with the
+# underscore. Any other one that has parameters or locals at fixed places is an error if two of main, the handlers and
+# the tasks can run it at the same time, see docs/sdcc.md.
+protected = []
 
 # The link fails if the program takes more bytes than this. Default: no limit but the ranges.
 [budget]

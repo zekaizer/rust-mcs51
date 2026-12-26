@@ -77,6 +77,11 @@ impl Symbol {
         Symbol { name: String::new(), info: Self::SECTION, section: section as u16 + 1, value: 0, size: 0 }
     }
 
+    /// The start of a section, for this program alone.
+    pub fn mark(name: &str, section: usize) -> Symbol {
+        Symbol { name: name.into(), info: Self::LOCAL, section: section as u16 + 1, value: 0, size: 0 }
+    }
+
     pub fn outside(name: &str) -> Symbol {
         Symbol { name: name.into(), info: Self::GLOBAL, section: 0, value: 0, size: 0 }
     }
