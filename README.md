@@ -38,14 +38,13 @@ On x86-64 Linux with CMake, Ninja, Clang and curl:
 
 ```sh
 llvm/build.sh                                 # our LLVM, once
+rt/mcs51/build.sh                             # the runtime library, after each build of LLVM
 rust/build.sh                                 # makes the folder toolchain/; downloads rustc 1.100.1 (260 MB) once
 rustup toolchain link mcs51 "$PWD/toolchain"
 rust/test.py                                  # builds and tests two toolchains of its own; needs ucsim's s51
 ```
 
-This repository does not build the runtime library (`rt/mcs51/libmcs51rt.a`) yet. Until then, `MCS51_RT` has to name the
-`libmcs51builtins.a` of a build of the LLVM fork. After a change of the toolchain, run `cargo clean` in the projects that
-use it: cargo does not see that it is another one.
+After a change of the toolchain, run `cargo clean` in the projects that use it: cargo does not see that it is another one.
 
 ## Use it
 

@@ -12,9 +12,11 @@ w/
 /rt/sat.c
 /rt/*.tmp
 
-# the pinned LLVM (llvm/build.sh), the pinned rustc and the assembled toolchain (rust/build.sh)
+# the pinned LLVM (llvm/build.sh), the runtime library (rt/mcs51/build.sh), the pinned rustc and the assembled
+# toolchain (rust/build.sh)
 /llvm/src
 /llvm/build
+/rt/mcs51/libmcs51rt.a
 /rust/dl
 /rust/stage
 /toolchain/
