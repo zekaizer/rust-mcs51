@@ -1,0 +1,136 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Luke Lee <zekaizer@gmail.com>
+Date: Sun, 27 Dec 2026 04:38:13 +0900
+Subject: [PATCH] MCS51: Read one of two direct addresses, not a chosen one
+
+SelectionDAG makes one load of `c ? flag1 : flag2`, unless the variables are
+volatile, and nothing can read the address that it chooses. The two loads are
+in two branches now, before instruction selection.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ .../Target/MCS51/MCS51ConstantOperands.cpp    | 56 ++++++++++++++++++-
+ llvm/test/CodeGen/8051/constant-operands.ll   | 33 +++++++++++
+ 2 files changed, 88 insertions(+), 1 deletion(-)
+
+diff --git a/llvm/lib/Target/MCS51/MCS51ConstantOperands.cpp b/llvm/lib/Target/MCS51/MCS51ConstantOperands.cpp
+index 421bdd965..0f8ec8000 100644
+--- a/llvm/lib/Target/MCS51/MCS51ConstantOperands.cpp
++++ b/llvm/lib/Target/MCS51/MCS51ConstantOperands.cpp
+@@ -136,10 +136,16 @@ public:
+   StringRef getPassName() const override { return "MCS-51 constant operands"; }
+ 
+   bool runOnFunction(Function &F) override {
+-    for (Instruction &I : instructions(F))
++    SmallVector<SelectInst *, 4> Selects;
++    for (Instruction &I : instructions(F)) {
+       if (findVariable(I))
+         Work.push_back(&I);
++      if (auto *Select = dyn_cast<SelectInst>(&I); Select && IsLast)
++        Selects.push_back(Select);
++    }
+     bool Changed = false;
++    for (SelectInst *Select : Selects)
++      Changed |= keepLoadsApart(*Select);
+     std::reverse(Work.begin(), Work.end());
+     while (!Work.empty()) {
+       Instruction *I = Work.back();
+@@ -158,6 +164,54 @@ private:
+            AddressSpace == MCS51::SFR;
+   }
+ 
++  /// Adds what only V needs, in the block of its user, in the order of the
++  /// program. Whether a load with a direct address is among it.
++  static bool findLoad(Value *V, const BasicBlock *Block,
++                       SmallVectorImpl<Instruction *> &Tree) {
++    auto *I = dyn_cast<Instruction>(V);
++    if (!I || I->getParent() != Block || !I->hasOneUse() || isa<PHINode>(I) ||
++        I->mayHaveSideEffects())
++      return false;
++    bool HasLoad = isa<LoadInst>(I) &&
++                   isDirect(cast<LoadInst>(I)->getPointerAddressSpace());
++    for (Value *Of : I->operands())
++      HasLoad |= findLoad(Of, Block, Tree);
++    Tree.push_back(I);
++    return HasLoad;
++  }
++
++  /// SelectionDAG makes one load of the two in the arms of a select, unless
++  /// they are volatile.
++  static bool keepLoadsApart(SelectInst &Select) {
++    BasicBlock *Block = Select.getParent();
++    SmallVector<Instruction *, 4> True, False;
++    bool HasBoth = findLoad(Select.getTrueValue(), Block, True);
++    HasBoth &= findLoad(Select.getFalseValue(), Block, False);
++    if (!HasBoth)
++      return false;
++    Instruction *Then, *Else;
++    SplitBlockAndInsertIfThenElse(Select.getCondition(), Select.getIterator(),
++                                  &Then, &Else);
++    auto *Phi = PHINode::Create(Select.getType(), 2, "", Select.getIterator());
++    Phi->addIncoming(Select.getTrueValue(), Then->getParent());
++    Phi->addIncoming(Select.getFalseValue(), Else->getParent());
++    Phi->takeName(&Select);
++    Select.replaceAllUsesWith(Phi);
++    Select.eraseFromParent();
++    auto CanMove = [&](Instruction *I) {
++      return !I->mayReadFromMemory() ||
++             none_of(make_range(I->getIterator(), Block->end()),
++                     [](Instruction &Behind) {
++                       return Behind.mayWriteToMemory();
++                     });
++    };
++    for (auto &[Tree, End] : {std::pair(&True, Then), std::pair(&False, Else)})
++      if (all_of(*Tree, CanMove))
++        for (Instruction *I : *Tree)
++          I->moveBefore(End->getIterator());
++    return true;
++  }
++
+   /// An operand that has to be a constant and is none.
+   static Use *findVariable(Instruction &I) {
+     if (Value *Address = getLoadStorePointerOperand(&I)) {
+diff --git a/llvm/test/CodeGen/8051/constant-operands.ll b/llvm/test/CodeGen/8051/constant-operands.ll
+index 8140f5895..f7dfa681e 100644
+--- a/llvm/test/CodeGen/8051/constant-operands.ll
++++ b/llvm/test/CodeGen/8051/constant-operands.ll
+@@ -79,6 +79,39 @@ define i8 @same_bit(i8 %n) {
+   ret i8 %v
+ }
+ 
++; The variables of C need not be volatile. Only one of the two is read.
++@flag1 = external addrspace(6) global i8
++@flag2 = external addrspace(6) global i8
++; CHECK-LABEL: either_bit:
++; CHECK: jz [[ELSE:.LBB[0-9_]+]]
++; CHECK: mov c, flag1
++; CHECK: [[ELSE]]:
++; CHECK: mov c, flag2
++; CHECK: .Lfunc_end
++define i8 @either_bit(i8 %n) {
++  %c = icmp eq i8 %n, 0
++  %a = load i8, ptr addrspace(6) @flag1
++  %b = load i8, ptr addrspace(6) @flag2
++  %v = select i1 %c, i8 %b, i8 %a
++  ret i8 %v
++}
++
++@byte1 = external addrspace(1) global i8
++@byte2 = external addrspace(1) global i8
++; CHECK-LABEL: either_byte:
++; CHECK-DAG: mov {{a|r[0-7]}}, byte1
++; CHECK-DAG: mov {{a|r[0-7]}}, byte2
++; CHECK: .Lfunc_end
++define i16 @either_byte(i8 %n) {
++  %c = icmp ugt i8 %n, 9
++  %a = load i8, ptr addrspace(1) @byte1
++  %aw = zext i8 %a to i16
++  %b = load i8, ptr addrspace(1) @byte2
++  %bw = zext i8 %b to i16
++  %v = select i1 %c, i16 %aw, i16 %bw
++  ret i16 %v
++}
++
+ ; A constant distance from one of two bits.
+ ; CHECK-LABEL: offset:
+ ; CHECK-DAG: setb -109

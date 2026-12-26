@@ -1,0 +1,114 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Luke Lee <zekaizer@gmail.com>
+Date: Sun, 27 Dec 2026 04:30:36 +0900
+Subject: [PATCH] MCS51: Keep addresses of registers and bits out of tables
+
+SimplifyCFG made a table of the addresses that a switch chooses from. The
+address of a bit or a special function register is part of the instruction,
+so nothing could use what comes from the table, and instruction selection
+failed.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ .../Target/MCS51/MCS51TargetTransformInfo.h   |  9 +++
+ .../test/CodeGen/8051/lookup-table-address.ll | 64 +++++++++++++++++++
+ 2 files changed, 73 insertions(+)
+ create mode 100644 llvm/test/CodeGen/8051/lookup-table-address.ll
+
+diff --git a/llvm/lib/Target/MCS51/MCS51TargetTransformInfo.h b/llvm/lib/Target/MCS51/MCS51TargetTransformInfo.h
+index 929e44c5c..406c35ab6 100644
+--- a/llvm/lib/Target/MCS51/MCS51TargetTransformInfo.h
++++ b/llvm/lib/Target/MCS51/MCS51TargetTransformInfo.h
+@@ -9,6 +9,7 @@
+ #ifndef LLVM_LIB_TARGET_MCS51_MCS51TARGETTRANSFORMINFO_H
+ #define LLVM_LIB_TARGET_MCS51_MCS51TARGETTRANSFORMINFO_H
+ 
++#include "MCS51.h"
+ #include "MCS51TargetMachine.h"
+ #include "llvm/CodeGen/BasicTTIImpl.h"
+ #include "llvm/Support/MathExtras.h"
+@@ -45,6 +46,14 @@ public:
+     return MinSize ? 0 : 1;
+   }
+ 
++  // An address from a table is of no use for an instruction with the address in
++  // it.
++  bool shouldBuildLookupTablesForConstant(Constant *C) const override {
++    auto *Pointer = dyn_cast<PointerType>(C->getType());
++    return !Pointer || (Pointer->getAddressSpace() != MCS51::Bit &&
++                        Pointer->getAddressSpace() != MCS51::SFR);
++  }
++
+   // The generic cost model charges one unit for an i32 or i64 operation, but
+   // the 8-bit MCS-51 expands it into a sequence per byte, and shifts,
+   // multiplies and divisions into loops or runtime calls. Scale the costs so
+diff --git a/llvm/test/CodeGen/8051/lookup-table-address.ll b/llvm/test/CodeGen/8051/lookup-table-address.ll
+new file mode 100644
+index 000000000..5f1f864a2
+--- /dev/null
++++ b/llvm/test/CodeGen/8051/lookup-table-address.ll
+@@ -0,0 +1,64 @@
++; RUN: opt -mtriple=mcs51 -passes='simplifycfg<switch-to-lookup>' -S %s | FileCheck %s
++; RUN: opt -mtriple=mcs51 -passes='default<O2>' -S %s | FileCheck %s
++
++; The address of a register or a bit cannot come from a table. The address of
++; other memory can.
++
++@S1 = external addrspace(7) global i8
++@S2 = external addrspace(7) global i8
++@S3 = external addrspace(7) global i8
++@S4 = external addrspace(7) global i8
++@S5 = external addrspace(7) global i8
++@X1 = external addrspace(4) global i8
++@X2 = external addrspace(4) global i8
++@X3 = external addrspace(4) global i8
++@X4 = external addrspace(4) global i8
++@X5 = external addrspace(4) global i8
++
++; CHECK-NOT: = {{.*}} addrspace(7)] [
++; CHECK: @switch.table.memory = private unnamed_addr constant [4 x ptr addrspace(4)]
++
++; CHECK-LABEL: @register(
++; CHECK: phi ptr addrspace(7) [ @S
++define void @register(i8 %n, i8 %v) {
++  switch i8 %n, label %e [
++    i8 0, label %a
++    i8 1, label %b
++    i8 2, label %c
++    i8 3, label %d
++  ]
++a:
++  br label %e
++b:
++  br label %e
++c:
++  br label %e
++d:
++  br label %e
++e:
++  %p = phi ptr addrspace(7) [ @S5, %0 ], [ @S1, %a ], [ @S2, %b ], [ @S3, %c ], [ @S4, %d ]
++  store volatile i8 %v, ptr addrspace(7) %p
++  ret void
++}
++
++; CHECK-LABEL: @memory(
++define void @memory(i8 %n, i8 %v) {
++  switch i8 %n, label %e [
++    i8 0, label %a
++    i8 1, label %b
++    i8 2, label %c
++    i8 3, label %d
++  ]
++a:
++  br label %e
++b:
++  br label %e
++c:
++  br label %e
++d:
++  br label %e
++e:
++  %p = phi ptr addrspace(4) [ @X5, %0 ], [ @X1, %a ], [ @X2, %b ], [ @X3, %c ], [ @X4, %d ]
++  store volatile i8 %v, ptr addrspace(4) %p
++  ret void
++}
