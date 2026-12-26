@@ -1,0 +1,100 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Luke Lee <zekaizer@gmail.com>
+Date: Sat, 26 Dec 2026 22:57:16 +0900
+Subject: [PATCH] MCS51: Take the offset into the address of a local
+
+The address of a byte behind the first one of a local took two additions,
+one to the stack pointer and one to the address, unless something else needs
+the address of the local as well.
+
+The corpus gets smaller where locals are on the stack, by up to 4 bytes for
+each program. The RTL8188E programs keep their 16,063, 12,667 and 15,682
+bytes.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ llvm/lib/Target/MCS51/MCS51ISelDAGToDAG.cpp   | 12 +++--
+ .../test/CodeGen/8051/frame-address-offset.ll | 49 +++++++++++++++++++
+ 2 files changed, 57 insertions(+), 4 deletions(-)
+ create mode 100644 llvm/test/CodeGen/8051/frame-address-offset.ll
+
+diff --git a/llvm/lib/Target/MCS51/MCS51ISelDAGToDAG.cpp b/llvm/lib/Target/MCS51/MCS51ISelDAGToDAG.cpp
+index c7a7f7242..57d5c8454 100644
+--- a/llvm/lib/Target/MCS51/MCS51ISelDAGToDAG.cpp
++++ b/llvm/lib/Target/MCS51/MCS51ISelDAGToDAG.cpp
+@@ -292,12 +292,16 @@ public:
+       CurDAG->RemoveDeadNode(N);
+       return;
+     }
+-    if (N->getOpcode() == ISD::FrameIndex &&
+-        N->getValueType(0) == MVT::i8) {
+-      int FI = cast<FrameIndexSDNode>(N)->getIndex();
++    // An offset is part of the address unless the address of the object is
++    // needed as well.
++    int FI;
++    int64_t Offset;
++    if (N->getValueType(0) == MVT::i8 &&
++        (N->getOpcode() != ISD::ADD || N->getOperand(0).hasOneUse()) &&
++        getFrameAddress(SDValue(N, 0), FI, Offset)) {
+       SDValue Ops[] = {
+           CurDAG->getTargetFrameIndex(FI, MVT::i16),
+-          CurDAG->getTargetConstant(0, DL, MVT::i8)};
++          CurDAG->getSignedTargetConstant(Offset, DL, MVT::i8)};
+       SDNode *Res = CurDAG->getMachineNode(MCS51::FRAMEADDR8, DL,
+                                            N->getVTList(), Ops);
+       ReplaceUses(SDValue(N, 0), SDValue(Res, 0));
+diff --git a/llvm/test/CodeGen/8051/frame-address-offset.ll b/llvm/test/CodeGen/8051/frame-address-offset.ll
+new file mode 100644
+index 000000000..2d6e6d5fb
+--- /dev/null
++++ b/llvm/test/CodeGen/8051/frame-address-offset.ll
+@@ -0,0 +1,49 @@
++; RUN: llc -mtriple=mcs51 -mcs51-ram=idata -verify-machineinstrs < %s | FileCheck %s
++
++; The offset into a local is a part of its address: one addition gives both.
++
++declare i1 @use(ptr)
++
++; CHECK-LABEL: behind:
++; CHECK: add a, #249
++; CHECK: lcall use
++; CHECK: mov a, 129
++; CHECK-NEXT: add a, #252
++; CHECK-NEXT: mov r1, a
++; CHECK-NEXT: mov r0, a
++; CHECK-NEXT: mov a, @r0
++; CHECK: ret
++define i8 @behind() {
++  %a = alloca [8 x i8], addrspace(2)
++  %b = addrspacecast ptr addrspace(2) %a to ptr
++  %c = call i1 @use(ptr %b)
++  br i1 %c, label %yes, label %no
++yes:
++  %p = getelementptr i8, ptr %b, i16 3
++  %v = load volatile i8, ptr %p
++  ret i8 %v
++no:
++  ret i8 0
++}
++
++; A loop that walks an array from its end starts with an address before it.
++; CHECK-LABEL: before:
++; CHECK: lcall use
++; CHECK: mov a, 129
++; CHECK-NEXT: add a, #248
++; CHECK-NEXT: mov r1, a
++; CHECK-NEXT: mov r0, a
++; CHECK-NEXT: mov a, @r0
++; CHECK: ret
++define i8 @before() {
++  %a = alloca [8 x i8], addrspace(2)
++  %b = addrspacecast ptr addrspace(2) %a to ptr
++  %c = call i1 @use(ptr %b)
++  br i1 %c, label %yes, label %no
++yes:
++  %p = getelementptr i8, ptr %b, i16 -1
++  %v = load volatile i8, ptr %p
++  ret i8 %v
++no:
++  ret i8 0
++}
