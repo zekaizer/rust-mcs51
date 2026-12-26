@@ -5,9 +5,10 @@ MEMORY {
   XRAM (rw) : ORIGIN = 0, LENGTH = 0x4000
   IRAM (rw) : ORIGIN = 0, LENGTH = 0x100
 }
-/* Stacks of tasks, 56 bytes each, by the names that the programs use. mcs51-ld computes and places them. */
+/* Stacks of tasks by the names that the programs use: `blink` alone with 96 bytes, or `first` and `second` with 56 each.
+   mcs51-ld computes and places them. */
+__mcs51_task_blink_stack_start = 0xa0;
 __mcs51_task_first_stack_start = 0x90;
-__mcs51_task_blink_stack_start = 0x90;
 __mcs51_task_second_stack_start = 0xc8;
 SECTIONS {
   .vectors 0 : { KEEP(*(.vectors)) } > CODE
@@ -46,7 +47,6 @@ SECTIONS {
     *(.mcs51.data1.bss .mcs51.data1.bss.* .mcs51.data2.bss .mcs51.data2.bss.*)
     __stack_start = .;
   } > IRAM
-  /DISCARD/ : { *(.mcs51.task.*) }
   .comment 0 : { *(.comment) }
   .mcs51.calls 0 : { *(.mcs51.calls) }
   .symtab 0 : { *(.symtab) }

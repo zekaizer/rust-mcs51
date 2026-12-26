@@ -142,20 +142,20 @@ def results(image):
     return simulate(image, at['OUT'], count) if count else b''
 
 
-def internal_ram(image):
-    """Internal RAM when the program stops. mcs51-emu takes the memory of the chip from the ELF file beside `image`: using
-    any other is an error, and RAM starts with any contents."""
+def memory(image, space='iram'):
+    """Internal RAM or `xdata` when the program stops. mcs51-emu takes the memory of the chip from the ELF file beside
+    `image`: using any other is an error, and RAM starts with any contents."""
     r = subprocess.run([Project.toolchain / 'bin/mcs51-emu', '--dump', image.with_suffix('.elf')], text=True,
                        capture_output=True, timeout=60)
     if r.returncode:
         raise AssertionError(r.stderr)
-    return bytes.fromhex(''.join(re.findall(r'(?m)^iram 0x\w+: (.*)$', r.stderr)))
+    return bytes.fromhex(''.join(re.findall(rf'(?m)^{space} 0x\w+: (.*)$', r.stderr)))
 
 
-def emulate(image, name, size):
-    """`size` bytes of internal RAM from the variable `name` when the program stops."""
+def emulate(image, name, size, space='iram'):
+    """`size` bytes from the variable `name` when the program stops."""
     at = symbols(image)[name]
-    return internal_ram(image)[at:at + size]
+    return memory(image, space)[at:at + size]
 
 
 def code(image):
@@ -422,25 +422,146 @@ class Tasks(unittest.TestCase):
     def build(self, profile):
         return Crate.project(self, self.SOURCE, profile).build()
 
-    # Waits for the backend (the record `task blink`) and for mcs51-ld (the stack and the section `.mcs51.task.blink`).
-    @unittest.expectedFailure
     def test_they_take_turns(self):
         folder = self.build('ram = "idata"\n')
         self.assertEqual(emulate(folder / 'app.hex', 'OUT', 8), self.TURNS)
         self.assertRegex((folder / 'app.size').read_text(), r'the task blink needs \d+')
 
-    # Waits for the same, and for places in XDATA that take a task for a caller of its own.
-    @unittest.expectedFailure
     def test_locals_of_a_function_that_two_of_them_call(self):
         folder = self.build('')
         self.assertEqual(simulate_symbol(folder / 'app.hex', 'OUT', 8), self.TURNS)
 
-    # Waits for the same as the first.
-    @unittest.expectedFailure
     def test_the_stack_that_the_profile_names(self):
         folder = self.build('ram = "idata"\n[tasks.blink]\nrange = [0xc0, 0xff]\n')
         self.assertEqual(emulate(folder / 'app.hex', 'OUT', 8), self.TURNS)
         self.assertRegex((folder / 'app.size').read_text(), r'stack: 64 bytes, 0xc0 to 0xff; the task blink needs \d+')
+
+    def test_locals_that_assembly_gets_beside_a_task(self):
+        """The assembly behind `black_box` takes a pointer. That of a switch only names bytes in internal RAM."""
+        folder = Crate.project(self, '''
+            use core::hint::black_box;
+            use mcs51::task::Task;
+            #[unsafe(no_mangle)] static mut OUT: [u8; 2] = [0; 2];
+            fn out(at: u8, value: u8) { unsafe { (&raw mut OUT).cast::<u8>().add(at.into()).write_volatile(value) } }
+            #[mcs51::task]
+            fn blink(main: Task<blink>) -> ! {
+                let mut own = [1u8, 2, 3];
+                black_box(&mut own)[1] = 4;
+                loop {
+                    unsafe { main.switch() }
+                    out(1, black_box(&own).iter().sum());
+                }
+            }
+            #[mcs51::entry]
+            fn main(blink: Task<blink>) -> ! {
+                let mut own = [5u8; 3];
+                black_box(&mut own)[2] = 6;
+                unsafe { blink.switch(); blink.switch() }
+                out(0, black_box(&own).iter().sum());
+                loop {}
+            }''').build()
+        self.assertEqual(simulate_symbol(folder / 'app.hex', 'OUT', 2), bytes([5 + 5 + 6, 1 + 4 + 3]))
+
+    # Main and three tasks. `turn` waits, two calls deep in `pause`, and `brief` does not wait. The handler comes again
+    # after every instruction, and calls `mix` as the others do. All of these have locals.
+    THREE = '''
+        use mcs51::{Idata, reg51::*, task::Task};
+        #[unsafe(no_mangle)] static mut OUT: [u8; 6] = [0; 6];
+        fn out(at: u8, value: u8) { unsafe { (&raw mut OUT).cast::<u8>().add(at.into()).write_volatile(value) } }
+        mcs51::place! { static BAD: Idata<u8>; static TICKS: Idata<u8>; static ZERO: Idata<u8>; }
+
+        /// The sum of `t`, whose elements the compiler cannot keep in registers.
+        #[inline(always)]
+        fn sum<const N: usize>(t: &[u8; N]) -> u8 {
+            (0..N as u8).fold(0, |sum, i| sum + t[usize::from(i ^ ZERO.read()) % N])
+        }
+        #[inline(never)]
+        fn mix(seed: u8) -> u8 {
+            let mut t = [0; 4];
+            for i in 0..4 { t[usize::from(i ^ ZERO.read()) % 4] = seed + i; }
+            sum(&t)
+        }
+        #[inline(never)]
+        fn brief(seed: u8) -> u8 {
+            let mut t = [0; 8];
+            for i in 0..8 { t[usize::from(i ^ ZERO.read()) % 8] = seed + i; }
+            sum(&t)
+        }
+        #[inline(never)]
+        fn pause(n: u8, wait: &mut dyn FnMut()) {
+            let mut t = [0; 2];
+            for i in 0..2 { t[usize::from(i ^ ZERO.read()) % 2] = n + i; }
+            wait();
+            if sum(&t) != 2 * n + 1 { BAD.write(1); }
+        }
+        #[inline(never)]
+        fn turn(n: u8, wait: &mut dyn FnMut()) -> u8 {
+            let mut t = [0; 2];
+            for i in 0..2 {
+                t[usize::from(i ^ ZERO.read()) % 2] = mix(n + i);
+                pause(n, wait);
+            }
+            sum(&t) + brief(n)
+        }
+
+        #[mcs51::task]
+        fn a(main: Task<a>) -> ! { out(1, turn(2, &mut || unsafe { main.switch() })); loop { unsafe { main.switch() } } }
+        #[mcs51::task]
+        fn b(main: Task<b>) -> ! { out(2, turn(3, &mut || unsafe { main.switch() })); loop { unsafe { main.switch() } } }
+        #[mcs51::task]
+        fn c(main: Task<c>) -> ! { out(3, turn(4, &mut || unsafe { main.switch() })); loop { unsafe { main.switch() } } }
+
+        #[mcs51::interrupt(TIMER0)]
+        fn tick() {
+            if mix(5) != 26 { BAD.write(2); }
+            TICKS.write(TICKS.read() | 1);
+            TF0.set();
+        }
+
+        /// For the comparison with what the linker computes: fills the part of a stack that nothing uses yet.
+        #[inline(always)]
+        fn fill(mut at: u8, end: u8) {
+            while at != end {
+                unsafe { Idata::<u8>::new(at) }.write(0xa5);
+                at = at.wrapping_add(1);
+            }
+        }
+        macro_rules! fill { ($($start:ident $end:ident)*) => {
+            unsafe extern "C" { $(fn $start(); fn $end();)* }
+            // The first two bytes hold the address where the task begins.
+            $(fill($start as *const () as u8 + 2, $end as *const () as u8);)*
+        } }
+
+        #[mcs51::entry]
+        fn main(a: Task<a>, b: Task<b>, c: Task<c>) -> ! {
+            fill!(__mcs51_task_a_stack_start __mcs51_task_a_stack_end
+                  __mcs51_task_b_stack_start __mcs51_task_b_stack_end
+                  __mcs51_task_c_stack_start __mcs51_task_c_stack_end);
+            fill(SP.read() + 1, 0);
+            ET0.set();
+            TF0.set();
+            unsafe { mcs51::interrupt::enable() };
+            let mut others = || unsafe { a.switch(); b.switch(); c.switch() };
+            let own = turn(1, &mut others);
+            others();
+            ET0.clear();
+            out(0, own);
+            out(4, BAD.read());
+            out(5, TICKS.read());
+            loop {}
+        }'''
+
+    def test_three_of_them_and_a_handler_after_every_instruction(self):
+        # mix(n) + mix(n + 1) + brief(n), where mix(n) = 4 * n + 6 and brief(n) = 8 * n + 28
+        sums = bytes(16 * n + 44 for n in (1, 2, 3, 4))
+        for ram, space in ('xdata', 'xdata'), ('idata', 'iram'):
+            with self.subTest(ram):
+                profile = f'ram = "{ram}"\n[iram]\nregisters = {{ first = 0x08, count = 8 }}\n'
+                folder = Crate.project(self, self.THREE, profile).build()
+                self.assertEqual(emulate(folder / 'app.hex', 'OUT', 6, space), sums + b'\0\1')
+                needs = {what: needs for what, (needs, _, _) in Linking.stacks(folder).items()}
+                self.assertEqual(set(needs), {'program', 'task a', 'task b', 'task c'})
+                self.assertEqual(Linking.used(folder), needs)
 
 
 class Linking(unittest.TestCase):
@@ -814,15 +935,17 @@ class Linking(unittest.TestCase):
         return self.with_assembly(assembly.replace('PRIORITY', priority), profile, 'out(0); unsafe { run() }',
                                   'unsafe extern "C" { fn run(); }')
 
-    def stacks(self, folder):
+    @staticmethod
+    def stacks(folder):
         """What the report says of each stack: the bytes that it needs, and its first and last address."""
         found = re.findall(r'(?m)^stack: \d+ bytes, (0x..) to (0x..); the (.*) needs (\d+)$', (folder / 'app.size').read_text())
         return {what: (int(needs), int(first, 16), int(last, 16)) for first, last, what, needs in found}
 
-    def used(self, folder):
+    @staticmethod
+    def used(folder):
         """The bytes of each stack that the program has written to."""
-        ram = internal_ram(folder / 'app.hex')
-        return {what: len(ram[first:last + 1].rstrip(b'\xa5')) for what, (_, first, last) in self.stacks(folder).items()}
+        ram = memory(folder / 'app.hex')
+        return {what: len(ram[first:last + 1].rstrip(b'\xa5')) for what, (_, first, last) in Linking.stacks(folder).items()}
 
     def test_the_stacks_of_tasks(self):
         """They follow the variables, by name, each as large as it must be. That of the program has the rest."""
