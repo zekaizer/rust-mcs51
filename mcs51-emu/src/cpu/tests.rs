@@ -688,7 +688,7 @@ fn an_interrupt_without_a_priority_bit_is_of_low_priority() {
 fn only_high_priority_interrupts_a_handler_of_low_priority() {
     // Interrupts 1 and 3 are of low priority, 2 of high.
     let mut machine = with_interrupts(0xbf, 1 << 2, &[]);
-    machine.load(&Image::from_binary(0x0b, &[0, 0, 0x32]));
+    machine.load(&Image::from_binary(0x0b, &[0, 0, 0, 0x32]));
     machine.load(&Image::from_binary(0x13, &[0, 0x32]));
     let mut step = |requests: u32| {
         machine.device.requests |= requests;
@@ -701,9 +701,10 @@ fn only_high_priority_interrupts_a_handler_of_low_priority() {
     assert_eq!(step(1 << 2), 0x14);
     // The end of 2 goes back to the handler of 1, which does one instruction before 2 comes again.
     assert_eq!([step(0), step(0), step(0)], [0x0c, 0x0d, 0x13]);
-    // Out of both, one instruction of the program, and then the waiting ones in their order.
-    assert_eq!([step(0), step(0), step(0), step(0)], [0x14, 0x0d, START, START + 1]);
-    assert_eq!(step(0), 0x0b);
+    // Back in the handler of 1, the waiting ones of low priority stay out until its end.
+    assert_eq!([step(0), step(0), step(0), step(0)], [0x14, 0x0d, 0x0e, START]);
+    // One instruction of the program, and then they come in their order.
+    assert_eq!([step(0), step(0)], [START + 1, 0x0b]);
     assert_eq!(machine.device.entered, [1, 2, 2, 1]);
 }
 
@@ -978,10 +979,11 @@ fn a_device_sees_where_the_program_is() {
 
 #[test]
 fn stack_peak_is_the_highest_value_after_a_push_or_a_call() {
-    // push 0; pop 0; mov sp,#0x40; acall 0x100
-    let mut machine = machine_with((), &[0xc0, 0x00, 0xd0, 0x00, 0x75, 0x81, 0x40, 0x31, 0x00]);
+    // push 0; pop 0; mov sp,#0x40; push 0; mov sp,#7; push 0; acall 0x100
+    let code = [0xc0, 0x00, 0xd0, 0x00, 0x75, 0x81, 0x40, 0xc0, 0x00, 0x75, 0x81, 0x07, 0xc0, 0x00, 0x31, 0x00];
+    let mut machine = machine_with((), &code);
     let peaks: Vec<_> = std::iter::from_fn(|| machine.step().ok().map(|()| machine.stack_peak)).collect();
-    assert_eq!(peaks, [8, 8, 8, 0x42]);
+    assert_eq!(peaks, [8, 8, 8, 0x41, 0x41, 0x41, 0x41]);
 }
 
 #[test]
