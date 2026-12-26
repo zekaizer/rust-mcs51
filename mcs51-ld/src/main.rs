@@ -11,6 +11,7 @@
 mod cargo;
 mod elf;
 mod image;
+mod map;
 mod profile;
 mod report;
 mod script;
@@ -22,9 +23,10 @@ use std::process::{Command, ExitCode};
 use std::{env, fs};
 
 use elf::Elf;
+use map::Names;
 use profile::Profile;
 use report::Usage;
-use stack::{Names, Need};
+use stack::Need;
 
 const PROFILE: &str = "mcs51.toml";
 

@@ -5,15 +5,14 @@
 
 mod calls;
 mod machine;
-mod names;
 mod search;
 
 use std::fmt::Write;
 
 use crate::elf::Elf;
+use crate::map::Names;
 use crate::profile::Profile;
 use crate::script;
-pub use names::Names;
 use search::{Link, Search, Unknown, Why};
 
 /// The stack that the program and the handlers of its interrupts need.
