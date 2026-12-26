@@ -347,6 +347,12 @@ class Crate(unittest.TestCase):
         self.assertEqual(self.place('static A: Idata<[u8; 9]>; static B: Code<[u8; 2]> = [3, 4]; static C: Idata<u8> = 5;',
                                     ['A.at(0).read()', 'A.at(8).read()', 'B.at(1).read()', 'C.read()']), b'\0\0\4\5')
 
+    def test_tables_of_every_size(self):
+        """Those of 4, 8, 16 and 32 bytes are in sections that the linker merges."""
+        tables = ''.join(f'static T{n}: Code<[u8; {n}]> = {[n + i for i in range(n)]};' for n in (3, 4, 8, 16, 32))
+        last = [f'T{n}.at(ONE.read() as usize * {n - 1}).read()' for n in (3, 4, 8, 16, 32)]
+        self.assertEqual(self.place('static ONE: Idata<u8> = 1;' + tables, last), bytes([5, 7, 15, 31, 63]))
+
     def test_an_interrupt_handler(self):
         folder = self.project('''use mcs51::reg51::*;
             #[mcs51::interrupt(TIMER0)]
