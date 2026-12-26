@@ -1,0 +1,244 @@
+//! The linker script that a profile stands for.
+
+use std::fmt::Write;
+
+use crate::elf::Elf;
+use crate::profile::{JUMP, Profile, Span};
+
+/// Output sections. `numbered` gives those for the second range of a memory and later ones a name of their own.
+const RESET: &str = ".reset";
+const VECTOR: &str = ".vector";
+const TEXT: &str = ".text";
+pub const DATA: &str = ".data";
+pub const BSS: &str = ".bss";
+pub const LOCALS: &str = ".locals";
+pub const IRAM: &str = ".iram";
+
+/// Patterns for the sections that the backend, the runtime library and other objects use.
+const CODE_SECTIONS: &str = "*(.mcs51.common .mcs51.common.* .text .text.* .rodata .rodata.* .mcs51.code.rodata \
+                             .mcs51.code.rodata.* .mcs51.code.bss .mcs51.code.bss.*)";
+const DATA_SECTIONS: &str = "*(.data .data.* .mcs51.xdata.init .mcs51.xdata.init.*)";
+/// Locals at fixed places. Nothing expects them to be cleared, so they stay apart from the statics.
+const LOCALS_SECTIONS: &str = "*(.bss.mcs51.overlay .mcs51.xdata.bss.__mcs51_locals)";
+const BSS_SECTIONS: &str = "*(.bss .bss.* .mcs51.xdata.bss .mcs51.xdata.bss.* COMMON)";
+
+/// A part of the startup code: the input section `.mcs51.start.<name>`.
+pub struct Step {
+    name: String,
+    /// The program needs the step if it has one of these output sections.
+    sections: Vec<String>,
+}
+
+impl Step {
+    pub fn is_needed(&self, elf: &Elf) -> bool {
+        elf.sections.iter().any(|s| self.sections.contains(&s.name))
+    }
+}
+
+/// The steps that the profile allows and that a program may turn out not to need, in the order of `startup.s`.
+pub fn startup(profile: &Profile) -> Vec<Step> {
+    let step = |name: String, sections| Step { name, sections };
+    let vectors = (0..profile.interrupts.count).map(|n| format!("{VECTOR}.{n}")).collect();
+    let mut steps = vec![step("reset".into(), vectors)];
+    let mut each = |wanted: bool, name: &str, section: &str, ranges: usize| {
+        steps.extend((0..ranges).filter(|_| wanted).map(|i| step(format!("{name}.{i}"), vec![numbered(section, i)])));
+    };
+    each(profile.startup.copy, "copy", DATA, profile.xdata.ranges.len());
+    each(profile.startup.clear, "clear", BSS, profile.xdata.ranges.len());
+    each(profile.startup.clear, "clear_iram", IRAM, profile.iram_for_variables().len());
+    steps
+}
+
+/// The linker script for `profile`, whose origin the first line names, with these steps of the startup code.
+pub fn generate(profile: &Profile, origin: &str, startup: &[Step]) -> String {
+    let mut script = Script { text: String::new(), asserts: String::new() };
+    // No object may touch two addresses: at 0 a reference would be null, and an end at 0x10000 does not fit in a
+    // pointer. In CODE, 0 is the place of the reset vector.
+    let usable = |first| move |r: &Span| Span::new(r.start.max(first), r.end.min(0xffff));
+    let code = profile.code.ranges.iter().map(usable(0)).collect::<Vec<_>>();
+    let xdata = profile.xdata.ranges.iter().map(usable(1)).collect::<Vec<_>>();
+    let iram = profile.iram_for_variables();
+
+    script.line(&format!("/* Made by mcs51-ld from {origin}. */"));
+    script.line("ENTRY(__mcs51_start)");
+    script.line("MEMORY {");
+    for (name, ranges) in [("CODE", &code), ("XDATA", &xdata), ("IRAM", &iram)] {
+        for (i, r) in ranges.iter().enumerate() {
+            script.line(&format!(
+                "  {name}{i} : ORIGIN = {:#x}, LENGTH = {:#x}",
+                r.start,
+                r.end.saturating_sub(r.start)
+            ));
+        }
+    }
+    // Only for the message about what is in it: the linker wants a region for every section.
+    script.line("  UNSUPPORTED : ORIGIN = 0, LENGTH = 0x10000\n}\nSECTIONS {");
+    script.vectors(profile, code[0].start, startup);
+    script.code(profile, code.len(), startup);
+    script.xdata(profile, xdata.len(), code.len() - 1);
+    script.iram(profile, &iram);
+    script.line("}");
+    script.text + &script.asserts
+}
+
+fn numbered(section: &str, range: usize) -> String {
+    if range == 0 { section.into() } else { format!("{section}.{range}") }
+}
+
+/// False for a section that the script did not mention: the linker puts it anywhere.
+pub fn has_place_for(section: &str) -> bool {
+    [RESET, VECTOR, TEXT, DATA, BSS, LOCALS, IRAM].iter().any(|s| section.starts_with(s))
+}
+
+/// The place of the stack: as in the profile, or what the variables left of the last range of internal RAM.
+pub fn stack(profile: &Profile, elf: &Elf) -> Span {
+    profile.stack.range.unwrap_or_else(|| {
+        let ranges = profile.iram_for_variables();
+        let last = ranges.last().copied().unwrap_or(Span::new(0, 0));
+        let below = elf.sections.iter().find(|s| s.name == numbered(IRAM, ranges.len() - 1));
+        Span::new(below.map_or(last.start, |s| s.address + s.size), last.end)
+    })
+}
+
+struct Script {
+    text: String,
+    asserts: String,
+}
+
+impl Script {
+    fn line(&mut self, line: &str) {
+        self.text.push_str(line);
+        self.text.push('\n');
+    }
+
+    fn assert(&mut self, condition: &str, message: &str) {
+        writeln!(self.asserts, "ASSERT({condition}, \"{message}\")").unwrap();
+    }
+
+    /// The jump over the vectors and those that have a handler. The code follows the last of these.
+    fn vectors(&mut self, profile: &Profile, start: u32, startup: &[Step]) {
+        if startup.iter().any(|s| s.name == "reset") {
+            self.line(&format!("  {RESET} {start:#x} : {{ KEEP(*(.mcs51.start.reset)) }} > CODE0"));
+        }
+        let mut end = format!("{start:#x} + SIZEOF({RESET})");
+        for n in 0..profile.interrupts.count {
+            let (section, address) = (format!("{VECTOR}.{n}"), profile.vector(n));
+            self.line(&format!("  {section} {address:#x} : {{ KEEP(*(.mcs51.vector.{n})) }} > CODE0"));
+            end = format!("MAX({end}, SIZEOF({section}) ? {:#x} : 0)", address + JUMP);
+            // The processor would run the address of a handler that the backend did not turn into a jump.
+            self.assert(
+                &format!("SIZEOF({section}) == 0 || SIZEOF({section}) == {JUMP}"),
+                &format!("the vector of interrupt {n} is not a jump to one handler"),
+            );
+        }
+        self.line(&format!("  __mcs51_vectors_end = {end};"));
+        self.line(&format!("  {VECTOR}.none : {{ KEEP(*(.mcs51.vector.*)) }} > CODE0"));
+        self.assert(
+            &format!("SIZEOF({VECTOR}.none) == 0"),
+            &format!(
+                "a handler is for an interrupt that the profile does not have ([interrupts] count = {})",
+                profile.interrupts.count
+            ),
+        );
+    }
+
+    fn code(&mut self, profile: &Profile, ranges: usize, startup: &[Step]) {
+        // An object from an assembler can ask for an alignment, and the linker does not apply it to a given address.
+        self.line(&format!("  {TEXT} ALIGN(__mcs51_vectors_end, ALIGNOF({TEXT})) : {{\n    __mcs51_start = .;"));
+        if profile.startup.stack {
+            self.line("    KEEP(*(.mcs51.start.stack))");
+        }
+        for step in startup.iter().filter(|s| s.name != "reset") {
+            self.line(&format!("    KEEP(*(.mcs51.start.{}))", step.name));
+        }
+        self.line(&format!("    KEEP(*(.mcs51.start.main))\n    {CODE_SECTIONS}\n  }} > CODE0"));
+        for i in 1..ranges {
+            self.line(&format!("  {} : {{ {CODE_SECTIONS} }} > CODE{i}", numbered(TEXT, i)));
+        }
+    }
+
+    /// The initial values follow the code in its last range.
+    fn xdata(&mut self, profile: &Profile, ranges: usize, last_code: usize) {
+        // `ld.lld` rejects a program with initial values unless the script has these names.
+        self.line(&format!(
+            "  __mcs51_data_start = ADDR({DATA});\n  __mcs51_data_end = ADDR({DATA}) + SIZEOF({DATA});\n  \
+             __mcs51_data_load = LOADADDR({DATA});"
+        ));
+        for i in 0..ranges {
+            let [data, locals, bss] = [DATA, LOCALS, BSS].map(|s| numbered(s, i));
+            self.line(&format!(
+                "  {data} : {{ {DATA_SECTIONS} }} > XDATA{i} AT> CODE{last_code}\n  \
+                 {locals} (NOLOAD) : {{ {LOCALS_SECTIONS} }} > XDATA{i}\n  \
+                 {bss} (NOLOAD) : {{ {BSS_SECTIONS} }} > XDATA{i}"
+            ));
+            self.bounds(&format!("__mcs51_copy_{i}"), &data);
+            self.byte_symbols(&format!("__mcs51_copy_{i}_load"), &format!("LOADADDR({data})"));
+            self.bounds(&format!("__mcs51_clear_{i}"), &bss);
+            if !profile.startup.copy {
+                self.assert(
+                    &format!("SIZEOF({data}) == 0"),
+                    "a static has an initial value, but the profile has [startup] copy = false",
+                );
+            }
+            if !profile.startup.clear {
+                self.assert(
+                    &format!("SIZEOF({bss}) == 0"),
+                    "a static needs to be cleared, but the profile has [startup] clear = false",
+                );
+            }
+        }
+    }
+
+    /// The symbols that `startup.s` uses for the place of `section`.
+    fn bounds(&mut self, name: &str, section: &str) {
+        self.line(&format!("  {name}_start = ADDR({section});"));
+        self.byte_symbols(&format!("{name}_start"), &format!("ADDR({section})"));
+        self.byte_symbols(&format!("{name}_end"), &format!("ADDR({section}) + SIZEOF({section})"));
+    }
+
+    fn byte_symbols(&mut self, name: &str, value: &str) {
+        self.line(&format!("  {name}_lo = ({value}) & 0xff;\n  {name}_hi = (({value}) >> 8) & 0xff;"));
+    }
+
+    /// Variables that need the short instructions for the first 128 bytes come first.
+    fn iram(&mut self, profile: &Profile, ranges: &[Span]) {
+        for i in 0..ranges.len() {
+            let section = numbered(IRAM, i);
+            self.line(&format!(
+                "  {section} (NOLOAD) : {{\n    *(.mcs51.data1.bss)\n    __mcs51_direct_{i}_end = .;\n    \
+                 *(.mcs51.data2.bss)\n    __mcs51_iram_{i}_end = .;\n  }} > IRAM{i}"
+            ));
+            self.assert(
+                &format!("__mcs51_direct_{i}_end <= 0x80 || SIZEOF({section}) == 0"),
+                "the variables with direct addresses do not fit below 0x80 in internal RAM",
+            );
+            self.bounds(&format!("__mcs51_clear_iram_{i}"), &section);
+            if !profile.startup.clear {
+                self.assert(
+                    &format!("SIZEOF({section}) == 0"),
+                    "a variable in internal RAM needs to be cleared, but the profile has [startup] clear = false",
+                );
+            }
+        }
+        let (start, end) = match (profile.stack.range, ranges.last()) {
+            (Some(range), _) => (format!("{:#x}", range.start), range.end),
+            (None, Some(last)) => (format!("__mcs51_iram_{}_end", ranges.len() - 1), last.end),
+            (None, None) => ("0".into(), 0),
+        };
+        self.line(&format!("  __mcs51_stack_start = {start};\n  __mcs51_stack_end = {end:#x};"));
+        if profile.startup.stack {
+            self.assert(
+                &format!("__mcs51_stack_end - __mcs51_stack_start >= {}", profile.stack.size),
+                &format!("less than {} bytes of internal RAM are left for the stack", profile.stack.size),
+            );
+        }
+        self.line(
+            "  .unsupported (NOLOAD) : { *(.mcs51.data1 .mcs51.data1.init* .mcs51.data2 .mcs51.data2.init* .mcs51.pdata* \
+             .mcs51.bit*) } > UNSUPPORTED",
+        );
+        self.assert(
+            "SIZEOF(.unsupported) == 0",
+            "a variable is in PDATA or in bits, or has an initial value in internal RAM: the startup code cannot do it",
+        );
+    }
+}

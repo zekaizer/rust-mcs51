@@ -1,0 +1,57 @@
+# Every key of a profile with its default. The defaults describe a plain 8052: 64 KiB of CODE, 64 KiB of XDATA RAM and
+# 256 bytes of internal RAM. A profile needs only the keys that differ.
+#
+# A range is [first, last], both included. Ranges are in ascending order and do not touch what the program must leave
+# alone: a hole is the space between two ranges.
+
+# The RAM that a plain reference means, "xdata" or "idata" (internal RAM). Statics and locals live there too.
+ram = "xdata"
+
+[code]
+ranges = [[0x0000, 0xffff]]
+
+# RAM that the program may use for its statics and locals, at most 8 ranges. Nothing is put at the addresses 0 and
+# 0xffff: a reference is never null, and the end of an object has an address too.
+[xdata]
+ranges = [[0x0000, 0xffff]]
+
+[iram]
+# 128 or 256 bytes.
+size = 256
+# What the program may use beside R0 to R7, which it always uses. Virtual registers, variables and the stack go here.
+# Default: 0x08 to the end.
+ranges = [[0x08, 0xff]]
+# Bytes that the compiler uses like registers.
+registers = { first = 0x30, count = 24 }
+
+[stack]
+# Default: from the last variable in internal RAM to the end of the last range of [iram].
+# range = [0x80, 0xff]
+# The link fails if less than this is left for the stack.
+size = 32
+
+# What happens before `main`. A step that is off is the task of whoever starts the image. A step with nothing to do
+# takes no code. Variables of the macro `place!` of the crate `mcs51` count as statics here.
+[startup]
+# Set the stack pointer.
+stack = true
+# Copy the initial values of statics from CODE to RAM. If this is off, a static with a value is an error.
+copy = true
+# Clear the other statics, in XDATA and in internal RAM. If this is off, such a static is an error.
+clear = true
+
+# Interrupt number n starts at CODE address first + n * step. A program without handlers starts at the first byte of
+# CODE and uses the place of the vectors.
+[interrupts]
+# A handler for a number from here on is an error.
+count = 6
+# Default: 3 bytes after the start of CODE, where the jump to the startup code is.
+first = 0x0003
+step = 8
+
+# The link fails if the program takes more bytes than this. Default: no limit but the ranges.
+[budget]
+# code = 0x8000
+# xdata = 0x1000
+# Bytes at fixed places in internal RAM: R0 to R7, virtual registers, variables. The stack does not count.
+# iram = 64

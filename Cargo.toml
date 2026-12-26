@@ -1,4 +1,4 @@
 [workspace]
-members = ["t51", "t51-image"]
+members = ["mcs51-ld", "t51", "t51-image"]
 exclude = ["firmware"]
 resolver = "2"
