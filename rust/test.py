@@ -46,7 +46,10 @@ def program(body, items=''):
 def cargo(folder, *args, toolchain=None):
     """Runs cargo as rustup would: with the tools of one toolchain, and without settings of the tester."""
     env = {k: v for k, v in os.environ.items() if not k.startswith(('RUST', 'MCS51', 'CARGO_'))}
-    env |= {'PATH': f'{toolchain or Project.toolchain}/bin:/usr/bin:/bin'}
+    tools = str(toolchain or Project.toolchain)
+    env |= {'PATH': f'{tools}/bin:/usr/bin:/bin'}
+    # cargo finds `cargo-clippy` in ~/.cargo/bin first. With rustup that is a proxy, which would take the default toolchain.
+    env |= {'RUSTUP_TOOLCHAIN': tools}
     env |= {k: os.environ[k] for k in ('CARGO_HOME', 'CARGO_NET_OFFLINE') if k in os.environ}
     return subprocess.run(['cargo', *args], cwd=folder, env=env, text=True, capture_output=True)
 
