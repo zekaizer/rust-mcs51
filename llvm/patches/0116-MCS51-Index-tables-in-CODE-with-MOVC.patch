@@ -1,0 +1,291 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Luke Lee <zekaizer@gmail.com>
+Date: Sun, 27 Dec 2026 03:55:02 +0900
+Subject: [PATCH] MCS51: Index tables in CODE with MOVC
+
+MOVC A,@A+DPTR adds the accumulator as an unsigned byte, but every load added
+its index to the address first and then cleared the accumulator. Leave a byte
+index to the instruction: tab[i] takes 6 bytes instead of 13. Twice a byte does
+not fit, so an element of two bytes adds the index to the table once and
+leaves it in the accumulator as well.
+
+No size changes in the reference firmware, whose tables are read by loops over
+a pointer. Objects of the corpus: 1127403 -> 1122303 bytes, none grows.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ llvm/lib/Target/MCS51/MCS51ISelDAGToDAG.cpp   |  51 ++++++++
+ llvm/lib/Target/MCS51/MCS51ISelLowering.cpp   |  22 ++++
+ llvm/lib/Target/MCS51/MCS51InstrInfo.td       |  17 +++
+ .../CodeGen/8051/code-constant-data-pointer.c |   6 +-
+ llvm/test/CodeGen/8051/code-table-index.ll    | 114 ++++++++++++++++++
+ 5 files changed, 207 insertions(+), 3 deletions(-)
+ create mode 100644 llvm/test/CodeGen/8051/code-table-index.ll
+
+diff --git a/llvm/lib/Target/MCS51/MCS51ISelDAGToDAG.cpp b/llvm/lib/Target/MCS51/MCS51ISelDAGToDAG.cpp
+index e5bbafb44..826f67c86 100644
+--- a/llvm/lib/Target/MCS51/MCS51ISelDAGToDAG.cpp
++++ b/llvm/lib/Target/MCS51/MCS51ISelDAGToDAG.cpp
+@@ -461,6 +461,43 @@ public:
+   }
+ };
+ 
++// Splits the address of a load from CODE into a base and the unsigned byte that
++// MOVC A,@A+DPTR adds to it.
++static bool splitCodeAddress(SelectionDAG &DAG, SDValue Address, SDValue &Base,
++                             SDValue &Index) {
++  switch (Address.getOpcode()) {
++  case MCS51ISD::ADD_ZEXT8_IMM:
++    Index = Address.getOperand(0);
++    Base = Address.getOperand(1);
++    return true;
++  case MCS51ISD::ADD_ZEXT8_16:
++    Base = Address.getOperand(0);
++    Index = Address.getOperand(1);
++    // Other users of the sum need it in DPTR.
++    return Address.hasOneUse() || Base.getOpcode() == ISD::GlobalAddress;
++  case ISD::ADD:
++    // Twice a byte: the byte is added to the base and is the index as well.
++    for (unsigned I = 0; I != 2; ++I) {
++      SDValue Product = Address.getOperand(I);
++      if (!Address.hasOneUse() ||
++          Product.getOpcode() != MCS51ISD::MUL8_TO_16 ||
++          !Product.hasOneUse() ||
++          !isa<ConstantSDNode>(Product.getOperand(1)) ||
++          Product.getConstantOperandVal(1) != 2)
++        continue;
++      Index = Product.getOperand(0);
++      Base = SDValue(DAG.getMachineNode(MCS51::ADD_ZEXT8_16, SDLoc(Address),
++                                        MVT::i16, Address.getOperand(1 - I),
++                                        Index),
++                     0);
++      return true;
++    }
++    return false;
++  default:
++    return false;
++  }
++}
++
+ bool MCS51DAGToDAGISel::selectXDataMemory(SDNode *N) {
+   SDLoc DL(N);
+   if (N->getOpcode() == ISD::LOAD) {
+@@ -646,6 +683,20 @@ bool MCS51DAGToDAGISel::selectXDataMemory(SDNode *N) {
+         return true;
+       }
+     }
++    SDValue TableBase, TableIndex;
++    if (AS == MCS51::Code &&
++        (LD->getMemoryVT() == MVT::i8 || LD->getMemoryVT() == MVT::i16) &&
++        splitCodeAddress(*CurDAG, LD->getBasePtr(), TableBase, TableIndex)) {
++      unsigned Opcode = LD->getMemoryVT() == MVT::i8 ? MCS51::LOADCODE8_INDEX
++                                                     : MCS51::LOADCODE16_INDEX;
++      SDValue Ops[] = {TableBase, TableIndex, LD->getChain()};
++      SDNode *Res = CurDAG->getMachineNode(Opcode, DL, N->getVTList(), Ops);
++      CurDAG->setNodeMemRefs(cast<MachineSDNode>(Res), {LD->getMemOperand()});
++      ReplaceUses(SDValue(N, 0), SDValue(Res, 0));
++      ReplaceUses(SDValue(N, 1), SDValue(Res, 1));
++      CurDAG->RemoveDeadNode(N);
++      return true;
++    }
+     if ((AS == MCS51::XData || AS == MCS51::Default) &&
+         (LD->getMemoryVT() == MVT::i8 || LD->getMemoryVT() == MVT::i16)) {
+       bool IsGlobal = false;
+diff --git a/llvm/lib/Target/MCS51/MCS51ISelLowering.cpp b/llvm/lib/Target/MCS51/MCS51ISelLowering.cpp
+index d2a34c102..b6c267632 100644
+--- a/llvm/lib/Target/MCS51/MCS51ISelLowering.cpp
++++ b/llvm/lib/Target/MCS51/MCS51ISelLowering.cpp
+@@ -4438,6 +4438,28 @@ MachineBasicBlock *MCS51TargetLowering::emitCustomInserter(
+     MI.eraseFromParent();
+     return MBB;
+   }
++  if (MI.getOpcode() == MCS51::LOADCODE8_INDEX ||
++      MI.getOpcode() == MCS51::LOADCODE16_INDEX) {
++    Register Dst = MI.getOperand(0).getReg();
++    Register Index = MI.getOperand(2).getReg();
++    SetDptr(MI.getOperand(1).getReg(), 0);
++    BuildMI(*MBB, MII, DL, TII.get(MCS51::MOV_A_RN)).addReg(Index);
++    BuildMI(*MBB, MII, DL, TII.get(MCS51::MOVC_ADPTR));
++    if (MI.getOpcode() == MCS51::LOADCODE8_INDEX) {
++      BuildMI(*MBB, MII, DL, TII.get(TargetOpcode::COPY), Dst)
++          .addReg(MCS51::A);
++    } else {
++      MachineRegisterInfo &MRI = MBB->getParent()->getRegInfo();
++      Register Lo = saveAToImag(*MBB, MII, DL, TII, MRI);
++      BuildMI(*MBB, MII, DL, TII.get(MCS51::MOV_A_RN)).addReg(Index);
++      BuildMI(*MBB, MII, DL, TII.get(MCS51::INC_DPTR));
++      BuildMI(*MBB, MII, DL, TII.get(MCS51::MOVC_ADPTR));
++      Register Hi = saveAToImag(*MBB, MII, DL, TII, MRI);
++      buildWord(*MBB, MII, DL, TII, Dst, Lo, Hi);
++    }
++    MI.eraseFromParent();
++    return MBB;
++  }
+   if (MI.getOpcode() == MCS51::STOREX8) {
+     if (MI.getOperand(0).getReg() != MCS51::DPTR)
+       SetDptr(MI.getOperand(0).getReg(), 0);
+diff --git a/llvm/lib/Target/MCS51/MCS51InstrInfo.td b/llvm/lib/Target/MCS51/MCS51InstrInfo.td
+index 5d055ff76..9967c071a 100644
+--- a/llvm/lib/Target/MCS51/MCS51InstrInfo.td
++++ b/llvm/lib/Target/MCS51/MCS51InstrInfo.td
+@@ -1121,6 +1121,23 @@ def LOADCODE16 : Instruction {
+   let mayLoad = 1;
+ }
+ 
++// A load from a table in CODE at a base and an unsigned byte index, which
++// MOVC A,@A+DPTR adds.
++class MCS51LoadCodeIndexPseudo<RegisterClass Result> : Instruction {
++  let Namespace = "MCS51";
++  let OutOperandList = (outs Result:$dst);
++  let InOperandList = (ins MCS51GPR16:$base, MCS51GPR8:$index);
++  let AsmString = "";
++  let Size = 0;
++  let isPseudo = 1;
++  let isCodeGenOnly = 1;
++  let usesCustomInserter = 1;
++  let mayLoad = 1;
++}
++
++def LOADCODE8_INDEX : MCS51LoadCodeIndexPseudo<MCS51GPR8>;
++def LOADCODE16_INDEX : MCS51LoadCodeIndexPseudo<MCS51GPR16>;
++
+ def LOADCODEABS16 : Instruction {
+   let Namespace = "MCS51";
+   let OutOperandList = (outs MCS51GPR16:$dst);
+diff --git a/llvm/test/CodeGen/8051/code-constant-data-pointer.c b/llvm/test/CodeGen/8051/code-constant-data-pointer.c
+index c5ba7961e..ec1fc4fb5 100644
+--- a/llvm/test/CodeGen/8051/code-constant-data-pointer.c
++++ b/llvm/test/CodeGen/8051/code-constant-data-pointer.c
+@@ -26,9 +26,9 @@ void copy_string(void) { memcpy(Output, "0123456789abcdef", 16); }
+ // CHECK: movx a, @dptr
+ 
+ // CHECK-LABEL: read_code_request:
+-// CHECK: #clo8(CodeRequest)
+-// CHECK: #chi8(CodeRequest)
+-// CHECK: movc a, @a+dptr
++// CHECK: mov dptr, #code16(CodeRequest)
++// CHECK-NEXT: mov a, r7
++// CHECK-NEXT: movc a, @a+dptr
+ 
+ // CHECK-LABEL: copy_request:
+ // CHECK: #xlo8(Request)
+diff --git a/llvm/test/CodeGen/8051/code-table-index.ll b/llvm/test/CodeGen/8051/code-table-index.ll
+new file mode 100644
+index 000000000..07c82469d
+--- /dev/null
++++ b/llvm/test/CodeGen/8051/code-table-index.ll
+@@ -0,0 +1,114 @@
++; RUN: llc -mtriple=mcs51 -O2 -mcs51-ram=xdata -verify-machineinstrs -o - %s | FileCheck %s
++
++; MOVC A,@A+DPTR adds the accumulator as an unsigned byte, so an index that
++; fits a byte needs no addition. An index that may not fit is added first.
++
++@bytes = external addrspace(5) constant [300 x i8]
++@words = external addrspace(5) constant [256 x i16]
++
++define i8 @byte_index(i8 %i) {
++; CHECK-LABEL: byte_index:
++; CHECK: mov dptr, #code16(bytes)
++; CHECK-NEXT: mov a, r7
++; CHECK-NEXT: movc a, @a+dptr
++; CHECK-NEXT: ret
++  %index = zext i8 %i to i16
++  %p = getelementptr i8, ptr addrspace(5) @bytes, i16 %index
++  %v = load i8, ptr addrspace(5) %p
++  ret i8 %v
++}
++
++define i8 @masked_word_index(i16 %i) {
++; CHECK-LABEL: masked_word_index:
++; CHECK: mov a, 48
++; CHECK-NEXT: anl a, #63
++; CHECK-NOT: add
++; CHECK: movc a, @a+dptr
++; CHECK-NEXT: ret
++  %index = and i16 %i, 63
++  %p = getelementptr i8, ptr addrspace(5) @bytes, i16 %index
++  %v = load i8, ptr addrspace(5) %p
++  ret i8 %v
++}
++
++define i8 @word_index(i16 %i) {
++; CHECK-LABEL: word_index:
++; CHECK: mov a, 48
++; CHECK-NEXT: add a, #clo8(bytes)
++; CHECK-NEXT: mov 130, a
++; CHECK-NEXT: mov a, 49
++; CHECK-NEXT: addc a, #chi8(bytes)
++; CHECK-NEXT: mov 131, a
++; CHECK-NEXT: clr a
++; CHECK-NEXT: movc a, @a+dptr
++  %p = getelementptr i8, ptr addrspace(5) @bytes, i16 %i
++  %v = load i8, ptr addrspace(5) %p
++  ret i8 %v
++}
++
++define i8 @signed_index(i8 %i) {
++; CHECK-LABEL: signed_index:
++; CHECK: add a, #clo8(bytes+128)
++; CHECK: addc a, {{.*}}
++; CHECK: clr a
++; CHECK-NEXT: movc a, @a+dptr
++  %index = sext i8 %i to i16
++  %p = getelementptr i8, ptr addrspace(5) getelementptr (i8, ptr addrspace(5) @bytes, i16 128), i16 %index
++  %v = load i8, ptr addrspace(5) %p
++  ret i8 %v
++}
++
++define i8 @through_pointer(ptr addrspace(5) %table, i8 %i) {
++; CHECK-LABEL: through_pointer:
++; CHECK: mov 130, 48
++; CHECK-NEXT: mov 131, 49
++; CHECK-NEXT: mov a, r7
++; CHECK-NEXT: movc a, @a+dptr
++; CHECK-NEXT: ret
++  %index = zext i8 %i to i16
++  %p = getelementptr i8, ptr addrspace(5) %table, i16 %index
++  %v = load i8, ptr addrspace(5) %p
++  ret i8 %v
++}
++
++; Twice a masked index still fits a byte.
++define i16 @masked_word(i8 %i) {
++; CHECK-LABEL: masked_word:
++; CHECK: anl a, #15
++; CHECK-NOT: addc
++; CHECK: mov dptr, #code16(words)
++; CHECK-NOT: clr a
++; CHECK: movc a, @a+dptr
++; CHECK-NOT: clr a
++; CHECK: inc dptr
++; CHECK-NEXT: movc a, @a+dptr
++; CHECK: ret
++  %masked = and i8 %i, 15
++  %index = zext i8 %masked to i16
++  %p = getelementptr i16, ptr addrspace(5) @words, i16 %index
++  %v = load i16, ptr addrspace(5) %p
++  ret i16 %v
++}
++
++; Twice a byte does not, so the index is added to the table once.
++define i16 @word(i8 %i) {
++; CHECK-LABEL: word:
++; CHECK: mov a, r7
++; CHECK-NEXT: add a, #clo8(words)
++; CHECK-NEXT: mov 130, a
++; CHECK-NEXT: clr a
++; CHECK-NEXT: addc a, #chi8(words)
++; CHECK-NEXT: mov 131, a
++; CHECK-NEXT: mov a, r7
++; CHECK-NEXT: movc a, @a+dptr
++; CHECK-NEXT: mov 48, a
++; CHECK-NEXT: mov a, r7
++; CHECK-NEXT: inc dptr
++; CHECK-NEXT: movc a, @a+dptr
++; CHECK-NEXT: mov 49, a
++; CHECK-NEXT: ret
++  %index = zext i8 %i to i16
++  %p = getelementptr i16, ptr addrspace(5) @words, i16 %index
++  %v = load i16, ptr addrspace(5) %p
++  ret i16 %v
++}
