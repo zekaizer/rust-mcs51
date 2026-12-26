@@ -4,6 +4,7 @@ use crate::machine::Code;
 use crate::sfr;
 
 /// What a device can reach besides itself.
+#[derive(Clone)]
 pub struct Bus {
     /// Program memory, by the address that [`Device::code_address`] returns.
     pub code: Code,

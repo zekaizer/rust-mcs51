@@ -47,7 +47,7 @@ use crate::{Bus, Device, Image, cpu};
 ///     Ok(())
 /// }
 /// ```
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub struct Machine<D> {
     /// The memories.
     pub bus: Bus,
@@ -82,7 +82,7 @@ pub struct Machine<D> {
 /// config.cycles[0xa4] = 5; // mul
 /// let machine = Machine::new(config, ());
 /// ```
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Config {
     /// Bytes of internal RAM, 128 or 256.
     pub iram_size: usize,
@@ -109,7 +109,7 @@ pub struct Config {
 }
 
 /// One interrupt of the processor. `IE.7` enables them all together.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct Interrupt {
     /// Its handler is at `8 * number + 3`. At most 31, as [`Device::interrupts`] has 32 bits.
     pub number: u8,
@@ -120,7 +120,7 @@ pub struct Interrupt {
 }
 
 /// One bit of a special function register.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct Bit {
     /// The address of the register, 0x80 or more.
     pub address: u8,
@@ -445,6 +445,18 @@ mod tests {
         assert_eq!(machine.bus.clock, 288);
         assert_eq!(machine.run_until(Duration::ZERO, |_| true), Ok(true));
         assert_eq!(machine.bus.clock, 288);
+    }
+
+    #[test]
+    fn a_clone_goes_its_own_way() {
+        let mut machine = waiting(Config::default());
+        machine.step().unwrap();
+        let mut clone = machine.clone();
+        clone.bus.xdata[5] = !machine.bus.xdata[5];
+        clone.step().unwrap();
+        assert_eq!((machine.bus.clock, clone.bus.clock), (24, 48));
+        assert_ne!(machine.bus.xdata, clone.bus.xdata);
+        assert_eq!(machine.config, clone.config);
     }
 
     #[test]

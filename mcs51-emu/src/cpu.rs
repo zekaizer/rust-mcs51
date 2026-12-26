@@ -41,7 +41,7 @@ const ENABLE_ALL: Bit = Bit { address: IE, bit: 7 };
 const LCALL: u8 = 0x12;
 
 /// What the processor knows besides its registers.
-#[derive(Debug, Default)]
+#[derive(Clone, Debug, Default)]
 pub struct State {
     /// The priorities at which a handler runs: bit 0 for low, bit 1 for high.
     active: u8,
