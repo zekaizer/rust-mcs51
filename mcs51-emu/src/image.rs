@@ -2,7 +2,8 @@
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
-use std::{error, fmt, io, str};
+use std::process::{Command, Stdio};
+use std::{env, error, fmt, io, str};
 
 /// A linked program, to be [loaded](crate::Machine::load) into a machine.
 ///
@@ -47,6 +48,40 @@ impl Image {
         let path = path.as_ref();
         let file = std::fs::read(path).map_err(|source| Error::Read { path: path.into(), source })?;
         Image::parse(&file).map_err(|source| Error::Parse { path: path.into(), source })
+    }
+
+    /// Builds the program `name` of the package in the folder `package` with `cargo build --release` and reads it. A test
+    /// then never runs an image that is out of date.
+    ///
+    /// cargo starts a test in the folder of its own package, and a relative path counts from there. Messages of the
+    /// compiler go to stderr. Options of the outer cargo, such as `--offline`, do not reach the inner one; the environment
+    /// and `.cargo/config.toml` do.
+    ///
+    /// Tests can call this at the same time: cargo lets one of them build and the others wait. Where many tests need the
+    /// same image, a [`LazyLock`](std::sync::LazyLock) asks cargo once and shows an error once:
+    ///
+    /// ```no_run
+    /// use std::sync::LazyLock;
+    /// use mcs51_emu::Image;
+    ///
+    /// static FIRMWARE: LazyLock<Image> =
+    ///     LazyLock::new(|| Image::from_cargo("..", "hello").expect("the firmware builds"));
+    /// ```
+    pub fn from_cargo(package: impl AsRef<Path>, name: &str) -> Result<Image, Error> {
+        let error = |source| Error::Cargo { name: name.into(), source };
+        // cargo sets this for the tests it runs. A test that a debugger starts has only the usual path.
+        let output = Command::new(env::var_os("CARGO").unwrap_or("cargo".into()))
+            .args(["build", "--release", "--quiet", "--message-format=json-render-diagnostics", "--bin", name])
+            .current_dir(package)
+            .stderr(Stdio::inherit())
+            .output()
+            .map_err(error)?;
+        if !output.status.success() {
+            return Err(error(io::Error::other(output.status.to_string())));
+        }
+        let messages = String::from_utf8_lossy(&output.stdout);
+        let program = messages.lines().rev().find_map(executable);
+        Image::read(program.ok_or_else(|| error(io::Error::other("cargo does not say where the program is")))?)
     }
 
     /// The program `bytes` at `address`.
@@ -175,7 +210,7 @@ impl fmt::Display for ParseError {
 
 impl error::Error for ParseError {}
 
-/// Why [`Image::read`] has no image.
+/// Why [`Image::read`] or [`Image::from_cargo`] has no image.
 ///
 /// ```
 /// use mcs51_emu::{Image, image::Error};
@@ -201,6 +236,13 @@ pub enum Error {
         /// What is wrong with it.
         source: ParseError,
     },
+    /// cargo does not build the program. Its messages went to stderr.
+    Cargo {
+        /// The name of the program.
+        name: String,
+        /// Why cargo does not start, or the status with which it ended.
+        source: io::Error,
+    },
 }
 
 impl fmt::Display for Error {
@@ -208,6 +250,7 @@ impl fmt::Display for Error {
         match self {
             Error::Read { path, .. } => write!(f, "cannot read {}", path.display()),
             Error::Parse { path, .. } => write!(f, "{} is not a program for the 8051", path.display()),
+            Error::Cargo { name, .. } => write!(f, "cargo does not build {name}"),
         }
     }
 }
@@ -215,7 +258,7 @@ impl fmt::Display for Error {
 impl error::Error for Error {
     fn source(&self) -> Option<&(dyn error::Error + 'static)> {
         match self {
-            Error::Read { source, .. } => Some(source),
+            Error::Read { source, .. } | Error::Cargo { source, .. } => Some(source),
             Error::Parse { source, .. } => Some(source),
         }
     }
@@ -262,6 +305,21 @@ impl fmt::Display for SymbolError {
 }
 
 impl error::Error for SymbolError {}
+
+/// The path of the program in a message of `cargo build --message-format=json`, if the message is about one.
+fn executable(message: &str) -> Option<String> {
+    let (_, rest) = message.split_once(r#""executable":""#)?;
+    let mut path = String::new();
+    let mut characters = rest.chars();
+    loop {
+        match characters.next()? {
+            '"' => return Some(path),
+            // A path has a quotation mark or another backslash behind this one.
+            '\\' => path.push(characters.next()?),
+            character => path.push(character),
+        }
+    }
+}
 
 /// Program memory while a file is read.
 #[derive(Default)]
