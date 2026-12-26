@@ -22,14 +22,20 @@ pub struct Records {
     /// The functions that change to the stack of another task, with the bytes in use on the old one at that moment. The
     /// return address is a part of them.
     pub switches: HashMap<u16, u8>,
+    /// The functions that a call without a record can reach. The code of SDCC has only such calls.
+    pub unlisted: BTreeSet<u16>,
 }
+
+/// The signature of the functions that code without records can call. All others need our calling convention.
+const PLAIN: &str = "void()";
 
 /// A call through a pointer can reach the functions with its signature whose address the program takes. A function from
 /// an assembler has no signature here, so it can be the target of each call. The first function of a task is never the
-/// target: its address is taken to start the task, and it does not return.
+/// target: its address is taken to start the task, and it does not return. The same goes for `labels`: they are places
+/// within a function.
 ///
 /// A pointer to a function with another signature, or one made from a number at run time, goes unnoticed.
-pub fn read(elf: &Elf) -> Result<Records, String> {
+pub fn read(elf: &Elf, labels: &BTreeSet<u16>) -> Result<Records, String> {
     let mut records = Records::default();
     // Functions without code share the address of the next one.
     let mut functions = HashMap::<u16, Vec<&str>>::new();
@@ -64,11 +70,15 @@ pub fn read(elf: &Elf) -> Result<Records, String> {
     }
 
     let tasks = records.tasks.values().collect::<BTreeSet<_>>();
-    let targets = elf.address_taken.iter().filter(|function| !tasks.contains(function));
-    for (address, signature) in calls {
+    let targets = elf.address_taken.iter().filter(|function| !tasks.contains(function) && !labels.contains(function));
+    let fitting = |signature: &str| {
         let fits = |function: &&u16| functions.get(function).is_none_or(|known| known.contains(&signature));
-        records.pointers.entry(address).or_default().extend(targets.clone().filter(fits));
+        targets.clone().filter(fits).copied().collect::<BTreeSet<_>>()
+    };
+    for (address, signature) in calls {
+        records.pointers.entry(address).or_default().extend(fitting(signature));
     }
+    records.unlisted = fitting(PLAIN);
     Ok(records)
 }
 
@@ -93,7 +103,7 @@ mod tests {
     }
 
     fn error(calls: &[u8]) -> String {
-        read(&Elf { calls: calls.to_vec(), ..Elf::default() }).unwrap_err()
+        read(&Elf { calls: calls.to_vec(), ..Elf::default() }, &BTreeSet::new()).unwrap_err()
     }
 
     #[test]
@@ -109,7 +119,7 @@ mod tests {
         ];
         let pointers = |taken: &[u16]| {
             let elf = Elf { calls: calls.concat(), address_taken: taken.to_vec(), ..Elf::default() };
-            read(&elf).unwrap().pointers
+            read(&elf, &BTreeSet::new()).unwrap().pointers
         };
         let expected = |targets: [&[u16]; 3]| {
             let each = [0x309, 0x409, 0x509].into_iter().zip(targets);
@@ -135,14 +145,15 @@ mod tests {
             tasks: BTreeMap::from([("blink".into(), 0x200), ("send_2".into(), 0x100)]),
             interrupts: BTreeSet::from([("on_rx".into(), 0x300)]),
             switches: HashMap::from([(0x400, 5), (0x500, 7)]),
+            unlisted: BTreeSet::new(),
         };
-        assert_eq!(read(&Elf { calls: calls.concat(), ..Elf::default() }), Ok(expected));
+        assert_eq!(read(&Elf { calls: calls.concat(), ..Elf::default() }, &BTreeSet::new()), Ok(expected));
     }
 
     #[test]
     fn a_function_that_the_linker_left_out_has_no_record() {
         let calls = [record(0, "switch 3"), record(0, "task gone"), record(0, "interrupt gone")];
-        assert_eq!(read(&Elf { calls: calls.concat(), ..Elf::default() }), Ok(Records::default()));
+        assert_eq!(read(&Elf { calls: calls.concat(), ..Elf::default() }, &BTreeSet::new()), Ok(Records::default()));
     }
 
     #[test]
@@ -154,7 +165,22 @@ mod tests {
             record(0x100, "task blink"),
         ];
         let elf = Elf { calls: calls.concat(), address_taken: vec![0x100, 0x200], ..Elf::default() };
-        assert_eq!(read(&elf).unwrap().pointers, Pointers::from([(0x209, BTreeSet::from([0x200]))]));
+        assert_eq!(read(&elf, &BTreeSet::new()).unwrap().pointers, Pointers::from([(0x209, BTreeSet::from([0x200]))]));
+    }
+
+    #[test]
+    fn a_call_without_a_record_reaches_the_functions_that_need_no_convention() {
+        let calls = [
+            record(0x100, "function void()"),
+            record(0x200, "function void(i8)"),
+            record(0x300, "function void()"),
+            record(0x300, "task blink"),
+        ];
+        let elf =
+            Elf { calls: calls.concat(), address_taken: vec![0x100, 0x200, 0x300, 0x400, 0x500], ..Elf::default() };
+        let unlisted = |labels: &[u16]| read(&elf, &labels.iter().copied().collect()).unwrap().unlisted;
+        assert_eq!(unlisted(&[]), BTreeSet::from([0x100, 0x400, 0x500]));
+        assert_eq!(unlisted(&[0x400, 0x600]), BTreeSet::from([0x100, 0x500]));
     }
 
     #[test]

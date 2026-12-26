@@ -1149,7 +1149,7 @@ class Sdcc(unittest.TestCase):
         objects = ['main.rel', 'part.rel', 'forms.rel']
         subprocess.run(['sdcc', '-mmcs51', f'--model-{model}', *objects, '-o', 'sdld.ihx'], cwd=p.path, check=True)
         p.write({'mcs51.toml': '[code]\nranges = [[0, 0x7ff], [0x803, 0x8ff], [0x909, 0x7fff]]\n'
-                               '[xdata]\nranges = [[0, 0xfff]]\n[stack]\nsize = 32\n'
+                               '[xdata]\nranges = [[0, 0xfff]]\n'
                                '[iram]\nregisters = { first = 0x60, count = 8 }\n'})
         self.linked(p, *objects, '-L', SDCC_LIBRARIES / model, '-l', 'mcs51', '-l', 'long')
 
@@ -1186,6 +1186,66 @@ class Sdcc(unittest.TestCase):
                    *range(at['___sdcc_external_startup'], at['s_CONST'])}
         self.assertEqual(sorted(map(hex, different - startup)), [])
         self.assertGreater(len(theirs.keys() - startup), 500)
+
+    DEEP = {
+        'pointers': """
+            typedef unsigned char (*Plain)(unsigned char);
+            typedef void (*Reentrant)(unsigned char, unsigned char) __reentrant;
+            __xdata unsigned char seen[8];
+            unsigned char at;
+            static void put(unsigned char x) { seen[at++ & 7] = x; }
+            static unsigned char plain(unsigned char x) { put(x); return x; }
+            static void framed(unsigned char x, unsigned char y) __reentrant {
+                unsigned char frame[9];
+                frame[x & 7] = y;
+                put(frame[x & 7]);
+            }
+            static __code const Plain table[2] = { plain, plain };
+            Plain variable = plain;
+            static void apply(Reentrant f, unsigned char x) { f(x, x + 1); }
+            void main(void) { table[at & 1](1); variable(2); apply(framed, 3); while (1); }""",
+        'switches': """
+            __xdata unsigned char seen[8];
+            static void put(unsigned char x) { seen[x & 7] = x; }
+            static void one_table(unsigned char x) {
+                switch (x) { case 0: put(9); break; case 1: put(3); case 2: put(4); break; case 3: put(5); break; case 4: put(6); }
+            }
+            static void two_tables(unsigned char x) {
+                switch (x) { %s }
+            }
+            void main(void) { unsigned char x; for (x = 0; x < 20; x++) { one_table(x); two_tables(x); } while (1); }
+            """ % ' '.join(f'case {i}: put({i * 7 % 19}); break;' for i in range(20)),
+        # One handler interrupts the other one, both of them at the deepest place.
+        'handlers': """
+            #include <8052.h>
+            __xdata unsigned char seen;
+            volatile unsigned char count;
+            static void leaf(void) __reentrant { count++; }
+            static void called(void) __reentrant { unsigned char i; for (i = 0; i < 50; i++) leaf(); }
+            void (*pointer)(void) __reentrant = called;
+            void slow(void) __interrupt(1) { pointer(); }
+            void fast(void) __interrupt(3) __using(1) { count++; }
+            static void wait(void) { unsigned char i, j; for (i = 0; i < 40; i++) for (j = 0; j < 200; j++); }
+            void main(void) {
+                TMOD = 0x22; TH0 = 0x80; TH1 = 0xe5; TR0 = TR1 = 1; PT1 = 1; IE = 0x8a;
+                wait();
+                EA = 0; seen = count;
+                while (1);
+            }"""}
+
+    def test_the_stack_is_as_deep_as_computed(self):
+        for model in ['small', 'large']:
+            for name, source in self.DEEP.items():
+                with self.subTest(f'{name}, {model}'):
+                    p = self.project({'main.c': source})
+                    self.compile(p, 'main.c', f'--model-{model}')
+                    image = self.linked(p, 'main.rel', '-L', SDCC_LIBRARIES / model, '-l', 'mcs51', '-l', 'sdcc')
+                    stack = re.search(r'(?m)^stack: \d+ bytes, (0x..) to 0xff; the program needs (\d+)$',
+                                      (p.path / 'app.size').read_text())
+                    r = subprocess.run([Project.toolchain / 'bin/mcs51-emu', '--dump', image.with_suffix('.elf')],
+                                       text=True, capture_output=True, check=True)
+                    highest = re.search(r'highest sp=(0x..)', r.stderr)[1]
+                    self.assertEqual(int(highest, 16) + 1 - int(stack[1], 16), int(stack[2]))
 
     def test_what_cannot_be_linked_is_an_error(self):
         main = 'extern void part(void); void main(void) { part(); while (1); }\n'

@@ -74,6 +74,19 @@ The linker keeps these bytes free of other variables, if an object in the progra
 
 `prog.size` counts them as `banks, bits, fixed`.
 
+## Stack
+
+The link computes the depth of the stack for C as it does for Rust, `--stack-auto` included. Two things differ:
+
+- Nothing in an object of SDCC says what a call through a pointer reaches. The linker takes each function whose address
+  the program uses, whatever its parameters are. Of those in Rust it takes the ones without parameters and result, as
+  others cannot be called from C yet. So the report can show more than the program uses. If one of these functions makes
+  such a call itself, that is a recursion, and an error that names the call.
+- If code goes to an address that it has read from a variable, the linker takes that for such a call. In C only `longjmp`
+  returns this way, and it is an error, as it also moves the stack pointer.
+
+What the linker cannot follow is an error that says where. `[stack] size` in the profile replaces the computation.
+
 ## Fixed addresses in CODE and XDATA
 
 The linker does not move other things out of the way. Leave a hole in the profile:
@@ -98,9 +111,6 @@ member. Not supported are
 - bits of a variable in assembly (`name[0]`) that has no fixed address.
 
 `[startup] copy = false` or `clear = false` in the profile rejects C variables as it does those of Rust.
-
-A call through a pointer in C, or a handler in C that calls a function of another file, needs `[stack] size` in the
-profile. SDCC puts or changes a return address on the stack there, and the linker cannot tell how deep the stack gets.
 
 ## What the linker does not check
 

@@ -67,6 +67,11 @@ impl Names {
         Names(names)
     }
 
+    /// Whether something with a name begins at `address`.
+    pub fn has(&self, address: u16) -> bool {
+        self.0.contains_key(&address.into())
+    }
+
     /// The function with the instruction at `address`.
     pub fn at(&self, address: u16) -> &str {
         self.0.range(..=u32::from(address)).next_back().map_or("?", |(_, name)| name)

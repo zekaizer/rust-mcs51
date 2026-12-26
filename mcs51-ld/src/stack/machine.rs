@@ -4,10 +4,11 @@
 //! arguments off the stack in a loop, or keep it in a register over a call. So this knows of every byte in a register or
 //! in internal RAM whether it is a constant, an address in the stack, or what it was when the function began.
 //!
-//! It relies on two things that it cannot see. A write through a pointer changes neither a return address nor a register
-//! that the program has saved. And a handler of an interrupt restores the registers. It can change every variable.
+//! It relies on three things that it cannot see. A write through a pointer changes neither a return address nor a register
+//! that the program has saved. A handler of an interrupt restores the registers. It can change every variable. And an
+//! address of code that the program takes from a variable is not a return address that it has saved there.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use super::search::Why;
 use crate::elf::Chunk;
@@ -27,10 +28,20 @@ const BANK: u8 = 0x18;
 /// return address is at 0 (its high byte) and at -1, arguments are below.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Byte {
+    /// From a variable, or made from other such bytes.
     Unknown,
+    /// Not known either, but a part of a return address may be in it, or something else that only the caller knows.
+    Obscure,
     Constant(u8),
     /// A half of the address behind a call. Unlike a constant, it survives a write through a pointer.
     ReturnAddress(u8),
+    /// A constant on the stack, unless a write through a pointer has changed it since. If a `ret` takes it, it is a half
+    /// of an address that the program has put there, and none has.
+    Pushed(u8),
+    /// Something that is not known, and this added to it.
+    Sum(u8),
+    /// One of the bytes in CODE from this address on.
+    Listed(u16),
     /// The address of this place in the stack.
     Address(i16),
     /// The address of some place in the stack.
@@ -44,11 +55,13 @@ pub enum Byte {
 use Byte::*;
 
 impl Byte {
-    fn join(self, other: Byte) -> Byte {
+    fn join(self, other: Byte, registers: Span) -> Byte {
         match (self, other) {
             _ if self == other => self,
             (Address(_) | AnyAddress, Address(_) | AnyAddress) => AnyAddress,
-            _ => Unknown,
+            (Constant(a) | Pushed(a), Constant(b) | Pushed(b)) if a == b => Pushed(a),
+            _ if self.is_from_variable(registers) && other.is_from_variable(registers) => Unknown,
+            _ => Obscure,
         }
     }
 
@@ -59,18 +72,41 @@ impl Byte {
         }
     }
 
+    /// A half of the address that a `ret` takes from the stack.
+    pub fn returned(self) -> Option<u8> {
+        if let Pushed(value) = self { Some(value) } else { self.value() }
+    }
+
+    /// Whether this can be a half of an address in a variable. What a register had at the beginning is a matter of the
+    /// caller. The compiler uses the bytes `registers` like registers.
+    pub fn is_from_variable(self, registers: Span) -> bool {
+        match self {
+            Unknown | Constant(_) | Pushed(_) | Listed(_) => true,
+            Direct(address) => is_variable(address, registers),
+            Obscure | ReturnAddress(_) | Sum(_) | Address(_) | AnyAddress | Stacked(_) => false,
+        }
+    }
+
     /// The result of an operation on values that are known.
     fn with(self, other: Byte, operation: impl FnOnce(u8, u8) -> u8) -> Byte {
         match (self.value(), other.value()) {
             (Some(a), Some(b)) => Constant(operation(a, b)),
-            _ => Unknown,
+            _ => self.changed(other),
         }
+    }
+
+    /// The result of an operation that nobody follows.
+    fn changed(self, other: Byte) -> Byte {
+        let is_plain = |byte| matches!(byte, Unknown | Constant(_) | Pushed(_) | Listed(_));
+        if is_plain(self) && is_plain(other) { Unknown } else { Obscure }
     }
 
     fn plus(self, other: Byte) -> Byte {
         match (self, other) {
+            (_, Constant(0)) => self,
             (Address(place), Constant(n)) | (Constant(n), Address(place)) => Address(place + i16::from(n)),
             (AnyAddress, Constant(_)) | (Constant(_), AnyAddress) => AnyAddress,
+            (Unknown | Obscure | Direct(_) | Stacked(_) | Listed(_), Constant(n)) => Sum(n),
             _ => self.with(other, u8::wrapping_add),
         }
     }
@@ -85,11 +121,32 @@ impl Byte {
 
     /// What stays known in a place that others can write to. See the assumptions at the top.
     fn shared(self) -> Byte {
-        if let Constant(_) = self { Unknown } else { self }
+        match self {
+            Constant(_) | Pushed(_) | Listed(_) => Unknown,
+            Sum(_) => Obscure,
+            _ => self,
+        }
+    }
+
+    /// The same for a place in the stack.
+    fn stacked(self) -> Byte {
+        if let Constant(value) | Pushed(value) = self { Pushed(value) } else { self.shared() }
+    }
+
+    /// A byte that an instruction other than `ret` takes from the stack.
+    fn loaded(self) -> Byte {
+        if let Pushed(_) = self { Unknown } else { self }
     }
 }
 
+/// Whether the direct `address` is neither a register nor one of `registers`, which the compiler uses like these. In the
+/// banks 1 to 3 there can be variables.
+fn is_variable(address: u8, registers: Span) -> bool {
+    (0x08..0x80).contains(&address) && !(registers.start..registers.end).contains(&address.into())
+}
+
 /// What stays the same while the program runs.
+#[derive(Clone, Copy)]
 pub struct Machine<'a> {
     pub code: &'a [Chunk],
     /// The places in internal RAM that the compiler uses like registers.
@@ -111,8 +168,55 @@ impl Machine<'_> {
         matches!(register, Ok(Some(register)) if self.priority_registers.contains(&register))
     }
 
-    fn has_register(&self, address: u8) -> bool {
-        (self.registers.start..self.registers.end).contains(&address.into())
+    /// Where a jump goes that takes the halves of its address from one table each. The two tables are next to each
+    /// other, so their distance is their size. `None` if they are not: pointers are in one table, half beside half.
+    fn split_table(&self, high: u16, low: u16) -> Option<Vec<u16>> {
+        let byte = |at: u16| self.byte(at).ok();
+        let entry = |i| Some(u16::from_be_bytes([byte(high.wrapping_add(i))?, byte(low.wrapping_add(i))?]));
+        let size = high.abs_diff(low);
+        if size < 2 { None } else { (0..size).map(entry).collect() }
+    }
+
+    /// Those of the places `address_taken` that are tables of jumps, or that a table of addresses is for. A program uses
+    /// their addresses, but only for jumps within a function.
+    pub fn labels(&self, address_taken: &[u16]) -> BTreeSet<u16> {
+        let is_taken = |place: &u16| address_taken.contains(place);
+        let jumps = self.code.iter().flat_map(|chunk| {
+            let jumps = chunk.bytes.iter().enumerate().filter(|(_, byte)| **byte == 0x73);
+            jumps.map(|(i, _)| (chunk.address as usize + i) as u16)
+        });
+        let (mut labels, mut tables, mut functions) = (BTreeSet::new(), BTreeSet::new(), BTreeSet::new());
+        for (at, state) in jumps.flat_map(|at| self.before(at).map(move |state| (at, state))) {
+            let [high, low, offset] = [DPH, DPL, A].map(|register| state.read(Place::Direct(register)));
+            match (high, low, offset.value()) {
+                (Listed(high), Listed(low), _) => {
+                    // `before` can be wrong. In a table that is none there are places whose address nobody takes.
+                    let table = self.split_table(high, low).filter(|table| table.iter().all(is_taken));
+                    labels.extend(table.into_iter().flatten());
+                }
+                (Constant(high), Constant(low), offset) => {
+                    let jumps = if offset.is_none() { &mut tables } else { &mut functions };
+                    jumps.insert((at, u16::from_be_bytes([high, low])));
+                }
+                _ => {}
+            }
+        }
+        let tables = tables.difference(&functions).map(|(_, table)| *table);
+        labels.extend(tables.filter(|table| is_taken(table) && !self.jumps(*table).is_empty()));
+        labels
+    }
+
+    /// What is known at `at` if the program comes there from one of the bytes before it. It is not known in which ones an
+    /// instruction begins.
+    fn before(&self, at: u16) -> impl Iterator<Item = State> {
+        /// Bytes that code takes at most to look an address up in a table.
+        const LOOKUP: u16 = 20;
+        (1..=LOOKUP).filter_map(move |back| {
+            let mut state = State::new(at.wrapping_sub(back), self.registers);
+            let caller = Caller { base: 0, is_program: false };
+            while state.pc < at && matches!(state.step(self, &caller), Ok(Next::On)) {}
+            (state.pc == at).then_some(state)
+        })
     }
 
     /// Where a table of jumps at `table` leads. Its entries are one behind the other and of one size, as an index needs
@@ -193,8 +297,9 @@ pub enum Next {
     Call(u16),
     /// To the address of these two bytes, high and low, which came from the stack or from DPTR. It can be a return.
     Back(Byte, Byte),
-    /// To an address that only `jmp @a+dptr` knows.
-    Pointer,
+    /// To the address of these two bytes, high and low, by `jmp @a+dptr`. What the machine code shows of them is not
+    /// enough, but there can be a record of the call.
+    Pointer(Byte, Byte),
 }
 
 /// The operand of an instruction.
@@ -220,16 +325,24 @@ pub struct State {
     pub scattered: bool,
     /// The value that a program, not a function, gave the stack pointer. `sp` counts from there.
     pub start: Option<u8>,
+    /// Those of [`Machine`].
+    registers: Span,
 }
 
 impl State {
     /// The beginning of the function at `pc`, called by whoever.
-    pub fn new(pc: u16) -> State {
+    pub fn new(pc: u16, registers: Span) -> State {
         let direct = std::array::from_fn(|address| match address as u8 {
             address @ (..=0x7f | DPL | DPH | PSW | A | B) => Direct(address),
             _ => Unknown,
         });
-        State { pc, sp: 0, direct, stack: BTreeMap::new(), carry: None, scattered: false, start: None }
+        State { pc, sp: 0, direct, stack: BTreeMap::new(), carry: None, scattered: false, start: None, registers }
+    }
+
+    /// Puts the return address, high and low, at its place in the stack.
+    pub fn called_from(mut self, back: [Byte; 2]) -> State {
+        self.stack.extend([0, -1].into_iter().zip(back));
+        self
     }
 
     /// The same state at another place of the program.
@@ -242,10 +355,10 @@ impl State {
     pub fn join(&mut self, other: &State) -> bool {
         let before = self.clone();
         for (mine, other) in self.direct.iter_mut().zip(&other.direct) {
-            *mine = mine.join(*other);
+            *mine = mine.join(*other, self.registers);
         }
         for place in before.stack.keys().chain(other.stack.keys()) {
-            self.stack.insert(*place, before.stacked(*place).join(other.stacked(*place)));
+            self.stack.insert(*place, before.stacked(*place).join(other.stacked(*place), self.registers));
         }
         if self.carry != other.carry {
             self.carry = None;
@@ -263,20 +376,20 @@ impl State {
         }
         if before.register(0) != Some(0) {
             // The function calls the registers of this bank by the addresses of another one.
-            before.direct[..0x20].fill(Unknown);
+            before.forget_banks();
         }
         let translate = |byte: Byte| match byte {
             Address(place) => Address(base + place),
             Stacked(place) => before.stacked(base + place),
             // The program may read the other bits of PSW.
-            Direct(PSW) => Unknown,
+            Direct(PSW) => Obscure,
             Direct(address) => before.direct[usize::from(address)],
             byte => byte,
         };
         let mut next = before.clone();
         for (address, byte) in end.direct.iter().enumerate() {
             if *byte != Direct(address as u8) {
-                next.direct[address] = translate(*byte);
+                next.direct[address] = translate(*byte).loaded();
             }
         }
         for (place, byte) in &end.stack {
@@ -291,7 +404,7 @@ impl State {
     pub fn stacked(&self, place: i16) -> Byte {
         match self.stack.get(&place) {
             Some(byte) => *byte,
-            None if place > 0 || self.start.is_some() || self.scattered && place < -1 => Unknown,
+            None if place > 0 || self.start.is_some() || self.scattered && place < -1 => Obscure,
             None => Stacked(place),
         }
     }
@@ -346,8 +459,15 @@ impl State {
 
     /// A pointer writes to some place in the stack.
     fn scatter_stack(&mut self) {
-        self.stack.values_mut().for_each(|byte| *byte = byte.shared());
+        self.stack.values_mut().for_each(|byte| *byte = byte.stacked());
         self.scattered = true;
+    }
+
+    /// Something writes to a register, but it is not known which one.
+    fn forget_banks(&mut self) {
+        for byte in &mut self.direct[..0x20] {
+            *byte = if byte.is_from_variable(self.registers) { Unknown } else { Obscure };
+        }
     }
 
     fn scatter(&mut self) {
@@ -375,21 +495,25 @@ impl State {
         match place {
             Place::Direct(SP) => Address(self.sp),
             // Only the bank bits are known, but reading gives all of them.
-            Place::Direct(PSW) if self.direct[usize::from(PSW)] != Direct(PSW) => Unknown,
+            Place::Direct(PSW) if self.direct[usize::from(PSW)] != Direct(PSW) => Obscure,
             Place::Direct(address) => self.direct[usize::from(address)],
-            Place::Register(number) => self.register(number).map_or(Unknown, |r| self.direct[usize::from(r)]),
+            Place::Register(number) => self.register(number).map_or(Obscure, |r| self.direct[usize::from(r)]),
             Place::Behind(number) => match self.read(Place::Register(number)) {
                 Constant(address @ ..0x80) => self.direct[usize::from(address)],
-                Address(place) => self.stacked(self.place(place)),
+                // An argument that nobody has followed is a variable like any other.
+                Address(place) => match self.stacked(self.place(place)) {
+                    Obscure if !self.stack.contains_key(&self.place(place)) => Unknown,
+                    byte => byte.loaded(),
+                },
                 _ => Unknown,
             },
         }
     }
 
-    fn write(&mut self, place: Place, value: Byte, machine: &Machine, caller: &Caller) -> Result<(), Why> {
+    fn write(&mut self, place: Place, value: Byte, caller: &Caller) -> Result<(), Why> {
         match place {
             Place::Direct(SP) => return self.set_sp(value, caller.is_program),
-            Place::Direct(address @ 0x08..=0x7f) if !machine.has_register(address) => {
+            Place::Direct(address) if is_variable(address, self.registers) => {
                 self.direct[usize::from(address)] = value.shared();
             }
             Place::Direct(PSW) => {
@@ -400,13 +524,13 @@ impl State {
             Place::Direct(_) => {}
             Place::Register(number) => match self.register(number) {
                 Some(address) => self.direct[usize::from(address)] = value,
-                None => self.direct[..0x20].fill(Unknown),
+                None => self.forget_banks(),
             },
             Place::Behind(number) => match self.read(Place::Register(number)) {
-                Constant(address @ ..0x80) => return self.write(Place::Direct(address), value, machine, caller),
+                Constant(address @ ..0x80) => return self.write(Place::Direct(address), value, caller),
                 Constant(_) => {}
                 Address(place) => {
-                    self.stack.insert(self.place(place), value.shared());
+                    self.stack.insert(self.place(place), value.stacked());
                 }
                 AnyAddress => self.scatter_stack(),
                 _ => self.scatter(),
@@ -433,7 +557,10 @@ impl State {
                     None => Unknown,
                 };
             }
-            ..0x30 | A | B => self.direct[usize::from(address)] = Unknown,
+            ..0x30 | A | B => {
+                let old = self.direct[usize::from(address)];
+                self.direct[usize::from(address)] = old.changed(old);
+            }
             // The bits of other registers. SP has none.
             _ => {}
         }
@@ -481,13 +608,18 @@ impl State {
                         Next::To(vec![u16::from_be_bytes([high, low]).wrapping_add(offset.into())])
                     }
                     ([Some(high), Some(low)], None) => match machine.jumps(u16::from_be_bytes([high, low])) {
-                        targets if targets.is_empty() => Next::Pointer,
+                        targets if targets.is_empty() => Next::Pointer(Obscure, Obscure),
                         targets => Next::To(targets),
                     },
-                    (_, Some(0)) if table.iter().all(|byte| matches!(byte, Stacked(_))) => {
-                        Next::Back(table[0], table[1])
-                    }
-                    _ => Next::Pointer,
+                    (_, Some(0)) => match table {
+                        [Stacked(_), Stacked(_)] => Next::Back(table[0], table[1]),
+                        [Listed(high), Listed(low)] => match machine.split_table(high, low) {
+                            Some(targets) => Next::To(targets),
+                            None => Next::Pointer(table[0], table[1]),
+                        },
+                        [high, low] => Next::Pointer(high, low),
+                    },
+                    _ => Next::Pointer(Obscure, Obscure),
                 }
             }
 
@@ -506,26 +638,31 @@ impl State {
                     0xb5 => (a, self.read(place)),
                     _ => (self.read(place), Constant(second)),
                 };
-                self.carry = None;
+                // The carry is that of `left - right`.
+                self.carry = match (left.value(), right.value()) {
+                    (Some(left), Some(right)) => Some(left < right),
+                    (_, Some(0)) => Some(false),
+                    _ => None,
+                };
                 self.branch(third, left.minus(right).value().map(|difference| difference != 0))
             }
             0xd5 | 0xd8..=0xdf => {
                 let left = self.read(place).minus(Constant(1));
-                self.write(place, left, machine, caller)?;
+                self.write(place, left, caller)?;
                 self.branch(if opcode == 0xd5 { third } else { second }, left.value().map(|left| left != 0))
             }
 
             // The stack.
             0xc0 => {
-                self.push(Unknown);
+                self.push(Obscure);
                 // `push sp` pushes the new value.
                 let byte = self.read(Place::Direct(second));
                 self.stack.insert(self.sp, byte);
                 Next::On
             }
             0xd0 => {
-                let byte = self.pop();
-                self.write(Place::Direct(second), byte, machine, caller)?;
+                let byte = self.pop().loaded();
+                self.write(Place::Direct(second), byte, caller)?;
                 Next::On
             }
 
@@ -533,12 +670,7 @@ impl State {
             0x04..=0x0f | 0x14..=0x1f => {
                 let place = if opcode & 0x0f == 4 { accumulator } else { place };
                 let old = self.read(place);
-                self.write(
-                    place,
-                    if row == 0 { old.plus(Constant(1)) } else { old.minus(Constant(1)) },
-                    machine,
-                    caller,
-                )?;
+                self.write(place, if row == 0 { old.plus(Constant(1)) } else { old.minus(Constant(1)) }, caller)?;
                 Next::On
             }
             0x24..=0x2f | 0x34..=0x3f | 0x94..=0x9f => {
@@ -569,7 +701,7 @@ impl State {
                     5 => left & right,
                     _ => left ^ right,
                 });
-                self.write(place, result, machine, caller)?;
+                self.write(place, result, caller)?;
                 Next::On
             }
             0x03 => self.set_a(a.with(a, |a, _| a.rotate_right(1))),
@@ -579,12 +711,13 @@ impl State {
             0xe4 => self.set_a(Constant(0)),
             0x13 | 0x33 | 0xd4 => {
                 self.carry = None;
-                self.set_a(Unknown)
+                self.set_a(a.changed(a))
             }
             0x84 | 0xa4 => {
                 self.carry = Some(false);
-                self.write(Place::Direct(B), Unknown, machine, caller)?;
-                self.set_a(Unknown)
+                let result = a.changed(self.read(Place::Direct(B)));
+                self.write(Place::Direct(B), result, caller)?;
+                self.set_a(result)
             }
 
             // Bits.
@@ -608,51 +741,71 @@ impl State {
             // Moves.
             0x74 => self.set_a(Constant(second)),
             0x75..=0x7f => {
-                self.write(place, Constant(if opcode == 0x75 { third } else { second }), machine, caller)?;
+                self.write(place, Constant(if opcode == 0x75 { third } else { second }), caller)?;
                 Next::On
             }
             0x85..=0x8f => {
                 let to = Place::Direct(if opcode == 0x85 { third } else { second });
-                self.write(to, self.read(place), machine, caller)?;
+                self.write(to, self.read(place), caller)?;
                 Next::On
             }
             0x90 => {
-                self.write(Place::Direct(DPH), Constant(second), machine, caller)?;
-                self.write(Place::Direct(DPL), Constant(third), machine, caller)?;
+                self.write(Place::Direct(DPH), Constant(second), caller)?;
+                self.write(Place::Direct(DPL), Constant(third), caller)?;
                 Next::On
             }
             0xa3 => {
-                let bytes = match [DPH, DPL].map(|register| self.read(Place::Direct(register)).value()) {
-                    [Some(high), Some(low)] => {
+                let [high, low] = [DPH, DPL].map(|register| self.read(Place::Direct(register)));
+                let bytes = match (high.value(), low.value()) {
+                    (Some(high), Some(low)) => {
                         u16::from_be_bytes([high, low]).wrapping_add(1).to_be_bytes().map(Constant)
                     }
-                    _ => [Unknown; 2],
+                    _ => [high.changed(low); 2],
                 };
                 for (register, byte) in [DPH, DPL].into_iter().zip(bytes) {
-                    self.write(Place::Direct(register), byte, machine, caller)?;
+                    self.write(Place::Direct(register), byte, caller)?;
                 }
                 Next::On
             }
             0xa6..=0xaf => {
-                self.write(place, self.read(Place::Direct(second)), machine, caller)?;
+                self.write(place, self.read(Place::Direct(second)), caller)?;
                 Next::On
             }
             0xc5..=0xcf => {
                 let old = self.read(place);
-                self.write(place, a, machine, caller)?;
+                self.write(place, a, caller)?;
                 self.set_a(old)
             }
             // Half of a byte.
             0xd6 | 0xd7 => {
-                self.write(place, Unknown, machine, caller)?;
-                self.set_a(Unknown)
+                let result = a.changed(self.read(place));
+                self.write(place, result, caller)?;
+                self.set_a(result)
             }
             0xe5..=0xef => self.set_a(self.read(place)),
             0xf5..=0xff => {
-                self.write(place, a, machine, caller)?;
+                self.write(place, a, caller)?;
                 Next::On
             }
-            0x83 | 0x93 | 0xe0 | 0xe2 | 0xe3 => self.set_a(Unknown),
+            0x83 | 0x93 => {
+                let table = if row == 8 {
+                    Some(self.pc)
+                } else {
+                    match [DPH, DPL].map(|register| self.read(Place::Direct(register)).value()) {
+                        [Some(high), Some(low)] => Some(u16::from_be_bytes([high, low])),
+                        _ => None,
+                    }
+                };
+                self.set_a(match (table, a.value(), a) {
+                    (None, ..) => Unknown,
+                    (Some(table), Some(index), _) => {
+                        machine.byte(table.wrapping_add(index.into())).map_or(Unknown, Constant)
+                    }
+                    (Some(table), None, Sum(offset)) => Listed(table.wrapping_add(offset.into())),
+                    (Some(table), None, _) => Listed(table),
+                })
+            }
+            0xe0 | 0xe2 | 0xe3 => self.set_a(Unknown),
             0xa5 => return Err(Why::NoInstruction),
         };
         Ok(next)

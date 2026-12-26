@@ -89,15 +89,27 @@ impl Handlers {
 impl Need {
     /// The error is about what the program says of itself.
     pub fn of(elf: &Elf, names: &Names, profile: &Profile) -> Result<Need, String> {
-        let records = calls::read(elf)?;
         let machine = Machine {
             code: &elf.code,
             registers: profile.iram.registers.span(),
             priority_registers: profile.priority_registers(),
         };
+        let mut labels = machine.labels(&elf.address_taken);
+        // Assembly can have a table of functions.
+        labels.retain(|label| !names.has(*label));
+        let records = calls::read(elf, &labels)?;
         let mut search = Search::new(machine, elf.entry, &records);
         let chain = |links: Vec<Link>| Chain::new(&links, names);
         let open = |unknown| explain(&unknown, names);
+        let detours = script::handlers(elf).map(|(number, vector)| {
+            search.find_detours(vector).map_err(|unknown| format!("interrupt {number}: {}", open(unknown)))
+        });
+        let detours = detours.collect::<Result<Vec<_>, _>>();
+        let pairs = detours.iter().flatten().flatten().copied().collect::<BTreeSet<_>>();
+        if !pairs.is_empty() {
+            search = Search::new(machine, elf.entry, &records);
+            search.detours = pairs;
+        }
 
         let mut contexts = BTreeMap::from([(Context::Program, search.program().map(chain).map_err(open))]);
         for (name, entry) in &records.tasks {
@@ -108,7 +120,8 @@ impl Need {
             contexts.insert(Context::Task(name.clone()), task);
         }
 
-        let mut handlers = || {
+        let handlers = || {
+            detours?;
             let (mut chains, mut called, mut lets_in) = (Vec::new(), BTreeSet::new(), Vec::new());
             let mut handler = |name: String, entry| {
                 let links = search.function(entry).map_err(|unknown| format!("{name}: {}", open(unknown)))?;
@@ -203,6 +216,14 @@ fn explain(unknown: &Unknown, names: &Names) -> String {
     let name = names.at(at);
     let reason = match unknown.why {
         Why::Recursion => return format!("a function calls itself: {}", path.join(" -> ")),
+        Why::Guess => {
+            return format!(
+                "a function calls itself: {}. It does if the call through a pointer at {at:#06x} in {name} goes there. \
+                 Nothing says where a call in an object of SDCC goes, so it can be each function whose address the program \
+                 takes",
+                path.join(" -> ")
+            );
+        }
         Why::NoProgram => format!("the program goes to {at:#06x}, where the image has nothing"),
         Why::NoInstruction => format!("the byte at {at:#06x} in {name} is no instruction"),
         Why::StackPointer => {
@@ -214,9 +235,9 @@ fn explain(unknown: &Unknown, names: &Names) -> String {
         ),
         Why::Return => format!("{name} returns at {at:#06x} to an address that no call has put on the stack"),
         Why::Jump => format!("nothing says where the jmp @a+dptr at {at:#06x} in {name} goes"),
-        Why::NoFunction => format!(
-            "{name} calls a function through a pointer, but the program takes the address of none with this signature"
-        ),
+        Why::NoFunction => {
+            format!("{name} calls a function through a pointer, but the program takes the address of none that fits")
+        }
         Why::Patience => format!("{name} is too complex to follow"),
     };
     format!("{reason} (calls: {})", path.join(" -> "))

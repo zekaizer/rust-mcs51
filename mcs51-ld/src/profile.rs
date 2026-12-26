@@ -99,7 +99,7 @@ pub struct Budget {
 }
 
 /// Addresses that are next to each other. In a profile `[first, last]`; `end` is one more than the last.
-#[derive(Clone, Copy, Debug, PartialEq, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize)]
 #[serde(try_from = "[u16; 2]")]
 pub struct Span {
     pub start: u32,
