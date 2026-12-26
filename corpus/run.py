@@ -196,12 +196,13 @@ def main():
     ap.add_argument('-O', help='optimization levels, such as 02 or z; default: 0 and 2 for .ll and .c, z for .rs')
     ap.add_argument('-k', type=pathlib.Path, help='keep the work files here')
     ap.add_argument('--interrupts', action='store_true',
-                    help='run an interrupt handler after every instruction; leaves out interrupt-*')
+                    help='run an interrupt handler after every instruction; leaves out interrupt-*, and ops/*.ll, '
+                         'which would take up to an hour each: ops/arithmetic.rs calls most of the runtime library')
     ap.add_argument('paths', nargs='*', type=pathlib.Path, default=[HERE / 'cases'])
     a = ap.parse_args()
     files = sorted(f.resolve() for p in a.paths
                    for f in ([p] if p.is_file() else p.rglob('*')) if f.suffix in ('.ll', '.c', '.rs')
-                   and not (a.interrupts and f.name.startswith('interrupt-')))
+                   and not (a.interrupts and (f.name.startswith('interrupt-') or f.match('ops/*.ll'))))
     todo = [(c, l) for f in files for c in cases(f) for l in a.O or LEVELS[f.suffix[1:]]]
     if not todo:
         raise SystemExit('no cases')
