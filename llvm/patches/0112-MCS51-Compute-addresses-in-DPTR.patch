@@ -1,0 +1,764 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Luke Lee <zekaizer@gmail.com>
+Date: Sun, 27 Dec 2026 03:31:33 +0900
+Subject: [PATCH] MCS51: Compute addresses in DPTR
+
+Instruction selection computes a word in the accumulator, keeps it in a pair
+of direct bytes and moves the pair to DPTR; the address of a variable is
+loaded into a pair of its own first. An access to buf[i] took 24 bytes. A new
+pass on the SSA form makes the bytes of a constant immediates of the
+accumulator instructions and stores the bytes of the sum in DPL and DPH as
+they are computed:
+
+    mov a, r7
+    add a, #lo8(buf)
+    mov dpl, a
+    clr a
+    addc a, #hi8(buf)
+    mov dph, a
+    movx a, @dptr
+
+Where another address is in DPTR in between, the computation moves down behind
+its last use if nothing needs the accumulator there. A global operand can
+have a flag now that selects one byte of the address.
+
+Reference firmware, before and after: 15720 -> 15490, 12361 -> 12200 and
+15312 -> 15064 bytes. Objects of the corpus: 1182399 -> 1171237 bytes, none
+grows.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ llvm/lib/Target/MCS51/CMakeLists.txt          |   1 +
+ llvm/lib/Target/MCS51/MCS51AddressFolding.cpp | 401 ++++++++++++++++++
+ llvm/lib/Target/MCS51/MCS51AsmPrinter.cpp     |  21 +
+ llvm/lib/Target/MCS51/MCS51InstrInfo.h        |   5 +
+ llvm/lib/Target/MCS51/MCS51TargetMachine.cpp  |   3 +-
+ llvm/lib/Target/MCS51/MCS51TargetMachine.h    |   1 +
+ .../8051/code-constant-data-pointer.ll        |   8 +-
+ llvm/test/CodeGen/8051/function-address.ll    |   9 +-
+ llvm/test/CodeGen/8051/indexed-address.ll     | 132 ++++++
+ .../8051/inline-asm-unnamed-operands.ll       |   2 +-
+ 10 files changed, 573 insertions(+), 10 deletions(-)
+ create mode 100644 llvm/lib/Target/MCS51/MCS51AddressFolding.cpp
+ create mode 100644 llvm/test/CodeGen/8051/indexed-address.ll
+
+diff --git a/llvm/lib/Target/MCS51/CMakeLists.txt b/llvm/lib/Target/MCS51/CMakeLists.txt
+index dd33fc66d..d9710c1d9 100644
+--- a/llvm/lib/Target/MCS51/CMakeLists.txt
++++ b/llvm/lib/Target/MCS51/CMakeLists.txt
+@@ -30,6 +30,7 @@ set_source_files_properties(mcs51-runtime.c PROPERTIES HEADER_FILE_ONLY TRUE)
+ add_llvm_target(MCS51CodeGen
+   MCS51AlignLocals.cpp
+   MCS51AsmOperands.cpp
++  MCS51AddressFolding.cpp
+   MCS51AsmPrinter.cpp
+   MCS51DptrValues.cpp
+   MCS51FrameLowering.cpp
+diff --git a/llvm/lib/Target/MCS51/MCS51AddressFolding.cpp b/llvm/lib/Target/MCS51/MCS51AddressFolding.cpp
+new file mode 100644
+index 000000000..61b8b2368
+--- /dev/null
++++ b/llvm/lib/Target/MCS51/MCS51AddressFolding.cpp
+@@ -0,0 +1,401 @@
++//===- MCS51AddressFolding.cpp - Compute words in the accumulator ---------===//
++//
++// Part of the LLVM Project, under the Apache License v2.0 with LLVM Exceptions.
++// See https://llvm.org/LICENSE.txt for license information.
++// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
++//
++//===----------------------------------------------------------------------===//
++//
++// Instruction selection computes a word byte by byte in the accumulator and
++// keeps the bytes in a pair of direct bytes. This pass takes the bytes past the
++// pair where that is shorter:
++//
++//  - The bytes of a constant word, such as the address of a variable, become
++//    immediates of the accumulator instructions, which are no larger with an
++//    immediate than with a direct byte.
++//  - The bytes of the address of a memory access go from the accumulator to DPL
++//    and DPH, which takes two bytes each where a move from a direct byte takes
++//    three.
++//
++// It runs on SSA form, before the pairs are allocated.
++//
++//===----------------------------------------------------------------------===//
++
++#include "MCS51.h"
++#include "MCS51InstrInfo.h"
++#include "MCS51TargetMachine.h"
++#include "llvm/CodeGen/MachineFunctionPass.h"
++#include "llvm/CodeGen/MachineInstrBuilder.h"
++#include "llvm/CodeGen/MachineRegisterInfo.h"
++#include "llvm/IR/Function.h"
++
++using namespace llvm;
++
++namespace {
++class MCS51AddressFolding final : public MachineFunctionPass {
++  const TargetInstrInfo *TII = nullptr;
++  const TargetRegisterInfo *TRI = nullptr;
++  MachineRegisterInfo *MRI = nullptr;
++
++public:
++  static char ID;
++  MCS51AddressFolding() : MachineFunctionPass(ID) {}
++  StringRef getPassName() const override { return "MCS-51 address folding"; }
++
++  bool runOnMachineFunction(MachineFunction &MF) override {
++    TII = MF.getSubtarget().getInstrInfo();
++    TRI = MF.getSubtarget().getRegisterInfo();
++    MRI = &MF.getRegInfo();
++    bool Changed = false;
++    for (MachineBasicBlock &MBB : MF) {
++      for (MachineInstr &MI : make_early_inc_range(MBB))
++        Changed |= foldConstant(MI);
++      for (MachineInstr &MI : make_early_inc_range(MBB))
++        if (MI.isCopy() && MI.getOperand(0).getReg() == MCS51::DPTR &&
++            MI.getOperand(1).getReg().isVirtual() &&
++            !MI.getOperand(1).getSubReg())
++          Changed |= computeInDptr(MI);
++      if (Changed)
++        eraseUnusedBytes(MBB);
++    }
++    if (Changed)
++      for (MCRegister Reg : {MCS51::A, MCS51::B, MCS51::C})
++        MRI->clearKillFlags(Reg);
++    return Changed;
++  }
++
++private:
++  /// The form of an accumulator instruction with a direct byte that takes an
++  /// immediate, or zero.
++  static unsigned getImmediateForm(const MachineInstr &MI) {
++    switch (MI.getOpcode()) {
++    case MCS51::ADD_A_IM:
++      return MCS51::ADD_A_IMM;
++    case MCS51::ADDC_A_IM:
++      return MCS51::ADDC_A_IMM;
++    case MCS51::SUBB_A_IM:
++      return MCS51::SUBB_A_IMM;
++    case MCS51::ANL_A_IM:
++      return MCS51::ANL_A_IMM;
++    case MCS51::ORL_A_IM:
++      return MCS51::ORL_A_IMM;
++    case MCS51::XRL_A_IM:
++      return MCS51::XRL_A_IMM;
++    case TargetOpcode::COPY:
++      return MI.getOperand(0).getReg() == MCS51::A ? unsigned(MCS51::MOV_A_IMM)
++                                                   : 0;
++    default:
++      return 0;
++    }
++  }
++
++  /// The load of DPTR with the number or the address in \p Value.
++  static unsigned getDptrLoad(const MachineOperand &Value) {
++    if (Value.isImm() || isa<Function>(Value.getGlobal()))
++      return MCS51::MOV_DPTR_IMM;
++    switch (Value.getGlobal()->getAddressSpace()) {
++    case MCS51::Default:
++    case MCS51::XData:
++      return MCS51::MOV_DPTR_XDATA_IMM;
++    case MCS51::Code:
++      return MCS51::MOV_DPTR_CODE_IMM;
++    default:
++      return MCS51::MOV_DPTR_IMM;
++    }
++  }
++
++  /// Makes a constant that \p MI reads from a register an immediate, which
++  /// takes no more bytes.
++  bool foldConstant(MachineInstr &MI) {
++    MachineBasicBlock &MBB = *MI.getParent();
++    if (MI.isCopy() && MI.getOperand(0).getReg() == MCS51::DPTR) {
++      const MachineOperand &Word = MI.getOperand(1);
++      if (!Word.getReg().isVirtual() || Word.getSubReg())
++        return false;
++      const MachineInstr *Def = MRI->getVRegDef(Word.getReg());
++      if (!Def || Def->getOpcode() != MCS51::LDI16)
++        return false;
++      const MachineOperand &Value = Def->getOperand(1);
++      if (!Value.isImm() && !Value.isGlobal())
++        return false;
++      BuildMI(MBB, MI, MI.getDebugLoc(), TII->get(getDptrLoad(Value)),
++              MCS51::DPTR)
++          .add(Value);
++      MI.eraseFromParent();
++      return true;
++    }
++    unsigned Opcode = getImmediateForm(MI);
++    if (!Opcode)
++      return false;
++    const MachineOperand &Byte = MI.getOperand(MI.isCopy() ? 1 : 0);
++    if (!Byte.getReg().isVirtual())
++      return false;
++    unsigned Half = Byte.getSubReg();
++    const MachineInstr *Def = MRI->getVRegDef(Byte.getReg());
++    if (!Def || Def->getOpcode() != (Half ? MCS51::LDI16 : MCS51::MOV_IM_IMM))
++      return false;
++    const MachineOperand &Value = Def->getOperand(1);
++    if (!Value.isImm() && !Value.isGlobal())
++      return false;
++    bool High = Half == MCS51::sub_hi;
++    MachineInstrBuilder New =
++        BuildMI(MBB, MI, MI.getDebugLoc(), TII->get(Opcode), MCS51::A);
++    if (Value.isImm())
++      New.addImm((Value.getImm() >> (High ? 8 : 0)) & 0xff);
++    else
++      New.addGlobalAddress(Value.getGlobal(), Value.getOffset(),
++                           High ? MCS51II::MO_HI8 : MCS51II::MO_LO8);
++    MI.eraseFromParent();
++    return true;
++  }
++
++  /// Erases the copies from the accumulator and the words that nothing reads
++  /// any more.
++  void eraseUnusedBytes(MachineBasicBlock &MBB) {
++    for (auto I = MBB.rbegin(); I != MBB.rend();) {
++      MachineInstr &MI = *I++;
++      if (!MI.isRegSequence() &&
++          !(MI.isCopy() && MI.getOperand(1).getReg() == MCS51::A))
++        continue;
++      Register Reg = MI.getOperand(0).getReg();
++      if (!Reg.isVirtual() || !MRI->use_nodbg_empty(Reg))
++        continue;
++      MRI->markUsesInDebugValueAsUndef(Reg);
++      MI.eraseFromParent();
++    }
++  }
++
++  /// Whether something reads the value that \p Reg has in front of \p I.
++  bool isLive(MCRegister Reg, MachineBasicBlock::iterator I,
++              const MachineBasicBlock &MBB) const {
++    for (; I != MBB.end(); ++I) {
++      if (I->isDebugInstr())
++        continue;
++      if (I->readsRegister(Reg, TRI) || hasAddressOf(*I, Reg))
++        return true;
++      if (mayWrite(*I, Reg))
++        return false;
++    }
++    return any_of(MBB.successors(), [&](const MachineBasicBlock *Successor) {
++      return Successor->isLiveIn(Reg);
++    });
++  }
++
++  /// Whether an operand of \p MI may be the direct address of \p Reg or of one
++  /// of its bits, which can stand for the register without being described.
++  static bool hasAddressOf(const MachineInstr &MI, MCRegister Reg) {
++    int64_t First = Reg == MCS51::A      ? 0xe0
++                    : Reg == MCS51::B    ? 0xf0
++                    : Reg == MCS51::C    ? 0xd0
++                    : Reg == MCS51::DPTR ? 0x80
++                                         : -8;
++    return any_of(MI.explicit_operands(), [&](const MachineOperand &MO) {
++      return MO.isImm() && (MO.getImm() & 0xf8) == First;
++    });
++  }
++
++  bool mayWrite(const MachineInstr &MI, MCRegister Reg) const {
++    return MI.isCall() || MI.isInlineAsm() || MI.modifiesRegister(Reg, TRI) ||
++           hasAddressOf(MI, Reg);
++  }
++
++  bool touchesDptr(const MachineInstr &MI) const {
++    return MI.readsRegister(MCS51::DPTR, TRI) || mayWrite(MI, MCS51::DPTR);
++  }
++
++  /// Whether \p MI reads and writes nothing but the accumulator, B, the carry
++  /// and virtual registers.
++  static bool isByteArithmetic(const MachineInstr &MI) {
++    switch (MI.getOpcode()) {
++    case MCS51::MOV_A_RN:
++    case MCS51::MOV_A_IMM:
++    case MCS51::CLR_A:
++    case MCS51::ADD_A_RN:
++    case MCS51::ADD_A_IM:
++    case MCS51::ADD_A_IMM:
++    case MCS51::ADDC_A_IM:
++    case MCS51::ADDC_A_IMM:
++    case MCS51::SUBB_A_RN:
++    case MCS51::SUBB_A_IM:
++    case MCS51::SUBB_A_IMM:
++    case MCS51::ANL_A_IM:
++    case MCS51::ANL_A_IMM:
++    case MCS51::ORL_A_IM:
++    case MCS51::ORL_A_IMM:
++    case MCS51::XRL_A_IM:
++    case MCS51::XRL_A_IMM:
++    case MCS51::MUL_AB:
++    case MCS51::MOV_A_B:
++    case MCS51::MOV_B_A:
++    case MCS51::CLR_C:
++      return true;
++    case TargetOpcode::COPY:
++      return (MI.getOperand(0).getReg() == MCS51::A &&
++              MI.getOperand(1).getReg().isVirtual()) ||
++             (MI.getOperand(0).getReg().isVirtual() &&
++              MI.getOperand(1).getReg() == MCS51::A);
++    case MCS51::MOV_C_BIT: // The bits of the accumulator are 0xe0 to 0xe7.
++      return (MI.getOperand(0).getImm() & 0xf8) == 0xe0;
++    case MCS51::ADDC_A_DIRECT:
++      return MI.getOperand(1).isImm() && MI.getOperand(1).getImm() == 0xf0;
++    default:
++      return false;
++    }
++  }
++
++  /// Moves the computation of \p Bytes, the parts of the word \p Join that come
++  /// from the accumulator, in front of \p Copy, which moves the word to DPTR,
++  /// past other uses of DPTR. Nothing else may use the parts.
++  bool sinkComputation(MachineInstr &Copy, MachineInstr &Join,
++                       ArrayRef<MachineInstr *> Bytes) {
++    if (!MRI->hasOneNonDBGUse(Join.getOperand(0).getReg()) ||
++        any_of(Bytes, [&](const MachineInstr *Byte) {
++          return !MRI->hasOneNonDBGUse(Byte->getOperand(0).getReg());
++        }))
++      return false;
++    MachineBasicBlock &MBB = *Copy.getParent();
++    auto End = std::next(Copy.getReverseIterator());
++    while (!is_contained(Bytes, &*End)) {
++      if (End->isCall() || End->isInlineAsm())
++        return false;
++      ++End;
++    }
++    // The first instruction is the one in front of which the accumulator, B
++    // and the carry hold nothing that the rest needs.
++    MachineInstr *Last = &*End;
++    BitVector Needed(TRI->getNumRegs()), Written(TRI->getNumRegs());
++    size_t Seen = 0;
++    auto First = End;
++    for (;; ++First) {
++      if (First == MBB.rend())
++        return false;
++      if (First->isDebugInstr())
++        continue;
++      if (!isByteArithmetic(*First))
++        return false;
++      if (is_contained(Bytes, &*First))
++        ++Seen;
++      else if (First->isCopy() && First->getOperand(0).getReg().isVirtual())
++        return false;
++      for (const MachineOperand &MO : First->all_defs())
++        if (MO.getReg().isPhysical()) {
++          Written.set(MO.getReg());
++          Needed.reset(MO.getReg());
++        }
++      for (const MachineOperand &MO : First->all_uses())
++        if (MO.getReg().isPhysical())
++          Needed.set(MO.getReg());
++      if (First->getOpcode() == MCS51::ADDC_A_DIRECT)
++        Needed.set(MCS51::B);
++      if (Seen == Bytes.size() && Needed.none())
++        break;
++    }
++    Register Saved;
++    for (unsigned Reg : Written.set_bits()) {
++      if (isLive(Reg, std::next(Last->getIterator()), MBB))
++        return false;
++      if (isLive(Reg, std::next(Copy.getIterator()), MBB)) {
++        if (Reg != MCS51::A)
++          return false;
++        Saved = MRI->createVirtualRegister(&MCS51::MCS51GPR8RegClass);
++      }
++    }
++    if (Saved)
++      BuildMI(MBB, Copy, Copy.getDebugLoc(), TII->get(TargetOpcode::COPY),
++              Saved)
++          .addReg(MCS51::A);
++    for (MachineInstr &MI : make_early_inc_range(make_range(
++             First->getIterator(), std::next(Last->getIterator())))) {
++      if (MI.isDebugInstr())
++        continue;
++      for (const MachineOperand &MO : MI.all_uses())
++        if (MO.getReg().isVirtual())
++          MRI->clearKillFlags(MO.getReg());
++      MI.moveBefore(&Copy);
++    }
++    if (Saved)
++      BuildMI(MBB, std::next(Copy.getIterator()), Copy.getDebugLoc(),
++              TII->get(TargetOpcode::COPY), MCS51::A)
++          .addReg(Saved);
++    Join.moveBefore(&Copy);
++    return true;
++  }
++
++  /// Stores the bytes of the word that \p Copy moves to DPTR there without the
++  /// registers of the word: as soon as they are in the accumulator, or as
++  /// immediates.
++  bool computeInDptr(MachineInstr &Copy) {
++    MachineBasicBlock &MBB = *Copy.getParent();
++    MachineInstr *Join = MRI->getVRegDef(Copy.getOperand(1).getReg());
++    if (!Join || !Join->isRegSequence() || Join->getParent() != &MBB)
++      return false;
++    MachineInstr *Bytes[2];
++    SmallVector<MachineInstr *, 2> InA;
++    bool HasConstant = false;
++    for (unsigned I = 1; I != 5; I += 2) {
++      const MachineOperand &Use = Join->getOperand(I);
++      MachineInstr *Byte =
++          Use.getSubReg() ? nullptr : MRI->getVRegDef(Use.getReg());
++      if (Byte && Byte->isCopy() && Byte->getOperand(1).getReg() == MCS51::A &&
++          Byte->getParent() == &MBB)
++        InA.push_back(Byte);
++      else if (Byte && Byte->getOpcode() == MCS51::MOV_IM_IMM)
++        HasConstant = true;
++      else
++        Byte = nullptr;
++      Bytes[Join->getOperand(I + 1).getImm() == MCS51::sub_hi] = Byte;
++    }
++    if (InA.empty() && !HasConstant)
++      return false;
++    // Nothing may use DPTR for another address from the first store on.
++    MachineBasicBlock::iterator Start = Copy;
++    bool Free = true;
++    for (size_t Seen = 0; Seen != InA.size();) {
++      --Start;
++      Free &= !touchesDptr(*Start);
++      Seen += is_contained(InA, &*Start);
++    }
++    if (!Free) {
++      if (!sinkComputation(Copy, *Join, InA))
++        return false;
++      Start = Copy;
++      for (size_t Seen = 0; Seen != InA.size();)
++        Seen += is_contained(InA, &*--Start);
++    }
++    // MOV direct,#imm is described as a write of all of DPTR, so it is first,
++    // and of B.
++    if (HasConstant && isLive(MCS51::B, Start, MBB))
++      return !Free;
++    for (unsigned I = 0; I != 2; ++I)
++      if (Bytes[I] && Bytes[I]->getOpcode() == MCS51::MOV_IM_IMM)
++        BuildMI(MBB, Start, Copy.getDebugLoc(),
++                TII->get(MCS51::MOV_DIRECT_IMM))
++            .addImm(I ? 0x83 : 0x82)
++            .add(Bytes[I]->getOperand(1));
++    for (unsigned I = 1; I != 5; I += 2) {
++      bool High = Join->getOperand(I + 1).getImm() == MCS51::sub_hi;
++      Register Half = High ? MCS51::DPH : MCS51::DPL;
++      MachineInstr *Byte = Bytes[High];
++      if (!Byte) {
++        const MachineOperand &Source = Join->getOperand(I);
++        MRI->clearKillFlags(Source.getReg());
++        BuildMI(MBB, Copy, Copy.getDebugLoc(), TII->get(TargetOpcode::COPY),
++                Half)
++            .addReg(Source.getReg(), RegState{}, Source.getSubReg());
++      } else if (Byte->isCopy()) {
++        BuildMI(MBB, *Byte, Byte->getDebugLoc(), TII->get(TargetOpcode::COPY),
++                Half)
++            .addReg(MCS51::A);
++      }
++    }
++    Copy.eraseFromParent();
++    return true;
++  }
++};
++} // namespace
++
++char MCS51AddressFolding::ID = 0;
++
++FunctionPass *llvm::createMCS51AddressFoldingPass() {
++  return new MCS51AddressFolding();
++}
+diff --git a/llvm/lib/Target/MCS51/MCS51AsmPrinter.cpp b/llvm/lib/Target/MCS51/MCS51AsmPrinter.cpp
+index 53d0d708e..61b72bc09 100644
+--- a/llvm/lib/Target/MCS51/MCS51AsmPrinter.cpp
++++ b/llvm/lib/Target/MCS51/MCS51AsmPrinter.cpp
+@@ -1,8 +1,10 @@
+ #include "MCS51.h"
+ #include "MCS51Banking.h"
++#include "MCS51InstrInfo.h"
+ #include "MCS51RegisterInfo.h"
+ #include "MCS51SdccCalls.h"
+ #include "MCS51TargetMachine.h"
++#include "MCTargetDesc/MCS51FixupKinds.h"
+ #include "MCTargetDesc/MCS51InstPrinter.h"
+ #include "MCTargetDesc/MCS51MCTargetDesc.h"
+ #include "MCTargetDesc/MCS51TargetStreamer.h"
+@@ -636,6 +638,9 @@ public:
+           Expr = MCBinaryExpr::createAdd(
+               Expr, MCConstantExpr::create(MO.getOffset(), OutContext),
+               OutContext);
++        if (MO.getTargetFlags())
++          Expr = MCSpecifierExpr::create(
++              Expr, getAddressByteFixup(*GV, MO.getTargetFlags()), OutContext);
+         Inst.addOperand(MCOperand::createExpr(Expr));
+       } else if (MO.isSymbol() || MO.isBlockAddress()) {
+         const MCExpr *Expr = MCSymbolRefExpr::create(
+@@ -654,6 +659,22 @@ public:
+   }
+ 
+ private:
++  static MCS51::Fixups getAddressByteFixup(const GlobalValue &GV,
++                                           unsigned Flag) {
++    bool High = Flag == MCS51II::MO_HI8;
++    if (isa<Function>(GV))
++      return High ? MCS51::fixup_hi8 : MCS51::fixup_lo8;
++    switch (GV.getAddressSpace()) {
++    case MCS51::Default:
++    case MCS51::XData:
++      return High ? MCS51::fixup_hi8_xdata : MCS51::fixup_lo8_xdata;
++    case MCS51::Code:
++      return High ? MCS51::fixup_hi8_code : MCS51::fixup_lo8_code;
++    default:
++      return High ? MCS51::fixup_hi8 : MCS51::fixup_lo8;
++    }
++  }
++
+   MCSymbol *getBankThunkSymbol(const Function &F) {
+     return OutContext.getOrCreateSymbol(
+         getMCS51BankThunkName(getSymbol(&F)->getName()));
+diff --git a/llvm/lib/Target/MCS51/MCS51InstrInfo.h b/llvm/lib/Target/MCS51/MCS51InstrInfo.h
+index 01b0267c2..8d7922d9e 100644
+--- a/llvm/lib/Target/MCS51/MCS51InstrInfo.h
++++ b/llvm/lib/Target/MCS51/MCS51InstrInfo.h
+@@ -11,6 +11,11 @@ namespace llvm {
+ 
+ class MCS51Subtarget;
+ 
++namespace MCS51II {
++/// Flags of a global operand that stands for one byte of the address.
++enum TOF : unsigned { MO_NO_FLAG, MO_LO8, MO_HI8 };
++} // namespace MCS51II
++
+ class MCS51InstrInfo final : public MCS51GenInstrInfo {
+ public:
+   explicit MCS51InstrInfo(const MCS51Subtarget &STI);
+diff --git a/llvm/lib/Target/MCS51/MCS51TargetMachine.cpp b/llvm/lib/Target/MCS51/MCS51TargetMachine.cpp
+index 377332616..6c94d5af8 100644
+--- a/llvm/lib/Target/MCS51/MCS51TargetMachine.cpp
++++ b/llvm/lib/Target/MCS51/MCS51TargetMachine.cpp
+@@ -1257,7 +1257,7 @@ public:
+ 
+           BuildMI(MBB, Def, Def->getDebugLoc(), TII->get(MCS51::ADD_A_IMM),
+                   MCS51::A)
+-              .addImm(Add->getOperand(1).getImm());
++              .add(Add->getOperand(1));
+           MachineInstr *AfterStore = Store->getNextNode();
+           I->eraseFromParent();
+           Add->eraseFromParent();
+@@ -2968,6 +2968,7 @@ public:
+ 
+   void addMachineSSAOptimization() override {
+     addPass(new MCS51DirectDptrReads());
++    addPass(createMCS51AddressFoldingPass());
+     TargetPassConfig::addMachineSSAOptimization();
+   }
+ 
+diff --git a/llvm/lib/Target/MCS51/MCS51TargetMachine.h b/llvm/lib/Target/MCS51/MCS51TargetMachine.h
+index 832f7488b..53dbeffc4 100644
+--- a/llvm/lib/Target/MCS51/MCS51TargetMachine.h
++++ b/llvm/lib/Target/MCS51/MCS51TargetMachine.h
+@@ -69,6 +69,7 @@ private:
+ FunctionPass *createMCS51ISelDag(MCS51TargetMachine &TM, CodeGenOptLevel OL);
+ FunctionPass *createMCS51AlignLocalsPass();
+ FunctionPass *createMCS51AsmOperandsPass();
++FunctionPass *createMCS51AddressFoldingPass();
+ FunctionPass *createMCS51DptrValuesPass();
+ FunctionPass *createMCS51GenericPointerLoweringPass();
+ FunctionPass *createMCS51StackAddressLoweringPass();
+diff --git a/llvm/test/CodeGen/8051/code-constant-data-pointer.ll b/llvm/test/CodeGen/8051/code-constant-data-pointer.ll
+index 3ed31b7b9..876539ea5 100644
+--- a/llvm/test/CodeGen/8051/code-constant-data-pointer.ll
++++ b/llvm/test/CodeGen/8051/code-constant-data-pointer.ll
+@@ -14,7 +14,7 @@ declare void @sink_generic(ptr addrspace(8))
+ @code_writable = addrspace(5) global [2 x i8] c"\09\0a", align 1
+ 
+ ; CHECK-LABEL: direct_code_read:
+-; CHECK: mov 50, #clo8(table)
++; CHECK: add a, #clo8(table)
+ ; CHECK: movc a, @a+dptr
+ define i8 @direct_code_read(i16 %i) {
+   %p = getelementptr i8, ptr addrspace(5) @table, i16 %i
+@@ -32,8 +32,8 @@ define void @escaped_constant() {
+ }
+ 
+ ; CHECK-LABEL: escaped_variable_index:
+-; CHECK: mov 50, #xlo8(table.xdata)
+-; CHECK-NEXT: mov 51, #xhi8(table.xdata)
++; CHECK: add a, #xlo8(table.xdata)
++; CHECK: addc a, #xhi8(table.xdata)
+ ; CHECK: lcall __mcs51_bankcall_sink
+ define void @escaped_variable_index(i16 %i) {
+   %p = getelementptr i8, ptr addrspace(5) @table, i16 %i
+@@ -59,7 +59,7 @@ define i8 @read_through_instruction_cast(i16 %i) {
+ 
+ ; Element reads through the converted address stay in CODE.
+ ; CHECK-LABEL: read_through_cast:
+-; CHECK: mov 50, #clo8(table)
++; CHECK: add a, #clo8(table)
+ ; CHECK: movc a, @a+dptr
+ ; CHECK-NEXT: add a, #4
+ ; CHECK-NOT: movx
+diff --git a/llvm/test/CodeGen/8051/function-address.ll b/llvm/test/CodeGen/8051/function-address.ll
+index 22cbe3af2..4c66ab952 100644
+--- a/llvm/test/CodeGen/8051/function-address.ll
++++ b/llvm/test/CodeGen/8051/function-address.ll
+@@ -10,10 +10,11 @@ declare i16 @use(i16, i16, i16)
+ ; CHECK-LABEL: g:
+ ; CHECK: mov dptr, #xdata16(q)
+ ; CHECK-NOT: dptr, #
+-; CHECK: mov {{[0-9]+}}, #lo8(f)
+-; CHECK-NEXT: mov {{[0-9]+}}, #hi8(f)
+-; CHECK-NOT: dptr, #
+-; CHECK: movx @dptr, a
++; CHECK: mov a, #lo8(f)
++; CHECK-NEXT: movx @dptr, a
++; CHECK-NEXT: inc dptr
++; CHECK-NEXT: mov a, #hi8(f)
++; CHECK-NEXT: movx @dptr, a
+ define void @g(i16 %a, i16 %b, i16 %c, i16 %d) {
+   store i16 ptrtoint (ptr @f to i16), ptr addrspace(4) @p, align 1
+   %r = call i16 @use(i16 %a, i16 %b, i16 %c)
+diff --git a/llvm/test/CodeGen/8051/indexed-address.ll b/llvm/test/CodeGen/8051/indexed-address.ll
+new file mode 100644
+index 000000000..0d0a777d9
+--- /dev/null
++++ b/llvm/test/CodeGen/8051/indexed-address.ll
+@@ -0,0 +1,132 @@
++; RUN: llc -mtriple=mcs51 -O2 -mcs51-ram=xdata -verify-machineinstrs -o - %s | FileCheck %s
++
++; An address computed for DPTR is computed in DPTR: its bytes do not go through
++; a pair of direct bytes, and the address of a variable is two immediates.
++
++target datalayout = "e-p:16:8-p1:8:8-p2:8:8-p3:8:8-p4:16:8-p5:16:8-p6:8:8-p7:8:8-p8:32:8-A2-i1:8-i8:8-i16:8-i32:8-i64:8-f32:8-f64:8-n8:16"
++
++@buf = external global [64 x i8]
++
++; CHECK-LABEL: read_byte:
++; CHECK:         mov a, r7
++; CHECK-NEXT:    add a, #xlo8(buf)
++; CHECK-NEXT:    mov 130, a
++; CHECK-NEXT:    clr a
++; CHECK-NEXT:    addc a, #xhi8(buf)
++; CHECK-NEXT:    mov 131, a
++; CHECK-NEXT:    movx a, @dptr
++; CHECK-NEXT:    ret
++define i8 @read_byte(i8 %i) {
++  %x = zext i8 %i to i16
++  %p = getelementptr i8, ptr @buf, i16 %x
++  %v = load i8, ptr %p
++  ret i8 %v
++}
++
++; CHECK-LABEL: write_byte:
++; CHECK:         mov a, r7
++; CHECK-NEXT:    add a, #xlo8(buf+3)
++; CHECK-NEXT:    mov 130, a
++; CHECK-NEXT:    clr a
++; CHECK-NEXT:    addc a, #xhi8(buf+3)
++; CHECK-NEXT:    mov 131, a
++; CHECK-NEXT:    mov a, r6
++; CHECK-NEXT:    movx @dptr, a
++; CHECK-NEXT:    ret
++define void @write_byte(i8 %i, i8 %v) {
++  %x = zext i8 %i to i16
++  %b = getelementptr i8, ptr @buf, i16 3
++  %p = getelementptr i8, ptr %b, i16 %x
++  store i8 %v, ptr %p
++  ret void
++}
++
++; DPTR still holds the address when the byte goes back.
++; CHECK-LABEL: change_byte:
++; CHECK:         mov 131, a
++; CHECK-NEXT:    movx a, @dptr
++; CHECK-NEXT:    inc a
++; CHECK-NEXT:    movx @dptr, a
++; CHECK-NEXT:    ret
++define void @change_byte(i8 %i) {
++  %x = zext i8 %i to i16
++  %p = getelementptr i8, ptr @buf, i16 %x
++  %v = load i8, ptr %p
++  %n = add i8 %v, 1
++  store i8 %n, ptr %p
++  ret void
++}
++
++; CHECK-LABEL: signed_index:
++; CHECK:         mov 240, a
++; CHECK-NEXT:    mov a, r7
++; CHECK-NEXT:    add a, #xlo8(buf+32)
++; CHECK-NEXT:    mov 130, a
++; CHECK-NEXT:    mov a, #xhi8(buf+32)
++; CHECK-NEXT:    addc a, 240
++; CHECK-NEXT:    mov 131, a
++; CHECK-NEXT:    movx a, @dptr
++; CHECK-NEXT:    ret
++define i8 @signed_index(i8 %i) {
++  %x = sext i8 %i to i16
++  %b = getelementptr i8, ptr @buf, i16 32
++  %p = getelementptr i8, ptr %b, i16 %x
++  %v = load i8, ptr %p
++  ret i8 %v
++}
++
++; CHECK-LABEL: through_pointer:
++; CHECK:         mov a, r7
++; CHECK-NEXT:    add a, [[LO:[0-9]+]]
++; CHECK-NEXT:    mov 130, a
++; CHECK-NEXT:    clr a
++; CHECK-NEXT:    addc a, {{[0-9]+}}
++; CHECK-NEXT:    mov 131, a
++; CHECK-NEXT:    movx a, @dptr
++; CHECK-NEXT:    ret
++define i8 @through_pointer(ptr %q, i8 %i) {
++  %x = zext i8 %i to i16
++  %p = getelementptr i8, ptr %q, i16 %x
++  %v = load i8, ptr %p
++  ret i8 %v
++}
++
++; A number is an address too.
++; CHECK-LABEL: fixed_address:
++; CHECK:         add a, #101
++; CHECK-NEXT:    mov 130, a
++; CHECK-NEXT:    clr a
++; CHECK-NEXT:    addc a, #129
++; CHECK-NEXT:    mov 131, a
++; CHECK-NEXT:    movx a, @dptr
++define i8 @fixed_address(i8 %i) {
++  %x = zext i8 %i to i16
++  %a = add i16 %x, -32411
++  %p = inttoptr i16 %a to ptr
++  %v = load volatile i8, ptr %p
++  ret i8 %v
++}
++
++; The address that is used again after DPTR was needed for another one is kept,
++; written to both places from the accumulator.
++; CHECK-LABEL: kept_address:
++; CHECK:         add a, #xlo8(buf)
++; CHECK-DAG:     mov 130, a
++; CHECK-DAG:     mov [[KEPT:[0-9]+]], a
++; CHECK:         addc a, #xhi8(buf)
++; CHECK-DAG:     mov 131, a
++; CHECK-DAG:     mov {{[0-9]+}}, a
++; CHECK:         movx a, @dptr
++; CHECK:         mov dptr, #xdata16(buf+9)
++; CHECK:         movx @dptr, a
++; CHECK:         mov 130, [[KEPT]]
++; CHECK:         movx @dptr, a
++define void @kept_address(i8 %i, i8 %n) {
++  %x = zext i8 %i to i16
++  %p = getelementptr i8, ptr @buf, i16 %x
++  %v = load volatile i8, ptr %p
++  %q = getelementptr i8, ptr @buf, i16 9
++  store volatile i8 %v, ptr %q
++  store volatile i8 %n, ptr %p
++  ret void
++}
+diff --git a/llvm/test/CodeGen/8051/inline-asm-unnamed-operands.ll b/llvm/test/CodeGen/8051/inline-asm-unnamed-operands.ll
+index 8e96be9fa..82325bd7b 100644
+--- a/llvm/test/CodeGen/8051/inline-asm-unnamed-operands.ll
++++ b/llvm/test/CodeGen/8051/inline-asm-unnamed-operands.ll
+@@ -76,7 +76,7 @@ target triple = "mcs51"
+ 
+ ; CHECK-LABEL: one_named:
+ ; CHECK-NOT: other
+-; CHECK: #xlo8(one)
++; CHECK: mov dptr, #xdata16(one)
+ ; CHECK-NOT: other
+ ; CHECK: ; use @dptr
+ define void @one_named() {
