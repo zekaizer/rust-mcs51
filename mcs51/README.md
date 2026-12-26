@@ -56,8 +56,9 @@ Writing `IE`, `SP`, `PSW` and `EA` is `unsafe`: it can end a critical section or
 
 ## Memories
 
-A reference means the RAM of the program. The handles `Xdata`, `Idata` and `Code` reach the other memories and the
-registers of peripherals; making one from an address is `unsafe`, using it is not.
+A reference means the RAM that the profile of the chip names: XDATA, or internal RAM on a chip without XDATA. The
+handles `Xdata`, `Idata` and `Code` reach the other memories and the registers of peripherals, with any profile; making
+one from an address is `unsafe`, using it is not.
 
 ```
 use mcs51::{Code, Xdata};
@@ -124,11 +125,13 @@ A critical section clears `EA` and puts it back to what it was, so sections can 
   built without one of its own. Being bitcode, they are inlined.
 - Start-up code that calls `main`, and an interrupt vector for each static `__mcs51_vector_N`. That static is in the
   section `.mcs51.vector.N` and holds the address of the handler, an `extern "C" fn()`.
-- The sections `.mcs51.xdata.bss`, `.mcs51.xdata.init`, `.mcs51.data2.bss` and `.mcs51.code.rodata`.
+- The sections `.mcs51.xdata.bss`, `.mcs51.xdata.init`, `.mcs51.data2.bss`, `.mcs51.data2.init` and
+  `.mcs51.code.rodata`.
 
 ## Tests
 
 `cargo test --features embedded-hal,panic-halt` tests on the host, with simulated memories.
-`sim-tests/run.py` builds the examples and the programs of `sim-tests` for the 8051, runs them in ucsim, compares
-instructions, and checks that the programs of `misuse` do not build. `XFAIL` in a program names what the backend cannot
+`sim-tests/run.py` builds the examples and the programs of `sim-tests` for the 8051, with references to XDATA and with
+references to internal RAM, runs them in ucsim, compares instructions, and checks that the programs of `misuse` do not
+build. `XFAIL` in a program names what the backend cannot
 do yet.

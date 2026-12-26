@@ -335,8 +335,8 @@ class Crate(unittest.TestCase):
                                     ['A.at(0).read()', 'A.at(8).read()', 'B.read()']), b'\0\0\x5a')
 
     def test_place_in_internal_ram_and_code(self):
-        self.assertEqual(self.place('static A: Idata<[u8; 9]>; static B: Code<[u8; 2]> = [3, 4];',
-                                    ['A.at(0).read()', 'A.at(8).read()', 'B.at(1).read()']), b'\0\0\4')
+        self.assertEqual(self.place('static A: Idata<[u8; 9]>; static B: Code<[u8; 2]> = [3, 4]; static C: Idata<u8> = 5;',
+                                    ['A.at(0).read()', 'A.at(8).read()', 'B.at(1).read()', 'C.read()']), b'\0\0\4\5')
 
     def test_an_interrupt_handler(self):
         folder = self.project('''use mcs51::reg51::*;

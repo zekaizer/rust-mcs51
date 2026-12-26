@@ -3,7 +3,8 @@
 //! A Rust reference means the RAM that the profile of the chip names. Hardware registers in XDATA, single bytes of
 //! internal RAM at addresses that other code knows, and tables in program memory are reached through handles:
 //! [`Xdata`], [`Idata`] and [`Code`]. A handle is an address with a type. It is `Copy`, and it compiles to the one
-//! instruction that reaches its memory: `movx`, `mov @r0` or `movc`.
+//! instruction that reaches its memory: `movx`, `mov @r0` or `movc`. It names that memory whatever a reference means,
+//! so a driver with handles works with any profile.
 //!
 //! # At an address
 //!
@@ -360,6 +361,7 @@ impl<T: Copy> Iterator for CodeIter<T> {
 ///     static FRAME: Xdata<[u8; 512]>;
 ///     static LEVEL: Xdata<u16> = 512;
 ///     pub static RETRIES: Idata<u8>;
+///     static BRIGHTNESS: Idata<u8> = 8;
 ///     static PERIODS: Code<[u16; 3]> = [4545, 4290, 4049];
 /// }
 ///
@@ -369,7 +371,6 @@ impl<T: Copy> Iterator for CodeIter<T> {
 ///
 /// Each name becomes a constant handle. The type of the handle picks the memory. A variable without a value is cleared
 /// by the start-up code and takes no program memory; one with a value takes its size there, even if the value is zero.
-/// The start-up code only clears internal RAM, so a variable there has no value.
 ///
 /// There is no reference to such a variable, so it cannot reach code that expects ordinary RAM. The contents must be
 /// [`Plain`](crate::mem::Plain), and [`Code`](crate::Code) needs a value:
@@ -395,8 +396,9 @@ macro_rules! place {
         $crate::__place!([$(#[$meta])* $vis] $name Idata $t, ".mcs51.data2.bss", $crate::mem::Place::zeroed());
         $crate::place!($($rest)*);
     };
-    ($(#[$meta:meta])* $vis:vis static $name:ident: Idata<$t:ty> = $($rest:tt)*) => {
-        ::core::compile_error!("a variable in internal RAM starts as zero: write its value in `main`");
+    ($(#[$meta:meta])* $vis:vis static $name:ident: Idata<$t:ty> = $value:expr; $($rest:tt)*) => {
+        $crate::__place!([$(#[$meta])* $vis] $name Idata $t, ".mcs51.data2.init", $crate::mem::Place::new($value));
+        $crate::place!($($rest)*);
     };
     ($(#[$meta:meta])* $vis:vis static $name:ident: Code<$t:ty> = $value:expr; $($rest:tt)*) => {
         $crate::__place!([$(#[$meta])* $vis] $name Code $t, ".mcs51.code.rodata", $crate::mem::Table::new($value));
