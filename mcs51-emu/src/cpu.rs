@@ -82,20 +82,16 @@ impl<D: Device> Machine<D> {
             return self.enter(interrupt, priority);
         }
         match self.sleep() {
-            0 => self.instruction(),
-            sleep => {
-                self.cpu.hold = false;
-                let clocks = self.config.clocks_per_cycle;
-                self.bus.clock += u64::from(clocks);
-                if sleep & POWER_DOWN == 0 {
-                    self.device.advance(clocks, &mut self.bus);
-                }
-                Ok(())
-            }
+            0 => return self.instruction(),
+            IDLE => self.pass(1),
+            // The clock goes on for the world outside, but not for the device.
+            _ => self.bus.clock += u64::from(self.config.clocks_per_cycle),
         }
+        self.cpu.hold = false;
+        Ok(())
     }
 
-    /// Lets machine cycles pass while the processor works.
+    /// Lets machine cycles pass while the oscillator runs.
     fn pass(&mut self, cycles: u8) {
         let clocks = u32::from(cycles) * self.config.clocks_per_cycle;
         self.bus.clock += u64::from(clocks);
