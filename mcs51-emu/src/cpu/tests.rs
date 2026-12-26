@@ -1,3 +1,5 @@
+use std::time::Duration;
+
 use Place::*;
 
 use crate::sfr::{self, ACC, B as REGISTER_B, DPH, DPL, IE, IP, PCON, PSW, SP};
@@ -675,7 +677,7 @@ fn ret_does_not_end_a_handler() {
     machine.step().unwrap();
     machine.step().unwrap();
     machine.device.requests = 1 << 1;
-    machine.run_for(1000).unwrap();
+    machine.run_for(Duration::from_micros(100)).unwrap();
     assert_eq!(machine.device.entered, [1]);
 }
 

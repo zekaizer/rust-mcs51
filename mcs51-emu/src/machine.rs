@@ -1,5 +1,6 @@
 use std::fmt;
 use std::ops::RangeInclusive;
+use std::time::Duration;
 
 use crate::{Bus, Device, Image, cpu};
 
@@ -28,6 +29,9 @@ pub struct Config {
     pub xdata: Vec<RangeInclusive<u16>>,
     /// The interrupts, the one served first among equals first.
     pub interrupts: Vec<Interrupt>,
+    /// The frequency of the oscillator in hertz. It turns the time of the clock on the wall into clocks for
+    /// [`Machine::run_for`] and [`Machine::run_until`].
+    pub oscillator_hz: u32,
     /// Clocks of the oscillator in a machine cycle: 12 in the original, 1 in many newer chips.
     pub clocks_per_cycle: u32,
     /// The length of each instruction in machine cycles, by its first byte.
@@ -119,15 +123,15 @@ impl<D: Device> Machine<D> {
         cpu::step(self)
     }
 
-    /// Runs for at least `clocks` clocks of the oscillator, to the end of an instruction.
-    pub fn run_for(&mut self, clocks: u64) -> Result<(), Fault> {
-        self.run_until(clocks, |_| false).map(drop)
+    /// Runs for at least `time` on the oscillator of [`Config::oscillator_hz`], to the end of an instruction.
+    pub fn run_for(&mut self, time: Duration) -> Result<(), Fault> {
+        self.run_until(time, |_| false).map(drop)
     }
 
-    /// Runs until `done` returns true, which it is asked before each instruction, or until `limit` clocks have passed.
+    /// Runs until `done` returns true, which it is asked before each instruction, or until the time `limit` has passed.
     /// Returns whether `done` ended the run.
-    pub fn run_until(&mut self, limit: u64, mut done: impl FnMut(&Self) -> bool) -> Result<bool, Fault> {
-        let end = self.bus.clock.saturating_add(limit);
+    pub fn run_until(&mut self, limit: Duration, mut done: impl FnMut(&Self) -> bool) -> Result<bool, Fault> {
+        let end = self.bus.clock.saturating_add(self.config.clocks(limit));
         loop {
             if done(self) {
                 return Ok(true);
@@ -157,9 +161,18 @@ impl Default for Config {
             iram_size: 256,
             xdata: vec![0..=0xffff],
             interrupts: (0..6).map(interrupt).collect(),
+            oscillator_hz: 12_000_000,
             clocks_per_cycle: 12,
             cycles: cpu::CYCLES,
         }
+    }
+}
+
+impl Config {
+    /// The clocks of the oscillator in `time`, rounded up. A number that does not fit is as good as endless.
+    fn clocks(&self, time: Duration) -> u64 {
+        let clocks = (time.as_nanos() * u128::from(self.oscillator_hz)).div_ceil(1_000_000_000);
+        clocks.try_into().unwrap_or(u64::MAX)
     }
 }
 
@@ -218,6 +231,39 @@ mod tests {
         machine.load(&Image::from_binary(2, &[0x80, 0xfe]));
         let bytes: Vec<_> = (0..5).map(|address| machine.bus.code.read(address)).collect();
         assert_eq!(bytes, [None, None, Some(0x80), Some(0xfe), None]);
+    }
+
+    /// A machine at 0 in an endless `sjmp`, which takes two machine cycles.
+    fn waiting(config: Config) -> Machine<()> {
+        let mut machine = Machine::new(config, ());
+        machine.load(&Image::from_binary(0, &[0x80, 0xfe]));
+        machine
+    }
+
+    #[test]
+    fn time_becomes_clocks_of_the_oscillator() {
+        let after = |oscillator_hz, time| {
+            let mut machine = waiting(Config { oscillator_hz, ..Config::default() });
+            machine.run_for(time).unwrap();
+            machine.bus.clock
+        };
+        assert_eq!(after(12_000_000, Duration::from_millis(1)), 12_000);
+        assert_eq!(after(24_000_000, Duration::from_millis(1)), 24_000);
+        // To the end of the instruction in which the time is over.
+        assert_eq!(after(12_000_000, Duration::from_nanos(1)), 24);
+        assert_eq!(after(11_059_200, Duration::from_millis(1)), 11_064);
+        assert_eq!(after(12_000_000, Duration::ZERO), 0);
+    }
+
+    #[test]
+    fn a_run_ends_when_the_caller_is_content_or_at_the_limit() {
+        let mut machine = waiting(Config::default());
+        assert_eq!(machine.run_until(Duration::MAX, |machine| machine.bus.clock >= 240), Ok(true));
+        assert_eq!(machine.bus.clock, 240);
+        assert_eq!(machine.run_until(Duration::from_micros(4), |_| false), Ok(false));
+        assert_eq!(machine.bus.clock, 288);
+        assert_eq!(machine.run_until(Duration::ZERO, |_| true), Ok(true));
+        assert_eq!(machine.bus.clock, 288);
     }
 
     #[test]
