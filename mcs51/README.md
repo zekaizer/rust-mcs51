@@ -80,6 +80,22 @@ FRAME.at(7).write(GAMMA.at(3).read());
 `place!` knows the names of the memories without `use`. Accesses are volatile and go from the lowest address to the
 highest, each byte once.
 
+C of SDCC has pointers with the name of a memory too, such as `__xdata char *`. `ffi` has types for them, for
+`extern "C"` functions and structures:
+
+```no_run
+use mcs51::ffi::XdataPtr;
+
+unsafe extern "C" {
+    /// `void send(__xdata const unsigned char *data, unsigned char length);`
+    fn send(data: XdataPtr<u8>, length: u8);
+}
+
+let data = [1, 2, 3];
+// SAFETY: C only reads the array.
+unsafe { send(data.as_ptr().into(), 3) }; // does not link if the array is not in XDATA
+```
+
 ## Interrupts
 
 ```no_run
@@ -173,6 +189,9 @@ more code.
 - The functions of `rt/mcs51/intrinsics.ll` in the run-time library. They are LLVM IR, because Rust has no name for the
   address spaces of the 8051. They belong to the toolchain, not to this crate: they depend on its LLVM, and a program is
   built without one of its own. Being bitcode, they are inlined.
+- The functions `__mcs51_sdcc_xdata_address`, `__mcs51_sdcc_idata_address`, `__mcs51_sdcc_code_address`,
+  `__mcs51_sdcc_memory_tag` and `__mcs51_sdcc_ram_pointer`, for `ffi`. The compiler back end answers them when it links,
+  as only then the memory of each object is known.
 - Start-up code that jumps to `_main`, the symbol of `extern "C" fn main() -> !`, and an interrupt vector for each static
   `__mcs51_vector_N`. That static is in the section `.mcs51.vector.N` and holds the address of the handler, an
   `extern "C" fn()`.

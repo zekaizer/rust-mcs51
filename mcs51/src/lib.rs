@@ -6,6 +6,7 @@
 extern crate self as mcs51;
 
 pub mod delay;
+pub mod ffi;
 pub mod fmt;
 #[cfg(feature = "embedded-hal")]
 mod hal;

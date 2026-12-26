@@ -1269,7 +1269,7 @@ class Sdcc(unittest.TestCase):
 
     LIBRARIES = 'mcs51', 'sdcc', 'int', 'long', 'longlong', 'float'
 
-    def with_c(self, part, body, items='', model='small', ram='xdata', libraries=LIBRARIES):
+    def with_c(self, part, body, items='', model='small', ram='xdata', libraries=LIBRARIES, dependencies=''):
         """A program in Rust with an object and with libraries of SDCC."""
         script = """fn main() {
             println!("cargo::rustc-link-search={}", env!("CARGO_MANIFEST_DIR"));
@@ -1278,6 +1278,7 @@ class Sdcc(unittest.TestCase):
         """ % (SDCC_LIBRARIES / model) + ''.join(f'println!("cargo::rustc-link-lib={name}");' for name in libraries) + '}'
         main = '#[unsafe(no_mangle)] extern "C" fn main() -> ! { unsafe {' + body + '\n} loop {} }'
         p = Project(self, {'part.c': part, 'src/main.rs': HEAD + items + main, 'build.rs': script,
+                           'Cargo.toml': MANIFEST + dependencies,
                            'mcs51.toml': f'ram = "{ram}"\n[iram]\nregisters = {{ first = 0x08, count = 8 }}\n'
                                          '[xdata]\nranges = [[0, 0xfff]]\n'})
         self.compile(p, 'part.c', f'--model-{model}')
@@ -1302,6 +1303,92 @@ class Sdcc(unittest.TestCase):
             with self.subTest(ram):
                 self.assertEqual(self.variable(self.with_c(part % ram, 'part();', items, ram=ram), '_seen', 4), b'\5\6\0\0')
                 self.assertEqual(self.variable(self.with_c(part % other, 'part();', items, ram=ram), '_seen', 4), bytes(4))
+
+    CRATE = f'[dependencies]\nmcs51 = {{ path = "{REPO}/mcs51", default-features = false }}\n'
+
+    def test_pointers_that_name_their_memory(self):
+        """`mcs51::ffi`, as parameters, as results and in a structure, with either meaning of a reference."""
+        part = """
+            __xdata unsigned char seen[42]; __xdata unsigned char end;
+            #define SEE(value) (seen[end++] = (value))
+            void see(unsigned char value) { SEE(value); }
+            __xdata unsigned char far = 21; __idata unsigned char near = 22; __code const unsigned char fixed[] = {23, 24};
+            struct s {
+                __xdata unsigned char *x; __idata unsigned char *i; __code const unsigned char *c; __pdata unsigned char *p;
+                unsigned char *all[3]; unsigned char *none; unsigned char last;
+            };
+            void take(unsigned char first, __xdata unsigned char *x, __idata unsigned char *i, __code const unsigned char *c,
+                      __pdata unsigned char *p, unsigned char last) {
+                SEE(first); SEE((*x)++); SEE((*i)++); SEE(*c); SEE((*p)++); SEE(last);
+            }
+            void fill(struct s *s, unsigned char size) {
+                SEE(size == sizeof *s);
+                SEE(*s->x); SEE(*s->i); SEE(*s->c); SEE(*s->p);
+                SEE(*s->all[0]); SEE(*s->all[1]); SEE(*s->all[2]); SEE(!s->none); SEE(s->last);
+                s->x = &far; s->i = &near; s->c = fixed; s->all[0] = &RAM; s->all[1] = fixed + 1; s->all[2] = 0;
+            }
+            __xdata unsigned char *far_of(__xdata unsigned char *x) { SEE(!x); return x ? x : &far; }
+            __idata unsigned char *near_of(__idata unsigned char *i) { SEE(!i); return i ? i : &near; }
+            __code const unsigned char *fixed_of(__code const unsigned char *c) { SEE(!c); return c ? c : fixed; }"""
+        items = """use mcs51::{ffi::*, reg51::P2};
+            #[repr(C)] struct S {
+                x: XdataPtr<u8>, i: IdataPtr<u8>, c: CodePtr<u8>, p: PdataPtr<u8>, all: [GenericPtr<u8>; 3], none: GenericPtr<u8>, last: u8,
+            }
+            unsafe extern "C" {
+                fn take(first: u8, x: XdataPtr<u8>, i: IdataPtr<u8>, c: CodePtr<u8>, p: PdataPtr<u8>, last: u8);
+                fn fill(s: *mut S, size: u8);
+                fn far_of(x: XdataPtr<u8>) -> XdataPtr<u8>;
+                fn near_of(i: IdataPtr<u8>) -> IdataPtr<u8>;
+                fn fixed_of(c: CodePtr<u8>) -> CodePtr<u8>;
+                fn see(value: u8);
+            }
+            mcs51::place! { static FAR: Xdata<[u8; 2]> = [1, 2]; static NEAR: Idata<u8> = 3; static FIXED: Code<[u8; 2]> = [4, 5]; }
+            static mut VARIABLE: u8 = 6;
+            static CONSTANT: [u8; 2] = [7, 8];"""
+        body = """
+            let variable = &raw mut VARIABLE;
+            P2.write((FAR.at(1).address() >> 8) as u8);
+            let page = FAR.at(1).into();
+            take(31, FAR.at(0).into(), NEAR.into(), FIXED.at(1).into(), page, 32);
+            take(33, %s, %s, (&raw const CONSTANT[1]).into(), page, 34);
+            see(variable.read()); see(FAR.at(0).read()); see(FAR.at(1).read()); see(NEAR.read());
+            let mut s = S { x: FAR.at(0).into(), i: NEAR.into(), c: CONSTANT.as_ptr().into(), p: page, last: 35, none: GenericPtr::null(),
+                all: [variable.into(), CONSTANT.as_ptr().into(), FIXED.at(0).into()] };
+            fill(&mut s, size_of::<S>() as u8);
+            see(s.x.handle().unwrap().read()); see(s.i.handle().unwrap().read()); see(s.c.handle().unwrap().read());
+            see(s.p.handle(P2.read()).read());
+            see(*s.all[0].as_ptr().unwrap()); see(s.all[0].code().is_none() as u8);
+            see(s.all[1].code().unwrap().read()); see(s.all[1].as_ptr().is_none() as u8);
+            see(s.all[2].as_ptr().unwrap().is_null() as u8);
+            see(far_of(XdataPtr::null()).handle().unwrap().read()); see(near_of(NEAR.into()).handle().unwrap().read());
+            see(fixed_of(FIXED.at(0).into()).handle().unwrap().read());
+            see(XdataPtr::<u8>::null().handle().is_none() as u8);"""
+        for ram, names, plain in [('xdata', ('variable.into()', 'NEAR.into()'), (6, 4, 7)),
+                                  ('idata', ('FAR.at(0).into()', 'variable.into()'), (2, 6, 7))]:
+            with self.subTest(ram):
+                image = self.with_c(part.replace('RAM', 'far' if ram == 'xdata' else 'near'), body % names, items, ram=ram,
+                                    dependencies=self.CRATE)
+                x, i, variable = plain
+                far, near = (2, 5) if ram == 'xdata' else (3, 4)
+                seen = [31, 1, 3, 5, 2, 32, 33, x, i, 8, 3, 34, variable, far, 4, near,
+                        1, far, near, 7, 4, variable, 7, 4, 1, 35,
+                        21, 22, 23, 4, 21 if ram == 'xdata' else 22, 1, 24, 1, 1, 1, 21, 0, near, 0, 4, 1]
+                self.assertEqual(list(self.variable(image, '_seen', len(seen))), seen)
+
+    def test_a_pointer_to_the_wrong_memory_does_not_link(self):
+        items = """use mcs51::ffi::*;
+            unsafe extern "C" { fn part(p: %s<u8>); }
+            static CONSTANT: [u8; 2] = [7, 8];
+            static mut VARIABLE: u8 = 6;"""
+        for ram, name, pointer, message in [
+                ('xdata', 'XdataPtr', 'CONSTANT.as_ptr()', "C needs a pointer to XDATA, but this one leads to CODE: .*CONSTANT"),
+                ('xdata', 'IdataPtr', '(&raw const VARIABLE)', "to internal RAM, but this one leads to XDATA: .*VARIABLE"),
+                ('idata', 'XdataPtr', '(&raw const VARIABLE)', "to XDATA, but this one leads to internal RAM: .*VARIABLE"),
+                ('idata', 'CodePtr', '(&raw const VARIABLE)', "to CODE, but this one leads to internal RAM: .*VARIABLE")]:
+            memory = {'XdataPtr': '__xdata', 'IdataPtr': '__idata', 'CodePtr': '__code'}[name]
+            with self.subTest(name, ram=ram), self.assertRaisesRegex(AssertionError, message):
+                self.with_c(f'void part({memory} const unsigned char *p) {{ p; }}', f'part({pointer}.into());', items % name, ram=ram,
+                            dependencies=self.CRATE)
 
     def test_enums(self):
         """`#[repr(C)]` has the size and the sign that SDCC chooses."""

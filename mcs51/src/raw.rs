@@ -91,6 +91,21 @@ mod imp {
         fn __mcs51_xdata_read16(a: u16) -> u16;
         fn __mcs51_xdata_write16(a: u16, v: u16);
         fn __mcs51_code_read(a: *const u8) -> u8;
+
+        // These are not in `intrinsics.ll`: the linker answers them when it knows where each object is. An address is an
+        // error if the pointer leads to another memory. C may write there from then on.
+        #[link_name = "__mcs51_sdcc_xdata_address"]
+        pub safe fn sdcc_xdata_address(p: *const ()) -> u16;
+        #[link_name = "__mcs51_sdcc_idata_address"]
+        pub safe fn sdcc_idata_address(p: *const ()) -> u16;
+        #[link_name = "__mcs51_sdcc_code_address"]
+        pub safe fn sdcc_code_address(p: *const ()) -> u16;
+        /// The byte of a generic pointer in SDCC that names the memory.
+        #[link_name = "__mcs51_sdcc_memory_tag"]
+        pub safe fn sdcc_memory_tag(p: *const ()) -> u8;
+        /// A pointer that comes from C, to the memory of references.
+        #[link_name = "__mcs51_sdcc_ram_pointer"]
+        pub safe fn sdcc_ram_pointer(address: u16) -> *mut ();
     }
 
     // An address in one of the memories is kept as a pointer, so that a constant can name a `static` whose address
@@ -275,5 +290,24 @@ mod imp {
     }
     pub unsafe fn code_read(p: *mut u8) -> u8 {
         unsafe { p.read_volatile() }
+    }
+
+    fn no_sdcc() -> ! {
+        panic!("the memory of a pointer is known on the 8051 only")
+    }
+    pub fn sdcc_xdata_address(_: *const ()) -> u16 {
+        no_sdcc()
+    }
+    pub fn sdcc_idata_address(_: *const ()) -> u16 {
+        no_sdcc()
+    }
+    pub fn sdcc_code_address(_: *const ()) -> u16 {
+        no_sdcc()
+    }
+    pub fn sdcc_memory_tag(_: *const ()) -> u8 {
+        no_sdcc()
+    }
+    pub fn sdcc_ram_pointer(_: u16) -> *mut () {
+        no_sdcc()
     }
 }

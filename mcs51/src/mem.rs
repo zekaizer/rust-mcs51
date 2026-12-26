@@ -194,18 +194,17 @@ macro_rules! handle {
     };
 }
 
+// The handles are not `#[repr(transparent)]`: in `extern "C"` they would be generic pointers, which `ffi` is for.
+
 /// A place in XDATA, the memory of `movx`.
-#[repr(transparent)]
 pub struct Xdata<T>(*mut u8, PhantomData<*mut T>);
 
 /// A place in internal RAM, reached through `@r0` or `@r1`: `0x00` to `0x7F`, and up to `0xFF` where the chip has it.
-#[repr(transparent)]
 pub struct Idata<T>(*mut u8, PhantomData<*mut T>);
 
 /// A place in program memory, the memory of `movc`.
 ///
 /// The compiler may evaluate a read when it compiles the program, or do it once for several reads.
-#[repr(transparent)]
 pub struct Code<T>(*mut u8, PhantomData<*mut T>);
 
 handle!(Xdata, u16, xdata_addr);

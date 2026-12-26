@@ -78,7 +78,10 @@ runtime library of this toolchain, is behind functions of `core` such as `copy_n
 | `u8`, `i8`, `u16`, `i16`, `u32`, `i32`, `u64`, `i64` | `unsigned char`, `signed char`, `unsigned int`, `int`, `unsigned long`, `long`, `unsigned long long`, `long long` |
 | `bool` | `_Bool`, not `__bit` |
 | `f32` | `float`, and `double`, which is the same type in SDCC |
-| `*const T`, `*mut T`, `&T`, `&mut T`, `Option<&T>` | `T *` without the name of a memory |
+| `*const T`, `*mut T`, `&T`, `&mut T`, `Option<&T>` | `T *` without the name of a memory, as a parameter or result |
+| `mcs51::ffi::XdataPtr<T>`, `CodePtr<T>` | `__xdata T *`, `__code T *` |
+| `mcs51::ffi::IdataPtr<T>`, `PdataPtr<T>` | `__idata T *` and `__data T *`, `__pdata T *` |
+| `mcs51::ffi::GenericPtr<T>` | `T *` in a structure, an array or behind another pointer |
 | `extern "C" fn(u8)`, `Option<extern "C" fn(u8)>` | `void (*)(unsigned char)` |
 | `extern "C" fn(u8, u8)` | `void (*)(unsigned char, unsigned char) __reentrant` |
 
@@ -92,10 +95,11 @@ adds the byte in a call and removes it:
 - C must give Rust a pointer to the memory that references have, `ram` in the profile, because the pointer in Rust does
   not say which one it is. With any other the program stops where Rust gets the pointer. Copy a string in CODE to RAM
   first. The same holds for a call in Rust through an `extern "C" fn` pointer. The null pointer of C is that of Rust.
-- Only parameters and results are converted. A `T *` inside of a structure, or behind another pointer, has 3 bytes that
-  Rust has to take apart.
-- A pointer that names its memory, such as `__xdata char *`, is another type. It has 2 bytes in C and no equivalent
-  here. For `__xdata` or `__code`, a `u16` with the address is passed in the same way.
+- Only parameters and results are converted. A `T *` inside of a structure, or behind another pointer, has 3 bytes there
+  and is a `GenericPtr<T>` in Rust.
+- A pointer that names its memory, such as `__xdata char *`, is another type, of 1 or 2 bytes. The crate `mcs51` has
+  types for them in its module `ffi`. They are made from pointers and references of Rust; the program does not link if
+  one leads to another memory. The handles `Xdata`, `Idata` and `Code` convert to them, but are no types for C.
 
 **Enums.** `#[repr(C)]` is that of SDCC: one byte if the values fit, with a sign only if one of them is negative, or
 else two. A value above 32767 does not compile, because it is an `isize` in Rust. SDCC takes those up to 65535 in two
@@ -268,6 +272,9 @@ Nothing warns about these things, as an object file does not say them.
   for them in `[iram]` or `[xdata]`. The startup code does not clear them.
 - **The types.** The declarations on both sides have to agree. `__using` on a function that is no handler is one of the
   things that do not fit: it looks for its first argument in the registers of another bank.
+- **The memory of a variable.** A `static` in an `extern` block has to be in the memory that references have, `ram` in
+  the profile. With `ram = "xdata"` any other is an error of the linker, but with `ram = "idata"` Rust uses the wrong
+  memory. For one in another memory, call a function in C that returns its address, an `XdataPtr<T>` for example.
 - **`--stack-auto`.** It makes every function `__reentrant`. Caller and function in C need the same setting.
 - **The interrupt of a handler** in an object without `main`. Add the vector in an assembly file for `sdas8051`: an area
   `.mcs51.vector.N` becomes the section of that name.
