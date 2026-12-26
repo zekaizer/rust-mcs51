@@ -22,6 +22,9 @@ fn main() -> ! {
 }
 ```
 
+This is 33 bytes of code besides the start-up. `examples/` has two more programs: a timer interrupt that shares its
+count with the main loop, and output to the serial port.
+
 ## Registers
 
 `reg51` has the registers of the 8051, `reg52` those of the 8052 as well. An access is one instruction.
@@ -126,6 +129,6 @@ A critical section clears `EA` and puts it back to what it was, so sections can 
 ## Tests
 
 `cargo test --features embedded-hal,panic-halt` tests on the host, with simulated memories.
-`sim-tests/run.py` builds the programs of `sim-tests` for the 8051, runs them in ucsim, compares
+`sim-tests/run.py` builds the examples and the programs of `sim-tests` for the 8051, runs them in ucsim, compares
 instructions, and checks that the programs of `misuse` do not build. `XFAIL` in a program names what the backend cannot
 do yet.

@@ -6,7 +6,7 @@ rust-version = "1.100"
 description = "Registers, memories, interrupts and start-up of the 8051 (MCS-51)"
 
 [workspace]
-members = ["macros", "sim-tests", "misuse"]
+members = ["macros", "examples", "sim-tests", "misuse"]
 default-members = [".", "macros"]
 
 [features]

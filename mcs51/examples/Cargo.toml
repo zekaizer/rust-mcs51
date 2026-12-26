@@ -1,0 +1,9 @@
+[package]
+name = "mcs51-examples"
+version = "0.0.0"
+edition = "2024"
+publish = false
+
+[dependencies]
+critical-section = "1.2"
+mcs51 = { path = "..", features = ["panic-halt"] }
