@@ -54,6 +54,8 @@ same time, see `docs/sdcc.md`.
 `mcs51-ld` computes the bytes that each task needs, handlers included, and places the stacks behind the variables, that
 of main behind them. Their places are the symbols `__mcs51_task_NAME_stack_start` and `__mcs51_task_NAME_stack_end`, with
 the meaning of `__mcs51_stack_start` and `__mcs51_stack_end`. The first two bytes hold the address where the task begins.
+Rust declares these symbols, like the function above, in an `unsafe extern "Rust"` block: names in `extern "C"` get a `_`
+in front.
 
 ```toml
 [tasks.blink]

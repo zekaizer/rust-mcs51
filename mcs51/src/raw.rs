@@ -29,7 +29,8 @@ mod imp {
     use crate::task::First;
     use core::ptr::without_provenance_mut;
 
-    unsafe extern "C" {
+    // `extern "C"` is the convention of SDCC. These have ours, which that of Rust is.
+    unsafe extern "Rust" {
         #[link_name = "__mcs51_sfr_read"]
         pub safe fn sfr_read(const_addr: u8) -> u8;
         #[link_name = "__mcs51_sfr_write"]
@@ -75,7 +76,7 @@ mod imp {
         pub safe fn delay24(const_lo: u8, const_mid: u8, const_hi: u8);
 
         #[link_name = "__mcs51_task_start"]
-        pub fn task_start(const_sp: *mut u8, const_stack: unsafe extern "C" fn(), const_first: First);
+        pub fn task_start(const_sp: *mut u8, const_stack: unsafe fn(), const_first: First);
         #[link_name = "__mcs51_task_switch"]
         pub fn task_switch(sp: u8) -> u8;
 
@@ -218,7 +219,7 @@ mod imp {
         }
     }
 
-    pub unsafe fn task_start(_: *mut u8, _: unsafe extern "C" fn(), _: First) {}
+    pub unsafe fn task_start(_: *mut u8, _: unsafe fn(), _: First) {}
     pub unsafe fn task_switch(_: u8) -> u8 {
         panic!("tasks run on the 8051 only")
     }

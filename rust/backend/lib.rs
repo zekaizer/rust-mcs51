@@ -1,11 +1,12 @@
 //! The codegen backend `mcs51` of rustc: rustc's own LLVM backend, plus what it lacks for the 8051.
 //!
-//! An unmodified rustc loads this library because the target file names it (`default-codegen-backend`). It adds two
+//! An unmodified rustc loads this library because the target file names it (`default-codegen-backend`). It adds three
 //! things and passes everything else on:
 //!
 //! - `target.cpp` registers a target for the triple `mcs51` with the LLVM inside rustc. That LLVM optimizes and writes
 //!   bitcode; it never generates code for the 8051. Our `ld.lld`, which has the real backend, does that when it links.
 //! - `abi.rs` answers how `extern "C"` passes its arguments, a question that stops rustc for an unknown architecture.
+//! - `symbols.rs` gives functions and variables the names that they have in C.
 //!
 //! The interfaces used here are private to rustc. The library fits exactly the rustc it was built with, and rustc finds
 //! it only under a file name that contains that version.
@@ -16,15 +17,19 @@ extern crate rustc_abi;
 extern crate rustc_codegen_llvm;
 extern crate rustc_codegen_ssa;
 extern crate rustc_driver;
+extern crate rustc_hir;
 extern crate rustc_metadata;
 extern crate rustc_middle;
 extern crate rustc_session;
+extern crate rustc_span;
 extern crate rustc_structures;
 extern crate rustc_target;
 
 mod abi;
+mod symbols;
 
 use std::any::Any;
+use std::sync::OnceLock;
 
 use rustc_codegen_ssa::traits::CodegenBackend;
 use rustc_codegen_ssa::{CompiledModules, CrateInfo, TargetConfig};
@@ -44,6 +49,13 @@ unsafe extern "C" {
 
 struct Mcs51Backend(Box<dyn CodegenBackend>);
 
+/// The queries as rustc defines them. A query is a plain `fn`, so it cannot carry them itself.
+static ORIGINAL: OnceLock<Providers> = OnceLock::new();
+
+fn original() -> &'static Providers {
+    ORIGINAL.get().expect("rustc calls `provide` before any query")
+}
+
 /// The entry point rustc looks up in the library.
 #[unsafe(no_mangle)]
 pub fn __rustc_codegen_backend() -> Box<dyn CodegenBackend> {
@@ -59,7 +71,9 @@ pub fn __rustc_codegen_backend() -> Box<dyn CodegenBackend> {
 impl CodegenBackend for Mcs51Backend {
     fn provide(&self, providers: &mut Providers) {
         self.0.provide(providers);
+        ORIGINAL.get_or_init(|| *providers);
         abi::provide(providers);
+        symbols::provide(providers);
     }
 
     fn name(&self) -> &'static str {

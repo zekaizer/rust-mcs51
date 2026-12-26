@@ -31,7 +31,7 @@ fn greets_and_stops() -> Result<(), Box<dyn Error>> {
     let (_, chip) = &machine.device;
     assert_eq!(chip.uart.sent(), b"Hello, 8051!\r\n");
     // A variable of the firmware, by its name.
-    assert_eq!(machine.bus.xdata[usize::from(FIRMWARE.symbol("SENT")?)], 14);
+    assert_eq!(machine.bus.xdata[usize::from(FIRMWARE.symbol("_SENT")?)], 14);
     Ok(())
 }
 

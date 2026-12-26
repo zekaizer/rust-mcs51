@@ -66,7 +66,7 @@ pub fn interrupt(attribute: TokenStream, item: TokenStream) -> TokenStream {
         #[cfg(not(target_arch = \"mcs51\"))]
         const _: extern \"C\" fn() = handler;
     };";
-    let symbol = Literal::string(&format!("__mcs51_vector_{number}"));
+    let symbol = Literal::string(&exactly(&format!("__mcs51_vector_{number}")));
     let section = Literal::string(&format!(".mcs51.vector.{number}"));
     with(item, wrapper, &[("NAME", function.name.into()), ("SYMBOL", symbol.into()), ("SECTION", section.into())])
 }
@@ -95,8 +95,8 @@ pub fn task(attribute: TokenStream, item: TokenStream) -> TokenStream {
                     static SAVED_SP: ::mcs51::mem::Place<u8> = ::mcs51::mem::Place::zeroed();
                     (&raw const SAVED_SP).cast_mut().cast()
                 };
-                const STACK: unsafe extern \"C\" fn() = {
-                    unsafe extern \"C\" { #[link_name = STACK_SYMBOL] fn stack(); }
+                const STACK: unsafe fn() = {
+                    unsafe extern \"Rust\" { #[link_name = STACK_SYMBOL] fn stack(); }
                     stack
                 };
                 #[inline(always)]
@@ -117,7 +117,7 @@ pub fn task(attribute: TokenStream, item: TokenStream) -> TokenStream {
         ("DOC", text(format!("The task [`{name}`](fn@{name})."))),
         ("VISIBILITY", Group::new(Delimiter::None, function.visibility).into()),
         ("STACK_SYMBOL", text(format!("__mcs51_task_{name}_stack_start"))),
-        ("SYMBOL", text(format!("__mcs51_task_{name}"))),
+        ("SYMBOL", text(exactly(&format!("__mcs51_task_{name}")))),
         ("SECTION", text(format!(".mcs51.task.{name}"))),
         ("NAME", function.name.into()),
     ];
@@ -197,6 +197,11 @@ fn count(list: TokenStream) -> usize {
         }
     }
     parameters
+}
+
+/// The `export_name` of a static whose symbol is `name`. Without \x01 the backend would put `_` before it, for C.
+fn exactly(name: &str) -> String {
+    format!("\x01{name}")
 }
 
 /// `item`, inlined into its wrapper, which is `template` with some of its words replaced.

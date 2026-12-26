@@ -7,6 +7,7 @@ Needs s51, the simulator of ucsim, and llvm-mc and llc of llvm/build. `cargo` is
 """
 import os
 import pathlib
+import random
 import re
 import shutil
 import struct
@@ -138,8 +139,8 @@ def simulate_symbol(image, name, size):
 def results(image):
     """What a `program` passed to `out`."""
     at = symbols(image)
-    count = simulate(image, at['COUNT'], 1)[0]
-    return simulate(image, at['OUT'], count) if count else b''
+    count = simulate(image, at['_COUNT'], 1)[0]
+    return simulate(image, at['_OUT'], count) if count else b''
 
 
 def memory(image, space='iram'):
@@ -205,7 +206,7 @@ class Hello(unittest.TestCase):
     def test_cargo_run(self):
         r, _ = self.cargo('run', '--locked', '--release')
         self.assertEqual(r.stdout, 'Hello, 8051!\n')
-        self.assertRegex(r.stderr, r'the program stops at 0x[0-9a-f]{4} \(main\+')
+        self.assertRegex(r.stderr, r'the program stops at 0x[0-9a-f]{4} \(_main\+')
 
     def test_cargo_test(self):
         r, _ = self.cargo('test', '--locked')
@@ -298,7 +299,7 @@ class Emulator(unittest.TestCase):
                 r = cargo(p.path, 'run', '--release')
                 self.assertEqual(r.returncode, status, r.stderr)
                 if status:
-                    self.assertRegex(r.stderr, f'error: 0x....: there is no XDATA at 0x{address:04x}\nin main\\+0x')
+                    self.assertRegex(r.stderr, f'error: 0x....: there is no XDATA at 0x{address:04x}\nin _main\\+0x')
         # A HEX file says nothing about the chip.
         image = p.path / 'target' / TARGET / 'release/app.hex'
         self.assertEqual(subprocess.run([Project.toolchain / 'bin/mcs51-emu', image]).returncode, 0)
@@ -313,31 +314,78 @@ class CAbi(unittest.TestCase):
 
     def test_shapes(self):
         """The types in the LLVM IR of `extern "C" fn(T, u8) -> T`, see rust/backend/abi.rs."""
-        shapes = {'u8': 'i8', 'i16': 'i16', 'u32': 'i32', 'u64': 'i64', 'f32': 'float', 'f64': 'double', 'bool': 'i1',
-                  '*const u8': 'ptr', 'extern "C" fn(S<9>) -> S<9>': 'ptr', 'W': 'i16', 'U': 'i32',
-                  'S<1>': 'i8', 'S<2>': 'i16', 'S<3>': 'i32', 'S<4>': 'i32', 'S<5>': 'i64', 'S<8>': 'i64'}
+        shapes = {'u8': 'i8', 'i16': 'i16', 'u32': 'i32', 'u64': 'i64', 'f32': 'float', 'bool': 'i1', 'char': 'i32',
+                  '*const u8': 'ptr', 'Option<&u8>': 'ptr', 'P': 'ptr', 'W': 'i16', 'E': 'i1',
+                  'extern "C" fn(u8)': 'i16', 'Option<fn(S)>': 'i16', 'F': 'i16'}
         source = '''#![allow(improper_ctypes_definitions, dead_code)]
-            #[derive(Clone, Copy)] #[repr(C)] pub struct S<const N: usize>([u8; N]);
+            #[derive(Clone, Copy)] #[repr(C)] pub struct S([u8; 9]);
             #[derive(Clone, Copy)] #[repr(transparent)] pub struct W(u16);
-            #[derive(Clone, Copy)] #[repr(C)] pub union U { a: u32, b: f32 }
-            #[unsafe(no_mangle)] pub extern "C" fn large(x: S<9>, _: u8) -> S<9> { x }
-            #[unsafe(no_mangle)] pub extern "C" fn empty(_: S<0>, x: u8) -> S<0> { let _ = x; S([]) }
-            #[unsafe(no_mangle)] pub fn call(f: extern "C" fn(S<3>, S<9>) -> S<3>, a: S<3>, b: S<9>) -> S<3> { f(a, b) }
+            #[derive(Clone, Copy)] #[repr(transparent)] pub struct P(*const u8);
+            #[derive(Clone, Copy)] #[repr(transparent)] pub struct F(Option<unsafe extern "C" fn()>);
+            #[derive(Clone, Copy)] #[repr(u8)] pub enum E { A, B }
+            #[unsafe(no_mangle)] pub extern "C" fn empty(_: [u8; 0], x: u8) -> () { let _ = x; }
+            #[unsafe(no_mangle)] pub extern "C-unwind" fn unwind(_: u8) {}
+            #[unsafe(no_mangle)] pub extern "system" fn system(_: u8) {}
+            #[unsafe(no_mangle)] pub fn call(f: extern "C" fn(&u8, F) -> u16, a: &u8, b: F) -> u16 { f(a, b) }
         ''' + ''.join(f'#[unsafe(no_mangle)] pub extern "C" fn f{i}(x: {t}, _: u8) -> {t} {{ x }}\n'
                       for i, t in enumerate(shapes))
         folder, r = self.rustc(source, '--emit=llvm-ir')
         self.assertEqual(r.returncode, 0, r.stderr)
-        kind = r'(void|ptr|float|double|i\d+|\[\d+ x i\d+\])(?= |$)'
+        kind = r'(void|ptr|float|i\d+)(?= |$)'
         found = {}
         for line in (folder / 'lib.ll').read_text().splitlines():
-            line = re.sub(r'range\([^)]*\) |captures\([^)]*\) ?|initializes\(\(.*?\)\) ?|sret\([^)]*\) ?', '', line)
+            line = re.sub(r'range\([^)]*\) |captures\([^)]*\) ?', '', line)
             if m := re.match(r'(?:define|  %\S+ = (?:tail )?(call)) (.*?)([@%][\w.]+)\((.*)\)', line):
                 arguments = [re.match(kind, a)[1] for a in m[4].split(', ')]
-                found['indirect' if m[1] else m[3][1:]] = [re.search(kind, m[2])[1], *arguments]
-        self.assertEqual({t: found[f'f{i}'] for i, t in enumerate(shapes)}, {t: [k, k, 'i8'] for t, k in shapes.items()})
-        self.assertEqual(found['large'], ['void', 'ptr', '[5 x i16]', 'i8'])
-        self.assertEqual(found['empty'], ['void', 'i8'])
-        self.assertEqual(found['indirect'], ['i32', 'i32', '[5 x i16]'])
+                convention = ['C'] if ' x86_stdcallcc ' in f' {m[2]}' else ['Rust']
+                found['indirect' if m[1] else m[3][1:]] = convention + [re.search(kind, m[2])[1], *arguments]
+        self.assertEqual({t: found[f'_f{i}'] for i, t in enumerate(shapes)},
+                         {t: ['C', k, k, 'i8'] for t, k in shapes.items()})
+        self.assertEqual({name: types for name, types in found.items() if not name.startswith('_f')},
+                         {'_empty': ['C', 'void', 'i8'], '_unwind': ['C', 'void', 'i8'], '_system': ['C', 'void', 'i8'],
+                          'call': ['Rust', 'i16', 'ptr', 'ptr', 'ptr'], 'indirect': ['C', 'i16', 'ptr', 'i16']})
+
+    def test_what_c_from_sdcc_does_not_have(self):
+        head = '#![allow(improper_ctypes, improper_ctypes_definitions)]\n#[repr(C)] pub struct S(u8);\n#[unsafe(no_mangle)] '
+        by_value = 'by value, which the backend does not support: pass a pointer to it'
+        for source, message in [
+                ('pub extern "C" fn f(_: u8, _: S) {}', f'`f` cannot be `extern "C"`: argument 2 is `S` {by_value}'),
+                ('pub extern "C" fn f() -> S { S(1) }', f'`f` cannot be `extern "C"`: the result is `S` {by_value}'),
+                ('pub extern "system" fn f(_: &[u8]) {}',
+                 '`f` cannot be `extern "system"`: argument 1 is `&[u8]` with more than an address'),
+                ('pub extern "C" fn f(_: f64) {}', 'argument 1 is `f64`: `double` is `f32` for SDCC'),
+                ('pub extern "C" fn f(_: u128) {}', 'argument 1 is `u128`: SDCC has no integer of 128 bits'),
+                ('pub fn g() { unsafe extern "C" { fn f(_: S); } unsafe { f(S(1)) } }',
+                 f'`g::f` cannot be `extern "C"`: argument 1 is `S` {by_value}'),
+                ('pub fn g() { unsafe extern "C" { fn f(_: *const u8, ...); } unsafe { f(core::ptr::null(), 1) } }',
+                 '`g::f` cannot be `extern "C"`: the backend does not support variable arguments of SDCC'),
+                ('pub fn g(f: extern "C" fn(S)) { f(S(1)) }',
+                 f'cannot call a pointer of the type `extern "C" fn(S)`: argument 1 is `S` {by_value}')]:
+            with self.subTest(source):
+                _, r = self.rustc(head + source)
+                self.assertNotEqual(r.returncode, 0)
+                self.assertIn(message, r.stderr)
+
+    def test_symbols(self):
+        """Functions with the ABI of C and all variables have the name that SDCC gives them."""
+        folder, r = self.rustc('''use core::ffi::c_void;
+            #[unsafe(no_mangle)] pub extern "C" fn defined() { unsafe { declared(); renamed(); exact(); rust() } }
+            #[unsafe(export_name = "other")] pub extern "C" fn exported() {}
+            #[unsafe(export_name = "\\x01same")] pub extern "C" fn exported_exactly() {}
+            #[unsafe(no_mangle)] pub fn of_rust() -> u8 { unsafe { VARIABLE } }
+            #[unsafe(no_mangle)] pub static TABLE: [u8; 2] = [1, 2];
+            #[unsafe(no_mangle)] unsafe extern "C" fn memcpy(to: *mut c_void, _: *const c_void, _: usize) -> *mut c_void { to }
+            unsafe extern "C" {
+                fn declared();
+                #[link_name = "name_in_c"] fn renamed();
+                #[link_name = "\\x01__name"] fn exact();
+                static VARIABLE: u8;
+            }
+            unsafe extern "Rust" { fn rust(); }''', '--emit=llvm-ir')
+        self.assertEqual(r.returncode, 0, r.stderr)
+        names = re.findall(r'(?m)^(?:(?:define|declare) [^@]*)?@"?([\w.]+)', (folder / 'lib.ll').read_text())
+        self.assertEqual(sorted(names), sorted(['_defined', '_declared', '_name_in_c', '__name', 'rust', '_other', 'same',
+                                                'of_rust', '_VARIABLE', '_TABLE', '_memcpy']))
 
     def test_what_rustc_cannot_do_is_an_error(self):
         source = '#[unsafe(no_mangle)] pub fn f() {}'
@@ -424,16 +472,16 @@ class Tasks(unittest.TestCase):
 
     def test_they_take_turns(self):
         folder = self.build('ram = "idata"\n')
-        self.assertEqual(emulate(folder / 'app.hex', 'OUT', 8), self.TURNS)
+        self.assertEqual(emulate(folder / 'app.hex', '_OUT', 8), self.TURNS)
         self.assertRegex((folder / 'app.size').read_text(), r'the task blink needs \d+')
 
     def test_locals_of_a_function_that_two_of_them_call(self):
         folder = self.build('')
-        self.assertEqual(simulate_symbol(folder / 'app.hex', 'OUT', 8), self.TURNS)
+        self.assertEqual(simulate_symbol(folder / 'app.hex', '_OUT', 8), self.TURNS)
 
     def test_the_stack_that_the_profile_names(self):
         folder = self.build('ram = "idata"\n[tasks.blink]\nrange = [0xc0, 0xff]\n')
-        self.assertEqual(emulate(folder / 'app.hex', 'OUT', 8), self.TURNS)
+        self.assertEqual(emulate(folder / 'app.hex', '_OUT', 8), self.TURNS)
         self.assertRegex((folder / 'app.size').read_text(), r'stack: 64 bytes, 0xc0 to 0xff; the task blink needs \d+')
 
     def test_locals_that_assembly_gets_beside_a_task(self):
@@ -460,7 +508,7 @@ class Tasks(unittest.TestCase):
                 out(0, black_box(&own).iter().sum());
                 loop {}
             }''').build()
-        self.assertEqual(simulate_symbol(folder / 'app.hex', 'OUT', 2), bytes([5 + 5 + 6, 1 + 4 + 3]))
+        self.assertEqual(simulate_symbol(folder / 'app.hex', '_OUT', 2), bytes([5 + 5 + 6, 1 + 4 + 3]))
 
     def test_a_handler_must_not_switch(self):
         source = self.SOURCE.replace('#[mcs51::entry]', '''
@@ -538,7 +586,7 @@ class Tasks(unittest.TestCase):
             }
         }
         macro_rules! fill { ($($start:ident $end:ident)*) => {
-            unsafe extern "C" { $(fn $start(); fn $end();)* }
+            unsafe extern "Rust" { $(fn $start(); fn $end();)* }
             // The first two bytes hold the address where the task begins.
             $(fill($start as *const () as u8 + 2, $end as *const () as u8);)*
         } }
@@ -569,7 +617,7 @@ class Tasks(unittest.TestCase):
             with self.subTest(ram):
                 profile = f'ram = "{ram}"\n[iram]\nregisters = {{ first = 0x08, count = 8 }}\n'
                 folder = Crate.project(self, self.THREE, profile).build()
-                self.assertEqual(emulate(folder / 'app.hex', 'OUT', 6, space), sums + b'\0\1')
+                self.assertEqual(emulate(folder / 'app.hex', '_OUT', 6, space), sums + b'\0\1')
                 needs = {what: needs for what, (needs, _, _) in Linking.stacks(folder).items()}
                 self.assertEqual(set(needs), {'program', 'task a', 'task b', 'task c'})
                 self.assertEqual(Linking.used(folder), needs)
@@ -597,7 +645,7 @@ class Linking(unittest.TestCase):
         used = code(folder / 'app.hex')
         self.assertTrue(any(a < 0x180 for a in used) and any(a >= 0x1000 for a in used))
         self.assertFalse([hex(a) for a in used if 0x180 <= a < 0x1000 or a >= 0x2000])
-        at = [a for name, a in symbols(folder / 'app.hex').items() if re.fullmatch('[BD][0-3]|OUT|COUNT', name)]
+        at = [a for name, a in symbols(folder / 'app.hex').items() if re.fullmatch('_([BD][0-3]|OUT|COUNT)', name)]
         self.assertTrue(any(a < 0x80 for a in at) and any(a >= 0x200 for a in at))
         self.assertFalse([hex(a) for a in at if a == 0 or 0x80 - 30 < a < 0x200 or a > 0x300 - 30])
 
@@ -606,7 +654,7 @@ class Linking(unittest.TestCase):
         body = ''.join(f'out(unsafe {{ (&raw const D{i}).cast::<u8>().add(39).read_volatile() }});' for i in range(3))
         folder = self.project('[xdata]\nranges = [[0x0000, 0x005f], [0x0200, 0x02ff]]', body, items).build()
         self.assertEqual(results(folder / 'app.hex'), b'\1\2\3')
-        self.assertEqual(sorted(symbols(folder / 'app.hex')[f'D{i}'] for i in range(3)), [0x01, 0x29, 0x200])
+        self.assertEqual(sorted(symbols(folder / 'app.hex')[f'_D{i}'] for i in range(3)), [0x01, 0x29, 0x200])
 
     def with_assembly(self, assembly, *args):
         return self.with_object([BIN / 'llvm-mc', '-triple=mcs51'], assembly, *args)
@@ -674,10 +722,10 @@ class Linking(unittest.TestCase):
               orl a, @r0
               mov r0, #high + 79
               orl a, @r0
-              mov dptr, #OUT
+              mov dptr, #_OUT
               movx @dptr, a
               ret'''
-        body, items = 'out(9); out(8); unsafe { sum() }', 'unsafe extern "C" { fn sum(); }'
+        body, items = 'out(9); out(8); unsafe { sum() }', 'unsafe extern "Rust" { fn sum(); }'
         for profile, places in [('', 'variables 120\nstack: 104 bytes, 0x98 to 0xff'),
                                 ('[iram]\nranges = [[0x20, 0xef]]\n[stack]\nrange = [0xc0, 0xef]',
                                  'variables 120\nstack: 48 bytes, 0xc0 to 0xef')]:
@@ -685,7 +733,7 @@ class Linking(unittest.TestCase):
             folder = p.build()
             self.assertIn(places, (folder / 'app.size').read_text())
             image = folder / 'app.hex'
-            self.assertEqual(simulate(image, symbols(image)['OUT'], 2), b'\0\x08')
+            self.assertEqual(simulate(image, symbols(image)['_OUT'], 2), b'\0\x08')
         self.assertIn('internal RAM needs to be cleared',
                       self.with_assembly(assembly, '[startup]\nclear = false', body, items).rejected())
 
@@ -721,7 +769,7 @@ class Linking(unittest.TestCase):
     def test_what_does_not_fit_is_an_error(self):
         for profile, message in [
                 ('[code]\nranges = [[0, 0x3f]]', 'will not fit in region'),
-                ('[xdata]\nranges = [[0, 0x0f]]', 'in the XDATA of the profile. The largest, in bytes: OUT 32, COUNT 1\n'),
+                ('[xdata]\nranges = [[0, 0x0f]]', 'in the XDATA of the profile. The largest, in bytes: _OUT 32, _COUNT 1\n'),
                 ('[stack]\nsize = 200', 'less than 200 bytes of internal RAM are left for the stack'),
                 ('[budget]\ncode = 50', 'more than its budget'),
                 ('[budget]\nxdata = 32', 'the program takes 33 bytes of XDATA, 1 more than its budget'),
@@ -825,7 +873,7 @@ class Linking(unittest.TestCase):
         with_two(self.project('[interrupts]\npriority_registers = []', items=items).build(),
                  'the profile does not say which registers set priorities')
         with_two(self.with_assembly('.section .text.high,"ax"\n.globl high\nhigh: setb 0xb9\nret', '', 'unsafe { high() }',
-                                    items + 'unsafe extern "C" { fn high(); }').build(), 'high sets priorities at 0x....')
+                                    items + 'unsafe extern "Rust" { fn high(); }').build(), 'high sets priorities at 0x....')
 
     # Two tasks, `blink` and `send`, take turns with `run`, and timers 0 and 1 interrupt them all the time. Each handler
     # and each task stays a while at its deepest place, so that the interrupts come there too.
@@ -944,7 +992,7 @@ class Linking(unittest.TestCase):
 
     def with_tasks(self, profile='', assembly=TASKS, priority='orl 0xb8, #2    ; IP: PT0'):
         return self.with_assembly(assembly.replace('PRIORITY', priority), profile, 'out(0); unsafe { run() }',
-                                  'unsafe extern "C" { fn run(); }')
+                                  'unsafe extern "Rust" { fn run(); }')
 
     @staticmethod
     def stacks(folder):
@@ -1053,6 +1101,120 @@ class Linking(unittest.TestCase):
 SDCC_LIBRARIES = pathlib.Path('/usr/share/sdcc/lib')
 
 
+class Calls:
+    """Functions with random signatures that C from SDCC and Rust call in each other. Both pass what they get to `record`
+    in C, which must then have `log`."""
+    KINDS = {'u8': 'unsigned char', 'i8': 'signed char', 'u16': 'unsigned int', 'i16': 'int', 'u32': 'unsigned long',
+             'i32': 'long', 'u64': 'unsigned long long', 'f32': 'float', 'bool': '_Bool', '*const u8': 'const char *',
+             'Function': 'function'}
+    RUST = '''
+        type Function = extern "C" fn(u8) -> u8;
+        #[allow(dead_code)] extern "C" fn next(x: u8) -> u8 { x + 1 }
+        #[allow(dead_code)] static mut RAM: [u8; 2] = *b"ab";
+        static mut KEPT: u32 = 0x89abcdef;
+        unsafe extern "C" { fn record(byte: u8); }
+        trait Record { fn record(self); }
+        impl Record for () { fn record(self) {} }
+        impl Record for bool { fn record(self) { u8::from(self).record() } }
+        impl Record for Function { fn record(self) { self(9).record() } }
+        impl Record for *const u8 {
+            fn record(self) { if self.is_null() { b'0' } else { unsafe { self.read_volatile() } }.record() }
+        }
+        macro_rules! numbers { ($($t:ty)*) => { $(impl Record for $t {
+            fn record(self) { for byte in self.to_le_bytes() { unsafe { record(byte) } } }
+        })* } }
+        numbers!(u8 i8 u16 i16 u32 i32 u64 f32);
+        '''
+    C = '''
+        typedef unsigned char (*function)(unsigned char);
+        unsigned char before(unsigned char x) { return x - 1; }
+        __%s char ram[2] = {'A', 'B'};
+        __xdata unsigned char log[1500];
+        __xdata unsigned int end;
+        void record(unsigned char byte) { log[end++] = byte; }
+        static void put(const void *p, unsigned char n) { const unsigned char *b = p; while (n--) record(*b++); }
+        '''
+
+    def __init__(self, seed, ram, count):
+        self.random = random.Random(seed)
+        self.log, self.main, self.rust, self.c = b'', '', self.RUST, self.C % ram
+        for number in range(count):
+            kinds = self.random.choices([*self.KINDS], k=self.random.randrange(5))
+            self.add(number, self.random.choice([None, *self.KINDS]), kinds, self.random.random() < 0.5)
+
+    def value(self, kind, language):
+        """An expression of the language, and what the other one records for its value."""
+        is_rust = language == 'rust'
+        if kind is None:
+            return '', b''
+        if kind == 'Function':
+            return ('next', b'\x0a') if is_rust else ('before', b'\x08')
+        if kind == '*const u8':
+            return self.random.choice([
+                ('core::ptr::null()', b'0'), ('(&raw const RAM).cast()', b'a'), ('(&raw const RAM[1])', b'b'),
+                ('c"xyz".as_ptr().cast()', b'x')] if is_rust else [('0', b'0'), ('ram', b'A'), ('ram + 1', b'B')])
+        if kind == 'bool':
+            value = self.random.random() < 0.5
+            return str(value).lower() if is_rust else str(int(value)), bytes([value])
+        if kind == 'f32':
+            value = self.random.choice([0.0, 1.5, -2.25, 1048576.0])
+            return str(value) if is_rust else f'{value}f', struct.pack('<f', value)
+        data = self.random.randbytes(int(kind[1:]) // 8)
+        value = hex(int.from_bytes(data, 'little'))
+        return f'{value}u{kind[1:]} as {kind}' if is_rust else f'({self.KINDS[kind]}){value}ull', data
+
+    def add(self, number, result, kinds, is_reentrant):
+        parameters = [(kind, f'a{i}') for i, kind in enumerate(kinds)]
+        in_rust = '(' + ', '.join(f'{name}: {kind}' for kind, name in parameters) + ')'
+        in_c = '(' + (', '.join(f'{self.KINDS[kind]} {name}' for kind, name in parameters) or 'void') + ')'
+        in_rust += f' -> {result}' if result else ''
+        in_c += ' __reentrant' if is_reentrant else ''
+        in_c_returns = self.KINDS.get(result, 'void')
+
+        def record(kind, name):
+            return {'*const u8': f"record({name} ? *{name} : '0');", 'Function': f'record({name}(9));'}.get(
+                kind, f'put(&{name}, sizeof {name});')
+
+        def values(language):
+            each = [self.value(kind, language) for kind in kinds]
+            return ', '.join(value for value, _ in each), b''.join(recorded for _, recorded in each)
+
+        def call_from_c(function):
+            call = f'{function}({c_arguments});'
+            return f'{in_c_returns} r = {call} {record(result, "r")}' if result else call
+
+        rust_arguments, from_rust = values('rust')
+        c_arguments, from_c = values('c')
+        rust_result, by_rust = self.value(result, 'rust')
+        c_result, by_c = self.value(result, 'c')
+        record_in_rust = ' '.join(f'{name}.record();' for _, name in parameters)
+        record_in_c = ' '.join(record(*parameter) for parameter in parameters)
+        self.rust += f'''
+            #[allow(unused_unsafe)] #[unsafe(no_mangle)]
+            extern "C" fn rust_{number}{in_rust} {{ {record_in_rust} unsafe {{ {rust_result} }} }}
+            unsafe extern "C" {{ fn c_{number}{in_rust}; fn call_{number}(); }}'''
+        self.c += f'''
+            extern {in_c_returns} rust_{number}{in_c};
+            void call_{number}(void) {{ {call_from_c(f'rust_{number}')} }}
+            {in_c_returns} c_{number}{in_c} {{ {record_in_c} return {c_result}; }}'''
+        # A value that lives across a call shows what the other side may change.
+        self.main += f'''
+            let kept = (&raw const KEPT).read_volatile(); c_{number}({rust_arguments}).record(); kept.record();
+            call_{number}(); rust_{number}({rust_arguments}).record();'''
+        self.log += from_rust + by_c + b'\xef\xcd\xab\x89' + from_c + by_rust + from_rust + by_rust
+        # SDCC takes one argument at most for a pointer to another function.
+        if is_reentrant or len(kinds) < 2:
+            pointer = f'extern "C" fn({", ".join(kinds)})' + (f' -> {result}' if result else '')
+            self.rust += f'''
+            unsafe extern "C" {{ fn pointer_{number}() -> {pointer}; fn call_pointer_{number}(f: {pointer}); }}'''
+            self.c += f'''
+            typedef {in_c_returns} (*type_{number}){in_c};
+            type_{number} pointer_{number}(void) {{ return c_{number}; }}
+            void call_pointer_{number}(type_{number} f) {{ {call_from_c('f')} }}'''
+            self.main += f'\n            pointer_{number}()({rust_arguments}).record(); call_pointer_{number}(rust_{number});'
+            self.log += from_rust + by_c + from_c + by_rust
+
+
 @unittest.skipUnless(shutil.which('sdcc') and SDCC_LIBRARIES.is_dir(), 'needs sdcc')
 class Sdcc(unittest.TestCase):
     """Objects and libraries of SDCC in the link, see docs/sdcc.md."""
@@ -1100,10 +1262,10 @@ class Sdcc(unittest.TestCase):
         }"""
     ITEMS = """
         unsafe extern "C" {
-            #[link_name = "_part"] fn part();
-            #[link_name = "_seen"] static mut SEEN: [u8; 10];
+            fn part();
+            #[link_name = "seen"] static mut SEEN: [u8; 10];
         }
-        #[unsafe(export_name = "_from_rust")] extern "C" fn from_rust() { unsafe { SEEN[9] = 42 } }
+        #[unsafe(no_mangle)] extern "C" fn from_rust() { unsafe { SEEN[9] = 42 } }
         """
     BODY = 'unsafe { SEEN[0] = 1; part(); for i in 1..10 { out((&raw const SEEN[i]).read_volatile()); } }'
     SEEN = bytes([5, 6, 8, 10, 12, 1, 13, 0x0a, 42])
@@ -1158,7 +1320,7 @@ class Sdcc(unittest.TestCase):
                 from_rust();
                 while (1);
             }"""
-        library = HEAD.replace('#![no_main]\n', '') + self.ITEMS.replace('#[link_name = "_part"] fn part();', '')
+        library = HEAD.replace('#![no_main]\n', '') + self.ITEMS.replace('fn part();', '')
         p = self.project({'main.c': main}, {
             'Cargo.toml': MANIFEST + '[lib]\ncrate-type = ["staticlib"]\npath = "lib.rs"\n', 'lib.rs': library})
         rust = p.build() / 'libapp.a'
@@ -1181,10 +1343,81 @@ class Sdcc(unittest.TestCase):
                 println!("cargo::rustc-link-arg={}/{file}", env!("CARGO_MANIFEST_DIR"));
             }
         }\n""")
-        items = 'unsafe extern "C" { #[link_name = "_part"] fn part(); #[link_name = "_seen"] static SEEN: u8; }'
+        items = 'unsafe extern "C" { fn part(); #[link_name = "seen"] static SEEN: u8; }'
         p = self.project({'part.c': part, 'vector.asm': vector}, {
             'src/main.rs': program('unsafe { part(); out((&raw const SEEN).read_volatile()); }', items), 'build.rs': script})
         self.assertEqual(results(p.build() / 'app.hex'), b'\7')
+
+    def test_calls_in_both_directions(self):
+        for model in 'small', 'large':
+            for ram in 'xdata', 'idata':
+                for seed in range(3):
+                    with self.subTest(model=model, ram=ram, seed=seed):
+                        # Functions that get a pointer to a function call it, so they could call each other.
+                        calls = Calls(seed, ram, 5)
+                        image = self.with_c(calls.c, calls.main, calls.rust, model, ram, stack='size = 60')
+                        self.assertEqual(self.variable(image, '_log', len(calls.log) + 1), calls.log + b'\0')
+
+    LIBRARIES = 'mcs51', 'sdcc', 'int', 'long', 'longlong', 'float'
+
+    def with_c(self, part, body, items='', model='small', ram='xdata', libraries=LIBRARIES, stack=''):
+        """A program in Rust with an object and with libraries of SDCC."""
+        script = """fn main() {
+            println!("cargo::rustc-link-search={}", env!("CARGO_MANIFEST_DIR"));
+            println!("cargo::rustc-link-arg={}/part.rel", env!("CARGO_MANIFEST_DIR"));
+            println!("cargo::rustc-link-search=%s");
+        """ % (SDCC_LIBRARIES / model) + ''.join(f'println!("cargo::rustc-link-lib={name}");' for name in libraries) + '}'
+        main = '#[unsafe(no_mangle)] extern "C" fn main() -> ! { unsafe {' + body + '\n} loop {} }'
+        p = Project(self, {'part.c': part, 'src/main.rs': HEAD + items + main, 'build.rs': script,
+                           'mcs51.toml': f'ram = "{ram}"\n[iram]\nregisters = {{ first = 0x08, count = 8 }}\n'
+                                         f'[xdata]\nranges = [[0, 0xfff]]\n[stack]\n{stack}\n'})
+        self.compile(p, 'part.c', f'--model-{model}')
+        return p.build() / 'app.hex'
+
+    def variable(self, image, name, size):
+        """A variable in XDATA when the program stops."""
+        at = symbols(image)[name]
+        return memory(image, 'xdata')[at:at + size]
+
+    def test_a_pointer_from_c_leads_to_the_ram_of_the_program(self):
+        part = """
+            extern unsigned char read(const unsigned char *p);
+            __xdata unsigned char seen[4];
+            __%s unsigned char variable = 5;
+            void part(void) {
+                seen[0] = read(&variable); seen[1] = read(0); seen[2] = read("in CODE"); seen[3] = 7;
+            }"""
+        items = """unsafe extern "C" { fn part(); }
+            #[unsafe(no_mangle)] extern "C" fn read(p: Option<&u8>) -> u8 { p.map_or(6, |p| *p) }"""
+        for ram, other in ('xdata', 'idata'), ('idata', 'xdata'):
+            with self.subTest(ram):
+                self.assertEqual(self.variable(self.with_c(part % ram, 'part();', items, ram=ram), '_seen', 4), b'\5\6\0\0')
+                self.assertEqual(self.variable(self.with_c(part % other, 'part();', items, ram=ram), '_seen', 4), bytes(4))
+
+    def test_parameters_that_rust_cannot_pass(self):
+        for c, message in [('__bit a, unsigned char b', r'the first argument of _f is a structure or a __bit in C: _f_PARM_1 '),
+                           ('struct { char c; } a, unsigned char b', 'the first argument of _f is a structure or a __bit '),
+                           ('unsigned char a, __bit b', r'argument 2 of _f is in the section \.mcs51\.bit\.')]:
+            with self.subTest(c), self.assertRaisesRegex(AssertionError, message):
+                self.with_c(f'void f({c}) {{ a; b; }}', 'f(1, 2);', 'unsafe extern "C" { fn f(a: u8, b: u8); }')
+
+    def test_the_c_library_and_the_runtime_library(self):
+        """Both have a `strlen`. `extern "C"` means the one of C, `extern "Rust"` and `core` the one of the runtime library."""
+        part = '__xdata unsigned char seen[3];'
+        items = """use core::ffi::{CStr, c_char};
+            mod c { unsafe extern "C" { pub fn strlen(s: *const core::ffi::c_char) -> usize; } }
+            #[allow(invalid_runtime_symbol_definitions)]
+            mod runtime { unsafe extern "Rust" { pub fn strlen(s: *const core::ffi::c_char) -> usize; } }
+            unsafe extern "C" { static mut seen: [u8; 3]; }
+            static mut TEXT: [c_char; 5] = [97, 98, 99, 100, 0];
+            fn text(from: usize) -> *const c_char { unsafe { (&raw const TEXT).cast::<c_char>().add(from) } }"""
+        body = """seen[0] = c::strlen(text(0)) as u8; seen[1] = runtime::strlen(text(1)) as u8;
+            seen[2] = CStr::from_ptr(text(2)).to_bytes().len() as u8;"""
+        image = self.with_c(part, body, items)
+        self.assertEqual(self.variable(image, '_seen', 3), bytes([4, 3, 2]))
+        self.assertLessEqual({'_strlen', 'strlen'}, symbols(image).keys())
+        with self.assertRaisesRegex(AssertionError, 'undefined symbol: _strlen'):
+            self.with_c(part, body, items, libraries=())
 
     COMPARED = {
         'main.c': """
@@ -1373,13 +1606,40 @@ class Sdcc(unittest.TestCase):
                 with self.subTest(f'{name}, {model}'):
                     p = self.project({'main.c': source})
                     self.compile(p, 'main.c', f'--model-{model}')
-                    image = self.linked(p, 'main.rel', '-L', SDCC_LIBRARIES / model, '-l', 'mcs51', '-l', 'sdcc')
-                    stack = re.search(r'(?m)^stack: \d+ bytes, (0x..) to 0xff; the program needs (\d+)$',
-                                      (p.path / 'app.size').read_text())
-                    r = subprocess.run([Project.toolchain / 'bin/mcs51-emu', '--dump', image.with_suffix('.elf')],
-                                       text=True, capture_output=True, check=True)
-                    highest = re.search(r'highest sp=(0x..)', r.stderr)[1]
-                    self.assertEqual(int(highest, 16) + 1 - int(stack[1], 16), int(stack[2]))
+                    self.assert_depth(self.linked(p, 'main.rel', '-L', SDCC_LIBRARIES / model, '-l', 'mcs51', '-l', 'sdcc'))
+
+    def assert_depth(self, image):
+        """The program uses as much of the stack as the linker has computed."""
+        stack = re.search(r'(?m)^stack: \d+ bytes, (0x..) to 0xff; the program needs (\d+)$',
+                          image.with_suffix('.size').read_text())
+        r = subprocess.run([Project.toolchain / 'bin/mcs51-emu', '--dump', image.with_suffix('.elf')], text=True,
+                           capture_output=True, check=True)
+        highest = re.search(r'highest sp=(0x..)', r.stderr)[1]
+        self.assertEqual(int(highest, 16) + 1 - int(stack[1], 16), int(stack[2]))
+
+    def test_the_stack_of_calls_through_pointers_in_both_directions(self):
+        part = """
+            typedef unsigned char (*function)(unsigned char, unsigned char) __reentrant;
+            __xdata unsigned char seen;
+            static unsigned char same(unsigned char x) { return x; }
+            unsigned char in_c(unsigned char a, unsigned char b) __reentrant {
+                unsigned char frame[%d];
+                frame[a & 1] = same(b);
+                return frame[a & 1];
+            }
+            function get(void) { return in_c; }
+            void apply(function f) { seen = f(5, 3); }"""
+        items = """
+            type Function = extern "C" fn(u8, u8) -> u8;
+            unsafe extern "C" { static mut seen: u8; fn get() -> Function; fn apply(f: Function); }
+            #[inline(never)] fn deeper(x: u8) -> u8 { x ^ unsafe { (&raw const seen).read_volatile() } }
+            #[inline(never)] fn deep(x: u8) -> u8 { deeper(x) ^ deeper(x + 1) }
+            extern "C" fn in_rust(a: u8, b: u8) -> u8 { deep(a) ^ deep(b) }"""
+        for model in 'small', 'large':
+            for deepest, frame in ('Rust', 2), ('C', 40):
+                with self.subTest(f'{deepest}, {model}'):
+                    body = '(&raw mut seen).write_volatile(get()(5, 3)); apply(in_rust); apply(get());'
+                    self.assert_depth(self.with_c(part % frame, body, items, model))
 
     # A timer calls the same function as `main`.
     SHARED = """
@@ -1427,7 +1687,7 @@ class Sdcc(unittest.TestCase):
             println!("cargo::rustc-link-arg={}/part.rel", env!("CARGO_MANIFEST_DIR"));
         }\n""")
         items = """
-            unsafe extern "C" { #[link_name = "_part"] fn part(); }
+            unsafe extern "C" { fn part(); }
             #[mcs51::interrupt(TIMER0)] fn tick() { unsafe { part() } }"""
         p = self.project({'part.c': part}, {'src/main.rs': program('unsafe { part() } out(0);', items), 'build.rs': script,
                                             'Cargo.toml': MANIFEST + f'[dependencies]\nmcs51 = {{ path = "{REPO}/mcs51", default-features = false }}\n'})
@@ -1451,11 +1711,11 @@ class Sdcc(unittest.TestCase):
         source = """
             use mcs51::task::Task;
             unsafe extern "C" {
-                #[link_name = "_part"] fn part();
-                #[link_name = "_seen"] static mut SEEN: u8;
+                fn part();
+                #[link_name = "seen"] static mut SEEN: u8;
             }
             #[unsafe(no_mangle)] static mut OUT: [u8; 2] = [0; 2];
-            #[unsafe(export_name = "_pause")]
+            #[unsafe(no_mangle)]
             extern "C" fn pause() { unsafe { core::mem::zeroed::<Task<blink>>().switch() } }
             fn sum(seed: u8) -> u8 { unsafe { SEEN = seed; part(); (&raw const SEEN).read_volatile() } }
             #[mcs51::task]
@@ -1480,7 +1740,7 @@ class Sdcc(unittest.TestCase):
 
         with self.subTest('nobody waits in it'):
             folder = project('').build()
-            self.assertEqual(simulate_symbol(folder / 'app.hex', 'OUT', 2), bytes([4 * 1 + 6, 4 * 20 + 6]))
+            self.assertEqual(simulate_symbol(folder / 'app.hex', '_OUT', 2), bytes([4 * 1 + 6, 4 * 20 + 6]))
         for profile in ['', '[interrupts]\nprotected = ["_part"]\n']:
             with self.subTest('both wait in it', profile=profile):
                 message = project('pause();', profile).rejected()
@@ -1497,7 +1757,7 @@ class Sdcc(unittest.TestCase):
             static void called(void) { from_rust(); }
             void timer(void) __interrupt(1) { called(); }
             void main(void) { while (1); }"""
-        library = HEAD.replace('#![no_main]\n', '') + self.ITEMS.replace('#[link_name = "_part"] fn part();', '')
+        library = HEAD.replace('#![no_main]\n', '') + self.ITEMS.replace('fn part();', '')
         p = self.project({'main.c': main}, {
             'Cargo.toml': MANIFEST + '[lib]\ncrate-type = ["staticlib"]\npath = "lib.rs"\n', 'lib.rs': library})
         r = self.link(p, 'main.rel', p.build() / 'libapp.a', '-L', SDCC_LIBRARIES / 'small', '-l', 'mcs51')
@@ -1624,7 +1884,7 @@ class InternalRam(unittest.TestCase):
     def run_program(self, *args, profile=SMALL):
         """What a `program` passed to `out`, and the folder with the image."""
         folder = self.project(profile, program(*args)).build()
-        return emulate(folder / 'app.hex', 'OUT', emulate(folder / 'app.hex', 'COUNT', 1)[0]), folder
+        return emulate(folder / 'app.hex', '_OUT', emulate(folder / 'app.hex', '_COUNT', 1)[0]), folder
 
     def test_statics_locals_and_references(self):
         found, folder = self.run_program('''
@@ -1659,7 +1919,7 @@ class InternalRam(unittest.TestCase):
         }}''' for i in range(3))
         found, folder = self.run_program(body, items, profile='ram = "idata"\n[iram]\nranges = [[0x10, 0x27], [0x30, 0xff]]')
         self.assertEqual(found, bytes([1, 0, 2, 0, 3, 0]))
-        at = [a for name, a in symbols(folder / 'app.hex').items() if re.fullmatch('[BD][0-2]', name)]
+        at = [a for name, a in symbols(folder / 'app.hex').items() if re.fullmatch('_[BD][0-2]', name)]
         self.assertTrue(min(at) == 0x10 and max(at) >= 0x48, at)
 
     def test_all_of_256_bytes(self):
@@ -1681,7 +1941,7 @@ class InternalRam(unittest.TestCase):
             while unsafe { (&raw const TICKS).read_volatile() } < 3 {}
             unsafe { bit_write(0xa8, 0) };
             out(unsafe { (&raw const TICKS).read_volatile() });''', '''
-            unsafe extern "C" {
+            unsafe extern "Rust" {
                 #[link_name = "__mcs51_sfr_write"]
                 fn bit_write(const_address: u8, value: u8);
             }
@@ -1700,7 +1960,7 @@ class InternalRam(unittest.TestCase):
         self.assertEqual(found, b'\3')
 
     def test_what_does_not_fit_is_named(self):
-        for size, message in [(60, 'in the internal RAM of the profile. The largest, in bytes: BUFFER 60, OUT 32, COUNT 1'), (129, 'an object in internal RAM can have')]:
+        for size, message in [(60, 'in the internal RAM of the profile. The largest, in bytes: _BUFFER 60, _OUT 32, _COUNT 1'), (129, 'an object in internal RAM can have')]:
             source = program('out(0); unsafe { (&raw mut BUFFER).cast::<u8>().write_volatile(1); }',
                              f'#[unsafe(no_mangle)] static mut BUFFER: [u8; {size}] = [0; {size}];')
             with self.subTest(size):
@@ -1713,13 +1973,13 @@ class InternalRam(unittest.TestCase):
         source = HEAD + '''
             #[unsafe(no_mangle)] #[unsafe(link_section = ".mcs51.xdata.bss")] static mut FRAME: [u8; 4] = [0; 4];
             #[unsafe(no_mangle)] extern "C" fn main() -> ! { unsafe { (&raw mut FRAME).write_volatile([1; 4]) }; loop {} }'''
-        self.assertIn('in the XDATA of the profile. The largest, in bytes: FRAME 4', self.project(self.SMALL, source).rejected())
+        self.assertIn('in the XDATA of the profile. The largest, in bytes: _FRAME 4', self.project(self.SMALL, source).rejected())
         folder = self.project(self.SMALL + '[xdata]\nranges = [[0x100, 0x1ff]]', source).build()
         self.assertEqual(simulate(folder / 'app.hex', 0x100, 4), b'\1\1\1\1')
 
     def test_xdata_that_the_chip_does_not_have(self):
         p = self.project('ram = "idata"', program('out(0); unsafe { __mcs51_xdata_write(0x1234, 1) }',
-                                                  'unsafe extern "C" { fn __mcs51_xdata_write(a: u16, v: u8); }'))
+                                                  'unsafe extern "Rust" { fn __mcs51_xdata_write(a: u16, v: u8); }'))
         r = subprocess.run([Project.toolchain / 'bin/mcs51-emu', p.build() / 'app.elf'], text=True, capture_output=True)
         self.assertEqual(r.returncode, 1)
         self.assertIn('there is no XDATA at 0x1234', r.stderr)
@@ -1735,7 +1995,7 @@ class VirtualRegisters(unittest.TestCase):
         """Runtime library, floats, calls through a pointer and an interrupt handler, on a chip with 128 bytes. What the
         linker does not give to the program keeps its contents."""
         items = '''
-            unsafe extern "C" { #[link_name = "__mcs51_sfr_write"] fn sfr(const_address: u8, value: u8); }
+            unsafe extern "Rust" { #[link_name = "__mcs51_sfr_write"] fn sfr(const_address: u8, value: u8); }
             #[unsafe(no_mangle)] static mut TICKS: u8 = 1;
             static mut N: u32 = 0x12345;
             static mut F: f32 = 2.5;
@@ -1770,7 +2030,7 @@ class VirtualRegisters(unittest.TestCase):
                                      body, items)
                     folder = p.build()
                     read = emulate if ram == 'idata' else simulate_symbol
-                    self.assertEqual(read(folder / 'app.hex', 'OUT', len(want)), want)
+                    self.assertEqual(read(folder / 'app.hex', '_OUT', len(want)), want)
                     self.assertIn(f'virtual registers {count},', (folder / 'app.size').read_text())
 
     def test_the_fewest_leave_the_most(self):
@@ -1779,7 +2039,7 @@ class VirtualRegisters(unittest.TestCase):
         body = 'unsafe { (&raw mut BUFFER).cast::<u8>().write_volatile(1) }; out(1);'
         profile = 'ram = "idata"\n[iram]\nsize = 128\nregisters = { first = 0x08, count = 8 }\n[stack]\nsize = 12'
         self.project(profile, body, items).build()
-        self.assertIn('BUFFER 66', self.project(profile.replace('count = 8', 'count = 24'), body, items).rejected())
+        self.assertIn('_BUFFER 66', self.project(profile.replace('count = 8', 'count = 24'), body, items).rejected())
 
     def test_what_needs_more_is_an_error(self):
         body = 'let n = core::hint::black_box(3u128); for b in (n * n / 5).to_le_bytes() { out(b); }'
@@ -1832,7 +2092,7 @@ class Reproducible(unittest.TestCase):
         for toolchain in [Project.toolchain, self.other]:
             folder = Project(self, {'src/main.rs': source}).build(toolchain=toolchain)
             image = folder / 'app.hex'
-            path = simulate(image, symbols(image)['OUT'], 128).rstrip(b'\0').decode()
+            path = simulate(image, symbols(image)['_OUT'], 128).rstrip(b'\0').decode()
             self.assertRegex(path, '^/rustc/[0-9a-f]{40}/library/core/src/char/convert.rs$')
             images.append([(folder / f'app.{kind}').read_bytes() for kind in ('hex', 'bin', 'size')])
         self.assertEqual(*images)

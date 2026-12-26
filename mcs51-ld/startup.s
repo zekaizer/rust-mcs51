@@ -54,7 +54,7 @@
 .endr
 
 .section .mcs51.start.main,"ax"
-  ljmp main
+  ljmp _main    /* `main` in C, and `extern "C" fn main` in Rust */
 
 /* Copies CODE from R1:R0 to XDATA from R3:R2 up to, not including, R5:R4. */
 .section .text.__mcs51_copy,"ax"

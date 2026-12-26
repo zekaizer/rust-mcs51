@@ -13,7 +13,7 @@ pub use core::*;
 /// The run ends in support/external.ll on the 8051 and in support/interpret.ll in the interpreter of LLVM.
 #[cfg(target_arch = "mcs51")]
 mod run {
-    unsafe extern "C" {
+    unsafe extern "Rust" {
         safe fn __external_assert(line: u16) -> !;
         safe fn __external_panic() -> !;
         safe fn __external_exit(code: u16) -> !;

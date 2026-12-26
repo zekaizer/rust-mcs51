@@ -347,9 +347,6 @@ impl Converter<'_> {
                         let text = "the startup code of this toolchain does not call __sdcc_external_startup".into();
                         return Err(Problem { line: symbol.line, text });
                     }
-                    if name == "_main" && self.has_main {
-                        symbols.push(defined(self, "main", section, at));
-                    }
                     Some(defined(self, name, section, at))
                 }
                 (Place::Number(value) | Place::Area(_, value), Err(address)) => {
@@ -702,7 +699,7 @@ mod tests {
         assert_eq!(sections, [(".mcs51.vector.1", 3, 1), (".text.a_b.HOME", 3, 8), (".text.a_b.CSEG", 2, 1)]);
         assert_eq!(relocations(&object, ".mcs51.vector.1"), [(elf::R_16_BE, 1, ".text.a_b.CSEG", 1)]);
         let symbols = object.symbols[7..].iter().map(elf::Symbol::name).collect::<Vec<_>>();
-        assert_eq!(symbols, ["__sdcc_program_startup", "main", "_main", "_isr"]);
+        assert_eq!(symbols, ["__sdcc_program_startup", "_main", "_isr"]);
         assert_eq!(object.facts.uses, <[&str; 0]>::default());
     }
 

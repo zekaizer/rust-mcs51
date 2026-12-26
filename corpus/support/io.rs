@@ -1,7 +1,7 @@
 //! Input and output of a case at fixed places in XDATA. Works whatever memory a plain reference means.
 #![no_std]
 
-unsafe extern "C" {
+unsafe extern "Rust" {
     safe fn io_read(address: u16) -> u8;
     safe fn io_write(address: u16, value: u8);
 }

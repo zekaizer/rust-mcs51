@@ -11,3 +11,11 @@ define void @io_write(i16 %address, i8 %value) alwaysinline nounwind {
   store volatile i8 %value, ptr addrspace(4) %p
   ret void
 }
+
+; A case in Rust has `extern "C" fn run_tests`, that is, the convention and the name of SDCC. The startup code and the
+; harness expect ours, for all languages.
+declare x86_stdcallcc void @_run_tests()
+define void @run_tests() minsize nounwind optsize {
+  call x86_stdcallcc void @_run_tests()
+  ret void
+}

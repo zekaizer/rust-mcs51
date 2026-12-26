@@ -1027,7 +1027,7 @@ pass,pass     consts/const-eval/variance-const-eval-cycle.rs
 pass,pass     consts/const-eval/write-to-uninhabited-enum-variant.rs
 pass,pass     consts/const-expr-in-fixed-length-vec.rs
 pass,pass     consts/const-expr-in-vec-repeat.rs
-pass,pass     consts/const-extern-fn/const-extern-fn.rs
+reject,reject consts/const-extern-fn/const-extern-fn.rs # a type that has no place in the convention of SDCC # a type that has no place in the convention of SDCC
 pass,pass     consts/const-extern-function.rs
 pass,pass     consts/const-fields-and-indexing.rs
 pass,pass     consts/const-fn-const-eval.rs
@@ -1793,12 +1793,12 @@ n/a           for-loop-while/while-prelude-drop.rs # needs an allocator
 n/a           for-loop-while/while-with-break.rs # needs an allocator
 pass,pass     for-loop-while/while.rs
 n/a           foreign/foreign-fn-linkname.rs # unresolved import `std::ffi::CString` E0432
-pass,pass     foreign/foreign-fn-with-more-than-8-byte-arg-size.rs
+reject,reject foreign/foreign-fn-with-more-than-8-byte-arg-size.rs # a type that has no place in the convention of SDCC # a type that has no place in the convention of SDCC
 pass,pass     foreign/foreign-int-types.rs
 n/a           foreign/foreign-mod-src/inner.rs # cannot find value `rustrt` in this scope not found in this scope E0425
 pass,pass     foreign/foreign-mod-unused-const.rs
 n/a           foreign/foreign-src/foreign.rs # needs another crate
-pass,pass     foreign/foreign-truncated-arguments.rs
+reject,reject foreign/foreign-truncated-arguments.rs # a type that has no place in the convention of SDCC # a type that has no place in the convention of SDCC
 n/a           foreign/foreign2.rs # needs another crate
 pass,pass     foreign/nil-decl-in-foreign.rs
 pass,pass     function-pointer/function-pointer-comparison-54696.rs
@@ -2452,7 +2452,7 @@ pass,pass     mir/mir_autoderef.rs
 pass,pass     mir/mir_build_match_comparisons.rs
 pass,pass     mir/mir_call_with_associated_type.rs
 n/a           mir/mir_calls_to_shims.rs # needs unwinding
-pass,pass     mir/mir_cast_fn_ret.rs
+reject,reject mir/mir_cast_fn_ret.rs # a type that has no place in the convention of SDCC # a type that has no place in the convention of SDCC
 pass,pass     mir/mir_codegen_array.rs
 pass,pass     mir/mir_codegen_array_2.rs
 pass,pass     mir/mir_codegen_call_converging.rs
@@ -2838,7 +2838,7 @@ pass,pass     privacy/privacy-reexport.rs
 pass,pass     privacy/privacy1-rpass.rs
 pass,pass     privacy/private-class-field.rs
 pass,pass     privacy/private-method-rpass.rs
-pass,reject   privacy/pub-extern-privacy.rs #  # undefined free
+reject,reject privacy/pub-extern-privacy.rs # undefined _free # undefined _free
 pass,pass     privacy/pub-priv-dep/std-pub.rs
 pass,pass     privacy/pub-restricted-path-usage-55376.rs
 pass,pass     privacy/pub-use-xcrate.rs
@@ -3038,7 +3038,7 @@ pass,pass     regions/regions-variance-contravariant-use-contravariant.rs
 pass,pass     regions/regions-variance-covariant-use-covariant.rs
 n/a           regions/wf-bound-region-in-object-type.rs # needs an allocator
 pass,pass     repeat-expr/repeat-expr-in-static.rs
-pass,pass     repr/align-with-extern-c-fn.rs
+reject,reject repr/align-with-extern-c-fn.rs # a type that has no place in the convention of SDCC # a type that has no place in the convention of SDCC
 pass,pass     repr/aligned_enum_cast.rs
 pass,pass     repr/packed-struct-with-enum-53728.rs
 pass,pass     repr/repr_c_int_align.rs

@@ -239,7 +239,7 @@ def build_t51(source, work, level):
               'fn io_write(address: u16, value: u8) { unsafe { (address as *mut u8).write_volatile(value) } }')
     io = (run.HERE / 'support/io.rs').read_text()
     work.mkdir(parents=True, exist_ok=True)
-    (work / 'io.rs').write_text(re.sub(r'unsafe extern "C" \{.*?\n\}', access, io, flags=re.S))
+    (work / 'io.rs').write_text(re.sub(r'unsafe extern "Rust" \{.*?\n\}', access, io, flags=re.S))
     run.tool([*rustc, '--crate-type=rlib', '-Clinker-plugin-lto', 'io.rs', '-o', 'libio.rlib'], work)
     r = subprocess.run([*rustc, '-Clto=fat', '-Clinker-plugin-lto', '-Clinker-flavor=ld', f'-Clinker={run.ROOT}/target/debug/t51-ld',
                         f'-Clink-arg=--t51-image=harness={run.HERE}/support/t51.c', '--extern=io=libio.rlib', source, '-o', 't'],

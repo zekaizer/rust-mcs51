@@ -173,8 +173,9 @@ more code.
 - The functions of `rt/mcs51/intrinsics.ll` in the run-time library. They are LLVM IR, because Rust has no name for the
   address spaces of the 8051. They belong to the toolchain, not to this crate: they depend on its LLVM, and a program is
   built without one of its own. Being bitcode, they are inlined.
-- Start-up code that calls `main`, and an interrupt vector for each static `__mcs51_vector_N`. That static is in the
-  section `.mcs51.vector.N` and holds the address of the handler, an `extern "C" fn()`.
+- Start-up code that jumps to `_main`, the symbol of `extern "C" fn main() -> !`, and an interrupt vector for each static
+  `__mcs51_vector_N`. That static is in the section `.mcs51.vector.N` and holds the address of the handler, an
+  `extern "C" fn()`.
 - The sections `.mcs51.xdata.bss`, `.mcs51.xdata.init`, `.mcs51.data1.bss`, `.mcs51.data2.bss`, `.mcs51.data2.init` and
   `.mcs51.code.rodata`.
 - For tasks: a stack for each static in a section `.mcs51.task.NAME`, which holds the address of the first function. The

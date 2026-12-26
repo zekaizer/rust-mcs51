@@ -78,7 +78,7 @@ start:
   dec r4
   sjmp .Lbss1
 .Lmain:
-  ljmp main
+  ljmp _main
 
 /* llvm.trap */
 .globl abort

@@ -3,8 +3,22 @@
 `mcs51-ld` links object files (`.rel`) and libraries of SDCC 4.5.0 together with Rust. It reads them, writes an ELF file
 for each one into the folder `<output>.sdcc/`, and passes those to `ld.lld`. ADR 0006 has the reasons.
 
-This is about linking only. A function with parameters or a result needs the calling convention of SDCC, which
-`extern "C"` does not have yet. Functions without either, and variables in XDATA, work in both directions.
+`extern "C"` is the calling convention of SDCC. C and Rust call each other with it, also through pointers:
+
+```c
+extern unsigned int checksum(const unsigned char *data, unsigned char length);  /* in Rust */
+__xdata volatile unsigned char ready;
+void show(unsigned int value, unsigned char digits) { /* ... */ }
+```
+
+```rust
+unsafe extern "C" {
+    fn show(value: u16, digits: u8);
+    static mut ready: u8;
+}
+#[unsafe(no_mangle)]
+extern "C" fn checksum(data: *const u8, length: u8) -> u16 { /* ... */ }
+```
 
 ## Pass the files
 
@@ -38,7 +52,70 @@ The libraries of SDCC are never added on their own. A program needs
 - `libint`, `liblong`, `liblonglong` and `libfloat` for arithmetic,
 - `libsdcc` for the C library.
 
-All objects must have the same memory model, small or large. A C function is `_name` for Rust.
+All objects must have the same memory model, small or large.
+
+## Names
+
+SDCC puts `_` before every name of C. Rust does the same with
+
+- each function that is `extern "C"`, `"C-unwind"` or `"system"`,
+- each `static` that has a name of its own: with `#[no_mangle]` or `#[export_name]`, or in an `extern` block,
+
+so both sides write the name of C, in `#[link_name]` and `#[export_name]` too. Two kinds of names stay as they are:
+
+- Functions with the convention of Rust, such as `unsafe extern "Rust" { fn swap(); }`. Use this form for assembly that
+  has names without `_`.
+- Names that begin with `\x01`, a mark that is not part of the name: `#[link_name = "\x01__start"]`.
+
+`compiler_builtins` and `core` keep their names and the convention of LLVM. So `memcpy` in an `extern "C"` block is the
+one of the C library, `_memcpy`, and does not get in the way of the one that the compiler calls. The latter, from the
+runtime library of this toolchain, is behind functions of `core` such as `copy_nonoverlapping` and `CStr::from_ptr`.
+
+## Types
+
+| Rust | C |
+|---|---|
+| `u8`, `i8`, `u16`, `i16`, `u32`, `i32`, `u64`, `i64` | `unsigned char`, `signed char`, `unsigned int`, `int`, `unsigned long`, `long`, `unsigned long long`, `long long` |
+| `bool` | `_Bool`, not `__bit` |
+| `f32` | `float`, and `double`, which is the same type in SDCC |
+| `*const T`, `*mut T`, `&T`, `&mut T`, `Option<&T>` | `T *` without the name of a memory |
+| `extern "C" fn(u8)`, `Option<extern "C" fn(u8)>` | `void (*)(unsigned char)` |
+| `extern "C" fn(u8, u8)` | `void (*)(unsigned char, unsigned char) __reentrant` |
+
+These are errors, with the name of the function and the reason: a structure, union or array by value, variable
+arguments, `f64`, `u128`, and a parameter that is a `__bit` in C. Pass a pointer to the structure.
+
+**Pointers.** `T *` has 3 bytes in SDCC, the last of which names the memory. A pointer has 2 bytes in Rust. The compiler
+adds the byte in a call and removes it:
+
+- Rust gives C the pointer to a variable or to a constant, and C reads it from the right memory.
+- C must give Rust a pointer to the memory that references have, `ram` in the profile, because the pointer in Rust does
+  not say which one it is. With any other the program stops where Rust gets the pointer. Copy a string in CODE to RAM
+  first. The same holds for a call in Rust through an `extern "C" fn` pointer. The null pointer of C is that of Rust.
+- Only parameters and results are converted. A `T *` inside of a structure, or behind another pointer, has 3 bytes that
+  Rust has to take apart.
+- A pointer that names its memory, such as `__xdata char *`, is another type. It has 2 bytes in C and no equivalent
+  here. For `__xdata` or `__code`, a `u16` with the address is passed in the same way.
+
+**Enums.** SDCC gives an `enum` one byte if its values fit. `#[repr(C)]` has 2 bytes: use `#[repr(u8)]`.
+
+## Where the arguments are
+
+The first argument and the result are in registers. The others are in the variables `_f_PARM_2`, `_f_PARM_3` and so on,
+or on the stack for a function that is `__reentrant`. The linker finds out which from the object files, so Rust does not
+say it:
+
+- If C defines `f`, the object defines the variables too. Without them, they are on the stack.
+- If Rust defines `f` and C calls it, the object refers to the variables, and the linker makes them, in internal RAM for
+  the small memory model and in XDATA for the large one.
+
+So the declaration in C has to say `__reentrant` where the definition does. SDCC has no calls through pointers with more
+than one argument unless the type is `__reentrant`. Rust does the same: there, all arguments but the first are on the
+stack. Never take the address of a C function that has more parameters and is not `__reentrant` in C; Rust can, and the
+compiler then makes a second entrance for it.
+
+A function in Rust with such variables is not reentrant for C: C code that a handler runs and C code that `main` runs
+must not both call it. The linker does not check this. Direct calls in Rust do not use the variables.
 
 ## What becomes of each area
 
@@ -105,9 +182,9 @@ The linker keeps these bytes free of other variables, if an object in the progra
 The link computes the depth of the stack for C as it does for Rust, `--stack-auto` included. Two things differ:
 
 - Nothing in an object of SDCC says what a call through a pointer reaches. The linker takes each function whose address
-  the program uses, whatever its parameters are. Of those in Rust it takes the ones without parameters and result, as
-  others cannot be called from C yet. So the report can show more than the program uses. If one of these functions makes
-  such a call itself, that is a recursion, and an error that names the call.
+  the program uses, whatever its parameters are. Of those in Rust it takes the ones that C can call: `extern "C"`, or
+  without parameters and result. So the report can show more than the program uses. If one of these functions makes such
+  a call itself, that is a recursion, and an error that names the call.
 - If code goes to an address that it has read from a variable, the linker takes that for such a call. In C only `longjmp`
   returns this way, and it is an error, as it also moves the stack pointer.
 
@@ -182,8 +259,9 @@ Nothing warns about these things, as an object file does not say them.
 
 - **Variables without an initial value at a fixed address.** The file has only a number, as for a register. Leave a hole
   for them in `[iram]` or `[xdata]`. The startup code does not clear them.
-- **`--stack-auto`.** It changes where a function finds its parameters after the first one. Caller and function need the
-  same setting.
+- **The types.** The declarations on both sides have to agree. `__using` on a function that is no handler is one of the
+  things that do not fit: it looks for its first argument in the registers of another bank.
+- **`--stack-auto`.** It makes every function `__reentrant`. Caller and function in C need the same setting.
 - **The interrupt of a handler** in an object without `main`. Add the vector in an assembly file for `sdas8051`: an area
   `.mcs51.vector.N` becomes the section of that name.
 

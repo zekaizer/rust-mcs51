@@ -97,14 +97,15 @@ impl Image {
 
     /// The address of a variable or function, in the memory where the program has it.
     ///
-    /// The name is the one in the file. A Rust `static` keeps its own name there with `#[unsafe(no_mangle)]`.
+    /// The name is the one in the file. A Rust `static` with `#[unsafe(no_mangle)]` has its own name there behind a `_`, as
+    /// in C.
     ///
     /// ```
     /// use mcs51_emu::{Image, Machine};
     ///
     /// /// The 16-bit counter `TICKS` of the firmware.
     /// fn ticks<D>(machine: &Machine<D>, image: &Image) -> u16 {
-    ///     let at = usize::from(image.symbol("TICKS").expect("the firmware counts"));
+    ///     let at = usize::from(image.symbol("_TICKS").expect("the firmware counts"));
     ///     u16::from_le_bytes([machine.bus.xdata[at], machine.bus.xdata[at + 1]])
     /// }
     /// ```

@@ -92,8 +92,8 @@ the test harness, and stable cargo has no way to choose the target for each pack
 - The firmware says `test = false` and `bench = false` for its program, so that `cargo test` and
   `cargo clippy --all-targets` leave it out.
 
-A variable is found by its name if the firmware has it as `#[unsafe(no_mangle)] static`. The compiler removes a variable
-that the program only writes; one that is there for the test needs `write_volatile`.
+A variable `NAME` is found as `_NAME` if the firmware has it as `#[unsafe(no_mangle)] static`. The compiler removes a
+variable that the program only writes; one that is there for the test needs `write_volatile`.
 
 A failing run says more with the registers and the stack: print the machine, as in `panic!("{fault}\n{machine}")`.
 

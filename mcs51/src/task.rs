@@ -131,17 +131,17 @@ pub unsafe trait Definition: Sized {
     #[doc(hidden)]
     const SAVED_SP: *mut u8;
     #[doc(hidden)]
-    const STACK: unsafe extern "C" fn();
+    const STACK: unsafe fn();
     #[doc(hidden)]
     fn run(task: Task<Self>) -> !;
 }
 
 /// The first function of a task. It gets the stack pointer of the side that switched to it. Only the switch calls it.
 #[doc(hidden)]
-pub type First = unsafe extern "C" fn(u8) -> !;
+pub type First = unsafe fn(u8) -> !;
 
 #[doc(hidden)]
-pub unsafe extern "C" fn first<T: Definition>(sp: u8) -> ! {
+pub unsafe fn first<T: Definition>(sp: u8) -> ! {
     unsafe { raw::direct_write(T::SAVED_SP, sp) };
     T::run(Task(PhantomData))
 }

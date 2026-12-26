@@ -9,7 +9,7 @@
 #![no_main]
 include!("../../support/abi.rs");
 
-unsafe extern "C" {
+unsafe extern "Rust" {
     safe fn start_timer(reload: u8);
     safe fn stop_timer();
 }

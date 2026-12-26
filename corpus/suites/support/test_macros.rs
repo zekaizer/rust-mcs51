@@ -23,7 +23,7 @@ pub fn test(_: TokenStream, item: TokenStream) -> TokenStream {
     let kind = if head.contains("should_panic") { "panics" } else { "test" };
     let wrapper = format!(
         "const _: () = {{ #[unsafe(export_name = concat!(\"{kind}:\", module_path!(), \"::{name}\"))] \
-         extern \"C\" fn external() {{ let _ = {name}(); }} }};"
+         fn external() {{ let _ = {name}(); }} }};"
     );
     let mut out = item;
     out.extend(wrapper.parse::<TokenStream>().unwrap());

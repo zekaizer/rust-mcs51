@@ -1,6 +1,6 @@
 // Address 0 is the reset vector. No program may get there because a function is missing.
-// REJECT: --cfg strong => undefined symbol: missing
-// REJECT: --cfg strong -Copt-level=0 -Cdebuginfo=2 => undefined symbol: missing
+// REJECT: --cfg strong => undefined symbol: _missing
+// REJECT: --cfg strong -Copt-level=0 -Cdebuginfo=2 => undefined symbol: _missing
 // RUN: --cfg hook => 07 07
 // RUN: --cfg hook -Copt-level=0 -Cdebuginfo=2 => 07 07
 #![no_std]

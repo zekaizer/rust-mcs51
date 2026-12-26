@@ -11,7 +11,7 @@ mcs51::panic_code!(P1 = 0xEE);
 /// Functions that stay in the image under their own names.
 macro_rules! keep {
     ($($name:ident($($arg:ident: $t:ty),*) $(-> $r:ty)? $body:block)*) => {
-        $(#[unsafe(no_mangle)] #[inline(never)] extern "C" fn $name($($arg: $t),*) $(-> $r)? $body)*
+        $(#[unsafe(no_mangle)] #[inline(never)] fn $name($($arg: $t),*) $(-> $r)? $body)*
         #[mcs51::entry]
         fn main() -> ! {
             mcs51::place! { static KEPT: Xdata<u16>; }

@@ -1,0 +1,354 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Luke Lee <zekaizer@gmail.com>
+Date: Sun, 27 Dec 2026 00:24:27 +0900
+Subject: [PATCH] [lld][MCS51] Find out where functions of SDCC take their
+ arguments
+
+An object file shows by the variables _f_PARM_n whether a function has fixed
+places for its arguments, and in which memory. LTO generates the code after all
+objects are read, so a pass can tell the code generator.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ lld/ELF/CMakeLists.txt                    |   1 +
+ lld/ELF/LTO.cpp                           |   6 +
+ lld/ELF/LTO.h                             |   9 +-
+ lld/ELF/MCS51Sdcc.cpp                     | 120 +++++++++++++++++++
+ lld/test/ELF/lto/mcs51-sdcc-parameters.ll | 136 ++++++++++++++++++++++
+ 5 files changed, 271 insertions(+), 1 deletion(-)
+ create mode 100644 lld/ELF/MCS51Sdcc.cpp
+ create mode 100644 lld/test/ELF/lto/mcs51-sdcc-parameters.ll
+
+diff --git a/lld/ELF/CMakeLists.txt b/lld/ELF/CMakeLists.txt
+index f29fe86ab..808004d37 100644
+--- a/lld/ELF/CMakeLists.txt
++++ b/lld/ELF/CMakeLists.txt
+@@ -51,6 +51,7 @@ add_lld_library(lldELF
+   LinkerScript.cpp
+   MapFile.cpp
+   MarkLive.cpp
++  MCS51Sdcc.cpp
+   OutputSections.cpp
+   Relocations.cpp
+   ScriptLexer.cpp
+diff --git a/lld/ELF/LTO.cpp b/lld/ELF/LTO.cpp
+index a11681133..5f7e26c5c 100644
+--- a/lld/ELF/LTO.cpp
++++ b/lld/ELF/LTO.cpp
+@@ -20,6 +20,7 @@
+ #include "llvm/BinaryFormat/ELF.h"
+ #include "llvm/Bitcode/BitcodeWriter.h"
+ #include "llvm/DTLTO/DTLTO.h"
++#include "llvm/IR/LegacyPassManager.h"
+ #include "llvm/LTO/Config.h"
+ #include "llvm/LTO/LTO.h"
+ #include "llvm/Support/Caching.h"
+@@ -155,6 +156,11 @@ static lto::Config createConfig(Ctx &ctx) {
+   c.RunCSIRInstr = ctx.arg.ltoCSProfileGenerate;
+   c.PGOWarnMismatch = ctx.arg.ltoPGOWarnMismatch;
+ 
++  if (ctx.arg.emachine == EM_8051)
++    c.PreCodeGenPassesHook = [&ctx](legacy::PassManager &pm) {
++      pm.add(createMCS51SdccParametersPass(ctx));
++    };
++
+   if (ctx.arg.emitLLVM) {
+     c.PreCodeGenModuleHook = [&ctx](size_t task, const Module &m) {
+       if (std::unique_ptr<raw_fd_ostream> os =
+diff --git a/lld/ELF/LTO.h b/lld/ELF/LTO.h
+index fdbeb3203..95ee01479 100644
+--- a/lld/ELF/LTO.h
++++ b/lld/ELF/LTO.h
+@@ -27,9 +27,12 @@
+ #include <memory>
+ #include <vector>
+ 
+-namespace llvm::lto {
++namespace llvm {
++class ModulePass;
++namespace lto {
+ class LTO;
+ }
++} // namespace llvm
+ 
+ namespace lld::elf {
+ struct Ctx;
+@@ -57,6 +60,10 @@ private:
+   std::unique_ptr<llvm::raw_fd_ostream> indexFile;
+   llvm::DenseSet<StringRef> thinIndices;
+ };
++
++// Says where the functions with the calling convention of SDCC have their
++// arguments.
++llvm::ModulePass *createMCS51SdccParametersPass(Ctx &ctx);
+ } // namespace lld::elf
+ 
+ #endif
+diff --git a/lld/ELF/MCS51Sdcc.cpp b/lld/ELF/MCS51Sdcc.cpp
+new file mode 100644
+index 000000000..01e79da69
+--- /dev/null
++++ b/lld/ELF/MCS51Sdcc.cpp
+@@ -0,0 +1,120 @@
++//===- MCS51Sdcc.cpp ------------------------------------------------------===//
++//
++// Part of the LLVM Project, under the Apache License v2.0 with LLVM Exceptions.
++// See https://llvm.org/LICENSE.txt for license information.
++// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
++//
++//===----------------------------------------------------------------------===//
++//
++// A function of SDCC takes the arguments behind the first in the variables
++// _f_PARM_2 and so on, unless it is declared __reentrant: then they are on the
++// stack. The caller has to know, and an object file only says it by the
++// variables that it defines or uses. This pass tells the code generator.
++//
++//===----------------------------------------------------------------------===//
++
++#include "LTO.h"
++#include "Config.h"
++#include "InputFiles.h"
++#include "InputSection.h"
++#include "SymbolTable.h"
++#include "Symbols.h"
++#include "llvm/BinaryFormat/ELF.h"
++#include "llvm/IR/CallingConv.h"
++#include "llvm/IR/Function.h"
++#include "llvm/IR/Module.h"
++#include "llvm/Pass.h"
++
++using namespace llvm;
++using namespace lld;
++using namespace lld::elf;
++
++namespace {
++class MCS51SdccParameters final : public ModulePass {
++  Ctx &ctx;
++
++public:
++  static char ID;
++  explicit MCS51SdccParameters(Ctx &ctx) : ModulePass(ID), ctx(ctx) {}
++  StringRef getPassName() const override { return "MCS-51 arguments of SDCC"; }
++
++  bool runOnModule(Module &m) override {
++    bool changed = false;
++    for (Function &f : m) {
++      // The convention of SDCC, see llvm/lib/Target/MCS51/README.md.
++      if (f.getCallingConv() != CallingConv::X86_StdCall ||
++          f.hasLocalLinkage() || !f.arg_size())
++        continue;
++      if (StringRef place = getPlace(f); !place.empty()) {
++        f.addFnAttr("mcs51-sdcc-parameters", place);
++        changed = true;
++      }
++    }
++    return changed;
++  }
++
++private:
++  // Symbols of the variables for the arguments of `f`, from object files. The
++  // caller defines them when the function is not in one.
++  Symbol *findParameter(const Function &f, unsigned n) const {
++    StringRef name = GlobalValue::dropLLVMManglingEscape(f.getName());
++    Symbol *sym =
++        ctx.symtab->find((name + "_PARM_" + Twine(n)).str());
++    return sym && sym->isUsedInRegularObj ? sym : nullptr;
++  }
++
++  // The memory where C expects variables that it does not define. Empty if no
++  // object file depends on a memory model.
++  StringRef getPlaceInModel(const Function &f) const {
++    for (const ELFFileBase *file : ctx.objectFiles) {
++      const auto *obj = cast<ObjFile<object::ELF32LE>>(file);
++      switch (obj->getObj().getHeader().e_flags & ELF::EF_MCS51_SDCC_MODEL) {
++      case 0:
++        continue;
++      case ELF::EF_MCS51_SDCC_SMALL:
++        return "data";
++      case ELF::EF_MCS51_SDCC_LARGE:
++        return "xdata";
++      default:
++        Err(ctx) << "C calls " << f.getName()
++                 << " with arguments in variables, and the memory model of "
++                 << file << " has these in a memory that is not supported";
++        return "";
++      }
++    }
++    return "";
++  }
++
++  // Empty if it does not matter, or the default of the code generator holds.
++  StringRef getPlace(const Function &f) const {
++    if (Symbol *first = findParameter(f, 1))
++      Err(ctx) << "the first argument of " << f.getName()
++               << " is a structure or a __bit in C: " << first->getName()
++               << " holds it";
++    StringRef place = "stack";
++    for (unsigned n = 2; n <= f.arg_size(); ++n) {
++      Symbol *sym = findParameter(f, n);
++      if (!sym)
++        continue;
++      auto *def = dyn_cast<Defined>(sym);
++      if (!def || !def->section)
++        return getPlaceInModel(f);
++      StringRef section = def->section->name;
++      if (section.starts_with(".mcs51.xdata."))
++        place = "xdata";
++      else if (section.starts_with(".mcs51.data1."))
++        place = "data";
++      else
++        Err(ctx) << "argument " << n << " of " << f.getName()
++                 << " is in the section " << section << ", which only a "
++                 << "__bit or an unsupported memory model of C uses";
++    }
++    return f.arg_size() > 1 ? place : "";
++  }
++};
++char MCS51SdccParameters::ID = 0;
++} // namespace
++
++ModulePass *elf::createMCS51SdccParametersPass(Ctx &ctx) {
++  return new MCS51SdccParameters(ctx);
++}
+diff --git a/lld/test/ELF/lto/mcs51-sdcc-parameters.ll b/lld/test/ELF/lto/mcs51-sdcc-parameters.ll
+new file mode 100644
+index 000000000..2900aa44e
+--- /dev/null
++++ b/lld/test/ELF/lto/mcs51-sdcc-parameters.ll
+@@ -0,0 +1,136 @@
++; An object file from SDCC tells by the variables _f_PARM_n where the function f
++; has its arguments behind the first.
++; RUN: rm -rf %t && split-file %s %t && cd %t
++; RUN: llvm-as calls.ll -o calls.bc
++; RUN: llvm-mc -triple=mcs51 -filetype=obj c.s -o c.o
++; RUN: ld.lld -m elf32-mcs51 -T script.ld --lto-emit-asm calls.bc c.o -o small
++; RUN: FileCheck %s < small.lto.s
++; RUN: ld.lld -m elf32-mcs51 -T script.ld -mllvm -mcs51-sdcc-model=large --lto-emit-asm calls.bc c.o -o large
++; RUN: FileCheck %s < large.lto.s
++
++; CHECK-LABEL: _start:
++; CHECK: mov _small_PARM_2, #2
++; CHECK: lcall _small
++; CHECK: mov dptr, #xdata16(_large_PARM_2)
++; CHECK: lcall _large
++; CHECK: mov a, #2
++; CHECK-NEXT: push 224
++; CHECK: lcall _reentrant
++
++; C calls this one with the arguments on the stack, as it does not use a variable.
++; CHECK-LABEL: _called:
++; CHECK: mov a, @r1
++; CHECK-NOT: _called_PARM
++
++;; A function that an object writes the arguments of has the variables, where the
++;; memory model of the objects has them. Without one the option says it.
++; RUN: llvm-mc -triple=mcs51 -filetype=obj caller.s -o caller.o
++; RUN: llvm-mc -triple=mcs51 -filetype=obj --defsym FLAGS=0x01000000 model.s -o model-small.o
++; RUN: llvm-mc -triple=mcs51 -filetype=obj --defsym FLAGS=0x02000000 model.s -o model-medium.o
++; RUN: llvm-mc -triple=mcs51 -filetype=obj --defsym FLAGS=0x03000000 model.s -o model-large.o
++; RUN: ld.lld -m elf32-mcs51 -T script.ld calls.bc c.o caller.o -o called-small
++; RUN: llvm-objdump -dt called-small | FileCheck %s --check-prefix=SMALL
++; SMALL: 0000004{{.*}} _called_PARM_2
++; SMALL: <_called>:
++; SMALL-NEXT: mov r0, 130
++; SMALL-NEXT: mov a, r0
++; SMALL-NEXT: xrl a, 65
++; RUN: ld.lld -m elf32-mcs51 -T script.ld -mllvm -mcs51-sdcc-model=large calls.bc c.o caller.o model-small.o -o called-small
++; RUN: llvm-objdump -dt called-small | FileCheck %s --check-prefix=SMALL
++; RUN: ld.lld -m elf32-mcs51 -T script.ld -mllvm -mcs51-sdcc-model=large calls.bc c.o caller.o -o called-large
++; RUN: llvm-objdump -dt called-large | FileCheck %s --check-prefix=LARGE
++; RUN: ld.lld -m elf32-mcs51 -T script.ld calls.bc c.o caller.o model-large.o -o called-large
++; RUN: llvm-objdump -dt called-large | FileCheck %s --check-prefix=LARGE
++; LARGE: 0000010{{.*}} _called_PARM_2
++; LARGE: <_called>:
++; LARGE-NEXT: mov r0, 130
++; LARGE-NEXT: mov dptr, #258
++; LARGE-NEXT: movx a, @dptr
++; RUN: not ld.lld -m elf32-mcs51 -T script.ld calls.bc c.o caller.o model-medium.o -o called-medium 2>&1 | FileCheck %s --check-prefix=MEDIUM
++; MEDIUM: error: C calls _called with arguments in variables, and the memory model of model-medium.o has these in a memory that is not supported
++
++;; No type of Rust stands for these.
++; RUN: llvm-as errors.ll -o errors.bc
++; RUN: llvm-mc -triple=mcs51 -filetype=obj errors.s -o errors.o
++; RUN: not ld.lld -m elf32-mcs51 -T script.ld errors.bc errors.o -o errors 2>&1 | FileCheck %s --check-prefix=ERR
++; ERR-DAG: error: the first argument of _struct is a structure or a __bit in C: _struct_PARM_1 holds it
++; ERR-DAG: error: argument 2 of _bit is in the section .mcs51.bit.bss.c, which only a __bit or an unsupported memory model of C uses
++
++;--- script.ld
++SECTIONS {
++  .text 0 : { *(.text .text.*) }
++  .data1 0x40 : { *(.mcs51.data1.*) }
++  .bit 0x20 : { *(.mcs51.bit.*) }
++  .xdata 0x100 : { *(.mcs51.xdata.*) }
++}
++;--- calls.ll
++target datalayout = "e-p:16:8-p1:8:8-p2:8:8-p3:8:8-p4:16:8-p5:16:8-p6:8:8-p7:8:8-p8:32:8-A2-i1:8-i8:8-i16:8-i32:8-i64:8-f32:8-f64:8-n8:16"
++target triple = "mcs51"
++declare x86_stdcallcc void @_small(i8, i8)
++declare x86_stdcallcc void @_large(i8, i8, i8)
++declare x86_stdcallcc void @_reentrant(i8, i8)
++define void @_start() {
++  call x86_stdcallcc void @_small(i8 1, i8 2)
++  call x86_stdcallcc void @_large(i8 1, i8 2, i8 3)
++  call x86_stdcallcc void @_reentrant(i8 1, i8 2)
++  ret void
++}
++define x86_stdcallcc i8 @_called(i8 %a, i8 %b) {
++  %r = xor i8 %a, %b
++  ret i8 %r
++}
++;--- c.s
++.section .text.runtime,"ax",@progbits
++.globl __mcs51_save_r6, __mcs51_return_r6
++__mcs51_save_r6:
++__mcs51_return_r6:
++  ret
++.section .text.c,"ax",@progbits
++.globl _small, _large, _reentrant
++_small:
++_large:
++_reentrant:
++  lcall _called
++  ret
++.section .mcs51.data1.bss.c,"aw",@nobits
++.globl _small_PARM_2
++_small_PARM_2:
++  .zero 1
++.section .mcs51.xdata.bss.c,"aw",@nobits
++.globl _large_PARM_2, _large_PARM_3
++_large_PARM_2:
++  .zero 1
++_large_PARM_3:
++  .zero 1
++;--- caller.s
++.section .text.caller,"ax",@progbits
++.globl caller
++caller:
++  mov dptr, #_called_PARM_2
++  ljmp _called
++;--- model.s
++.mcs51_eflags FLAGS
++;--- errors.ll
++target datalayout = "e-p:16:8-p1:8:8-p2:8:8-p3:8:8-p4:16:8-p5:16:8-p6:8:8-p7:8:8-p8:32:8-A2-i1:8-i8:8-i16:8-i32:8-i64:8-f32:8-f64:8-n8:16"
++target triple = "mcs51"
++declare x86_stdcallcc void @_struct(i8)
++declare x86_stdcallcc void @_bit(i8, i1)
++define void @_start() {
++  call x86_stdcallcc void @_struct(i8 1)
++  call x86_stdcallcc void @_bit(i8 1, i1 1)
++  ret void
++}
++;--- errors.s
++.section .text.c,"ax",@progbits
++.globl _struct, _bit
++_struct:
++_bit:
++  ret
++.section .mcs51.data1.bss.c,"aw",@nobits
++.globl _struct_PARM_1
++_struct_PARM_1:
++  .zero 2
++.section .mcs51.bit.bss.c,"aw",@nobits
++.globl _bit_PARM_2
++_bit_PARM_2:
++  .zero 1

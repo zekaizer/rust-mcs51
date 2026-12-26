@@ -49,6 +49,9 @@ MISSING = re.compile(r'E0425|E0412|E0433|E0432|E0601|E0046')
 
 
 def reason(message):
+    # first, since it has the name of the function in it
+    if 'cannot be `extern' in message:
+        return 'a type that has no place in the convention of SDCC'
     for pattern, why in REASONS:
         if re.search(pattern, message):
             return why
