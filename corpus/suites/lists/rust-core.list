@@ -1,0 +1,2463 @@
+# library/coretests, the tests of `core`. library/alloctests is not here: it tests the types that need an allocator.
+# origin: https://github.com/rust-lang/rust
+# version: 1.100.1
+# commit: 20ddd01716a87c0fcf06ae4752d85a4abc15bcdf
+# licence: MIT or Apache-2.0
+# source: rust
+# paths: /tests/ui/ /library/coretests/ /LICENSE-MIT /LICENSE-APACHE
+n/a           alloc.rs:82:layout_debug_shows_log2_of_alignment # needs an allocator
+pass,pass     alloc::const_unchecked_layout
+pass,reject   alloc::layout_accepts_all_valid_alignments #  # a pointer for code outside the program
+pass,reject   alloc::layout_array_edge_cases #  # a pointer for code outside the program
+pass,reject   alloc::layout_errors #  # a pointer for code outside the program
+pass,pass     alloc::layout_round_up_to_align_edge_cases
+n/a           any.rs:25:any_owning # needs an allocator
+n/a           any.rs:61:any_downcast_mut # needs an allocator
+pass,pass     any::any_downcast_ref
+pass,pass     any::any_fixed_vec
+pass,pass     any::any_referenced
+pass,pass     any::any_unsized
+pass,pass     any::distinct_type_names
+pass,pass     any::dyn_type_name
+n/a           array.rs:152:iterator_len # needs an allocator
+n/a           array.rs:18:array_from_mut # needs an allocator
+n/a           array.rs:192:iterator_debug # needs an allocator
+n/a           array.rs:286:array_default_impl_avoids_leaks_on_panic # needs unwinding
+n/a           array.rs:340:array_map_drop_safety # needs unwinding
+n/a           array.rs:3:use_core::sync::atomic:: # needs atomic operations
+n/a           array.rs:539:array_intoiter_advance_by # needs more than 16 bits in usize
+n/a           array.rs:591:array_intoiter_advance_back_by # needs more than 16 bits in usize
+n/a           array.rs:59:iterator_collect # needs an allocator
+n/a           array.rs:66:iterator_rev_collect # needs an allocator
+n/a           array.rs:687:array_into_iter_fold # needs an allocator
+n/a           array.rs:6:array_from_ref # needs an allocator
+n/a           array.rs:703:array_into_iter_rfold # needs an allocator
+pass,pass     array::array_eq
+pass,reject   array::array_from_fn #  # a pointer into two memories
+pass,reject   array::array_map #  # a pointer into two memories
+pass,pass     array::array_mixed_equality_integers
+pass,pass     array::array_mixed_equality_nans
+pass,reject   array::array_rsplit_array_mut #  # a pointer into two memories
+pass,pass     array::array_rsplit_array_mut_out_of_bounds
+pass,pass     array::array_rsplit_array_ref_out_of_bounds
+pass,reject   array::array_split_array_mut #  # a pointer into two memories
+pass,pass     array::array_split_array_mut_out_of_bounds
+pass,pass     array::array_split_array_ref_out_of_bounds
+pass,reject   array::array_try_from #  # a pointer into two memories
+pass,reject   array::array_try_from_fn #  # a pointer into two memories
+pass,pass     array::cell_allows_array_cycle
+pass,reject   array::const_array_ops #  # a pointer into two memories
+pass,pass     array::empty_array_is_always_default
+pass,pass     array::extra_const_array_ops
+pass,reject   array::iterator_clone #  # a pointer into two memories
+pass,reject   array::iterator_clone_spec #  # a pointer into two memories
+pass,reject   array::iterator_count #  # a pointer into two memories
+pass,reject   array::iterator_drops #  # a pointer into two memories
+pass,pass     array::iterator_flat_map
+pass,reject   array::iterator_fused #  # a pointer into two memories
+pass,reject   array::iterator_last #  # a pointer into two memories
+pass,reject   array::iterator_nth #  # a pointer into two memories
+n/a           ascii.rs:115:inference_works # needs an allocator
+n/a           ascii.rs:19:test_to_ascii_uppercase # needs an allocator
+n/a           ascii.rs:34:test_to_ascii_lowercase # needs an allocator
+n/a           ascii.rs:368:test_is_ascii_align_size_thoroughly # needs an allocator
+n/a           ascii.rs:483:test_escape_ascii # needs an allocator
+n/a           ascii.rs:501:test_escape_ascii_iter # needs an allocator
+n/a           ascii.rs:50:test_make_ascii_lower_case # needs an allocator
+n/a           ascii.rs:70:test_make_ascii_upper_case # needs an allocator
+n/a           ascii.rs:94:test_eq_ignore_ascii_case # needs an allocator
+pass,pass     ascii::ascii_const
+pass,pass     ascii::ascii_ctype_const
+pass,pass     ascii::test_invalid_u8
+pass,pass     ascii::test_is_ascii
+pass,pass     ascii::test_is_ascii_alphabetic
+pass,pass     ascii::test_is_ascii_alphanumeric
+pass,pass     ascii::test_is_ascii_control
+pass,pass     ascii::test_is_ascii_digit
+pass,pass     ascii::test_is_ascii_graphic
+pass,pass     ascii::test_is_ascii_hexdigit
+pass,pass     ascii::test_is_ascii_lowercase
+pass,pass     ascii::test_is_ascii_octdigit
+pass,pass     ascii::test_is_ascii_punctuation
+pass,pass     ascii::test_is_ascii_uppercase
+pass,pass     ascii::test_is_ascii_whitespace
+n/a           ascii_char.rs:16:test_debug_control # needs an allocator
+n/a           ascii_char.rs:31:test_extend # needs an allocator
+n/a           ascii_char.rs:5:test_display # needs an allocator
+n/a           asserting.rs:5:$test_name # needs an allocator
+pass,pass     async_iter::into_async_iter
+n/a           atomic.rs:104:uint_max # needs atomic operations
+n/a           atomic.rs:114:int_and # needs atomic operations
+n/a           atomic.rs:121:int_nand # needs atomic operations
+n/a           atomic.rs:128:int_or # needs atomic operations
+n/a           atomic.rs:135:int_xor # needs atomic operations
+n/a           atomic.rs:142:int_min # needs atomic operations
+n/a           atomic.rs:14:store_illegal_rt_store_acquire_ordering # needs atomic operations
+n/a           atomic.rs:152:int_max # needs atomic operations
+n/a           atomic.rs:162:ptr_add_null # needs atomic operations
+n/a           atomic.rs:179:ptr_add_data # needs atomic operations
+n/a           atomic.rs:205:ptr_bitops # needs atomic operations
+n/a           atomic.rs:219:ptr_bitops_tagging # needs atomic operations
+n/a           atomic.rs:22:store_illegal_rt_store_acq_rel_ordering # needs atomic operations
+n/a           atomic.rs:247:static_S_FALSE: # needs atomic operations
+n/a           atomic.rs:248:static_S_TRUE: # needs atomic operations
+n/a           atomic.rs:249:static_S_INT: # needs atomic operations
+n/a           atomic.rs:250:static_S_UINT: # needs atomic operations
+n/a           atomic.rs:252:static_init # uses an item that is n/a
+n/a           atomic.rs:262:atomic_access_bool # needs atomic operations
+n/a           atomic.rs:30:store_illegal_rt_load_release_ordering # needs atomic operations
+n/a           atomic.rs:311:atomic_compare_exchange # needs atomic operations
+n/a           atomic.rs:349:atomic_compare_exchange_illegal_acq_rel # needs atomic operations
+n/a           atomic.rs:361:atomic_compare_exchange_illegal_release # needs atomic operations
+n/a           atomic.rs:373:atomic_compare_exchange_weak_illegal_acq_rel # needs atomic operations
+n/a           atomic.rs:385:atomic_compare_exchange_weak_illegal_release # needs atomic operations
+n/a           atomic.rs:38:store_illegal_rt_load_acq_rel_ordering # needs atomic operations
+n/a           atomic.rs:397:atomic_swap # needs atomic operations
+n/a           atomic.rs:410:atomic_add # needs atomic operations
+n/a           atomic.rs:424:atomic_sub # needs atomic operations
+n/a           atomic.rs:438:atomic_and_or # needs atomic operations
+n/a           atomic.rs:457:atomic_nand # needs atomic operations
+n/a           atomic.rs:46:bool_and # needs atomic operations
+n/a           atomic.rs:471:atomic_xor # needs atomic operations
+n/a           atomic.rs:485:atomic_max # needs atomic operations
+n/a           atomic.rs:499:atomic_umax # needs atomic operations
+n/a           atomic.rs:4:bool_ # needs atomic operations
+n/a           atomic.rs:513:atomic_min # needs atomic operations
+n/a           atomic.rs:527:atomic_umin # needs atomic operations
+n/a           atomic.rs:53:bool_nand # needs atomic operations
+n/a           atomic.rs:541:atomic_volatile # needs atomic operations
+n/a           atomic.rs:66:uint_and # needs atomic operations
+n/a           atomic.rs:73:uint_nand # needs atomic operations
+n/a           atomic.rs:80:uint_or # needs atomic operations
+n/a           atomic.rs:87:uint_xor # needs atomic operations
+n/a           atomic.rs:94:uint_min # needs atomic operations
+pass,pass     atomic::atomic_alignment
+n/a           bool.rs:4:test_bool # needs an allocator
+pass,pass     bool::test_bool_not
+pass,pass     bool::test_bool_to_option
+pass,pass     bool::test_bool_to_result
+n/a           bstr.rs:11:test_display # needs an allocator
+n/a           bstr.rs:3:test_debug # needs an allocator
+n/a           cell.rs:308:cell_set # needs an allocator
+n/a           cell.rs:319:cell_replace # needs an allocator
+n/a           cell.rs:330:cell_into_inner # needs an allocator
+n/a           cell.rs:451:refcell_format # needs an allocator
+n/a           cell.rs:61:cell_has_sensible_show # needs an allocator
+n/a           cell.rs:70:ref_and_refmut_have_sensible_show # needs an allocator
+pass,reject   cell::as_ptr #  # a pointer for code outside the program
+pass,pass     cell::cell_default
+pass,pass     cell::cell_does_not_clone
+pass,pass     cell::cell_exterior
+pass,pass     cell::cell_update
+pass,reject   cell::discard_doesnt_unborrow #  # a pointer for code outside the program
+pass,reject   cell::double_borrow_single_release_no_borrow_mut #  # a pointer for code outside the program
+pass,reject   cell::double_imm_borrow #  # a pointer for code outside the program
+pass,reject   cell::imm_release_borrow_mut #  # a pointer for code outside the program
+pass,reject   cell::mut_release_borrow_mut #  # a pointer for code outside the program
+pass,reject   cell::no_double_borrow_mut #  # a pointer for code outside the program
+pass,reject   cell::no_imm_then_borrow_mut #  # a pointer for code outside the program
+pass,reject   cell::no_mut_then_imm_borrow #  # a pointer for code outside the program
+pass,reject   cell::ref_clone_updates_flag #  # a pointer for code outside the program
+pass,reject   cell::ref_map_accessor #  # a pointer for code outside the program
+pass,reject   cell::ref_map_does_not_update_flag #  # a pointer for code outside the program
+pass,reject   cell::ref_map_split #  # a pointer for code outside the program
+pass,reject   cell::ref_map_split_updates_flag #  # a pointer for code outside the program
+pass,reject   cell::ref_mut_map_accessor #  # a pointer for code outside the program
+pass,reject   cell::ref_mut_map_split #  # a pointer into two memories
+pass,pass     cell::refcell_borrow
+pass,pass     cell::refcell_borrow_mut
+pass,reject   cell::refcell_default #  # a pointer for code outside the program
+pass,reject   cell::refcell_ref_coercion #  # a pointer into two memories
+pass,pass     cell::refcell_replace
+pass,reject   cell::refcell_replace_borrows #  # a pointer for code outside the program
+pass,pass     cell::refcell_swap
+pass,reject   cell::refcell_swap_borrows #  # a pointer for code outside the program
+pass,reject   cell::refcell_unsized #  # a pointer into two memories
+pass,pass     cell::smoketest_cell
+pass,reject   cell::smoketest_unsafe_cell #  # a pointer for code outside the program
+pass,reject   cell::unsafe_cell_raw_get #  # a pointer for code outside the program
+pass,reject   cell::unsafe_cell_unsized #  # a pointer into two memories
+n/a           char.rs:154:test_to_lowercase # needs an allocator
+n/a           char.rs:184:test_to_uppercase # needs an allocator
+n/a           char.rs:215:test_to_casefold_unnormalized # needs an allocator
+n/a           char.rs:274:test_escape_debug # needs an allocator
+n/a           char.rs:306:test_escape_default # needs an allocator
+n/a           char.rs:335:test_escape_unicode # needs an allocator
+n/a           char.rs:393:test_decode_utf16 # needs an allocator
+fail,reject   char::at_most_one_case # does not halt in 2.5 * 10^9 clocks # a pointer into two memories
+pass,pass     char::ed_iterator_specializations
+pass,pass     char::eu_iterator_specializations
+pass,pass     char::test_as_ascii_invalid
+fail,reject   char::test_char_case # does not halt in 2.5 * 10^9 clocks # a pointer into two memories
+pass,pass     char::test_convert
+pass,pass     char::test_convert_const
+pass,pass     char::test_decode_utf16_size_hint
+pass,reject   char::test_encode_utf16 #  # a pointer into two memories
+pass,reject   char::test_encode_utf16_raw_buffer_too_small #  # a pointer into two memories
+pass,reject   char::test_encode_utf8 #  # a pointer into two memories
+pass,reject   char::test_encode_utf8_raw_buffer_too_small #  # a pointer into two memories
+pass,pass     char::test_from_digit_invalid_radix
+pass,pass     char::test_from_digit_radix_too_high
+pass,reject   char::test_from_str #  # a pointer into two memories
+pass,reject   char::test_is_cased #  # a pointer into two memories
+pass,pass     char::test_is_control
+pass,reject   char::test_is_lowercase #  # a pointer into two memories
+pass,pass     char::test_is_numeric
+pass,pass     char::test_is_titlecase
+pass,reject   char::test_is_uppercase #  # a pointer into two memories
+pass,reject   char::test_is_whitespace #  # a pointer into two memories
+pass,pass     char::test_len_utf16
+pass,pass     char::test_to_digit
+pass,pass     char::test_to_digit_radix_too_high
+pass,pass     char::test_to_digit_radix_too_low
+pass,reject   char::titlecase_fast_path #  # a pointer into two memories
+n/a           clone.rs:102:test_clone_to_uninit_cstr # needs an allocator
+n/a           clone.rs:15:test_clone_from # needs an allocator
+n/a           clone.rs:23:test_clone_to_uninit_slice_success # needs an allocator
+n/a           clone.rs:87:test_clone_to_uninit_str # needs an allocator
+pass,pass     clone::cstr_metadata_is_length_with_nul
+pass,pass     clone::test_borrowed_clone
+pass,pass     clone::test_const_clone
+n/a           cmp.rs:66:min_by_compare_argument_order # needs an allocator
+n/a           cmp.rs:77:max_by_compare_argument_order # needs an allocator
+n/a           cmp.rs:88:minmax_by_compare_argument_order # needs an allocator
+pass,pass     cmp::cmp_default
+pass,pass     cmp::ordering_const
+pass,pass     cmp::ordering_structural_eq
+pass,pass     cmp::test_bool_totalord
+pass,pass     cmp::test_int_totalord
+pass,pass     cmp::test_max_min_signedness
+pass,pass     cmp::test_mut_int_totalord
+pass,pass     cmp::test_ord_max_min
+pass,pass     cmp::test_ord_min_max_by
+pass,pass     cmp::test_ord_min_max_by_key
+pass,pass     cmp::test_ordering_order
+pass,pass     cmp::test_ordering_reverse
+pass,pass     cmp::test_ordering_then
+pass,pass     cmp::test_ordering_then_with
+pass,pass     cmp::test_user_defined_eq
+pass,pass     const_ptr::const_ptr_read
+pass,pass     const_ptr::mut_ptr_read
+pass,pass     const_ptr::mut_ptr_write
+pass,pass     const_ptr::read
+pass,pass     const_ptr::write
+n/a           convert.rs:1:convert # needs an allocator
+n/a           convert::into_as_try_into # does not pass on this computer: signal or exit 1
+n/a           ffi/cstr.rs:23:debug # needs an allocator
+n/a           ffi/cstr.rs:29:display # needs an allocator
+pass,reject   ffi::cstr::compares_as_u8s #  # a pointer into two memories
+pass,pass     ffi::cstr::const_default
+n/a           fmt/builders.rs:111:test_multiple_and_non_exhaustive # needs an allocator
+n/a           fmt/builders.rs:135:test_nested_non_exhaustive # needs an allocator
+n/a           fmt/builders.rs:177:test_field_with # needs an allocator
+n/a           fmt/builders.rs:18:test_single # needs an allocator
+n/a           fmt/builders.rs:196:test_empty # needs an allocator
+n/a           fmt/builders.rs:210:test_single # needs an allocator
+n/a           fmt/builders.rs:229:test_multiple # needs an allocator
+n/a           fmt/builders.rs:249:test_nested # needs an allocator
+n/a           fmt/builders.rs:280:test_empty_non_exhaustive # needs an allocator
+n/a           fmt/builders.rs:294:test_multiple_and_non_exhaustive # needs an allocator
+n/a           fmt/builders.rs:318:test_nested_non_exhaustive # needs an allocator
+n/a           fmt/builders.rs:358:test_empty # needs an allocator
+n/a           fmt/builders.rs:372:test_single # needs an allocator
+n/a           fmt/builders.rs:37:test_multiple # needs an allocator
+n/a           fmt/builders.rs:402:test_multiple # needs an allocator
+n/a           fmt/builders.rs:441:test_nested # needs an allocator
+n/a           fmt/builders.rs:481:test_entry_err # needs an allocator
+n/a           fmt/builders.rs:4:test_empty # needs an allocator
+n/a           fmt/builders.rs:521:test_invalid_key_when_entry_is_incomplete # needs an allocator
+n/a           fmt/builders.rs:535:test_invalid_finish_incomplete_entry # needs an allocator
+n/a           fmt/builders.rs:549:test_invalid_value_before_key # needs an allocator
+n/a           fmt/builders.rs:563:test_empty_non_exhaustive # needs an allocator
+n/a           fmt/builders.rs:577:test_multiple_and_non_exhaustive # needs an allocator
+n/a           fmt/builders.rs:60:test_nested # needs an allocator
+n/a           fmt/builders.rs:617:test_nested_non_exhaustive # needs an allocator
+n/a           fmt/builders.rs:664:test_empty # needs an allocator
+n/a           fmt/builders.rs:678:test_single # needs an allocator
+n/a           fmt/builders.rs:697:test_multiple # needs an allocator
+n/a           fmt/builders.rs:717:test_nested # needs an allocator
+n/a           fmt/builders.rs:748:test_empty_non_exhaustive # needs an allocator
+n/a           fmt/builders.rs:762:test_multiple_and_non_exhaustive # needs an allocator
+n/a           fmt/builders.rs:786:test_nested_non_exhaustive # needs an allocator
+n/a           fmt/builders.rs:826:test_empty # needs an allocator
+n/a           fmt/builders.rs:840:test_single # needs an allocator
+n/a           fmt/builders.rs:859:test_multiple # needs an allocator
+n/a           fmt/builders.rs:879:test_nested # needs an allocator
+n/a           fmt/builders.rs:910:test_empty_non_exhaustive # needs an allocator
+n/a           fmt/builders.rs:924:test_multiple_non_exhaustive # needs an allocator
+n/a           fmt/builders.rs:948:test_nested_non_exhaustive # needs an allocator
+n/a           fmt/builders.rs:97:test_empty_non_exhaustive # needs an allocator
+n/a           fmt/builders.rs:985:test_formatting_parameters_are_forwarded # needs an allocator
+n/a           fmt/float.rs:115:test_format_f32_rounds_ties_to_even # needs an allocator
+n/a           fmt/float.rs:29:test_format_f64_rounds_ties_to_even # needs an allocator
+n/a           fmt/float.rs:3:test_format_f64 # needs an allocator
+n/a           fmt/float.rs:89:test_format_f32 # needs an allocator
+n/a           fmt/mod.rs:131:pad_integral_resets # needs an allocator
+n/a           fmt/mod.rs:146:test_maybe_uninit_short # needs an allocator
+n/a           fmt/mod.rs:159:formatting_options_flags # needs an allocator
+n/a           fmt/mod.rs:26:test_format_flags # needs an allocator
+n/a           fmt/mod.rs:41:test_pointer_formats_data_pointer # needs an allocator
+n/a           fmt/mod.rs:49:test_fmt_debug_of_raw_pointers # needs an allocator
+n/a           fmt/mod.rs:5:test_lifetime # needs an allocator
+n/a           fmt/mod.rs:72:test_fmt_debug_of_mut_reference # needs an allocator
+n/a           fmt/mod.rs:79:test_fmt_pointer # needs an allocator
+n/a           fmt/mod.rs:98:test_default_write_impls # needs an allocator
+n/a           fmt/num.rs:184:test_format_int_misc # needs an allocator
+n/a           fmt/num.rs:199:test_format_int_limits # needs an allocator
+n/a           fmt/num.rs:219:test_format_int_exp_limits # needs an allocator
+n/a           fmt/num.rs:239:test_format_int_exp_precision # needs an allocator
+n/a           fmt/num.rs:25:test_format_int_one # needs an allocator
+n/a           fmt/num.rs:284:test_format_int_flags # needs an allocator
+n/a           fmt/num.rs:311:test_format_int_sign_padding # needs an allocator
+n/a           fmt/num.rs:321:test_format_debug_hex # needs an allocator
+n/a           fmt/num.rs:327:test_rt_width_too_long # needs an allocator
+n/a           fmt/num.rs:3:test_format_int_zero # needs an allocator
+reject,reject fmt::float::test_format_f64_max_precision_exponential # a pointer into two memories # a pointer into two memories
+pass,pass     fmt::formatting_options_ctor
+pass,pass     fmt::test_estimated_capacity
+n/a           future.rs:101:block_on # needs an allocator
+n/a           future.rs:13:impl_Future # uses an item that is n/a
+n/a           future.rs:16:poll # uses an item that is n/a
+n/a           future.rs:32:test_join # needs an allocator
+n/a           future.rs:3:use_std::sync::Arc # needs an allocator
+n/a           future.rs:4:use_std::task:: # uses an item that is n/a
+n/a           future.rs:5:use_std::thread # needs threads
+n/a           future.rs:78:_join_does_not_unnecessarily_move_mentioned_bindings # needs an allocator
+n/a           future.rs:94:join_is_able_to_handle_temporaries # needs an allocator
+pass,pass     future::test_join_function_like_value_arg_semantics::join_lets_control_flow_effects_such_as_try_flow_through
+n/a           hash/mod.rs:167:test_build_hasher_dyn_compatible # needs an allocator
+n/a           hash/mod.rs:27:test_writer_hasher # needs an allocator
+n/a           hash/mod.rs:5:use_std::rc::Rc # needs an allocator
+n/a           hash/sip.rs:135:test_siphash_2_4 # needs an allocator
+n/a           hash/sip.rs:306:test_write_short_works # needs more than 16 bits in usize
+n/a           hash/sip.rs:41:test_siphash_1_3 # needs an allocator
+reject,pass   hash::sip::test_hash_idempotent # needs more stack than there is
+reject,pass   hash::sip::test_hash_no_bytes_dropped_32 # needs more stack than there is
+reject,pass   hash::sip::test_hash_no_bytes_dropped_64 # needs more stack than there is
+reject,reject hash::sip::test_hash_no_concat_alias # needs more stack than there is # a pointer into two memories
+pass,pass     hash::test_custom_state
+pass,pass     hash::test_indirect_hasher
+pass,pass     hint::select_unpredictable_drop
+pass,pass     hint::select_unpredictable_drop_on_panic
+pass,reject   index::test_clamp_ops_range #  # a pointer into two memories
+pass,reject   index::test_clamp_ops_range_from #  # a pointer into two memories
+pass,reject   index::test_clamp_ops_range_inclusive #  # a pointer into two memories
+pass,reject   index::test_clamp_ops_range_to_inclusive #  # a pointer into two memories
+pass,pass     index::test_clamp_range_full
+pass,reject   index::test_clamp_range_range #  # a pointer into two memories
+pass,reject   index::test_clamp_range_range_from #  # a pointer into two memories
+pass,reject   index::test_clamp_range_range_inclusive #  # a pointer into two memories
+pass,reject   index::test_clamp_range_range_to_inclusive #  # a pointer into two memories
+pass,reject   index::test_clamp_range_to #  # a pointer into two memories
+pass,reject   index::test_clamp_usize #  # a pointer into two memories
+reject,reject intrinsics::carrying_mul_add_fallback_i128 # a frame too large for the stack # a frame too large for the stack
+pass,pass     intrinsics::carrying_mul_add_fallback_i32
+reject,reject intrinsics::carrying_mul_add_fallback_u128 # needs more stack than there is # needs more stack than there is
+pass,pass     intrinsics::carrying_mul_add_fallback_u32
+pass,pass     intrinsics::test_assume_can_be_in_const_contexts
+pass,pass     intrinsics::test_const_allocate_at_runtime
+pass,pass     intrinsics::test_const_deallocate_at_runtime
+pass,pass     intrinsics::test_hints_in_const_contexts
+pass,pass     intrinsics::test_three_way_compare_in_const_contexts
+pass,reject   intrinsics::test_type_id_vtable #  # a pointer for code outside the program
+pass,pass     intrinsics::test_typeid_sized_types
+pass,pass     intrinsics::test_typeid_unsized_types
+pass,pass     intrinsics::test_write_bytes_in_const_contexts
+pass,pass     io::borrowed_buf::advance_filled
+pass,pass     io::borrowed_buf::advance_filled_u64
+pass,pass     io::borrowed_buf::advance_filled_unit
+pass,reject   io::borrowed_buf::append #  # a pointer into two memories
+pass,reject   io::borrowed_buf::append_u64 #  # a pointer into two memories
+pass,reject   io::borrowed_buf::append_unit #  # a pointer into two memories
+pass,pass     io::borrowed_buf::clear
+pass,pass     io::borrowed_buf::clear_u64
+pass,pass     io::borrowed_buf::clear_unit
+pass,pass     io::borrowed_buf::cursor_set_init
+pass,pass     io::borrowed_buf::cursor_set_init_u64
+pass,pass     io::borrowed_buf::cursor_set_init_unit
+pass,reject   io::borrowed_buf::cursor_with_unfilled_buf #  # a pointer into two memories
+pass,pass     io::borrowed_buf::initialize_unfilled
+pass,pass     io::borrowed_buf::new
+pass,pass     io::borrowed_buf::new_u64
+pass,pass     io::borrowed_buf::new_unit
+pass,reject   io::borrowed_buf::reborrow_written #  # a pointer into two memories
+pass,reject   io::borrowed_buf::reborrow_written_u64 #  # a pointer into two memories
+pass,reject   io::borrowed_buf::reborrow_written_unit #  # a pointer into two memories
+pass,pass     io::borrowed_buf::set_init
+pass,pass     io::borrowed_buf::set_init_u64
+pass,pass     io::borrowed_buf::set_init_unit
+pass,pass     io::borrowed_buf::uninit
+pass,pass     io::borrowed_buf::uninit_u64
+pass,pass     io::borrowed_buf::uninit_unit
+pass,pass     io::error::raw_os_error_ffi_guarantees
+pass,reject   io::io_slice::io_slice_advance_slices #  # a pointer into two memories
+pass,reject   io::io_slice::io_slice_advance_slices_beyond_total_length #  # a pointer into two memories
+pass,reject   io::io_slice::io_slice_advance_slices_empty_slice #  # a pointer into two memories
+pass,pass     io::io_slice::io_slice_as_slice
+pass,pass     io::io_slice::io_slice_into_slice
+pass,reject   io::io_slice::io_slice_mut_advance_slices #  # a pointer into two memories
+pass,reject   io::io_slice::io_slice_mut_advance_slices_beyond_total_length #  # a pointer into two memories
+pass,reject   io::io_slice::io_slice_mut_advance_slices_empty_slice #  # a pointer into two memories
+n/a           iter/adapters/by_ref_sized.rs:3:test_iterator_by_ref_sized # needs an allocator
+n/a           iter/adapters/chain.rs:208:test_chain_fold # needs an allocator
+n/a           iter/adapters/chain.rs:6:test_chain # needs an allocator
+n/a           iter/adapters/filter.rs:2:use_std::rc::Rc # needs an allocator
+n/a           iter/adapters/filter.rs:55:test_next_chunk_does_not_leak # needs an allocator
+n/a           iter/adapters/filter.rs:67:test_next_chunk_back_does_not_leak # needs an allocator
+n/a           iter/adapters/filter_map.rs:3:test_filter_map # needs an allocator
+n/a           iter/adapters/inspect.rs:3:test_inspect # needs an allocator
+n/a           iter/adapters/intersperse.rs:121:test_intersperse_collect_string # needs an allocator
+n/a           iter/adapters/intersperse.rs:3:test_intersperse # needs an allocator
+n/a           iter/adapters/intersperse.rs:71:test_intersperse_with # needs an allocator
+n/a           iter/adapters/intersperse.rs:92:test_intersperse_fold # needs an allocator
+n/a           iter/adapters/map_windows.rs:193:output_n1 # needs an allocator
+n/a           iter/adapters/map_windows.rs:1:use_std::sync::atomic::AtomicUsize # needs atomic operations
+n/a           iter/adapters/map_windows.rs:200:output_n2 # needs an allocator
+n/a           iter/adapters/map_windows.rs:213:test_case_from_pr_82413_comment # needs an allocator
+n/a           iter/adapters/map_windows.rs:225:test_zero_sized_type # needs an allocator
+n/a           iter/adapters/map_windows.rs:240:test_laziness # needs atomic operations
+n/a           iter/adapters/map_windows.rs:334:test_unfused # needs an allocator
+n/a           iter/adapters/peekable.rs:145:test_iterator_peekable_next_if_eq # needs an allocator
+n/a           iter/adapters/peekable.rs:169:test_iterator_peekable_mut # needs an allocator
+n/a           iter/adapters/peekable.rs:295:test_peekable_next_if_map_panic # needs unwinding
+n/a           iter/adapters/peekable.rs:5:test_iterator_peekable # needs an allocator
+n/a           iter/adapters/step_by.rs:285:test_step_by_skip # needs an allocator
+n/a           iter/adapters/step_by.rs:343:test_step_by_new_range_iter # needs an allocator
+n/a           iter/adapters/take.rs:264:test_iterator_take_count # needs an allocator
+n/a           iter/adapters/zip.rs:208:test_zip_nth_back_side_effects_exhausted # needs an allocator
+n/a           iter/adapters/zip.rs:22:test_zip_nth_side_effects # needs an allocator
+n/a           iter/adapters/zip.rs:44:test_zip_next_back_side_effects # needs an allocator
+n/a           iter/adapters/zip.rs:70:test_zip_nth_back_side_effects # needs an allocator
+n/a           iter/adapters/zip.rs:91:test_zip_next_back_side_effects_exhausted # needs an allocator
+n/a           iter/mod.rs:36:test_counter_from_iter # needs an allocator
+n/a           iter/range.rs:243:test_range_from_take_collect # needs an allocator
+n/a           iter/range.rs:316:test_range_step # needs an allocator
+n/a           iter/range.rs:370:test_range_inclusive_step # needs an allocator
+n/a           iter/range.rs:517:test_range_trusted_random_access # the trait bound `std::ops::Range<i32>: std::iter::TrustedRandomAccessNoCoerce` is not satisfied the nightly-on
+n/a           iter/range.rs:527:test_double_ended_range # needs an allocator
+n/a           iter/range.rs:570:test_nonzero_range # needs an allocator
+n/a           iter/range.rs:6:test_range # needs an allocator
+n/a           iter/sources.rs:172:test_repeat_n_soundness # needs an allocator
+n/a           iter/sources.rs:27:test_repeat_take_collect # needs an allocator
+n/a           iter/sources.rs:69:test_repeat_with_take_collect # needs an allocator
+n/a           iter/sources.rs:82:test_successors # needs an allocator
+n/a           iter/traits/double_ended.rs:32:test_rev # needs an allocator
+n/a           iter/traits/double_ended.rs:78:test_rposition_panic # needs an allocator
+n/a           iter/traits/iterator.rs:256:test_all # needs an allocator
+n/a           iter/traits/iterator.rs:265:test_any # needs an allocator
+n/a           iter/traits/iterator.rs:308:test_try_find_api_usability # needs an allocator
+n/a           iter/traits/iterator.rs:522:test_collect # needs an allocator
+n/a           iter/traits/iterator.rs:529:test_try_collect # needs an allocator
+n/a           iter/traits/iterator.rs:575:test_collect_into # needs an allocator
+n/a           iter/traits/iterator.rs:583:iter_try_collect_uses_try_fold_not_next # needs an allocator
+n/a           iter/traits/iterator.rs:670:test_collect_into_tuples # needs an allocator
+n/a           iter/traits/iterator.rs:683:test_collect_for_tuples # needs an allocator
+n/a           iter/traits/iterator.rs:695:test_extend_for_tuple_side_effects_order # needs an allocator
+n/a           iter/traits/step.rs:38:test_step_forward # needs more than 16 bits in usize
+n/a           iter/traits/step.rs:3:test_steps_between # needs more than 16 bits in usize
+n/a           iter/traits/step.rs:75:test_step_backward # needs more than 16 bits in usize
+pass,pass     iter::adapters::array_chunks::test_iterator_array_chunks_clone_and_drop
+pass,pass     iter::adapters::array_chunks::test_iterator_array_chunks_count
+pass,pass     iter::adapters::array_chunks::test_iterator_array_chunks_fold
+pass,pass     iter::adapters::array_chunks::test_iterator_array_chunks_infer
+pass,reject   iter::adapters::array_chunks::test_iterator_array_chunks_next_and_next_back #  # a pointer into two memories
+pass,pass     iter::adapters::array_chunks::test_iterator_array_chunks_remainder
+pass,reject   iter::adapters::array_chunks::test_iterator_array_chunks_rev_remainder #  # a pointer into two memories
+pass,reject   iter::adapters::array_chunks::test_iterator_array_chunks_rfold #  # a pointer into two memories
+pass,pass     iter::adapters::array_chunks::test_iterator_array_chunks_size_hint
+pass,pass     iter::adapters::array_chunks::test_iterator_array_chunks_try_fold
+pass,reject   iter::adapters::array_chunks::test_iterator_array_chunks_try_rfold #  # a pointer into two memories
+pass,pass     iter::adapters::chain::test_chain_try_folds
+pass,pass     iter::adapters::chain::test_double_ended_chain
+pass,reject   iter::adapters::chain::test_iterator_chain #  # a pointer into two memories
+pass,reject   iter::adapters::chain::test_iterator_chain_advance_back_by #  # a pointer into two memories
+pass,reject   iter::adapters::chain::test_iterator_chain_advance_by #  # a pointer into two memories
+pass,pass     iter::adapters::chain::test_iterator_chain_count
+pass,pass     iter::adapters::chain::test_iterator_chain_find
+pass,pass     iter::adapters::chain::test_iterator_chain_last
+pass,pass     iter::adapters::chain::test_iterator_chain_nth
+pass,pass     iter::adapters::chain::test_iterator_chain_nth_back
+pass,pass     iter::adapters::chain::test_iterator_chain_size_hint
+pass,pass     iter::adapters::chain::test_iterator_chain_unfused
+pass,pass     iter::adapters::cloned::test_cloned
+pass,pass     iter::adapters::cloned::test_cloned_side_effects
+pass,pass     iter::adapters::cloned::test_cloned_try_folds
+pass,pass     iter::adapters::copied::test_copied
+pass,pass     iter::adapters::cycle::test_cycle
+pass,pass     iter::adapters::enumerate::test_double_ended_enumerate
+pass,pass     iter::adapters::enumerate::test_empty_iterator_enumerate_next_index
+pass,reject   iter::adapters::enumerate::test_enumerate_try_folds #  # a pointer into two memories
+pass,pass     iter::adapters::enumerate::test_iterator_enumerate
+pass,pass     iter::adapters::enumerate::test_iterator_enumerate_advance_by
+pass,pass     iter::adapters::enumerate::test_iterator_enumerate_count
+pass,reject   iter::adapters::enumerate::test_iterator_enumerate_fold #  # a pointer into two memories
+pass,pass     iter::adapters::enumerate::test_iterator_enumerate_nth
+pass,pass     iter::adapters::enumerate::test_iterator_enumerate_nth_back
+pass,pass     iter::adapters::filter::test_double_ended_filter
+pass,pass     iter::adapters::filter::test_filter_try_folds
+pass,pass     iter::adapters::filter::test_iterator_filter_count
+pass,reject   iter::adapters::filter::test_iterator_filter_fold #  # a pointer into two memories
+pass,pass     iter::adapters::filter_map::test_double_ended_filter_map
+pass,reject   iter::adapters::filter_map::test_filter_map_fold #  # a pointer into two memories
+pass,pass     iter::adapters::filter_map::test_filter_map_try_folds
+pass,reject   iter::adapters::flat_map::test_double_ended_flat_map #  # a pointer into two memories
+pass,reject   iter::adapters::flat_map::test_flat_map_try_folds #  # needs more stack than there is
+pass,reject   iter::adapters::flat_map::test_iterator_flat_map #  # a pointer into two memories
+pass,reject   iter::adapters::flat_map::test_iterator_flat_map_fold #  # a pointer into two memories
+pass,reject   iter::adapters::flatten::test_double_ended_flatten #  # a pointer into two memories
+pass,reject   iter::adapters::flatten::test_flatten_advance_by #  # a pointer into two memories
+pass,reject   iter::adapters::flatten::test_flatten_count #  # a pointer into two memories
+pass,reject   iter::adapters::flatten::test_flatten_last #  # a pointer into two memories
+pass,reject   iter::adapters::flatten::test_flatten_non_fused_inner #  # a pointer into two memories
+pass,reject   iter::adapters::flatten::test_flatten_non_fused_outer #  # a pointer into two memories
+pass,reject   iter::adapters::flatten::test_flatten_one_shot #  # a pointer into two memories
+pass,reject   iter::adapters::flatten::test_flatten_one_shot_arrays #  # a pointer into two memories
+pass,reject   iter::adapters::flatten::test_flatten_one_shot_rev #  # a pointer into two memories
+pass,reject   iter::adapters::flatten::test_flatten_try_folds #  # a pointer into two memories
+pass,reject   iter::adapters::flatten::test_iterator_flatten #  # a pointer into two memories
+pass,reject   iter::adapters::flatten::test_iterator_flatten_fold #  # a pointer into two memories
+pass,reject   iter::adapters::flatten::test_trusted_len_flatten #  # a pointer into two memories
+pass,reject   iter::adapters::fuse::test_fuse #  # a pointer into two memories
+pass,pass     iter::adapters::fuse::test_fuse_count
+pass,reject   iter::adapters::fuse::test_fuse_fold #  # a pointer into two memories
+pass,pass     iter::adapters::fuse::test_fuse_last
+pass,pass     iter::adapters::fuse::test_fuse_nth
+pass,reject   iter::adapters::inspect::test_inspect_fold #  # a pointer into two memories
+pass,pass     iter::adapters::intersperse::test_fold_specialization_intersperse
+pass,pass     iter::adapters::intersperse::test_intersperse_size_hint
+pass,pass     iter::adapters::intersperse::test_non_fused_iterator_intersperse
+pass,pass     iter::adapters::intersperse::test_non_fused_iterator_intersperse_2
+pass,pass     iter::adapters::intersperse::test_non_fused_iterator_intersperse_with
+pass,pass     iter::adapters::intersperse::test_non_fused_iterator_intersperse_with_2
+pass,pass     iter::adapters::intersperse::test_try_fold_specialization_intersperse_err
+pass,pass     iter::adapters::intersperse::test_try_fold_specialization_intersperse_ok
+pass,pass     iter::adapters::map::test_double_ended_map
+pass,pass     iter::adapters::map::test_map_try_folds
+pass,pass     iter::adapters::map_windows::check_zero_window
+pass,pass     iter::adapters::map_windows::test_size_hint
+pass,pass     iter::adapters::map_windows::test_too_large_array_size
+pass,pass     iter::adapters::peekable::test_iterator_peekable_count
+pass,reject   iter::adapters::peekable::test_iterator_peekable_fold #  # a pointer into two memories
+pass,pass     iter::adapters::peekable::test_iterator_peekable_last
+pass,pass     iter::adapters::peekable::test_iterator_peekable_nth
+pass,pass     iter::adapters::peekable::test_iterator_peekable_remember_peek_none_1
+pass,pass     iter::adapters::peekable::test_iterator_peekable_remember_peek_none_2
+pass,pass     iter::adapters::peekable::test_iterator_peekable_remember_peek_none_3
+pass,reject   iter::adapters::peekable::test_iterator_peekable_rfold #  # a pointer into two memories
+pass,pass     iter::adapters::peekable::test_peek_try_folds
+pass,pass     iter::adapters::peekable::test_peekable_next_if_map_mutation
+pass,pass     iter::adapters::peekable::test_peekable_non_fused
+reject,reject iter::adapters::scan::test_iterator_scan # no runtime function for an operation # a pointer into two memories
+pass,reject   iter::adapters::skip::test_iterator_skip #  # a pointer into two memories
+pass,pass     iter::adapters::skip::test_iterator_skip_count
+pass,reject   iter::adapters::skip::test_iterator_skip_doubleended #  # a pointer into two memories
+pass,reject   iter::adapters::skip::test_iterator_skip_fold #  # a pointer into two memories
+pass,pass     iter::adapters::skip::test_iterator_skip_last
+pass,pass     iter::adapters::skip::test_iterator_skip_nth
+pass,reject   iter::adapters::skip::test_skip_advance_by #  # a pointer into two memories
+pass,pass     iter::adapters::skip::test_skip_non_fused
+pass,pass     iter::adapters::skip::test_skip_non_fused_nth_overflow
+pass,reject   iter::adapters::skip::test_skip_nth_back #  # a pointer into two memories
+pass,pass     iter::adapters::skip::test_skip_overflow_wrapping
+pass,reject   iter::adapters::skip::test_skip_try_folds #  # a pointer into two memories
+pass,reject   iter::adapters::skip_while::test_iterator_skip_while #  # a pointer into two memories
+pass,reject   iter::adapters::skip_while::test_iterator_skip_while_fold #  # a pointer into two memories
+pass,pass     iter::adapters::skip_while::test_skip_while_try_fold
+pass,reject   iter::adapters::step_by::test_iterator_step_by #  # a pointer into two memories
+pass,pass     iter::adapters::step_by::test_iterator_step_by_nth
+pass,reject   iter::adapters::step_by::test_iterator_step_by_nth_back #  # a pointer into two memories
+pass,pass     iter::adapters::step_by::test_iterator_step_by_nth_overflow
+pass,pass     iter::adapters::step_by::test_iterator_step_by_nth_overflow_on_none
+pass,pass     iter::adapters::step_by::test_iterator_step_by_nth_try_fold
+pass,reject   iter::adapters::step_by::test_iterator_step_by_nth_try_rfold #  # a pointer into two memories
+pass,reject   iter::adapters::step_by::test_iterator_step_by_size_hint #  # a pointer into two memories
+pass,pass     iter::adapters::step_by::test_iterator_step_by_zero
+pass,pass     iter::adapters::step_by::test_step_by_fold_range_specialization
+pass,pass     iter::adapters::step_by::test_step_by_fused
+pass,pass     iter::adapters::step_by::test_step_by_nth_non_fused
+pass,pass     iter::adapters::step_by::test_step_by_nth_non_fused_on_non_first_take
+pass,pass     iter::adapters::take::test_byref_take_consumed_items
+pass,pass     iter::adapters::take::test_exact_size_take_repeat
+pass,pass     iter::adapters::take::test_exact_size_take_repeat_with
+pass,reject   iter::adapters::take::test_iterator_take #  # a pointer into two memories
+pass,pass     iter::adapters::take::test_iterator_take_nth
+pass,pass     iter::adapters::take::test_iterator_take_nth_back
+pass,reject   iter::adapters::take::test_iterator_take_short #  # a pointer into two memories
+pass,pass     iter::adapters::take::test_reverse_on_zip
+pass,reject   iter::adapters::take::test_take_advance_by #  # a pointer into two memories
+pass,reject   iter::adapters::take::test_take_try_folds #  # a pointer into two memories
+pass,reject   iter::adapters::take_while::test_iterator_take_while #  # a pointer into two memories
+pass,pass     iter::adapters::take_while::test_take_while_folds
+pass,pass     iter::adapters::zip::test_double_ended_zip
+pass,pass     iter::adapters::zip::test_issue_82282
+pass,pass     iter::adapters::zip::test_issue_82291
+pass,pass     iter::adapters::zip::test_zip_cloned_sideffectful
+pass,pass     iter::adapters::zip::test_zip_map_rev_sideffectful
+pass,pass     iter::adapters::zip::test_zip_map_sideffectful
+pass,pass     iter::adapters::zip::test_zip_nested_sideffectful
+pass,pass     iter::adapters::zip::test_zip_nth
+pass,pass     iter::adapters::zip::test_zip_trusted_random_access_composition
+pass,pass     iter::extend_for_unit
+pass,pass     iter::range::test_ascii_char_range
+fail,fail     iter::range::test_char_range # does not halt in 2.5 * 10^9 clocks # does not halt in 2.5 * 10^9 clocks
+pass,reject   iter::range::test_range_advance_by #  # a pointer into two memories
+pass,pass     iter::range::test_range_exhaustion
+pass,pass     iter::range::test_range_from_nth
+pass,pass     iter::range::test_range_from_take
+pass,pass     iter::range::test_range_inclusive_exhaustion
+pass,pass     iter::range::test_range_inclusive_folds
+pass,pass     iter::range::test_range_inclusive_last_max
+pass,reject   iter::range::test_range_inclusive_len #  # a pointer into two memories
+pass,pass     iter::range::test_range_inclusive_min
+pass,reject   iter::range::test_range_inclusive_nth #  # a pointer into two memories
+pass,reject   iter::range::test_range_inclusive_nth_back #  # a pointer into two memories
+pass,reject   iter::range::test_range_inclusive_size_hint #  # a pointer into two memories
+pass,pass     iter::range::test_range_last_max
+pass,reject   iter::range::test_range_len #  # a pointer into two memories
+pass,pass     iter::range::test_range_min
+pass,pass     iter::range::test_range_nth
+pass,pass     iter::range::test_range_nth_back
+pass,reject   iter::range::test_range_size_hint #  # a pointer into two memories
+pass,pass     iter::sources::test_empty
+pass,pass     iter::sources::test_once
+pass,pass     iter::sources::test_once_with
+pass,pass     iter::sources::test_repeat
+pass,pass     iter::sources::test_repeat_count
+pass,pass     iter::sources::test_repeat_last
+pass,pass     iter::sources::test_repeat_n_default
+pass,pass     iter::sources::test_repeat_n_drop
+pass,pass     iter::sources::test_repeat_take
+pass,pass     iter::sources::test_repeat_with
+pass,pass     iter::sources::test_repeat_with_take
+pass,pass     iter::test_const_iter
+pass,pass     iter::test_functor_laws
+pass,pass     iter::test_monad_laws_associativity
+pass,pass     iter::test_monad_laws_left_identity
+pass,pass     iter::test_monad_laws_right_identity
+pass,pass     iter::test_multi_iter
+pass,reject   iter::traits::accum::test_iterator_product #  # a pointer into two memories
+pass,pass     iter::traits::accum::test_iterator_product_option
+pass,pass     iter::traits::accum::test_iterator_product_result
+pass,reject   iter::traits::accum::test_iterator_sum #  # a pointer into two memories
+pass,pass     iter::traits::accum::test_iterator_sum_option
+pass,pass     iter::traits::accum::test_iterator_sum_result
+pass,pass     iter::traits::accum::test_saturating_sum_product
+pass,reject   iter::traits::double_ended::test_iterator_rev_nth #  # a pointer into two memories
+pass,reject   iter::traits::double_ended::test_iterator_rev_nth_back #  # a pointer into two memories
+pass,pass     iter::traits::double_ended::test_rev_rposition
+pass,pass     iter::traits::double_ended::test_rev_try_folds
+pass,pass     iter::traits::double_ended::test_rposition
+pass,pass     iter::traits::iterator::test_by_ref
+pass,pass     iter::traits::iterator::test_cmp_by
+pass,pass     iter::traits::iterator::test_count
+pass,pass     iter::traits::iterator::test_eq_by
+pass,pass     iter::traits::iterator::test_find
+pass,pass     iter::traits::iterator::test_find_map
+pass,reject   iter::traits::iterator::test_is_sorted #  # a pointer into two memories
+pass,reject   iter::traits::iterator::test_iterator_advance_back_by #  # a pointer into two memories
+pass,reject   iter::traits::iterator::test_iterator_advance_by #  # a pointer into two memories
+pass,reject   iter::traits::iterator::test_iterator_last #  # a pointer into two memories
+pass,reject   iter::traits::iterator::test_iterator_len #  # a pointer into two memories
+pass,reject   iter::traits::iterator::test_iterator_max #  # a pointer into two memories
+pass,reject   iter::traits::iterator::test_iterator_min #  # a pointer into two memories
+pass,pass     iter::traits::iterator::test_iterator_min_max_by_key_use_lt
+pass,pass     iter::traits::iterator::test_iterator_min_max_use_ord_min_max
+pass,reject   iter::traits::iterator::test_iterator_nth #  # a pointer into two memories
+pass,reject   iter::traits::iterator::test_iterator_nth_back #  # a pointer into two memories
+pass,reject   iter::traits::iterator::test_iterator_rev_advance_back_by #  # a pointer into two memories
+pass,reject   iter::traits::iterator::test_iterator_rev_advance_by #  # a pointer into two memories
+pass,pass     iter::traits::iterator::test_iterator_size_hint
+reject,reject iter::traits::iterator::test_lt # no runtime function for an operation # no runtime function for an operation
+pass,pass     iter::traits::iterator::test_max_by
+pass,pass     iter::traits::iterator::test_max_by_key
+pass,pass     iter::traits::iterator::test_min_by
+pass,pass     iter::traits::iterator::test_min_by_key
+pass,reject   iter::traits::iterator::test_next_chunk #  # a pointer into two memories
+pass,reject   iter::traits::iterator::test_next_chunk_back #  # a pointer into two memories
+pass,reject   iter::traits::iterator::test_next_chunk_back_untrusted #  # a pointer into two memories
+pass,reject   iter::traits::iterator::test_next_chunk_untrusted #  # a pointer into two memories
+reject,reject iter::traits::iterator::test_partial_cmp_by # no runtime function for an operation # no runtime function for an operation
+pass,reject   iter::traits::iterator::test_partition #  # a pointer into two memories
+pass,pass     iter::traits::iterator::test_position
+pass,pass     iter::traits::iterator::test_try_find
+pass,reject   iter::traits::iterator::test_try_reduce #  # a pointer into two memories
+n/a           lazy.rs:128:lazy_force_mut # needs an allocator
+n/a           lazy.rs:147:reentrant_init # needs an allocator
+n/a           lazy.rs:160:dropck # needs an allocator
+n/a           lazy.rs:25:once_cell_drop # needs atomic operations
+n/a           lazy.rs:2:use_core::sync::atomic::AtomicUsize # needs atomic operations
+pass,reject   lazy::aliasing_in_get #  # a pointer into two memories
+pass,reject   lazy::clone #  # a pointer into two memories
+pass,pass     lazy::from_impl
+pass,reject   lazy::into_inner #  # a pointer into two memories
+pass,pass     lazy::lazy_new
+pass,pass     lazy::lazy_type_inference
+pass,pass     lazy::once_cell
+pass,reject   lazy::once_cell_get_mut #  # a pointer into two memories
+pass,pass     lazy::partialeq_impl
+pass,pass     lazy::unsync_once_cell_drop_empty
+n/a           macros.rs:147:cfg_select_options # uses an item that is n/a
+n/a           macros.rs:299:temporary_scope_introduction # cannot borrow `val` as mutable more than once at a time second mutable borrow occurs here E0499
+n/a           macros.rs:49:cfg_select_basic # none of the predicates in this `cfg_select` evaluated to true
+pass,pass     macros::assert_eq_trailing_comma
+pass,reject   macros::assert_escape #  # a pointer for code outside the program
+pass,pass     macros::assert_ne_trailing_comma
+pass,pass     macros::cfg_select_debug_assertions
+pass,pass     macros::cfg_select_two_functions
+pass,pass     macros::matches_leading_pipe
+n/a           manually_drop.rs:5:smoke # needs an allocator
+pass,pass     manually_drop::const_drop_in_place
+n/a           mem.rs:110:test_replace # needs an allocator
+n/a           mem.rs:551:offset_of # needs an allocator
+n/a           mem/fn_ptr.rs:20:test_typekind # needs an allocator
+n/a           mem/fn_ptr.rs:4:const_STRING_TY: # needs an allocator
+n/a           mem/fn_ptr.rs:64:test_inputs # needs an allocator
+n/a           mem/fn_ptr.rs:7:const_TUPLE_STRING_U8_TY: # needs an allocator
+n/a           mem/fn_ptr.rs:91:test_splat # needs an allocator
+n/a           mem/fn_ptr.rs:98:test_not_splat # needs an allocator
+n/a           mem/trait_info_of.rs:15:test_implements_trait # needs an allocator
+n/a           mem/type_info.rs:328:test_dynamic_traits # needs an allocator
+n/a           mem::align_of_16 # the IR ends the same way without the backend: assertion in line 58
+n/a           mem::align_of_basic # the IR ends the same way without the backend: assertion in line 51
+n/a           mem::align_of_val_basic # the IR ends the same way without the backend: assertion in line 79
+pass,pass     mem::align_of_val_raw_packed
+pass,pass     mem::assume_init_good
+pass,pass     mem::const_maybe_uninit
+pass,reject   mem::const_maybe_uninit_zeroed #  # a pointer for code outside the program
+n/a           mem::const_offset_of # the IR ends the same way without the backend: assertion in line 709
+pass,pass     mem::drop_guard_into_inner
+pass,pass     mem::drop_guards_only_dropped_by_closure_when_run
+pass,pass     mem::fn_ptr::test_abi
+pass,pass     mem::fn_ptr::test_fn_ptrs
+pass,pass     mem::fn_ptr::test_output
+pass,pass     mem::fn_ptr::test_ref
+pass,pass     mem::fn_ptr::test_unsafe
+pass,pass     mem::fn_ptr::test_variadic
+pass,pass     mem::offset_of_addr
+n/a           mem::offset_of_alias # the IR ends the same way without the backend: assertion in line 694
+n/a           mem::offset_of_dst # the IR ends the same way without the backend: assertion in line 642
+pass,pass     mem::offset_of_packed
+n/a           mem::offset_of_projection # the IR ends the same way without the backend: assertion in line 680
+pass,pass     mem::offset_of_union
+n/a           mem::offset_of_without_const_promotion # the IR ends the same way without the backend: assertion in line 726
+pass,pass     mem::size_of_16
+pass,pass     mem::size_of_basic
+pass,pass     mem::size_of_val_basic
+pass,pass     mem::test_discriminant_send_sync
+pass,pass     mem::test_swap
+pass,pass     mem::test_transmute_copy
+pass,pass     mem::test_transmute_copy_shrink
+pass,pass     mem::test_transmute_copy_unaligned
+pass,pass     mem::trait_info_of::dst_ice
+pass,pass     mem::trait_info_of::test_dyn_creation
+pass,pass     mem::trait_info_of::test_incorrect_use
+pass,pass     mem::type_info::test_arrays
+pass,pass     mem::type_info::test_enums
+pass,pass     mem::type_info::test_pointers
+pass,pass     mem::type_info::test_primitives
+pass,pass     mem::type_info::test_references
+pass,pass     mem::type_info::test_slices
+pass,pass     mem::type_info::test_structs
+pass,pass     mem::type_info::test_tuples
+pass,pass     mem::type_info::test_unions
+pass,pass     mem::uninit_array_assume_init
+pass,pass     mem::uninit_const_assume_init_read
+pass,reject   mem::uninit_write_clone_of_slice #  # a pointer into two memories
+pass,reject   mem::uninit_write_clone_of_slice_no_drop #  # a pointer into two memories
+pass,reject   mem::uninit_write_clone_of_slice_panic_gt #  # a pointer into two memories
+pass,reject   mem::uninit_write_clone_of_slice_panic_lt #  # a pointer into two memories
+pass,reject   mem::uninit_write_copy_of_slice #  # a pointer into two memories
+pass,reject   mem::uninit_write_copy_of_slice_panic_gt #  # a pointer into two memories
+pass,reject   mem::uninit_write_copy_of_slice_panic_lt #  # a pointer into two memories
+pass,pass     mem::uninit_write_filled
+pass,pass     mem::uninit_write_iter
+pass,reject   mem::uninit_write_iter_empty #  # a pointer into two memories
+pass,reject   mem::uninit_write_iter_overfill #  # a pointer into two memories
+pass,pass     mem::uninit_write_iter_partial
+pass,pass     mem::uninit_write_with
+n/a           net/ip_addr.rs:122:ipv4_addr_to_string # needs an allocator
+n/a           net/ip_addr.rs:135:ipv6_addr_to_string # needs an allocator
+n/a           net/ip_addr.rs:219:ip_properties # needs an allocator
+n/a           net/ip_addr.rs:337:ipv4_properties # needs an allocator
+n/a           net/ip_addr.rs:474:ipv6_properties # needs an allocator
+n/a           net/socket_addr.rs:164:socket_v4_to_str # needs an allocator
+n/a           net/socket_addr.rs:175:socket_v6_to_str # needs an allocator
+n/a           net/socket_addr.rs:25:ipv6_socket_addr_to_string # needs an allocator
+n/a           net/socket_addr.rs:3:ipv4_socket_addr_to_string # needs an allocator
+pass,reject   net::ip_addr::cmp #  # a pointer into two memories
+pass,pass     net::ip_addr::ip_const
+pass,pass     net::ip_addr::ipv4_const
+pass,pass     net::ip_addr::ipv4_from_constructors
+pass,pass     net::ip_addr::ipv4_from_octets
+pass,pass     net::ip_addr::ipv4_to_ipv6
+pass,pass     net::ip_addr::ipv6_const
+pass,pass     net::ip_addr::ipv6_from_constructors
+pass,pass     net::ip_addr::ipv6_from_octets
+pass,pass     net::ip_addr::ipv6_from_segments
+pass,pass     net::ip_addr::ipv6_to_ipv4
+pass,pass     net::ip_addr::ipv6_to_ipv4_mapped
+pass,pass     net::ip_addr::is_v4
+pass,pass     net::ip_addr::is_v6
+pass,pass     net::ip_addr::structural_match
+pass,pass     net::ip_addr::test_from_str_ipv4
+pass,reject   net::ip_addr::test_from_str_ipv4_in_ipv6 #  # a pointer into two memories
+pass,reject   net::ip_addr::test_from_str_ipv6 #  # a pointer into two memories
+pass,reject   net::ip_addr::test_from_str_socket_addr #  # a pointer into two memories
+pass,pass     net::ip_addr::test_int_to_ipv4
+pass,pass     net::ip_addr::test_int_to_ipv6
+pass,pass     net::ip_addr::test_ipv4_to_int
+pass,pass     net::ip_addr::test_ipv6_to_int
+pass,reject   net::parser::ipv6_corner_cases #  # a pointer into two memories
+pass,reject   net::parser::ipv6_corner_failures #  # a pointer into two memories
+pass,reject   net::parser::parse_ip #  # a pointer into two memories
+pass,reject   net::parser::parse_ipv4 #  # a pointer into two memories
+pass,reject   net::parser::parse_ipv6 #  # a pointer into two memories
+pass,reject   net::parser::parse_socket #  # a pointer into two memories
+pass,reject   net::parser::parse_socket_v4 #  # a pointer into two memories
+pass,reject   net::parser::parse_socket_v6 #  # a pointer into two memories
+pass,reject   net::socket_addr::compare #  # a pointer into two memories
+pass,pass     net::socket_addr::is_v4
+pass,pass     net::socket_addr::is_v6
+pass,pass     net::socket_addr::set_flowinfo
+pass,pass     net::socket_addr::set_ip
+pass,pass     net::socket_addr::set_port
+pass,pass     net::socket_addr::set_scope_id
+n/a           nonzero.rs:29:test_match_option_empty_vec # needs an allocator
+n/a           nonzero.rs:38:test_match_option_vec # needs an allocator
+n/a           nonzero.rs:47:test_match_option_rc # needs an allocator
+n/a           nonzero.rs:549:test_nonzero_fmt # needs an allocator
+n/a           nonzero.rs:58:test_match_option_arc # needs an allocator
+n/a           nonzero.rs:69:test_match_option_empty_string # needs an allocator
+n/a           nonzero.rs:78:test_match_option_string # needs an allocator
+pass,pass     nonzero::nonzero_const
+pass,pass     nonzero::nonzero_leading_zeros
+pass,pass     nonzero::nonzero_trailing_zeros
+pass,pass     nonzero::test_create_nonzero_instance
+pass,reject   nonzero::test_from_ascii_bytes #  # a pointer into two memories
+pass,reject   nonzero::test_from_ascii_bytes_radix #  # a pointer into two memories
+pass,pass     nonzero::test_from_nonzero
+pass,pass     nonzero::test_from_signed_nonzero
+pass,reject   nonzero::test_from_str #  # a pointer into two memories
+pass,reject   nonzero::test_from_str_radix #  # a pointer into two memories
+pass,pass     nonzero::test_match_nonzero_const_pattern
+pass,pass     nonzero::test_match_on_nonzero_option
+pass,pass     nonzero::test_nonzero_bit_width
+pass,pass     nonzero::test_nonzero_bitor
+pass,pass     nonzero::test_nonzero_bitor_assign
+pass,reject   nonzero::test_nonzero_from_int_on_err #  # a pointer into two memories
+pass,pass     nonzero::test_nonzero_from_int_on_success
+pass,pass     nonzero::test_nonzero_highest_one
+pass,pass     nonzero::test_nonzero_isolate_highest_one
+pass,pass     nonzero::test_nonzero_isolate_lowest_one
+pass,pass     nonzero::test_nonzero_lowest_one
+pass,pass     nonzero::test_nonzero_uint_div
+pass,pass     nonzero::test_nonzero_uint_rem
+pass,pass     nonzero::test_signed_nonzero_neg
+pass,pass     nonzero::test_size_nonzero_in_option
+n/a           num/bignum.rs:248:test_fmt # needs an allocator
+n/a           num/cast.rs:1:use_std::sync::LazyLock # needs an allocator
+n/a           num/cast.rs:7:static_ORDERED_VALS: # needs an allocator
+n/a           num/cast.rs:92:make_tests_for_src! # needs an allocator
+n/a           num/dec2flt/mod.rs:157:massive_exponent # needs an allocator
+n/a           num/dec2flt/mod.rs:35:ordinary # needs an allocator
+n/a           num/dec2flt/mod.rs:45:special_code_paths # needs an allocator
+n/a           num/dec2flt/mod.rs:54:large # needs an allocator
+n/a           num/dec2flt/mod.rs:61:subnormals # needs an allocator
+n/a           num/dec2flt/mod.rs:72:infinity # needs an allocator
+n/a           num/dec2flt/mod.rs:80:zero # needs an allocator
+n/a           num/dec2flt/mod.rs:88:fast_path_correct # needs an allocator
+n/a           num/dec2flt/parse.rs:22:invalid_chars # needs an allocator
+n/a           num/dec2flt/parse.rs:59:valid # needs an allocator
+n/a           num/float_ieee754_flt2dec_dec2flt.rs:108:float_test! # needs an allocator
+n/a           num/float_ieee754_flt2dec_dec2flt.rs:38:string_roundtrip # needs an allocator
+n/a           num/float_ieee754_flt2dec_dec2flt.rs:50:float_test! # uses an item that is n/a
+n/a           num/float_ieee754_flt2dec_dec2flt.rs:66:float_test! # uses an item that is n/a
+n/a           num/float_ieee754_flt2dec_dec2flt.rs:82:float_test! # needs an allocator
+n/a           num/floats.rs:1004:float_test! # needs the mathematical functions of std
+n/a           num/floats.rs:1034:float_test! # needs the mathematical functions of std
+n/a           num/floats.rs:1064:float_test! # needs the mathematical functions of std
+n/a           num/floats.rs:1095:float_test! # needs the mathematical functions of std
+n/a           num/floats.rs:1126:float_test! # needs the mathematical functions of std
+n/a           num/floats.rs:1156:float_test! # needs the mathematical functions of std
+n/a           num/floats.rs:1308:float_test! # needs the mathematical functions of std
+n/a           num/floats.rs:1597:float_test! # needs the mathematical functions of std
+n/a           num/floats.rs:1618:float_test! # needs the mathematical functions of std
+n/a           num/floats.rs:1641:float_test! # needs the mathematical functions of std
+n/a           num/floats.rs:1662:float_test! # needs the mathematical functions of std
+n/a           num/floats.rs:1682:float_test! # needs the mathematical functions of std
+n/a           num/floats.rs:1704:float_test! # needs the mathematical functions of std
+n/a           num/floats.rs:1729:float_test! # needs the mathematical functions of std
+n/a           num/floats.rs:1752:float_test! # needs the mathematical functions of std
+n/a           num/floats.rs:1776:float_test! # needs the mathematical functions of std
+n/a           num/floats.rs:1812:float_test! # needs the mathematical functions of std
+n/a           num/floats.rs:1843:float_test! # needs the mathematical functions of std
+n/a           num/floats.rs:1869:float_test! # needs the mathematical functions of std
+n/a           num/floats.rs:1904:float_test! # needs the mathematical functions of std
+n/a           num/floats.rs:2016:float_test! # needs the mathematical functions of std
+n/a           num/floats.rs:2206:float_test! # needs the mathematical functions of std
+n/a           num/floats.rs:903:float_test! # needs the mathematical functions of std
+n/a           num/floats.rs:969:float_test! # needs the mathematical functions of std
+n/a           num/floats.rs:987:float_test! # needs the mathematical functions of std
+n/a           num/flt2dec/estimator.rs:5:test_estimate_scaling_factor # needs the mathematical functions of std
+n/a           num/flt2dec/mod.rs:1068:to_exact_fixed_str_test # needs an allocator
+n/a           num/flt2dec/mod.rs:170:impl_TestableFloat # uses an item that is n/a
+n/a           num/flt2dec/mod.rs:172:ldexpi # needs the mathematical functions of std
+n/a           num/flt2dec/mod.rs:177:impl_TestableFloat # uses an item that is n/a
+n/a           num/flt2dec/mod.rs:178:ldexpi # needs the mathematical functions of std
+n/a           num/flt2dec/mod.rs:183:impl_TestableFloat # uses an item that is n/a
+n/a           num/flt2dec/mod.rs:184:ldexpi # needs the mathematical functions of std
+n/a           num/flt2dec/mod.rs:344:f32_exact_sanity_test # the trait bound `f32: flt2dec::TestableFloat` is not satisfied the trait `flt2dec::TestableFloat` is not imple
+n/a           num/flt2dec/mod.rs:454:f64_exact_sanity_test # the trait bound `f64: flt2dec::TestableFloat` is not satisfied the trait `flt2dec::TestableFloat` is not imple
+n/a           num/flt2dec/mod.rs:551:to_string_with_parts # needs an allocator
+n/a           num/flt2dec/mod.rs:563:to_shortest_str_test # needs an allocator
+n/a           num/flt2dec/mod.rs:671:to_shortest_exp_str_test # needs an allocator
+n/a           num/flt2dec/mod.rs:786:to_exact_exp_str_test # needs an allocator
+n/a           num/flt2dec/random.rs:110:f64_random_equivalence_test # needs another crate
+n/a           num/flt2dec/random.rs:123:f16_exhaustive_equivalence_test # uses an item that is n/a
+n/a           num/flt2dec/random.rs:141:f32_exhaustive_equivalence_test # needs more than 16 bits in usize
+n/a           num/flt2dec/random.rs:161:shortest_random_equivalence_test # uses an item that is n/a
+n/a           num/flt2dec/random.rs:173:shortest_f16_exhaustive_equivalence_test # uses an item that is n/a
+n/a           num/flt2dec/random.rs:182:shortest_f32_exhaustive_equivalence_test # uses an item that is n/a
+n/a           num/flt2dec/random.rs:18:iterate # needs more than 16 bits in usize
+n/a           num/flt2dec/random.rs:196:shortest_f64_hard_random_equivalence_test # uses an item that is n/a
+n/a           num/flt2dec/random.rs:205:exact_f16_random_equivalence_test # uses an item that is n/a
+n/a           num/flt2dec/random.rs:222:exact_f32_random_equivalence_test # uses an item that is n/a
+n/a           num/flt2dec/random.rs:238:exact_f64_random_equivalence_test # uses an item that is n/a
+n/a           num/flt2dec/random.rs:83:f16_random_equivalence_test # needs another crate
+n/a           num/flt2dec/random.rs:97:f32_random_equivalence_test # needs another crate
+n/a           num/flt2dec/random.rs:9:use_rand::distr:: # needs another crate
+n/a           num/flt2dec/strategy/dragon.rs:26:exact_sanity_test # uses an item that is n/a
+n/a           num/flt2dec/strategy/dragon.rs:51:test_to_shortest_str # uses an item that is n/a
+n/a           num/flt2dec/strategy/dragon.rs:56:test_to_shortest_exp_str # uses an item that is n/a
+n/a           num/flt2dec/strategy/dragon.rs:61:test_to_exact_exp_str # uses an item that is n/a
+n/a           num/flt2dec/strategy/dragon.rs:66:test_to_exact_fixed_str # uses an item that is n/a
+n/a           num/flt2dec/strategy/grisu.rs:46:exact_sanity_test # uses an item that is n/a
+n/a           num/flt2dec/strategy/grisu.rs:59:test_to_shortest_str # uses an item that is n/a
+n/a           num/flt2dec/strategy/grisu.rs:64:test_to_shortest_exp_str # uses an item that is n/a
+n/a           num/flt2dec/strategy/grisu.rs:69:test_to_exact_exp_str # uses an item that is n/a
+n/a           num/flt2dec/strategy/grisu.rs:74:test_to_exact_fixed_str # uses an item that is n/a
+n/a           num/i32.rs:3:test_arith_operation # needs more than 16 bits in usize
+n/a           num/int_log.rs:107:checked_ilog10 # needs the mathematical functions of std
+n/a           num/int_log.rs:11:checked_ilog # needs the mathematical functions of std
+n/a           num/int_log.rs:52:checked_ilog2 # needs the mathematical functions of std
+n/a           num/mod.rs:155:test_can_not_overflow # needs an allocator
+n/a           num/nan.rs:1:test_nan # needs an allocator
+n/a           num/uint_macros.rs:505:test_lots_of_extract_deposit # needs an allocator
+n/a           num/wrapping.rs:76:wrapping_int_api # non-exhaustive patterns: type `()` is non-empty E0004
+pass,reject   num::bignum::test_add #  # a pointer for code outside the program
+pass,reject   num::bignum::test_add_overflow_1 #  # a pointer into two memories
+pass,reject   num::bignum::test_add_overflow_2 #  # a pointer into two memories
+pass,reject   num::bignum::test_add_small #  # a pointer for code outside the program
+pass,reject   num::bignum::test_add_small_overflow #  # a pointer into two memories
+pass,reject   num::bignum::test_bit_length #  # a pointer into two memories
+pass,reject   num::bignum::test_bit_length_big #  # a pointer into two memories
+pass,reject   num::bignum::test_div_rem_small #  # a pointer for code outside the program
+pass,reject   num::bignum::test_from_u64_overflow #  # a pointer into two memories
+pass,reject   num::bignum::test_get_bit #  # a pointer into two memories
+pass,reject   num::bignum::test_get_bit_out_of_range #  # a pointer into two memories
+pass,reject   num::bignum::test_is_zero #  # a pointer into two memories
+pass,reject   num::bignum::test_mul_digits #  # a pointer for code outside the program
+pass,reject   num::bignum::test_mul_digits_overflow_1 #  # a pointer into two memories
+pass,reject   num::bignum::test_mul_digits_overflow_2 #  # a pointer into two memories
+pass,reject   num::bignum::test_mul_pow2 #  # a pointer for code outside the program
+pass,reject   num::bignum::test_mul_pow2_overflow_1 #  # a pointer into two memories
+pass,reject   num::bignum::test_mul_pow2_overflow_2 #  # a pointer into two memories
+pass,reject   num::bignum::test_mul_pow5 #  # a pointer for code outside the program
+pass,reject   num::bignum::test_mul_pow5_overflow_1 #  # a pointer into two memories
+pass,reject   num::bignum::test_mul_pow5_overflow_2 #  # a pointer into two memories
+pass,reject   num::bignum::test_mul_small #  # a pointer for code outside the program
+pass,reject   num::bignum::test_mul_small_overflow #  # a pointer into two memories
+pass,reject   num::bignum::test_ord #  # a pointer into two memories
+pass,reject   num::bignum::test_sub #  # a pointer for code outside the program
+pass,reject   num::bignum::test_sub_underflow_1 #  # a pointer into two memories
+pass,reject   num::bignum::test_sub_underflow_2 #  # a pointer into two memories
+pass,reject   num::carryless_mul::carrying_carryless_mul #  # a frame too large for the stack
+pass,pass     num::carryless_mul::carryless_mul_u128
+pass,pass     num::carryless_mul::carryless_mul_u16
+pass,pass     num::carryless_mul::carryless_mul_u32
+pass,pass     num::carryless_mul::carryless_mul_u64
+pass,pass     num::carryless_mul::carryless_mul_u8
+pass,reject   num::carryless_mul::widening_carryless_mul #  # a frame too large for the stack
+pass,reject   num::complex::complex_addition #  # no runtime function for an operation
+pass,reject   num::complex::complex_conjugate #  # no runtime function for an operation
+pass,pass     num::complex::complex_default
+pass,reject   num::complex::complex_negation #  # no runtime function for an operation
+pass,reject   num::complex::complex_subtraction #  # no runtime function for an operation
+pass,pass     num::const_from::from
+pass,reject   num::dec2flt::decimal::check_fast_path_f16 #  # no runtime function for an operation
+pass,pass     num::dec2flt::decimal::check_fast_path_f32
+pass,reject   num::dec2flt::decimal::check_fast_path_f64 #  # no runtime function for an operation
+pass,reject   num::dec2flt::decimal_seq::test_parse #  # a pointer into two memories
+pass,reject   num::dec2flt::decimal_seq::test_trim #  # a pointer into two memories
+reject,reject num::dec2flt::exponentiated_dot # no runtime function for an operation # a pointer into two memories
+pass,pass     num::dec2flt::float::test_f16_consts
+reject,reject num::dec2flt::float::test_f16_integer_decode # no runtime function for an operation # no runtime function for an operation
+pass,pass     num::dec2flt::float::test_f32_consts
+reject,reject num::dec2flt::float::test_f32_integer_decode # no runtime function for an operation # no runtime function for an operation
+pass,pass     num::dec2flt::float::test_f64_consts
+reject,reject num::dec2flt::float::test_f64_integer_decode # undefined ldexp # undefined ldexp
+reject,reject num::dec2flt::inf # no runtime function for an operation # a pointer into two memories
+pass,reject   num::dec2flt::lemire::compute_float_f16_rounding #  # a pointer into two memories
+pass,reject   num::dec2flt::lemire::compute_float_f32_rounding #  # a pointer into two memories
+pass,reject   num::dec2flt::lemire::compute_float_f64_rounding #  # a pointer into two memories
+reject,reject num::dec2flt::lonely_dot # no runtime function for an operation # a pointer into two memories
+pass,reject   num::dec2flt::lonely_sign #  # a pointer into two memories
+reject,reject num::dec2flt::nan # no runtime function for an operation # a pointer into two memories
+reject,reject num::dec2flt::parse::issue31109 # no runtime function for an operation # a pointer into two memories
+reject,reject num::dec2flt::parse::issue31407 # no runtime function for an operation # a pointer into two memories
+reject,reject num::dec2flt::parse::many_digits # no runtime function for an operation # a pointer into two memories
+reject,reject num::dec2flt::parse::missing_pieces # needs more stack than there is # a pointer into two memories
+reject,reject num::dec2flt::parse::regression # no runtime function for an operation # a pointer into two memories
+reject,reject num::dec2flt::whitespace # no runtime function for an operation # a pointer into two memories
+pass,reject   num::float_conversions::cast_widen_narrow #  # no runtime function for an operation
+pass,reject   num::float_conversions::checked_exact_power_of_two_bounds #  # no runtime function for an operation
+pass,reject   num::float_conversions::checked_signed_boundaries #  # no runtime function for an operation
+pass,reject   num::float_conversions::checked_truncates_then_bounds #  # no runtime function for an operation
+pass,reject   num::float_conversions::f128_checked_fractional #  # no runtime function for an operation
+pass,reject   num::float_conversions::f16_checked_fractional #  # no runtime function for an operation
+pass,reject   num::float_conversions::f16_into_wide_int_accepts_all_finite #  # no runtime function for an operation
+pass,reject   num::float_conversions::saturating_basics #  # no runtime function for an operation
+pass,reject   num::float_conversions::strict_matches_checked #  # no runtime function for an operation
+pass,reject   num::float_conversions::strict_panics_on_nan #  # no runtime function for an operation
+pass,reject   num::float_conversions::strict_panics_on_overflow #  # no runtime function for an operation
+reject,reject num::float_ieee754_flt2dec_dec2flt::infinity_from_str::test_f16 # no runtime function for an operation # a pointer into two memories
+pass,reject   num::float_ieee754_flt2dec_dec2flt::infinity_from_str::test_f32 #  # a pointer into two memories
+reject,reject num::float_ieee754_flt2dec_dec2flt::infinity_from_str::test_f64 # no runtime function for an operation # a pointer into two memories
+reject,reject num::float_ieee754_flt2dec_dec2flt::qnan_from_str::test_f16 # no runtime function for an operation # a pointer into two memories
+pass,reject   num::float_ieee754_flt2dec_dec2flt::qnan_from_str::test_f32 #  # a pointer into two memories
+reject,reject num::float_ieee754_flt2dec_dec2flt::qnan_from_str::test_f64 # no runtime function for an operation # a pointer into two memories
+pass,pass     num::float_iter_sum_identity::f32_own
+pass,pass     num::float_iter_sum_identity::f32_ref
+pass,reject   num::float_iter_sum_identity::f64_own #  # no runtime function for an operation
+pass,reject   num::float_iter_sum_identity::f64_ref #  # no runtime function for an operation
+pass,pass     num::floats::abs::const_::test_f128
+pass,pass     num::floats::abs::const_::test_f16
+pass,pass     num::floats::abs::const_::test_f32
+pass,pass     num::floats::abs::const_::test_f64
+pass,reject   num::floats::abs::test_f16 #  # a pointer into two memories
+pass,reject   num::floats::abs::test_f32 #  # a pointer into two memories
+pass,reject   num::floats::abs::test_f64 #  # a pointer into two memories
+pass,reject   num::floats::clamp_max_is_nan::test_f16 #  # a pointer into two memories
+pass,reject   num::floats::clamp_max_is_nan::test_f32 #  # a pointer into two memories
+pass,reject   num::floats::clamp_max_is_nan::test_f64 #  # a pointer into two memories
+pass,reject   num::floats::clamp_min_greater_than_max::test_f16 #  # a pointer into two memories
+pass,reject   num::floats::clamp_min_greater_than_max::test_f32 #  # a pointer into two memories
+pass,reject   num::floats::clamp_min_greater_than_max::test_f64 #  # a pointer into two memories
+pass,reject   num::floats::clamp_min_is_nan::test_f16 #  # a pointer into two memories
+pass,reject   num::floats::clamp_min_is_nan::test_f32 #  # a pointer into two memories
+pass,reject   num::floats::clamp_min_is_nan::test_f64 #  # a pointer into two memories
+pass,reject   num::floats::clamp_to_max_is_nan::test_f16 #  # a pointer into two memories
+pass,reject   num::floats::clamp_to_max_is_nan::test_f32 #  # a pointer into two memories
+pass,reject   num::floats::clamp_to_max_is_nan::test_f64 #  # a pointer into two memories
+pass,reject   num::floats::clamp_to_min_greater_than_max::test_f16 #  # a pointer into two memories
+pass,reject   num::floats::clamp_to_min_greater_than_max::test_f32 #  # a pointer into two memories
+pass,reject   num::floats::clamp_to_min_greater_than_max::test_f64 #  # a pointer into two memories
+pass,reject   num::floats::clamp_to_min_is_nan::test_f16 #  # a pointer into two memories
+pass,reject   num::floats::clamp_to_min_is_nan::test_f32 #  # a pointer into two memories
+pass,reject   num::floats::clamp_to_min_is_nan::test_f64 #  # a pointer into two memories
+pass,pass     num::floats::classify::const_::test_f128
+pass,pass     num::floats::classify::const_::test_f16
+pass,pass     num::floats::classify::const_::test_f32
+pass,pass     num::floats::classify::const_::test_f64
+pass,pass     num::floats::classify::test_f128
+pass,pass     num::floats::classify::test_f16
+pass,pass     num::floats::classify::test_f32
+pass,pass     num::floats::classify::test_f64
+pass,pass     num::floats::copysign::const_::test_f128
+pass,pass     num::floats::copysign::const_::test_f16
+pass,pass     num::floats::copysign::const_::test_f32
+pass,pass     num::floats::copysign::const_::test_f64
+pass,reject   num::floats::copysign::test_f16 #  # a pointer into two memories
+pass,reject   num::floats::copysign::test_f32 #  # a pointer into two memories
+pass,reject   num::floats::copysign::test_f64 #  # a pointer into two memories
+pass,pass     num::floats::from::const_::test_f128
+pass,pass     num::floats::from::const_::test_f16
+pass,pass     num::floats::from::const_::test_f32
+pass,pass     num::floats::from::const_::test_f64
+pass,reject   num::floats::from::test_f128 #  # a pointer into two memories
+pass,reject   num::floats::from::test_f16 #  # a pointer into two memories
+pass,reject   num::floats::from::test_f32 #  # a pointer into two memories
+pass,reject   num::floats::from::test_f64 #  # a pointer into two memories
+pass,pass     num::floats::from_u16_i16::const_::test_f128
+pass,pass     num::floats::from_u16_i16::const_::test_f32
+pass,pass     num::floats::from_u16_i16::const_::test_f64
+pass,reject   num::floats::from_u16_i16::test_f128 #  # a pointer into two memories
+pass,reject   num::floats::from_u16_i16::test_f32 #  # a pointer into two memories
+pass,reject   num::floats::from_u16_i16::test_f64 #  # a pointer into two memories
+pass,pass     num::floats::from_u32_i32::const_::test_f128
+pass,pass     num::floats::from_u32_i32::const_::test_f64
+pass,reject   num::floats::from_u32_i32::test_f128 #  # a pointer into two memories
+pass,reject   num::floats::from_u32_i32::test_f64 #  # a pointer into two memories
+pass,pass     num::floats::from_u64_i64::const_::test_f128
+pass,reject   num::floats::from_u64_i64::test_f128 #  # a pointer into two memories
+pass,pass     num::floats::infinity::const_::test_f128
+pass,pass     num::floats::infinity::const_::test_f16
+pass,pass     num::floats::infinity::const_::test_f32
+pass,pass     num::floats::infinity::const_::test_f64
+pass,reject   num::floats::infinity::test_f128 #  # no runtime function for an operation
+pass,reject   num::floats::infinity::test_f16 #  # no runtime function for an operation
+pass,pass     num::floats::infinity::test_f32
+pass,reject   num::floats::infinity::test_f64 #  # no runtime function for an operation
+pass,pass     num::floats::is_finite::const_::test_f128
+pass,pass     num::floats::is_finite::const_::test_f16
+pass,pass     num::floats::is_finite::const_::test_f32
+pass,pass     num::floats::is_finite::const_::test_f64
+pass,reject   num::floats::is_finite::test_f128 #  # no runtime function for an operation
+pass,reject   num::floats::is_finite::test_f16 #  # no runtime function for an operation
+pass,pass     num::floats::is_finite::test_f32
+pass,reject   num::floats::is_finite::test_f64 #  # no runtime function for an operation
+pass,pass     num::floats::is_infinite::const_::test_f128
+pass,pass     num::floats::is_infinite::const_::test_f16
+pass,pass     num::floats::is_infinite::const_::test_f32
+pass,pass     num::floats::is_infinite::const_::test_f64
+pass,reject   num::floats::is_infinite::test_f128 #  # no runtime function for an operation
+pass,reject   num::floats::is_infinite::test_f16 #  # no runtime function for an operation
+pass,pass     num::floats::is_infinite::test_f32
+pass,reject   num::floats::is_infinite::test_f64 #  # no runtime function for an operation
+pass,pass     num::floats::is_nan::const_::test_f128
+pass,pass     num::floats::is_nan::const_::test_f16
+pass,pass     num::floats::is_nan::const_::test_f32
+pass,pass     num::floats::is_nan::const_::test_f64
+pass,reject   num::floats::is_nan::test_f128 #  # no runtime function for an operation
+pass,reject   num::floats::is_nan::test_f16 #  # no runtime function for an operation
+pass,pass     num::floats::is_nan::test_f32
+pass,reject   num::floats::is_nan::test_f64 #  # no runtime function for an operation
+pass,pass     num::floats::is_normal::const_::test_f128
+pass,pass     num::floats::is_normal::const_::test_f16
+pass,pass     num::floats::is_normal::const_::test_f32
+pass,pass     num::floats::is_normal::const_::test_f64
+pass,pass     num::floats::is_normal::test_f128
+pass,pass     num::floats::is_normal::test_f16
+pass,pass     num::floats::is_normal::test_f32
+pass,pass     num::floats::is_normal::test_f64
+pass,pass     num::floats::is_sign_negative::const_::test_f128
+pass,pass     num::floats::is_sign_negative::const_::test_f16
+pass,pass     num::floats::is_sign_negative::const_::test_f32
+pass,pass     num::floats::is_sign_negative::const_::test_f64
+pass,pass     num::floats::is_sign_negative::test_f128
+pass,pass     num::floats::is_sign_negative::test_f16
+pass,pass     num::floats::is_sign_negative::test_f32
+pass,pass     num::floats::is_sign_negative::test_f64
+pass,pass     num::floats::is_sign_positive::const_::test_f128
+pass,pass     num::floats::is_sign_positive::const_::test_f16
+pass,pass     num::floats::is_sign_positive::const_::test_f32
+pass,pass     num::floats::is_sign_positive::const_::test_f64
+pass,pass     num::floats::is_sign_positive::test_f128
+pass,pass     num::floats::is_sign_positive::test_f16
+pass,pass     num::floats::is_sign_positive::test_f32
+pass,pass     num::floats::is_sign_positive::test_f64
+pass,pass     num::floats::max::const_::test_f128
+pass,pass     num::floats::max::const_::test_f16
+pass,pass     num::floats::max::const_::test_f32
+pass,pass     num::floats::max::const_::test_f64
+reject,reject num::floats::max::test_f16 # no runtime function for an operation # a pointer into two memories
+pass,reject   num::floats::max::test_f32 #  # a pointer into two memories
+reject,reject num::floats::max::test_f64 # no runtime function for an operation # a pointer into two memories
+pass,pass     num::floats::max_exact_integer_constant::const_::test_f128
+pass,pass     num::floats::max_exact_integer_constant::const_::test_f16
+pass,pass     num::floats::max_exact_integer_constant::const_::test_f32
+pass,pass     num::floats::max_exact_integer_constant::const_::test_f64
+pass,reject   num::floats::max_exact_integer_constant::test_f128 #  # a pointer into two memories
+pass,reject   num::floats::max_exact_integer_constant::test_f16 #  # a pointer into two memories
+pass,reject   num::floats::max_exact_integer_constant::test_f32 #  # a pointer into two memories
+pass,reject   num::floats::max_exact_integer_constant::test_f64 #  # a pointer into two memories
+pass,pass     num::floats::maximum::const_::test_f128
+pass,pass     num::floats::maximum::const_::test_f16
+pass,pass     num::floats::maximum::const_::test_f32
+pass,pass     num::floats::maximum::const_::test_f64
+pass,reject   num::floats::maximum::test_f16 #  # a pointer into two memories
+pass,reject   num::floats::maximum::test_f32 #  # a pointer into two memories
+pass,reject   num::floats::maximum::test_f64 #  # a pointer into two memories
+pass,pass     num::floats::midpoint::const_::test_f128
+pass,pass     num::floats::midpoint::const_::test_f16
+pass,pass     num::floats::midpoint::const_::test_f32
+pass,pass     num::floats::midpoint::const_::test_f64
+pass,reject   num::floats::midpoint::test_f16 #  # a pointer into two memories
+pass,reject   num::floats::midpoint::test_f32 #  # a pointer into two memories
+pass,reject   num::floats::midpoint::test_f64 #  # a pointer into two memories
+pass,pass     num::floats::min::const_::test_f128
+pass,pass     num::floats::min::const_::test_f16
+pass,pass     num::floats::min::const_::test_f32
+pass,pass     num::floats::min::const_::test_f64
+reject,reject num::floats::min::test_f16 # no runtime function for an operation # a pointer into two memories
+pass,reject   num::floats::min::test_f32 #  # a pointer into two memories
+reject,reject num::floats::min::test_f64 # no runtime function for an operation # a pointer into two memories
+pass,pass     num::floats::min_exact_integer_constant::const_::test_f128
+pass,pass     num::floats::min_exact_integer_constant::const_::test_f16
+pass,pass     num::floats::min_exact_integer_constant::const_::test_f32
+pass,pass     num::floats::min_exact_integer_constant::const_::test_f64
+pass,reject   num::floats::min_exact_integer_constant::test_f128 #  # a pointer into two memories
+pass,reject   num::floats::min_exact_integer_constant::test_f16 #  # a pointer into two memories
+pass,reject   num::floats::min_exact_integer_constant::test_f32 #  # a pointer into two memories
+pass,reject   num::floats::min_exact_integer_constant::test_f64 #  # a pointer into two memories
+pass,pass     num::floats::minimum::const_::test_f128
+pass,pass     num::floats::minimum::const_::test_f16
+pass,pass     num::floats::minimum::const_::test_f32
+pass,pass     num::floats::minimum::const_::test_f64
+pass,reject   num::floats::minimum::test_f16 #  # a pointer into two memories
+pass,reject   num::floats::minimum::test_f32 #  # a pointer into two memories
+pass,reject   num::floats::minimum::test_f64 #  # a pointer into two memories
+pass,pass     num::floats::nan::const_::test_f128
+pass,pass     num::floats::nan::const_::test_f16
+pass,pass     num::floats::nan::const_::test_f32
+pass,pass     num::floats::nan::const_::test_f64
+pass,reject   num::floats::nan::test_f128 #  # no runtime function for an operation
+pass,reject   num::floats::nan::test_f16 #  # no runtime function for an operation
+pass,pass     num::floats::nan::test_f32
+pass,reject   num::floats::nan::test_f64 #  # no runtime function for an operation
+pass,pass     num::floats::neg_infinity::const_::test_f128
+pass,pass     num::floats::neg_infinity::const_::test_f16
+pass,pass     num::floats::neg_infinity::const_::test_f32
+pass,pass     num::floats::neg_infinity::const_::test_f64
+pass,reject   num::floats::neg_infinity::test_f128 #  # no runtime function for an operation
+pass,reject   num::floats::neg_infinity::test_f16 #  # no runtime function for an operation
+pass,pass     num::floats::neg_infinity::test_f32
+pass,reject   num::floats::neg_infinity::test_f64 #  # no runtime function for an operation
+pass,pass     num::floats::neg_zero::const_::test_f128
+pass,pass     num::floats::neg_zero::const_::test_f16
+pass,pass     num::floats::neg_zero::const_::test_f32
+pass,pass     num::floats::neg_zero::const_::test_f64
+pass,reject   num::floats::neg_zero::test_f128 #  # a pointer into two memories
+pass,reject   num::floats::neg_zero::test_f16 #  # a pointer into two memories
+pass,reject   num::floats::neg_zero::test_f32 #  # a pointer into two memories
+pass,reject   num::floats::neg_zero::test_f64 #  # a pointer into two memories
+pass,pass     num::floats::next_down::const_::test_f128
+pass,pass     num::floats::next_down::const_::test_f16
+pass,pass     num::floats::next_down::const_::test_f32
+pass,pass     num::floats::next_down::const_::test_f64
+pass,reject   num::floats::next_down::test_f128 #  # a pointer into two memories
+pass,reject   num::floats::next_down::test_f16 #  # a pointer into two memories
+pass,reject   num::floats::next_down::test_f32 #  # a pointer into two memories
+pass,reject   num::floats::next_down::test_f64 #  # a pointer into two memories
+pass,pass     num::floats::next_up::const_::test_f128
+pass,pass     num::floats::next_up::const_::test_f16
+pass,pass     num::floats::next_up::const_::test_f32
+pass,pass     num::floats::next_up::const_::test_f64
+pass,reject   num::floats::next_up::test_f128 #  # a pointer into two memories
+pass,reject   num::floats::next_up::test_f16 #  # a pointer into two memories
+pass,reject   num::floats::next_up::test_f32 #  # a pointer into two memories
+pass,reject   num::floats::next_up::test_f64 #  # a pointer into two memories
+pass,pass     num::floats::num::const_::test_f128
+pass,pass     num::floats::num::const_::test_f16
+pass,pass     num::floats::num::const_::test_f32
+pass,pass     num::floats::num::const_::test_f64
+pass,reject   num::floats::num::test_f128 #  # a pointer into two memories
+pass,reject   num::floats::num::test_f16 #  # a pointer into two memories
+pass,reject   num::floats::num::test_f32 #  # a pointer into two memories
+pass,reject   num::floats::num::test_f64 #  # a pointer into two memories
+pass,pass     num::floats::num_rem::const_::test_f128
+pass,pass     num::floats::num_rem::const_::test_f16
+pass,pass     num::floats::num_rem::const_::test_f32
+pass,pass     num::floats::num_rem::const_::test_f64
+pass,reject   num::floats::num_rem::test_f16 #  # a pointer into two memories
+pass,reject   num::floats::num_rem::test_f32 #  # a pointer into two memories
+pass,reject   num::floats::num_rem::test_f64 #  # a pointer into two memories
+pass,pass     num::floats::one::const_::test_f128
+pass,pass     num::floats::one::const_::test_f16
+pass,pass     num::floats::one::const_::test_f32
+pass,pass     num::floats::one::const_::test_f64
+pass,reject   num::floats::one::test_f128 #  # a pointer into two memories
+pass,reject   num::floats::one::test_f16 #  # a pointer into two memories
+pass,reject   num::floats::one::test_f32 #  # a pointer into two memories
+pass,reject   num::floats::one::test_f64 #  # a pointer into two memories
+pass,pass     num::floats::recip::const_::test_f128
+pass,pass     num::floats::recip::const_::test_f16
+pass,pass     num::floats::recip::const_::test_f32
+pass,pass     num::floats::recip::const_::test_f64
+pass,reject   num::floats::recip::test_f16 #  # a pointer into two memories
+pass,reject   num::floats::recip::test_f32 #  # a pointer into two memories
+pass,reject   num::floats::recip::test_f64 #  # a pointer into two memories
+pass,pass     num::floats::signum::const_::test_f128
+pass,pass     num::floats::signum::const_::test_f16
+pass,pass     num::floats::signum::const_::test_f32
+pass,pass     num::floats::signum::const_::test_f64
+pass,reject   num::floats::signum::test_f16 #  # a pointer into two memories
+pass,reject   num::floats::signum::test_f32 #  # a pointer into two memories
+pass,reject   num::floats::signum::test_f64 #  # a pointer into two memories
+pass,pass     num::floats::to_algebraic::const_::test_f128
+pass,pass     num::floats::to_algebraic::const_::test_f16
+pass,pass     num::floats::to_algebraic::const_::test_f32
+pass,pass     num::floats::to_algebraic::const_::test_f64
+pass,reject   num::floats::to_algebraic::test_f128 #  # a pointer into two memories
+pass,reject   num::floats::to_algebraic::test_f16 #  # a pointer into two memories
+pass,reject   num::floats::to_algebraic::test_f32 #  # a pointer into two memories
+pass,reject   num::floats::to_algebraic::test_f64 #  # a pointer into two memories
+pass,pass     num::floats::to_bits_conv::const_::test_f128
+pass,pass     num::floats::to_bits_conv::const_::test_f16
+pass,pass     num::floats::to_bits_conv::const_::test_f32
+pass,pass     num::floats::to_bits_conv::const_::test_f64
+pass,reject   num::floats::to_bits_conv::test_f128 #  # a pointer into two memories
+pass,reject   num::floats::to_bits_conv::test_f16 #  # a pointer into two memories
+pass,reject   num::floats::to_bits_conv::test_f32 #  # a pointer into two memories
+pass,reject   num::floats::to_bits_conv::test_f64 #  # a pointer into two memories
+pass,pass     num::floats::to_degrees::const_::test_f128
+pass,pass     num::floats::to_degrees::const_::test_f16
+pass,pass     num::floats::to_degrees::const_::test_f32
+pass,pass     num::floats::to_degrees::const_::test_f64
+pass,reject   num::floats::to_degrees::test_f128 #  # a pointer into two memories
+pass,reject   num::floats::to_degrees::test_f16 #  # a pointer into two memories
+pass,reject   num::floats::to_degrees::test_f32 #  # a pointer into two memories
+pass,reject   num::floats::to_degrees::test_f64 #  # a pointer into two memories
+pass,pass     num::floats::to_radians::const_::test_f128
+pass,pass     num::floats::to_radians::const_::test_f16
+pass,pass     num::floats::to_radians::const_::test_f32
+pass,pass     num::floats::to_radians::const_::test_f64
+pass,reject   num::floats::to_radians::test_f128 #  # a pointer into two memories
+pass,reject   num::floats::to_radians::test_f16 #  # a pointer into two memories
+pass,reject   num::floats::to_radians::test_f32 #  # a pointer into two memories
+pass,reject   num::floats::to_radians::test_f64 #  # a pointer into two memories
+pass,pass     num::floats::total_cmp::const_::test_f128
+pass,pass     num::floats::total_cmp::const_::test_f16
+pass,pass     num::floats::total_cmp::const_::test_f32
+pass,pass     num::floats::total_cmp::const_::test_f64
+pass,pass     num::floats::total_cmp::test_f16
+pass,pass     num::floats::total_cmp::test_f32
+pass,pass     num::floats::total_cmp::test_f64
+pass,pass     num::floats::total_cmp_s_nan::test_f16
+pass,pass     num::floats::total_cmp_s_nan::test_f32
+pass,pass     num::floats::total_cmp_s_nan::test_f64
+pass,pass     num::floats::zero::const_::test_f128
+pass,pass     num::floats::zero::const_::test_f16
+pass,pass     num::floats::zero::const_::test_f32
+pass,pass     num::floats::zero::const_::test_f64
+pass,reject   num::floats::zero::test_f128 #  # a pointer into two memories
+pass,reject   num::floats::zero::test_f16 #  # a pointer into two memories
+pass,reject   num::floats::zero::test_f32 #  # a pointer into two memories
+pass,reject   num::floats::zero::test_f64 #  # a pointer into two memories
+reject,reject num::flt2dec::strategy::dragon::shortest_sanity_test # a pointer into two memories # a pointer into two memories
+pass,reject   num::flt2dec::strategy::dragon::test_mul_pow10 #  # a pointer into two memories
+reject,reject num::flt2dec::strategy::grisu::shortest_sanity_test # a pointer into two memories # a pointer into two memories
+pass,reject   num::flt2dec::strategy::grisu::test_cached_power #  # a pointer into two memories
+pass,pass     num::flt2dec::strategy::grisu::test_max_pow10_no_more_than
+pass,reject   num::from_ascii_bytes_radix_panic #  # a pointer into two memories
+pass,reject   num::from_str_issue7588 #  # a pointer into two memories
+pass,pass     num::i128::test_abs
+pass,pass     num::i128::test_be
+pass,pass     num::i128::test_bitwise_operators
+pass,pass     num::i128::test_borrowing_sub
+pass,pass     num::i128::test_carrying_add
+pass,reject   num::i128::test_carrying_mul #  # a frame too large for the stack
+pass,reject   num::i128::test_carrying_mul_add #  # a frame too large for the stack
+pass,reject   num::i128::test_checked_next_multiple_of #  # needs more stack than there is
+pass,pass     num::i128::test_count_ones
+pass,pass     num::i128::test_count_zeros
+pass,reject   num::i128::test_div_ceil #  # needs more stack than there is
+pass,pass     num::i128::test_div_exact
+pass,reject   num::i128::test_div_floor #  # needs more stack than there is
+pass,reject   num::i128::test_from_str #  # a pointer into two memories
+pass,reject   num::i128::test_from_str_radix #  # a pointer into two memories
+pass,pass     num::i128::test_highest_one
+pass,pass     num::i128::test_is_negative
+pass,pass     num::i128::test_is_positive
+pass,pass     num::i128::test_isolate_highest_one
+pass,pass     num::i128::test_isolate_lowest_one
+pass,pass     num::i128::test_le
+pass,pass     num::i128::test_leading_trailing_ones
+pass,pass     num::i128::test_lowest_one
+pass,pass     num::i128::test_midpoint
+pass,reject   num::i128::test_next_multiple_of #  # needs more stack than there is
+pass,reject   num::i128::test_num #  # needs more stack than there is
+pass,pass     num::i128::test_overflows
+pass,reject   num::i128::test_pow #  # needs more stack than there is
+pass,pass     num::i128::test_rem_euclid
+pass,pass     num::i128::test_rotate
+pass,pass     num::i128::test_saturating_abs
+pass,pass     num::i128::test_saturating_neg
+pass,pass     num::i128::test_signed_checked_div
+pass,pass     num::i128::test_signum
+pass,pass     num::i128::test_swap_bytes
+pass,pass     num::i128::test_unbounded_shl
+pass,pass     num::i128::test_unbounded_shr
+pass,pass     num::i16::test_abs
+pass,pass     num::i16::test_be
+pass,pass     num::i16::test_bitwise_operators
+pass,pass     num::i16::test_borrowing_sub
+pass,pass     num::i16::test_carrying_add
+pass,pass     num::i16::test_carrying_mul
+pass,pass     num::i16::test_carrying_mul_add
+pass,pass     num::i16::test_checked_next_multiple_of
+pass,pass     num::i16::test_count_ones
+pass,pass     num::i16::test_count_zeros
+pass,pass     num::i16::test_div_ceil
+pass,pass     num::i16::test_div_exact
+pass,pass     num::i16::test_div_floor
+pass,reject   num::i16::test_from_str #  # a pointer into two memories
+pass,reject   num::i16::test_from_str_radix #  # a pointer into two memories
+pass,pass     num::i16::test_highest_one
+pass,pass     num::i16::test_is_negative
+pass,pass     num::i16::test_is_positive
+pass,pass     num::i16::test_isolate_highest_one
+pass,pass     num::i16::test_isolate_lowest_one
+pass,pass     num::i16::test_le
+pass,pass     num::i16::test_leading_trailing_ones
+pass,pass     num::i16::test_lowest_one
+pass,pass     num::i16::test_midpoint
+pass,pass     num::i16::test_next_multiple_of
+pass,pass     num::i16::test_num
+pass,pass     num::i16::test_overflows
+pass,pass     num::i16::test_pow
+pass,pass     num::i16::test_rem_euclid
+pass,pass     num::i16::test_rotate
+pass,pass     num::i16::test_saturating_abs
+pass,pass     num::i16::test_saturating_neg
+pass,pass     num::i16::test_signed_checked_div
+pass,pass     num::i16::test_signum
+pass,pass     num::i16::test_swap_bytes
+pass,pass     num::i16::test_unbounded_shl
+pass,pass     num::i16::test_unbounded_shr
+pass,pass     num::i32::test_abs
+pass,pass     num::i32::test_be
+pass,pass     num::i32::test_bitwise_operators
+pass,pass     num::i32::test_borrowing_sub
+pass,pass     num::i32::test_carrying_add
+pass,pass     num::i32::test_carrying_mul
+pass,pass     num::i32::test_carrying_mul_add
+pass,pass     num::i32::test_checked_next_multiple_of
+pass,pass     num::i32::test_count_ones
+pass,pass     num::i32::test_count_zeros
+pass,pass     num::i32::test_div_ceil
+pass,pass     num::i32::test_div_exact
+pass,pass     num::i32::test_div_floor
+pass,reject   num::i32::test_from_str #  # a pointer into two memories
+pass,reject   num::i32::test_from_str_radix #  # a pointer into two memories
+pass,pass     num::i32::test_highest_one
+pass,pass     num::i32::test_is_negative
+pass,pass     num::i32::test_is_positive
+pass,pass     num::i32::test_isolate_highest_one
+pass,pass     num::i32::test_isolate_lowest_one
+pass,pass     num::i32::test_le
+pass,pass     num::i32::test_leading_trailing_ones
+pass,pass     num::i32::test_lowest_one
+pass,pass     num::i32::test_midpoint
+pass,pass     num::i32::test_next_multiple_of
+pass,pass     num::i32::test_num
+pass,pass     num::i32::test_overflows
+pass,pass     num::i32::test_pow
+pass,pass     num::i32::test_rem_euclid
+pass,pass     num::i32::test_rotate
+pass,pass     num::i32::test_saturating_abs
+pass,pass     num::i32::test_saturating_neg
+pass,pass     num::i32::test_signed_checked_div
+pass,pass     num::i32::test_signum
+pass,pass     num::i32::test_swap_bytes
+pass,pass     num::i32::test_unbounded_shl
+pass,pass     num::i32::test_unbounded_shr
+pass,pass     num::i64::test_abs
+pass,pass     num::i64::test_be
+pass,pass     num::i64::test_bitwise_operators
+pass,pass     num::i64::test_borrowing_sub
+pass,pass     num::i64::test_carrying_add
+pass,reject   num::i64::test_carrying_mul #  # needs more stack than there is
+pass,pass     num::i64::test_carrying_mul_add
+pass,pass     num::i64::test_checked_next_multiple_of
+pass,pass     num::i64::test_count_ones
+pass,pass     num::i64::test_count_zeros
+pass,pass     num::i64::test_div_ceil
+pass,pass     num::i64::test_div_exact
+pass,pass     num::i64::test_div_floor
+pass,reject   num::i64::test_from_str #  # a pointer into two memories
+pass,reject   num::i64::test_from_str_radix #  # a pointer into two memories
+pass,pass     num::i64::test_highest_one
+pass,pass     num::i64::test_is_negative
+pass,pass     num::i64::test_is_positive
+pass,pass     num::i64::test_isolate_highest_one
+pass,pass     num::i64::test_isolate_lowest_one
+pass,pass     num::i64::test_le
+pass,pass     num::i64::test_leading_trailing_ones
+pass,pass     num::i64::test_lowest_one
+pass,pass     num::i64::test_midpoint
+pass,pass     num::i64::test_next_multiple_of
+pass,pass     num::i64::test_num
+pass,pass     num::i64::test_overflows
+pass,pass     num::i64::test_pow
+pass,pass     num::i64::test_rem_euclid
+pass,pass     num::i64::test_rotate
+pass,pass     num::i64::test_saturating_abs
+pass,pass     num::i64::test_saturating_neg
+pass,pass     num::i64::test_signed_checked_div
+pass,pass     num::i64::test_signum
+pass,pass     num::i64::test_swap_bytes
+pass,pass     num::i64::test_unbounded_shl
+pass,pass     num::i64::test_unbounded_shr
+pass,pass     num::i8::test_abs
+pass,pass     num::i8::test_be
+pass,pass     num::i8::test_bitwise_operators
+pass,pass     num::i8::test_borrowing_sub
+pass,pass     num::i8::test_carrying_add
+pass,pass     num::i8::test_carrying_mul
+pass,pass     num::i8::test_carrying_mul_add
+pass,pass     num::i8::test_checked_next_multiple_of
+pass,pass     num::i8::test_count_ones
+pass,pass     num::i8::test_count_zeros
+pass,pass     num::i8::test_div_ceil
+pass,pass     num::i8::test_div_exact
+pass,pass     num::i8::test_div_floor
+pass,reject   num::i8::test_from_str #  # a pointer into two memories
+pass,reject   num::i8::test_from_str_radix #  # a pointer into two memories
+pass,pass     num::i8::test_highest_one
+pass,pass     num::i8::test_is_negative
+pass,pass     num::i8::test_is_positive
+pass,pass     num::i8::test_isolate_highest_one
+pass,pass     num::i8::test_isolate_lowest_one
+pass,pass     num::i8::test_le
+pass,pass     num::i8::test_leading_trailing_ones
+pass,pass     num::i8::test_lowest_one
+pass,pass     num::i8::test_midpoint
+pass,pass     num::i8::test_next_multiple_of
+pass,pass     num::i8::test_num
+pass,pass     num::i8::test_overflows
+pass,pass     num::i8::test_pow
+pass,pass     num::i8::test_rem_euclid
+pass,pass     num::i8::test_rotate
+pass,pass     num::i8::test_saturating_abs
+pass,pass     num::i8::test_saturating_neg
+pass,pass     num::i8::test_signed_checked_div
+pass,pass     num::i8::test_signum
+pass,pass     num::i8::test_swap_bytes
+pass,pass     num::i8::test_unbounded_shl
+pass,pass     num::i8::test_unbounded_shr
+pass,pass     num::int_log::ilog0_of_1_panic
+pass,pass     num::int_log::ilog10_of_0_panic
+pass,reject   num::int_log::ilog10_u128 #  # needs more stack than there is
+pass,pass     num::int_log::ilog10_u16
+pass,pass     num::int_log::ilog10_u32
+pass,pass     num::int_log::ilog10_u64
+pass,pass     num::int_log::ilog10_u8
+pass,pass     num::int_log::ilog1_of_1_panic
+pass,pass     num::int_log::ilog2_of_0_panic
+pass,pass     num::int_log::ilog3_of_0_panic
+reject,reject num::int_sqrt::i128::isqrt # needs more stack than there is # a pointer into two memories
+reject,reject num::int_sqrt::i128::isqrt_extended # needs more stack than there is # a pointer into two memories
+pass,reject   num::int_sqrt::i16::isqrt #  # a pointer into two memories
+pass,reject   num::int_sqrt::i16::isqrt_extended #  # a pointer into two memories
+pass,reject   num::int_sqrt::i32::isqrt #  # a pointer into two memories
+pass,reject   num::int_sqrt::i32::isqrt_extended #  # a pointer into two memories
+pass,reject   num::int_sqrt::i64::isqrt #  # a pointer into two memories
+fail,reject   num::int_sqrt::i64::isqrt_extended # does not halt in 2.5 * 10^9 clocks # a pointer into two memories
+pass,reject   num::int_sqrt::i8::isqrt #  # a pointer into two memories
+pass,reject   num::int_sqrt::i8::isqrt_extended #  # a pointer into two memories
+reject,reject num::int_sqrt::u128::isqrt # needs more stack than there is # a pointer into two memories
+reject,reject num::int_sqrt::u128::isqrt_extended # needs more stack than there is # a pointer into two memories
+pass,reject   num::int_sqrt::u16::isqrt #  # a pointer into two memories
+pass,reject   num::int_sqrt::u16::isqrt_extended #  # a pointer into two memories
+pass,reject   num::int_sqrt::u32::isqrt #  # a pointer into two memories
+pass,reject   num::int_sqrt::u32::isqrt_extended #  # a pointer into two memories
+pass,reject   num::int_sqrt::u64::isqrt #  # a pointer into two memories
+fail,reject   num::int_sqrt::u64::isqrt_extended # does not halt in 2.5 * 10^9 clocks # a pointer into two memories
+pass,reject   num::int_sqrt::u8::isqrt #  # a pointer into two memories
+pass,reject   num::int_sqrt::u8::isqrt_extended #  # a pointer into two memories
+pass,pass     num::midpoint::midpoint_negative_expectation
+pass,pass     num::midpoint::midpoint_obvious_impl_i8
+pass,pass     num::midpoint::midpoint_obvious_impl_u8
+pass,pass     num::midpoint::midpoint_order_expectation_i8
+pass,pass     num::midpoint::midpoint_order_expectation_u8
+pass,pass     num::niche_types::test_new_from_extreme_is_some
+pass,pass     num::niche_types::test_new_from_zero_is_none
+pass,reject   num::ops::test_add_assign_defined #  # no runtime function for an operation
+pass,reject   num::ops::test_add_defined #  # no runtime function for an operation
+pass,pass     num::ops::test_bitand_assign_defined
+pass,pass     num::ops::test_bitand_defined
+pass,pass     num::ops::test_bitor_assign_defined
+pass,pass     num::ops::test_bitor_defined
+pass,pass     num::ops::test_bitxor_assign_defined
+pass,pass     num::ops::test_bitxor_defined
+pass,reject   num::ops::test_div_assign_defined #  # no runtime function for an operation
+pass,reject   num::ops::test_div_defined #  # no runtime function for an operation
+pass,reject   num::ops::test_mul_assign_defined #  # no runtime function for an operation
+pass,reject   num::ops::test_mul_defined #  # no runtime function for an operation
+pass,reject   num::ops::test_neg_defined #  # no runtime function for an operation
+pass,pass     num::ops::test_not_defined_bool
+pass,reject   num::ops::test_rem_assign_defined #  # no runtime function for an operation
+pass,reject   num::ops::test_rem_defined #  # no runtime function for an operation
+pass,reject   num::ops::test_shl_assign_defined #  # code does not fit in 64 KiB
+pass,reject   num::ops::test_shl_defined #  # code does not fit in 64 KiB
+pass,reject   num::ops::test_shr_assign_defined #  # code does not fit in 64 KiB
+pass,reject   num::ops::test_shr_defined #  # code does not fit in 64 KiB
+pass,reject   num::ops::test_sub_assign_defined #  # no runtime function for an operation
+pass,reject   num::ops::test_sub_defined #  # no runtime function for an operation
+pass,pass     num::test_booli128
+pass,pass     num::test_booli16
+pass,pass     num::test_booli32
+pass,pass     num::test_booli64
+pass,pass     num::test_booli8
+pass,pass     num::test_boolu128
+pass,pass     num::test_boolu16
+pass,pass     num::test_boolu32
+pass,pass     num::test_boolu64
+pass,pass     num::test_boolu8
+pass,reject   num::test_empty #  # a pointer into two memories
+pass,reject   num::test_f32f64 #  # no runtime function for an operation
+pass,pass     num::test_i16f32
+pass,reject   num::test_i16f64 #  # no runtime function for an operation
+pass,pass     num::test_i16i32
+pass,pass     num::test_i16i64
+pass,reject   num::test_i32f64 #  # no runtime function for an operation
+pass,pass     num::test_i32i64
+pass,pass     num::test_i8f32
+pass,reject   num::test_i8f64 #  # no runtime function for an operation
+pass,pass     num::test_i8i16
+pass,pass     num::test_i8i32
+pass,pass     num::test_i8i64
+pass,pass     num::test_i8isize
+pass,pass     num::test_infallible_try_from_int_error
+pass,reject   num::test_int_from_str_overflow #  # a pointer into two memories
+pass,reject   num::test_invalid #  # a pointer into two memories
+pass,reject   num::test_leading_plus #  # a pointer into two memories
+pass,reject   num::test_try_i128bool #  # a pointer into two memories
+pass,pass     num::test_try_i128i128
+pass,reject   num::test_try_i128i16 #  # a pointer into two memories
+pass,reject   num::test_try_i128i32 #  # a pointer into two memories
+pass,reject   num::test_try_i128i64 #  # a pointer into two memories
+pass,reject   num::test_try_i128i8 #  # a pointer into two memories
+pass,reject   num::test_try_i128isize #  # a pointer into two memories
+pass,reject   num::test_try_i128u128 #  # a pointer into two memories
+pass,reject   num::test_try_i128u16 #  # a pointer into two memories
+pass,reject   num::test_try_i128u32 #  # a pointer into two memories
+pass,reject   num::test_try_i128u64 #  # a pointer into two memories
+pass,reject   num::test_try_i128u8 #  # a pointer into two memories
+pass,reject   num::test_try_i128usize #  # a pointer into two memories
+pass,reject   num::test_try_i16bool #  # a pointer into two memories
+pass,pass     num::test_try_i16i128
+pass,pass     num::test_try_i16i16
+pass,pass     num::test_try_i16i32
+pass,pass     num::test_try_i16i64
+pass,reject   num::test_try_i16i8 #  # a pointer into two memories
+pass,pass     num::test_try_i16isize
+pass,reject   num::test_try_i16u128 #  # a pointer into two memories
+pass,reject   num::test_try_i16u16 #  # a pointer into two memories
+pass,reject   num::test_try_i16u32 #  # a pointer into two memories
+pass,reject   num::test_try_i16u64 #  # a pointer into two memories
+pass,reject   num::test_try_i16u8 #  # a pointer into two memories
+pass,reject   num::test_try_i16usize #  # a pointer into two memories
+pass,reject   num::test_try_i32bool #  # a pointer into two memories
+pass,pass     num::test_try_i32i128
+pass,reject   num::test_try_i32i16 #  # a pointer into two memories
+pass,pass     num::test_try_i32i32
+pass,pass     num::test_try_i32i64
+pass,reject   num::test_try_i32i8 #  # a pointer into two memories
+pass,reject   num::test_try_i32isize #  # a pointer into two memories
+pass,reject   num::test_try_i32u128 #  # a pointer into two memories
+pass,reject   num::test_try_i32u16 #  # a pointer into two memories
+pass,reject   num::test_try_i32u32 #  # a pointer into two memories
+pass,reject   num::test_try_i32u64 #  # a pointer into two memories
+pass,reject   num::test_try_i32u8 #  # a pointer into two memories
+pass,reject   num::test_try_i32usize #  # a pointer into two memories
+pass,reject   num::test_try_i64bool #  # a pointer into two memories
+pass,pass     num::test_try_i64i128
+pass,reject   num::test_try_i64i16 #  # a pointer into two memories
+pass,reject   num::test_try_i64i32 #  # a pointer into two memories
+pass,pass     num::test_try_i64i64
+pass,reject   num::test_try_i64i8 #  # a pointer into two memories
+pass,reject   num::test_try_i64isize #  # a pointer into two memories
+pass,reject   num::test_try_i64u128 #  # a pointer into two memories
+pass,reject   num::test_try_i64u16 #  # a pointer into two memories
+pass,reject   num::test_try_i64u32 #  # a pointer into two memories
+pass,reject   num::test_try_i64u64 #  # a pointer into two memories
+pass,reject   num::test_try_i64u8 #  # a pointer into two memories
+pass,reject   num::test_try_i64usize #  # a pointer into two memories
+pass,reject   num::test_try_i8bool #  # a pointer into two memories
+pass,pass     num::test_try_i8i128
+pass,pass     num::test_try_i8i16
+pass,pass     num::test_try_i8i32
+pass,pass     num::test_try_i8i64
+pass,pass     num::test_try_i8i8
+pass,pass     num::test_try_i8isize
+pass,reject   num::test_try_i8u128 #  # a pointer into two memories
+pass,reject   num::test_try_i8u16 #  # a pointer into two memories
+pass,reject   num::test_try_i8u32 #  # a pointer into two memories
+pass,reject   num::test_try_i8u64 #  # a pointer into two memories
+pass,reject   num::test_try_i8u8 #  # a pointer into two memories
+pass,reject   num::test_try_i8usize #  # a pointer into two memories
+pass,reject   num::test_try_isizei128 #  # a pointer into two memories
+pass,reject   num::test_try_isizei16 #  # a pointer into two memories
+pass,reject   num::test_try_isizei32 #  # a pointer into two memories
+pass,reject   num::test_try_isizei64 #  # a pointer into two memories
+pass,reject   num::test_try_isizei8 #  # a pointer into two memories
+pass,pass     num::test_try_isizeisize
+pass,reject   num::test_try_isizeu128 #  # a pointer into two memories
+pass,reject   num::test_try_isizeu16 #  # a pointer into two memories
+pass,reject   num::test_try_isizeu32 #  # a pointer into two memories
+pass,reject   num::test_try_isizeu64 #  # a pointer into two memories
+pass,reject   num::test_try_isizeu8 #  # a pointer into two memories
+pass,reject   num::test_try_isizeusize #  # a pointer into two memories
+pass,reject   num::test_try_u128bool #  # a pointer into two memories
+pass,reject   num::test_try_u128i128 #  # a pointer into two memories
+pass,reject   num::test_try_u128i16 #  # a pointer into two memories
+pass,reject   num::test_try_u128i32 #  # a pointer into two memories
+pass,reject   num::test_try_u128i64 #  # a pointer into two memories
+pass,reject   num::test_try_u128i8 #  # a pointer into two memories
+pass,reject   num::test_try_u128isize #  # a pointer into two memories
+pass,pass     num::test_try_u128u128
+pass,reject   num::test_try_u128u16 #  # a pointer into two memories
+pass,reject   num::test_try_u128u32 #  # a pointer into two memories
+pass,reject   num::test_try_u128u64 #  # a pointer into two memories
+pass,reject   num::test_try_u128u8 #  # a pointer into two memories
+pass,reject   num::test_try_u128usize #  # a pointer into two memories
+pass,reject   num::test_try_u16bool #  # a pointer into two memories
+pass,pass     num::test_try_u16i128
+pass,reject   num::test_try_u16i16 #  # a pointer into two memories
+pass,pass     num::test_try_u16i32
+pass,pass     num::test_try_u16i64
+pass,reject   num::test_try_u16i8 #  # a pointer into two memories
+pass,reject   num::test_try_u16isize #  # a pointer into two memories
+pass,pass     num::test_try_u16u128
+pass,pass     num::test_try_u16u16
+pass,pass     num::test_try_u16u32
+pass,pass     num::test_try_u16u64
+pass,reject   num::test_try_u16u8 #  # a pointer into two memories
+pass,pass     num::test_try_u16usize
+pass,reject   num::test_try_u32bool #  # a pointer into two memories
+pass,pass     num::test_try_u32i128
+pass,reject   num::test_try_u32i16 #  # a pointer into two memories
+pass,reject   num::test_try_u32i32 #  # a pointer into two memories
+pass,pass     num::test_try_u32i64
+pass,reject   num::test_try_u32i8 #  # a pointer into two memories
+pass,reject   num::test_try_u32isize #  # a pointer into two memories
+pass,pass     num::test_try_u32u128
+pass,reject   num::test_try_u32u16 #  # a pointer into two memories
+pass,pass     num::test_try_u32u32
+pass,pass     num::test_try_u32u64
+pass,reject   num::test_try_u32u8 #  # a pointer into two memories
+pass,reject   num::test_try_u32usize #  # a pointer into two memories
+pass,reject   num::test_try_u64bool #  # a pointer into two memories
+pass,pass     num::test_try_u64i128
+pass,reject   num::test_try_u64i16 #  # a pointer into two memories
+pass,reject   num::test_try_u64i32 #  # a pointer into two memories
+pass,reject   num::test_try_u64i64 #  # a pointer into two memories
+pass,reject   num::test_try_u64i8 #  # a pointer into two memories
+pass,reject   num::test_try_u64isize #  # a pointer into two memories
+pass,pass     num::test_try_u64u128
+pass,reject   num::test_try_u64u16 #  # a pointer into two memories
+pass,reject   num::test_try_u64u32 #  # a pointer into two memories
+pass,pass     num::test_try_u64u64
+pass,reject   num::test_try_u64u8 #  # a pointer into two memories
+pass,reject   num::test_try_u64usize #  # a pointer into two memories
+pass,reject   num::test_try_u8bool #  # a pointer into two memories
+pass,pass     num::test_try_u8i128
+pass,pass     num::test_try_u8i16
+pass,pass     num::test_try_u8i32
+pass,pass     num::test_try_u8i64
+pass,reject   num::test_try_u8i8 #  # a pointer into two memories
+pass,pass     num::test_try_u8isize
+pass,pass     num::test_try_u8u128
+pass,pass     num::test_try_u8u16
+pass,pass     num::test_try_u8u32
+pass,pass     num::test_try_u8u64
+pass,pass     num::test_try_u8u8
+pass,pass     num::test_try_u8usize
+pass,reject   num::test_try_usizei128 #  # a pointer into two memories
+pass,reject   num::test_try_usizei16 #  # a pointer into two memories
+pass,reject   num::test_try_usizei32 #  # a pointer into two memories
+pass,reject   num::test_try_usizei64 #  # a pointer into two memories
+pass,reject   num::test_try_usizei8 #  # a pointer into two memories
+pass,reject   num::test_try_usizeisize #  # a pointer into two memories
+pass,reject   num::test_try_usizeu128 #  # a pointer into two memories
+pass,reject   num::test_try_usizeu16 #  # a pointer into two memories
+pass,reject   num::test_try_usizeu32 #  # a pointer into two memories
+pass,reject   num::test_try_usizeu64 #  # a pointer into two memories
+pass,reject   num::test_try_usizeu8 #  # a pointer into two memories
+pass,pass     num::test_try_usizeusize
+pass,pass     num::test_u16f32
+pass,reject   num::test_u16f64 #  # no runtime function for an operation
+pass,pass     num::test_u16i32
+pass,pass     num::test_u16i64
+pass,pass     num::test_u16u32
+pass,pass     num::test_u16u64
+pass,reject   num::test_u32f64 #  # no runtime function for an operation
+pass,pass     num::test_u32i64
+pass,pass     num::test_u32u64
+pass,pass     num::test_u8f32
+pass,reject   num::test_u8f64 #  # no runtime function for an operation
+pass,pass     num::test_u8i16
+pass,pass     num::test_u8i32
+pass,pass     num::test_u8i64
+pass,pass     num::test_u8u16
+pass,pass     num::test_u8u32
+pass,pass     num::test_u8u64
+pass,pass     num::test_u8usize
+pass,pass     num::u128::test_be
+pass,pass     num::u128::test_bit_width
+pass,pass     num::u128::test_bitwise_operators
+pass,pass     num::u128::test_borrowing_sub
+pass,pass     num::u128::test_carrying_add
+pass,reject   num::u128::test_carrying_mul #  # needs more stack than there is
+pass,reject   num::u128::test_carrying_mul_add #  # needs more stack than there is
+pass,pass     num::u128::test_carryless_mul
+pass,reject   num::u128::test_checked_next_multiple_of #  # needs more stack than there is
+pass,pass     num::u128::test_count_ones
+pass,pass     num::u128::test_count_zeros
+pass,reject   num::u128::test_deposit_bits #  # a pointer into two memories
+pass,pass     num::u128::test_div_ceil
+pass,pass     num::u128::test_div_exact
+pass,pass     num::u128::test_div_floor
+pass,reject   num::u128::test_extract_bits #  # a pointer into two memories
+pass,reject   num::u128::test_from_str #  # a pointer into two memories
+pass,pass     num::u128::test_funnel_shift
+pass,pass     num::u128::test_funnel_shifts_runtime
+pass,pass     num::u128::test_funnel_shl_overflow
+pass,pass     num::u128::test_funnel_shr_overflow
+pass,pass     num::u128::test_highest_one
+pass,pass     num::u128::test_is_next_multiple_of
+pass,pass     num::u128::test_isolate_highest_one
+pass,pass     num::u128::test_isolate_lowest_one
+pass,reject   num::u128::test_isqrt #  # a pointer into two memories
+pass,pass     num::u128::test_le
+pass,pass     num::u128::test_leading_trailing_ones
+reject,reject num::u128::test_lots_of_isqrt # needs more stack than there is # a pointer into two memories
+pass,pass     num::u128::test_lowest_one
+pass,pass     num::u128::test_midpoint
+pass,pass     num::u128::test_next_multiple_of
+pass,reject   num::u128::test_num #  # needs more stack than there is
+pass,pass     num::u128::test_overflows
+pass,reject   num::u128::test_parse_bytes #  # a pointer into two memories
+pass,reject   num::u128::test_pow #  # needs more stack than there is
+pass,pass     num::u128::test_reverse_bits
+pass,pass     num::u128::test_rotate
+pass,pass     num::u128::test_swap_bytes
+pass,pass     num::u128::test_unbounded_shl
+pass,pass     num::u128::test_unbounded_shr
+pass,pass     num::u128::test_unsigned_checked_div
+pass,pass     num::u16::test_be
+pass,pass     num::u16::test_bit_width
+pass,pass     num::u16::test_bitwise_operators
+pass,pass     num::u16::test_borrowing_sub
+pass,pass     num::u16::test_carrying_add
+pass,pass     num::u16::test_carrying_mul
+pass,pass     num::u16::test_carrying_mul_add
+pass,pass     num::u16::test_carryless_mul
+pass,pass     num::u16::test_checked_next_multiple_of
+pass,pass     num::u16::test_count_ones
+pass,pass     num::u16::test_count_zeros
+pass,reject   num::u16::test_deposit_bits #  # a pointer into two memories
+pass,pass     num::u16::test_div_ceil
+pass,pass     num::u16::test_div_exact
+pass,pass     num::u16::test_div_floor
+pass,reject   num::u16::test_extract_bits #  # a pointer into two memories
+pass,reject   num::u16::test_from_str #  # a pointer into two memories
+pass,pass     num::u16::test_funnel_shift
+pass,pass     num::u16::test_funnel_shifts_runtime
+pass,pass     num::u16::test_funnel_shl_overflow
+pass,pass     num::u16::test_funnel_shr_overflow
+pass,pass     num::u16::test_highest_one
+pass,pass     num::u16::test_is_next_multiple_of
+pass,pass     num::u16::test_isolate_highest_one
+pass,pass     num::u16::test_isolate_lowest_one
+pass,reject   num::u16::test_isqrt #  # a pointer into two memories
+pass,pass     num::u16::test_le
+pass,pass     num::u16::test_leading_trailing_ones
+pass,reject   num::u16::test_lots_of_isqrt #  # a pointer into two memories
+pass,pass     num::u16::test_lowest_one
+pass,pass     num::u16::test_midpoint
+pass,pass     num::u16::test_next_multiple_of
+pass,pass     num::u16::test_num
+pass,pass     num::u16::test_overflows
+pass,reject   num::u16::test_parse_bytes #  # a pointer into two memories
+pass,pass     num::u16::test_pow
+pass,pass     num::u16::test_reverse_bits
+pass,pass     num::u16::test_rotate
+pass,pass     num::u16::test_swap_bytes
+pass,pass     num::u16::test_unbounded_shl
+pass,pass     num::u16::test_unbounded_shr
+pass,pass     num::u16::test_unsigned_checked_div
+pass,pass     num::u32::test_be
+pass,pass     num::u32::test_bit_width
+pass,pass     num::u32::test_bitwise_operators
+pass,pass     num::u32::test_borrowing_sub
+pass,pass     num::u32::test_carrying_add
+pass,pass     num::u32::test_carrying_mul
+pass,pass     num::u32::test_carrying_mul_add
+pass,pass     num::u32::test_carryless_mul
+pass,pass     num::u32::test_checked_next_multiple_of
+pass,pass     num::u32::test_count_ones
+pass,pass     num::u32::test_count_zeros
+pass,reject   num::u32::test_deposit_bits #  # a pointer into two memories
+pass,pass     num::u32::test_div_ceil
+pass,pass     num::u32::test_div_exact
+pass,pass     num::u32::test_div_floor
+pass,reject   num::u32::test_extract_bits #  # a pointer into two memories
+pass,reject   num::u32::test_from_str #  # a pointer into two memories
+pass,pass     num::u32::test_funnel_shift
+pass,pass     num::u32::test_funnel_shifts_runtime
+pass,pass     num::u32::test_funnel_shl_overflow
+pass,pass     num::u32::test_funnel_shr_overflow
+pass,pass     num::u32::test_highest_one
+pass,pass     num::u32::test_is_next_multiple_of
+pass,pass     num::u32::test_isolate_highest_one
+pass,pass     num::u32::test_isolate_lowest_one
+pass,reject   num::u32::test_isqrt #  # a pointer into two memories
+pass,pass     num::u32::test_le
+pass,pass     num::u32::test_leading_trailing_ones
+fail,reject   num::u32::test_lots_of_isqrt # does not halt in 2.5 * 10^9 clocks # a pointer into two memories
+pass,pass     num::u32::test_lowest_one
+pass,pass     num::u32::test_midpoint
+pass,pass     num::u32::test_next_multiple_of
+pass,pass     num::u32::test_num
+pass,pass     num::u32::test_overflows
+pass,reject   num::u32::test_parse_bytes #  # a pointer into two memories
+pass,pass     num::u32::test_pow
+pass,pass     num::u32::test_reverse_bits
+pass,pass     num::u32::test_rotate
+pass,pass     num::u32::test_swap_bytes
+pass,pass     num::u32::test_unbounded_shl
+pass,pass     num::u32::test_unbounded_shr
+pass,pass     num::u32::test_unsigned_checked_div
+pass,pass     num::u64::test_be
+pass,pass     num::u64::test_bit_width
+pass,pass     num::u64::test_bitwise_operators
+pass,pass     num::u64::test_borrowing_sub
+pass,pass     num::u64::test_carrying_add
+pass,pass     num::u64::test_carrying_mul
+pass,pass     num::u64::test_carrying_mul_add
+pass,pass     num::u64::test_carryless_mul
+pass,pass     num::u64::test_checked_next_multiple_of
+pass,pass     num::u64::test_count_ones
+pass,pass     num::u64::test_count_zeros
+pass,reject   num::u64::test_deposit_bits #  # a pointer into two memories
+pass,pass     num::u64::test_div_ceil
+pass,pass     num::u64::test_div_exact
+pass,pass     num::u64::test_div_floor
+pass,reject   num::u64::test_extract_bits #  # a pointer into two memories
+pass,reject   num::u64::test_from_str #  # a pointer into two memories
+pass,pass     num::u64::test_funnel_shift
+pass,pass     num::u64::test_funnel_shifts_runtime
+pass,pass     num::u64::test_funnel_shl_overflow
+pass,pass     num::u64::test_funnel_shr_overflow
+pass,pass     num::u64::test_highest_one
+pass,pass     num::u64::test_is_next_multiple_of
+pass,pass     num::u64::test_isolate_highest_one
+pass,pass     num::u64::test_isolate_lowest_one
+pass,reject   num::u64::test_isqrt #  # a pointer into two memories
+pass,pass     num::u64::test_le
+pass,pass     num::u64::test_leading_trailing_ones
+fail,reject   num::u64::test_lots_of_isqrt # does not halt in 2.5 * 10^9 clocks # a pointer into two memories
+pass,pass     num::u64::test_lowest_one
+pass,pass     num::u64::test_midpoint
+pass,pass     num::u64::test_next_multiple_of
+pass,pass     num::u64::test_num
+pass,pass     num::u64::test_overflows
+pass,reject   num::u64::test_parse_bytes #  # a pointer into two memories
+pass,pass     num::u64::test_pow
+pass,pass     num::u64::test_reverse_bits
+pass,pass     num::u64::test_rotate
+pass,pass     num::u64::test_swap_bytes
+pass,pass     num::u64::test_unbounded_shl
+pass,pass     num::u64::test_unbounded_shr
+pass,pass     num::u64::test_unsigned_checked_div
+pass,pass     num::u8::test_be
+pass,pass     num::u8::test_bit_width
+pass,pass     num::u8::test_bitwise_operators
+pass,pass     num::u8::test_borrowing_sub
+pass,pass     num::u8::test_carrying_add
+pass,pass     num::u8::test_carrying_mul
+pass,pass     num::u8::test_carrying_mul_add
+pass,pass     num::u8::test_carryless_mul
+pass,pass     num::u8::test_checked_next_multiple_of
+pass,pass     num::u8::test_count_ones
+pass,pass     num::u8::test_count_zeros
+pass,reject   num::u8::test_deposit_bits #  # a pointer into two memories
+pass,pass     num::u8::test_div_ceil
+pass,pass     num::u8::test_div_exact
+pass,pass     num::u8::test_div_floor
+pass,reject   num::u8::test_extract_bits #  # a pointer into two memories
+pass,reject   num::u8::test_from_str #  # a pointer into two memories
+pass,pass     num::u8::test_funnel_shift
+pass,pass     num::u8::test_funnel_shifts_runtime
+pass,pass     num::u8::test_funnel_shl_overflow
+pass,pass     num::u8::test_funnel_shr_overflow
+pass,pass     num::u8::test_highest_one
+pass,pass     num::u8::test_is_next_multiple_of
+pass,pass     num::u8::test_isolate_highest_one
+pass,pass     num::u8::test_isolate_lowest_one
+pass,reject   num::u8::test_isqrt #  # a pointer into two memories
+pass,pass     num::u8::test_le
+pass,pass     num::u8::test_leading_trailing_ones
+pass,reject   num::u8::test_lots_of_isqrt #  # a pointer into two memories
+pass,pass     num::u8::test_lowest_one
+pass,pass     num::u8::test_midpoint
+pass,pass     num::u8::test_next_multiple_of
+pass,pass     num::u8::test_num
+pass,pass     num::u8::test_overflows
+pass,reject   num::u8::test_parse_bytes #  # a pointer into two memories
+pass,pass     num::u8::test_pow
+pass,pass     num::u8::test_reverse_bits
+pass,pass     num::u8::test_rotate
+pass,pass     num::u8::test_swap_bytes
+pass,pass     num::u8::test_unbounded_shl
+pass,pass     num::u8::test_unbounded_shr
+pass,pass     num::u8::test_unsigned_checked_div
+pass,reject   num::wrapping::test_wrapping_i128 #  # needs more stack than there is
+pass,pass     num::wrapping::test_wrapping_i16
+pass,pass     num::wrapping::test_wrapping_i32
+pass,pass     num::wrapping::test_wrapping_i64
+pass,pass     num::wrapping::test_wrapping_i8
+pass,pass     num::wrapping::test_wrapping_isize
+pass,reject   num::wrapping::test_wrapping_u128 #  # needs more stack than there is
+pass,pass     num::wrapping::test_wrapping_u16
+pass,pass     num::wrapping::test_wrapping_u32
+pass,pass     num::wrapping::test_wrapping_u64
+pass,pass     num::wrapping::test_wrapping_u8
+pass,pass     num::wrapping::test_wrapping_usize
+pass,pass     num::wrapping::wrapping_const
+n/a           ops.rs:303:test_fmt # needs an allocator
+pass,pass     ops::control_flow::control_flow_break_ok
+pass,pass     ops::control_flow::control_flow_continue_ok
+pass,pass     ops::control_flow::control_flow_discriminants_match_result
+pass,pass     ops::deref_mut_on_ref
+pass,pass     ops::deref_on_ref
+pass,pass     ops::range_structural_match
+pass,pass     ops::test_bound_cloned_excluded
+pass,pass     ops::test_bound_cloned_included
+pass,pass     ops::test_bound_cloned_unbounded
+pass,pass     ops::test_full_range
+pass,pass     ops::test_not_never
+pass,pass     ops::test_one_sided_range_bound
+pass,pass     ops::test_range
+pass,pass     ops::test_range_bounds
+pass,pass     ops::test_range_bounds_contains
+pass,pass     ops::test_range_contains
+pass,pass     ops::test_range_from
+pass,pass     ops::test_range_inclusive
+pass,pass     ops::test_range_inclusive_end_bound
+pass,reject   ops::test_range_is_empty #  # no runtime function for an operation
+pass,pass     ops::test_range_syntax
+pass,pass     ops::test_range_syntax_in_return_statement
+pass,pass     ops::test_range_to
+pass,pass     ops::test_range_to_contains
+pass,pass     ops::test_range_to_inclusive
+n/a           option.rs:18:test_get_str # needs an allocator
+n/a           option.rs:194:test_unwrap # needs an allocator
+n/a           option.rs:208:test_unwrap_panic2 # needs an allocator
+n/a           option.rs:251:test_unwrap_unchecked # needs an allocator
+n/a           option.rs:28:test_get_resource # needs an allocator
+n/a           option.rs:315:test_collect # needs an allocator
+n/a           option.rs:394:test_option_as_deref # needs an allocator
+n/a           option.rs:411:test_option_as_deref_mut # needs an allocator
+n/a           option.rs:500:const_get_or_insert_default # needs an allocator
+n/a           option.rs:512:const_get_or_insert_with # needs an allocator
+n/a           option.rs:6:test_get_ptr # needs an allocator
+pass,pass     option::as_slice
+pass,pass     option::option_const
+pass,pass     option::option_const_mut
+pass,reject   option::option_ext #  # a pointer for code outside the program
+pass,pass     option::test_and
+pass,pass     option::test_and_then
+pass,pass     option::test_cloned
+pass,pass     option::test_copied
+pass,pass     option::test_iter
+pass,pass     option::test_mut_iter
+pass,pass     option::test_option_dance
+pass,pass     option::test_option_too_much_dance
+pass,pass     option::test_or
+pass,pass     option::test_or_else
+pass,reject   option::test_ord #  # no runtime function for an operation
+pass,pass     option::test_replace
+pass,pass     option::test_try
+pass,pass     option::test_unwrap_drop
+pass,pass     option::test_unwrap_or
+pass,pass     option::test_unwrap_or_else
+pass,pass     option::test_unwrap_panic1
+pass,pass     option::unzip_options
+pass,pass     option::zip_options
+pass,pass     option::zip_unzip_roundtrip
+n/a           panic/location.rs:58:location_debug # needs an allocator
+n/a           panic/location.rs:79:location_ord # needs an allocator
+pass,pass     panic::location::location_const_caller
+pass,pass     panic::location::location_const_column
+pass,pass     panic::location::location_const_file
+pass,pass     panic::location::location_const_line
+pass,pass     panic::location::location_eq
+pass,pass     panic::location::location_file_lifetime
+pass,pass     pattern::backward_search_predicate
+pass,reject   pattern::double_ended_regression_test #  # a pointer into two memories
+pass,reject   pattern::test_forward_search_shared_bytes #  # a pointer into two memories
+pass,reject   pattern::test_reverse_search_shared_bytes #  # a pointer into two memories
+pass,reject   pattern::test_simple_iteration #  # a pointer into two memories
+pass,reject   pattern::test_simple_search #  # a pointer into two memories
+reject,reject pattern::test_stress_indices # needs more stack than there is # a pointer into two memories
+pass,reject   pattern::two_way_next_reject_never_reports_empty_reject #  # a pointer for code outside the program
+pass,reject   pattern::two_way_next_reject_skips_matches #  # a pointer for code outside the program
+n/a           pin.rs:46:impl_MyTrait # needs an allocator
+n/a           pin.rs:49:pin_mut_ref # needs an allocator
+n/a           pin.rs:52:pin_ref # needs an allocator
+n/a           pin.rs:55:nesting_pins # needs an allocator
+pass,pass     pin::pin_const
+n/a           pin_macro::basic # does not pass on this computer: signal or exit 1
+n/a           pin_macro::extension_works_through_block # does not pass on this computer: signal or exit 1
+n/a           pin_macro::extension_works_through_unsafe_block # does not pass on this computer: signal or exit 1
+n/a           pin_macro::rust_2024_expr # does not pass on this computer: signal or exit 1
+n/a           pin_macro::temp_lifetime # does not pass on this computer: signal or exit 1
+n/a           pin_macro::transitive_extension # does not pass on this computer: signal or exit 1
+n/a           pin_macro::unsize_coercion # does not pass on this computer: signal or exit 1
+n/a           ptr.rs:1026:test_ptr_swap_nonoverlapping_is_untyped # fails at compile time with a 16-bit usize
+n/a           ptr.rs:110:test_as_ref # needs an allocator
+n/a           ptr.rs:167:test_as_mut # needs an allocator
+n/a           ptr.rs:203:test_ptr_addition # needs an allocator
+n/a           ptr.rs:20:test # needs an allocator
+n/a           ptr.rs:228:test_ptr_subtraction # needs an allocator
+n/a           ptr.rs:325:write_unaligned_drop # uses an item that is n/a
+n/a           ptr.rs:513:ptr_metadata # needs an allocator
+n/a           ptr.rs:53:test_is_null # needs an allocator
+n/a           ptr.rs:598:pointee_metadata_debug # needs an allocator
+n/a           ptr.rs:606:dyn_metadata # needs an allocator
+n/a           ptr.rs:651:thin_box # uses an item that is n/a
+n/a           ptr.rs:761:nonnull_tagged_pointer_with_provenance # needs an allocator
+n/a           ptr.rs:904:test_const_swap_ptr # uses an item that is n/a
+pass,reject   ptr::align_offset_issue_103361 #  # a pointer into two memories
+pass,pass     ptr::align_offset_stride_one
+fail,reject   ptr::align_offset_various_strides # does not halt in 2.5 * 10^9 clocks # a pointer into two memories
+pass,reject   ptr::align_offset_zst #  # a pointer into two memories
+pass,reject   ptr::from_raw_parts #  # a pointer into two memories
+pass,pass     ptr::invalid_is_aligned
+n/a,fail      ptr::is_aligned # the IR ends the same way without the backend: assertion in line 482 # assertion in line 482
+pass,pass     ptr::offset_from
+pass,pass     ptr::ptr_metadata_bounds
+pass,pass     ptr::swap_copy_untyped
+pass,pass     ptr::test_const_copy_ptr
+pass,reject   ptr::test_const_from_raw_parts #  # a pointer into two memories
+pass,pass     ptr::test_const_nonnull_new
+pass,pass     ptr::test_null_array_as_slice
+pass,pass     ptr::test_ptr_default
+pass,pass     ptr::test_ptr_from_raw_parts_in_const
+pass,reject   ptr::test_ptr_metadata_in_const #  # a pointer into two memories
+pass,pass     ptr::test_set_memory
+pass,pass     ptr::test_set_memory_const
+pass,pass     ptr::test_unsized_nonnull
+n/a           result.rs:261:test_result_as_deref # needs an allocator
+n/a           result.rs:295:test_result_as_deref_mut # needs an allocator
+n/a           result.rs:372:result_opt_conversions # needs an allocator
+n/a           result.rs:59:test_collect # needs an allocator
+n/a           result.rs:78:test_fmt_default # needs an allocator
+pass,pass     result::result_const
+pass,pass     result::result_const_mut
+pass,pass     result::result_try_trait_v2_branch
+pass,reject   result::test_and #  # a pointer into two memories
+pass,reject   result::test_and_then #  # a pointer into two memories
+pass,pass     result::test_const_result
+pass,reject   result::test_expect_err #  # a pointer into two memories
+pass,reject   result::test_expect_err_err #  # a pointer into two memories
+pass,reject   result::test_expect_err_ok #  # a pointer into two memories
+pass,reject   result::test_expect_ok #  # a pointer into two memories
+pass,pass     result::test_impl_map
+pass,pass     result::test_impl_map_err
+pass,pass     result::test_into_err
+pass,pass     result::test_into_ok
+pass,pass     result::test_iter
+pass,pass     result::test_iter_mut
+pass,reject   result::test_or #  # a pointer into two memories
+pass,reject   result::test_or_else #  # a pointer into two memories
+pass,pass     result::test_try
+pass,pass     result::test_unwrap_err_unchecked
+pass,pass     result::test_unwrap_or
+pass,pass     result::test_unwrap_or_default
+pass,pass     result::test_unwrap_or_else
+pass,pass     result::test_unwrap_or_else_panic
+pass,pass     result::test_unwrap_unchecked
+pass,pass     simd::testing
+n/a           slice.rs:1072:chunks_mut_are_send_and_sync # uses an item that is n/a
+n/a           slice.rs:1150:test_windows_zip # needs an allocator
+n/a           slice.rs:1643:brute_force_rotate_test_0 # can't call method `wrapping_sub` on ambiguous numeric type `{integer}` E0689
+n/a           slice.rs:1662:brute_force_rotate_test_1 # can't call method `wrapping_sub` on ambiguous numeric type `{integer}` E0689
+n/a           slice.rs:1681:select_nth_unstable # needs an allocator
+n/a           slice.rs:2401:test_slice_from_ptr_range # needs an allocator
+n/a           slice.rs:2436:test_get_disjoint_mut_normal_2 # needs an allocator
+n/a           slice.rs:2453:test_get_disjoint_mut_normal_3 # needs an allocator
+n/a           slice.rs:2472:test_get_disjoint_mut_empty # needs an allocator
+n/a           slice.rs:2481:test_get_disjoint_mut_single_first # needs an allocator
+n/a           slice.rs:2489:test_get_disjoint_mut_single_last # needs an allocator
+n/a           slice.rs:2497:test_get_disjoint_mut_oob_nonempty # needs an allocator
+n/a           slice.rs:2503:test_get_disjoint_mut_oob_empty # needs an allocator
+n/a           slice.rs:2509:test_get_disjoint_mut_duplicate # needs an allocator
+n/a           slice.rs:2515:test_get_disjoint_mut_range_oob # needs an allocator
+n/a           slice.rs:2526:test_get_disjoint_mut_range_overlapping # needs an allocator
+n/a           slice.rs:2538:test_get_disjoint_mut_range_empty_at_edge # needs an allocator
+n/a           slice.rs:2563:test_slice_from_raw_parts_in_const # needs more than 16 bits in usize
+n/a           slice.rs:2614:test_split_ascii_whitespace_non_ascii # needs an allocator
+n/a           slice.rs:344:test_chunks_nth_back # needs more than 16 bits in usize
+n/a           slice.rs:379:test_chunks_zip # needs an allocator
+n/a           slice.rs:420:test_chunks_mut_nth_back # needs more than 16 bits in usize
+n/a           slice.rs:583:test_chunks_exact_zip # needs an allocator
+n/a           slice.rs:814:test_rchunks_zip # needs an allocator
+n/a           slice.rs:986:test_rchunks_exact_zip # needs an allocator
+pass,reject   slice::memchr::each_alignment #  # a pointer into two memories
+pass,reject   slice::memchr::each_alignment_reversed #  # a pointer into two memories
+pass,reject   slice::memchr::matches_begin #  # a pointer into two memories
+pass,reject   slice::memchr::matches_begin_reversed #  # a pointer into two memories
+pass,reject   slice::memchr::matches_end #  # a pointer into two memories
+pass,reject   slice::memchr::matches_end_reversed #  # a pointer into two memories
+pass,reject   slice::memchr::matches_nul #  # a pointer into two memories
+pass,reject   slice::memchr::matches_nul_reversed #  # a pointer into two memories
+pass,reject   slice::memchr::matches_one #  # a pointer into two memories
+pass,reject   slice::memchr::matches_one_reversed #  # a pointer into two memories
+pass,reject   slice::memchr::matches_past_nul #  # a pointer into two memories
+pass,reject   slice::memchr::matches_past_nul_reversed #  # a pointer into two memories
+pass,reject   slice::memchr::no_match #  # a pointer into two memories
+pass,reject   slice::memchr::no_match_empty #  # a pointer into two memories
+pass,reject   slice::memchr::no_match_empty_reversed #  # a pointer into two memories
+pass,reject   slice::memchr::no_match_reversed #  # a pointer into two memories
+pass,reject   slice::select_nth_unstable_past_length #  # a pointer into two memories
+pass,reject   slice::select_nth_unstable_zero_length #  # a pointer into two memories
+pass,reject   slice::slice_index::assert_range_eq_can_fail_by_inequality #  # a pointer into two memories
+pass,reject   slice::slice_index::assert_range_eq_can_fail_by_panic #  # a pointer into two memories
+pass,reject   slice::slice_index::boundpair_len::index_fail #  # a pointer into two memories
+pass,reject   slice::slice_index::boundpair_len::index_mut_fail #  # a pointer into two memories
+pass,reject   slice::slice_index::boundpair_len::pass #  # a pointer into two memories
+pass,reject   slice::slice_index::boundpair_neg_width::index_fail #  # a pointer into two memories
+pass,reject   slice::slice_index::boundpair_neg_width::index_mut_fail #  # a pointer into two memories
+pass,reject   slice::slice_index::boundpair_neg_width::pass #  # a pointer into two memories
+pass,reject   slice::slice_index::boundpair_overflow_end::index_fail #  # a pointer into two memories
+pass,reject   slice::slice_index::boundpair_overflow_end::index_mut_fail #  # a pointer into two memories
+pass,pass     slice::slice_index::boundpair_overflow_end::pass
+pass,reject   slice::slice_index::boundpair_overflow_start::index_fail #  # a pointer into two memories
+pass,reject   slice::slice_index::boundpair_overflow_start::index_mut_fail #  # a pointer into two memories
+pass,pass     slice::slice_index::boundpair_overflow_start::pass
+pass,reject   slice::slice_index::range_len_len::index_fail #  # a pointer into two memories
+pass,reject   slice::slice_index::range_len_len::index_mut_fail #  # a pointer into two memories
+pass,reject   slice::slice_index::range_len_len::pass #  # a pointer into two memories
+pass,reject   slice::slice_index::range_neg_width::index_fail #  # a pointer into two memories
+pass,reject   slice::slice_index::range_neg_width::index_mut_fail #  # a pointer into two memories
+pass,reject   slice::slice_index::range_neg_width::pass #  # a pointer into two memories
+pass,reject   slice::slice_index::rangefrom_len::index_fail #  # a pointer into two memories
+pass,reject   slice::slice_index::rangefrom_len::index_mut_fail #  # a pointer into two memories
+pass,reject   slice::slice_index::rangefrom_len::pass #  # a pointer into two memories
+pass,reject   slice::slice_index::rangeinclusive_exhausted::index_fail #  # a pointer into two memories
+pass,reject   slice::slice_index::rangeinclusive_exhausted::index_mut_fail #  # a pointer into two memories
+pass,reject   slice::slice_index::rangeinclusive_exhausted::pass #  # a pointer into two memories
+pass,reject   slice::slice_index::rangeinclusive_len::index_fail #  # a pointer into two memories
+pass,reject   slice::slice_index::rangeinclusive_len::index_mut_fail #  # a pointer into two memories
+pass,reject   slice::slice_index::rangeinclusive_len::pass #  # a pointer into two memories
+pass,reject   slice::slice_index::rangeinclusive_len_len::index_fail #  # a pointer into two memories
+pass,reject   slice::slice_index::rangeinclusive_len_len::index_mut_fail #  # a pointer into two memories
+pass,reject   slice::slice_index::rangeinclusive_len_len::pass #  # a pointer into two memories
+pass,reject   slice::slice_index::rangeinclusive_neg_width::index_fail #  # a pointer into two memories
+pass,reject   slice::slice_index::rangeinclusive_neg_width::index_mut_fail #  # a pointer into two memories
+pass,reject   slice::slice_index::rangeinclusive_neg_width::pass #  # a pointer into two memories
+pass,reject   slice::slice_index::rangeinclusive_overflow::index_fail #  # a pointer into two memories
+pass,reject   slice::slice_index::rangeinclusive_overflow::index_mut_fail #  # a pointer into two memories
+pass,pass     slice::slice_index::rangeinclusive_overflow::pass
+pass,reject   slice::slice_index::rangeto_len::index_fail #  # a pointer into two memories
+pass,reject   slice::slice_index::rangeto_len::index_mut_fail #  # a pointer into two memories
+pass,reject   slice::slice_index::rangeto_len::pass #  # a pointer into two memories
+pass,reject   slice::slice_index::rangetoinclusive_len::index_fail #  # a pointer into two memories
+pass,reject   slice::slice_index::rangetoinclusive_len::index_mut_fail #  # a pointer into two memories
+pass,reject   slice::slice_index::rangetoinclusive_len::pass #  # a pointer into two memories
+pass,reject   slice::slice_index::rangetoinclusive_overflow::index_fail #  # a pointer into two memories
+pass,reject   slice::slice_index::rangetoinclusive_overflow::index_mut_fail #  # a pointer into two memories
+pass,pass     slice::slice_index::rangetoinclusive_overflow::pass
+pass,reject   slice::slice_index::simple #  # a pointer into two memories
+pass,reject   slice::slice_rsplit_once #  # a pointer into two memories
+pass,pass     slice::slice_split_first_chunk_mut
+pass,pass     slice::slice_split_last_chunk_mut
+pass,reject   slice::slice_split_once #  # a pointer into two memories
+pass,pass     slice::split_as_slice
+pass,pass     slice::split_off_first_empty
+pass,pass     slice::split_off_first_mut_empty
+pass,pass     slice::split_off_first_mut_nonempty
+pass,pass     slice::split_off_first_nonempty
+n/a           slice::split_off_in_bounds_max_range_from # does not pass on this computer: no end
+n/a           slice::split_off_in_bounds_max_range_to # does not pass on this computer: no end
+pass,pass     slice::split_off_in_bounds_range_from
+pass,pass     slice::split_off_in_bounds_range_to
+pass,pass     slice::split_off_in_bounds_range_to_inclusive
+pass,pass     slice::split_off_last_empty
+pass,pass     slice::split_off_last_mut_empty
+pass,pass     slice::split_off_last_mut_nonempty
+pass,pass     slice::split_off_last_nonempty
+n/a           slice::split_off_mut_in_bounds_max_range_from # does not pass on this computer: no end
+n/a           slice::split_off_mut_in_bounds_max_range_to # does not pass on this computer: no end
+pass,pass     slice::split_off_mut_in_bounds_range_from
+pass,pass     slice::split_off_mut_in_bounds_range_to
+pass,pass     slice::split_off_mut_in_bounds_range_to_inclusive
+n/a           slice::split_off_mut_oob_max_range_to_inclusive # does not pass on this computer: no end
+pass,pass     slice::split_off_mut_oob_range_from
+pass,pass     slice::split_off_mut_oob_range_to
+pass,pass     slice::split_off_mut_oob_range_to_inclusive
+n/a           slice::split_off_oob_max_range_to_inclusive # does not pass on this computer: no end
+pass,pass     slice::split_off_oob_range_from
+pass,pass     slice::split_off_oob_range_to
+pass,pass     slice::split_off_oob_range_to_inclusive
+pass,reject   slice::swap_panics::index_a_equals_len #  # a pointer into two memories
+pass,reject   slice::swap_panics::index_a_greater_than_len #  # a pointer into two memories
+pass,reject   slice::swap_panics::index_b_equals_len #  # a pointer into two memories
+pass,reject   slice::swap_panics::index_b_greater_than_len #  # a pointer into two memories
+pass,reject   slice::test_align_to_empty_mid #  # a pointer into two memories
+pass,reject   slice::test_align_to_mut_aliasing #  # a pointer into two memories
+pass,reject   slice::test_align_to_non_trivial #  # a pointer into two memories
+pass,pass     slice::test_align_to_simple
+pass,pass     slice::test_align_to_zst
+pass,reject   slice::test_array_windows_count #  # a pointer into two memories
+pass,reject   slice::test_array_windows_infer #  # a pointer into two memories
+pass,reject   slice::test_array_windows_nth #  # a pointer into two memories
+pass,reject   slice::test_array_windows_nth_back #  # a pointer into two memories
+pass,pass     slice::test_binary_search
+pass,pass     slice::test_binary_search_by_overflow
+pass,pass     slice::test_binary_search_implementation_details
+pass,reject   slice::test_chunks_count #  # a pointer into two memories
+pass,reject   slice::test_chunks_exact_count #  # a pointer into two memories
+pass,pass     slice::test_chunks_exact_last
+pass,reject   slice::test_chunks_exact_mut_count #  # a pointer into two memories
+pass,pass     slice::test_chunks_exact_mut_last
+pass,pass     slice::test_chunks_exact_mut_nth
+pass,reject   slice::test_chunks_exact_mut_nth_back #  # a pointer into two memories
+pass,pass     slice::test_chunks_exact_mut_remainder
+pass,pass     slice::test_chunks_exact_mut_zip
+pass,pass     slice::test_chunks_exact_mut_zip_aliasing
+pass,reject   slice::test_chunks_exact_nth #  # a pointer into two memories
+pass,reject   slice::test_chunks_exact_nth_back #  # a pointer into two memories
+pass,pass     slice::test_chunks_exact_remainder
+pass,reject   slice::test_chunks_last #  # a pointer into two memories
+pass,reject   slice::test_chunks_mut_count #  # a pointer into two memories
+pass,pass     slice::test_chunks_mut_last
+pass,pass     slice::test_chunks_mut_nth
+pass,pass     slice::test_chunks_mut_zip
+pass,pass     slice::test_chunks_mut_zip_aliasing
+pass,pass     slice::test_chunks_next
+pass,pass     slice::test_chunks_next_back
+pass,reject   slice::test_chunks_nth #  # a pointer into two memories
+pass,reject   slice::test_chunks_zst #  # a pointer into two memories
+pass,pass     slice::test_const_from_ref
+pass,reject   slice::test_contains_bytewise_types #  # a pointer into two memories
+pass,reject   slice::test_copy_within #  # a pointer into two memories
+pass,reject   slice::test_copy_within_panics_dest_too_long #  # a pointer into two memories
+pass,reject   slice::test_copy_within_panics_src_inverted #  # a pointer into two memories
+pass,reject   slice::test_copy_within_panics_src_out_of_bounds #  # a pointer into two memories
+pass,reject   slice::test_copy_within_panics_src_too_long #  # a pointer into two memories
+pass,reject   slice::test_find_rfind #  # a pointer into two memories
+pass,pass     slice::test_flatten_mut_size_overflow
+pass,pass     slice::test_flatten_size_overflow
+pass,reject   slice::test_is_sorted #  # a pointer into two memories
+pass,pass     slice::test_iter_folds
+pass,reject   slice::test_iter_ref_consistency #  # a pointer into two memories
+pass,reject   slice::test_iterator_advance_back_by #  # a pointer into two memories
+pass,reject   slice::test_iterator_advance_by #  # a pointer into two memories
+pass,pass     slice::test_iterator_count
+pass,reject   slice::test_iterator_last #  # a pointer into two memories
+pass,reject   slice::test_iterator_nth #  # a pointer into two memories
+pass,reject   slice::test_iterator_nth_back #  # a pointer into two memories
+pass,pass     slice::test_partition_point
+pass,pass     slice::test_position
+pass,reject   slice::test_rchunks_count #  # a pointer into two memories
+pass,reject   slice::test_rchunks_exact_count #  # a pointer into two memories
+pass,pass     slice::test_rchunks_exact_last
+pass,reject   slice::test_rchunks_exact_mut_count #  # a pointer into two memories
+pass,pass     slice::test_rchunks_exact_mut_last
+pass,pass     slice::test_rchunks_exact_mut_nth
+pass,reject   slice::test_rchunks_exact_mut_nth_back #  # a pointer into two memories
+pass,pass     slice::test_rchunks_exact_mut_remainder
+pass,pass     slice::test_rchunks_exact_mut_zip
+pass,pass     slice::test_rchunks_exact_mut_zip_aliasing
+pass,reject   slice::test_rchunks_exact_nth #  # a pointer into two memories
+pass,reject   slice::test_rchunks_exact_nth_back #  # a pointer into two memories
+pass,pass     slice::test_rchunks_exact_remainder
+pass,reject   slice::test_rchunks_last #  # a pointer into two memories
+pass,reject   slice::test_rchunks_mut_count #  # a pointer into two memories
+pass,pass     slice::test_rchunks_mut_last
+pass,pass     slice::test_rchunks_mut_next
+pass,pass     slice::test_rchunks_mut_next_back
+pass,pass     slice::test_rchunks_mut_nth
+pass,reject   slice::test_rchunks_mut_nth_back #  # a pointer into two memories
+pass,pass     slice::test_rchunks_mut_zip
+pass,pass     slice::test_rchunks_mut_zip_aliasing
+pass,pass     slice::test_rchunks_next
+pass,pass     slice::test_rchunks_next_back
+pass,reject   slice::test_rchunks_nth #  # a pointer into two memories
+pass,reject   slice::test_rchunks_nth_back #  # a pointer into two memories
+pass,reject   slice::test_rotate_left #  # a pointer into two memories
+pass,reject   slice::test_rotate_right #  # a pointer into two memories
+pass,pass     slice::test_rposition
+pass,pass     slice::test_shift_left
+pass,pass     slice::test_shift_right
+pass,pass     slice::test_slice_fill_with_uninit
+pass,pass     slice::test_slice_partition_dedup_by
+pass,pass     slice::test_slice_partition_dedup_empty
+pass,pass     slice::test_slice_partition_dedup_multiple_ident
+pass,pass     slice::test_slice_partition_dedup_one
+pass,pass     slice::test_slice_partition_dedup_partialeq
+pass,pass     slice::test_slice_run_destructors
+pass,pass     slice::test_split_ascii_whitespace_remainder
+pass,reject   slice::test_swap #  # a pointer into two memories
+pass,reject   slice::test_windows_count #  # a pointer into two memories
+pass,reject   slice::test_windows_last #  # a pointer into two memories
+pass,reject   slice::test_windows_nth #  # a pointer into two memories
+pass,reject   slice::test_windows_nth_back #  # a pointer into two memories
+n/a           str_lossy.rs:74:debug # needs an allocator
+pass,pass     str_lossy::chunks
+n/a           task::poll_const # does not pass on this computer: signal or exit 1
+n/a           task::waker_const # does not pass on this computer: signal or exit 1
+n/a           time.rs:258:div_duration_f32 # needs the mathematical functions of std
+n/a           time.rs:271:div_duration_f64 # needs the mathematical functions of std
+n/a           time.rs:305:debug_formatting_extreme_values # needs an allocator
+n/a           time.rs:335:debug_formatting_secs # needs an allocator
+n/a           time.rs:356:debug_formatting_millis # needs an allocator
+n/a           time.rs:374:debug_formatting_micros # needs an allocator
+n/a           time.rs:392:debug_formatting_nanos # needs an allocator
+n/a           time.rs:400:debug_formatting_precision_zero # needs an allocator
+n/a           time.rs:421:debug_formatting_precision_two # needs an allocator
+n/a           time.rs:445:debug_formatting_padding # needs an allocator
+n/a           time.rs:473:debug_formatting_precision_high # needs an allocator
+n/a           time.rs:482:debug_formatting_round_to_even # needs an allocator
+pass,reject   time::abs_diff #  # needs more stack than there is
+pass,pass     time::add
+pass,pass     time::checked_add
+pass,pass     time::checked_div
+pass,pass     time::checked_mul
+pass,pass     time::checked_sub
+pass,pass     time::constructor_days
+pass,pass     time::constructor_hours
+pass,pass     time::constructor_minutes
+pass,pass     time::constructor_weeks
+pass,reject   time::correct_sum #  # needs more stack than there is
+pass,reject   time::creation #  # needs more stack than there is
+pass,pass     time::div
+pass,pass     time::duration_const
+pass,reject   time::duration_fp_boundaries #  # a pointer for code outside the program
+pass,reject   time::duration_fp_div_nan #  # a pointer for code outside the program
+pass,reject   time::duration_fp_div_negative #  # a pointer for code outside the program
+pass,reject   time::duration_fp_div_negzero #  # a pointer for code outside the program
+pass,reject   time::duration_fp_div_overflow #  # a pointer for code outside the program
+pass,reject   time::duration_fp_div_poszero #  # a pointer for code outside the program
+pass,reject   time::duration_fp_mul_nan #  # a pointer for code outside the program
+pass,reject   time::duration_fp_mul_negative #  # a pointer for code outside the program
+pass,reject   time::duration_fp_mul_neginfinity #  # a pointer for code outside the program
+pass,reject   time::duration_fp_mul_overflow #  # a pointer for code outside the program
+pass,reject   time::duration_fp_mul_posinfinity #  # a pointer for code outside the program
+pass,pass     time::from_days_overflow
+pass,pass     time::from_hours_overflow
+pass,pass     time::from_mins_overflow
+pass,pass     time::from_nanos_u128_overflow
+pass,reject   time::from_neg_zero #  # a pointer for code outside the program
+pass,pass     time::from_weeks_overflow
+pass,pass     time::micros
+pass,pass     time::millis
+pass,pass     time::mul
+pass,pass     time::nanos
+pass,pass     time::new_overflow
+pass,pass     time::saturating_add
+pass,pass     time::saturating_mul
+pass,pass     time::saturating_sub
+pass,pass     time::secs
+pass,reject   time::sub #  # needs more stack than there is
+pass,reject   time::sub_bad1 #  # needs more stack than there is
+pass,reject   time::sub_bad2 #  # needs more stack than there is
+n/a           tuple.rs:53:test_show # needs an allocator
+pass,pass     tuple::test_clone
+pass,pass     tuple::test_ord
+pass,pass     tuple::test_partial_eq
+pass,reject   tuple::test_partial_ord #  # no runtime function for an operation
+fail,fail     unicode::alphabetic # does not halt in 2.5 * 10^9 clocks # does not halt in 2.5 * 10^9 clocks
+fail,fail     unicode::case_ignorable # does not halt in 2.5 * 10^9 clocks # does not halt in 2.5 * 10^9 clocks
+fail,fail     unicode::cf # does not halt in 2.5 * 10^9 clocks # does not halt in 2.5 * 10^9 clocks
+fail,fail     unicode::cn_planes_0_3 # does not halt in 2.5 * 10^9 clocks # does not halt in 2.5 * 10^9 clocks
+fail,fail     unicode::default_ignorable_code_point # does not halt in 2.5 * 10^9 clocks # does not halt in 2.5 * 10^9 clocks
+fail,fail     unicode::grapheme_extend # does not halt in 2.5 * 10^9 clocks # does not halt in 2.5 * 10^9 clocks
+fail,reject   unicode::lowercase # does not halt in 2.5 * 10^9 clocks # a pointer into two memories
+fail,fail     unicode::lt # does not halt in 2.5 * 10^9 clocks # does not halt in 2.5 * 10^9 clocks
+fail,fail     unicode::n # does not halt in 2.5 * 10^9 clocks # does not halt in 2.5 * 10^9 clocks
+fail,reject   unicode::to_casefold # does not halt in 2.5 * 10^9 clocks # a pointer into two memories
+fail,fail     unicode::to_lowercase # does not halt in 2.5 * 10^9 clocks # does not halt in 2.5 * 10^9 clocks
+fail,fail     unicode::to_titlecase # does not halt in 2.5 * 10^9 clocks # does not halt in 2.5 * 10^9 clocks
+fail,fail     unicode::to_uppercase # does not halt in 2.5 * 10^9 clocks # does not halt in 2.5 * 10^9 clocks
+fail,reject   unicode::uppercase # does not halt in 2.5 * 10^9 clocks # a pointer into two memories
+pass,pass     unicode::version
+fail,reject   unicode::white_space # does not halt in 2.5 * 10^9 clocks # a pointer into two memories
+pass,pass     waker::nop_waker::test_const_waker
+pass,pass     waker::test_waker_getters
