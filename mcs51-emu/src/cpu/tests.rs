@@ -756,3 +756,323 @@ fn an_interrupt_that_finds_no_room_on_the_stack_is_a_fault() {
     assert_fault(&mut machine, Fault::NoIram { pc: START, address: 0x100 });
     assert!(machine.device.entered.is_empty());
 }
+
+/// Answers for every address: 0xf0 from the latch and 0x0f from the pins. Notes the accesses and keeps the values.
+#[derive(Default)]
+struct Everywhere {
+    reads: Vec<(u8, bool)>,
+    writes: Vec<(u8, u8)>,
+    xdata: Vec<(u16, Option<u8>)>,
+}
+
+impl Device for Everywhere {
+    fn read_xdata(&mut self, address: u16, _: &mut Bus) -> Option<u8> {
+        self.xdata.push((address, None));
+        Some(0x5a)
+    }
+
+    fn write_xdata(&mut self, address: u16, value: u8, _: &mut Bus) -> bool {
+        self.xdata.push((address, Some(value)));
+        true
+    }
+
+    fn read_sfr(&mut self, address: u8, latch: bool, _: &mut Bus) -> Option<u8> {
+        self.reads.push((address, latch));
+        Some(if latch { 0xf0 } else { 0x0f })
+    }
+
+    fn write_sfr(&mut self, address: u8, value: u8, _: &mut Bus) -> bool {
+        self.writes.push((address, value));
+        true
+    }
+}
+
+#[test]
+fn instructions_that_write_back_read_the_latch_and_others_the_pins() {
+    let accesses = |code: &[u8]| {
+        let mut machine = machine_with(Everywhere::default(), code);
+        put(&mut machine, &vec![(A, 0x3c), (Psw, CY)]);
+        machine.step().unwrap();
+        assert_eq!(machine.bus.sfr[sfr::P1], 0, "{code:02x?} wrote behind the back of the device");
+        (machine.device.reads, machine.device.writes)
+    };
+    for (code, written) in [
+        (&[0x05, 0x90][..], 0xf1),   // inc p1
+        (&[0x15, 0x90], 0xef),       // dec p1
+        (&[0x42, 0x90], 0xfc),       // orl p1,a
+        (&[0x43, 0x90, 1], 0xf1),    // orl p1,#1
+        (&[0x52, 0x90], 0x30),       // anl p1,a
+        (&[0x53, 0x90, 0x11], 0x10), // anl p1,#0x11
+        (&[0x62, 0x90], 0xcc),       // xrl p1,a
+        (&[0x63, 0x90, 0xff], 0x0f), // xrl p1,#0xff
+        (&[0xd5, 0x90, 0], 0xef),    // djnz p1,.
+        (&[0x10, 0x97, 0], 0x70),    // jbc p1.7,.
+        (&[0xb2, 0x90], 0xf1),       // cpl p1.0
+        (&[0xc2, 0x94], 0xe0),       // clr p1.4
+        (&[0xd2, 0x91], 0xf2),       // setb p1.1
+        (&[0x92, 0x93], 0xf8),       // mov p1.3,c
+    ] {
+        let (reads, writes) = accesses(code);
+        assert!(!reads.is_empty() && reads.iter().all(|read| *read == (0x90, true)), "{code:02x?}: {reads:?}");
+        assert_eq!(writes, [(0x90, written)], "{code:02x?}");
+    }
+    // jbc of a bit that is 0 writes nothing.
+    assert_eq!(accesses(&[0x10, 0x90, 0]).1, []);
+    for code in [
+        &[0xe5, 0x90][..], // mov a,p1
+        &[0x25, 0x90],     // add a,p1
+        &[0x35, 0x90],     // addc a,p1
+        &[0x95, 0x90],     // subb a,p1
+        &[0x45, 0x90],     // orl a,p1
+        &[0x55, 0x90],     // anl a,p1
+        &[0x65, 0x90],     // xrl a,p1
+        &[0xc0, 0x90],     // push p1
+        &[0x85, 0x90, 1],  // mov 1,p1
+        &[0xa6, 0x90],     // mov @r0,p1
+        &[0xa8, 0x90],     // mov r0,p1
+        &[0xb5, 0x90, 0],  // cjne a,p1,.
+        &[0x20, 0x90, 0],  // jb p1.0,.
+        &[0x30, 0x90, 0],  // jnb p1.0,.
+        &[0xa2, 0x90],     // mov c,p1.0
+        &[0x72, 0x90],     // orl c,p1.0
+        &[0xa0, 0x90],     // orl c,/p1.0
+        &[0x82, 0x90],     // anl c,p1.0
+        &[0xb0, 0x90],     // anl c,/p1.0
+    ] {
+        assert_eq!(accesses(code), (vec![(0x90, false)], vec![]), "{code:02x?}");
+    }
+    assert_eq!(accesses(&[0xc5, 0x90]), (vec![(0x90, false)], vec![(0x90, 0x3c)])); // xch a,p1
+    for code in [&[0x75, 0x90, 0x3c][..], &[0xf5, 0x90], &[0xd0, 0x90], &[0x86, 0x90], &[0x88, 0x90]] {
+        let (reads, writes) = accesses(code);
+        assert_eq!((reads.len(), writes.len()), (0, 1), "{code:02x?}");
+    }
+}
+
+#[test]
+fn only_the_registers_of_the_processor_do_not_reach_the_device() {
+    let own = [SP, DPL, DPH, PSW, ACC, REGISTER_B];
+    for address in 0..=0xff {
+        // inc direct
+        let mut machine = machine_with(Everywhere::default(), &[0x05, address]);
+        machine.step().unwrap();
+        let expected = if address < 0x80 || own.contains(&address) { vec![] } else { vec![(address, true)] };
+        assert_eq!(machine.device.reads, expected);
+        assert_eq!(machine.device.writes.len(), expected.len());
+    }
+}
+
+#[test]
+fn a_device_answers_for_xdata_that_is_no_memory() {
+    // movx a,@dptr; movx @r1,a, where P2 comes from the latch.
+    let mut machine = machine_with(Everywhere::default(), &[0xe0, 0xf3]);
+    machine.config.xdata.clear();
+    put(&mut machine, &vec![(Dptr, 0x8001), (R(1), 0x42)]);
+    let before = State::of(&machine).xdata;
+    machine.step().unwrap();
+    machine.step().unwrap();
+    assert_eq!(machine.device.xdata, [(0x8001, None), (0xf042, Some(0x5a))]);
+    assert_eq!(machine.device.reads, [(sfr::P2, true)]);
+    assert_eq!(State::of(&machine).xdata, before);
+}
+
+/// Has a register at 0x8000 that may only be written, and nothing else.
+struct WriteOnly;
+
+impl Device for WriteOnly {
+    fn read_xdata(&mut self, address: u16, bus: &mut Bus) -> Option<u8> {
+        if address == 0x8000 {
+            bus.fail("the register at 0x8000 cannot be read");
+        }
+        None
+    }
+
+    fn write_xdata(&mut self, address: u16, _: u8, bus: &mut Bus) -> bool {
+        if address != 0x8000 {
+            bus.fail("this is not the register");
+        }
+        true
+    }
+}
+
+#[test]
+fn the_reason_of_a_device_ends_the_run() {
+    // movx a,@dptr with no memory behind the device: its reason counts, not the missing memory.
+    let mut machine = machine_with(WriteOnly, &[0xe0]);
+    machine.config.xdata.clear();
+    put(&mut machine, &vec![(Dptr, 0x8000)]);
+    let message = "the register at 0x8000 cannot be read".to_owned();
+    assert_fault(&mut machine, Fault::Device { pc: START, message });
+    put(&mut machine, &vec![(Dptr, 0x8001)]);
+    assert_fault(&mut machine, Fault::NoXdata { pc: START, address: 0x8001 });
+
+    // movx @dptr,a is done when the run ends, and the next step goes on after it.
+    let mut machine = machine_with(WriteOnly, &[0xf0, 0x00]);
+    put(&mut machine, &vec![(Dptr, 0x8001)]);
+    let message = "this is not the register".to_owned();
+    assert_eq!(machine.step(), Err(Fault::Device { pc: START, message }));
+    assert_eq!(machine.pc, START + 1);
+    assert_eq!(machine.step(), Ok(()));
+}
+
+/// Two banks of 32 KiB of program at 0x8000, the second one at 0x10000 of program memory.
+struct Banks(usize);
+
+impl Device for Banks {
+    fn code_address(&self, address: u16, _: &Bus) -> Option<usize> {
+        (address >= 0x8000).then_some(self.0 * 0x8000 + usize::from(address))
+    }
+}
+
+#[test]
+fn a_device_chooses_the_bank_of_the_program() {
+    let mut machine = Machine::new(Config::default(), Banks(0));
+    // Bank 0: mov a,#0; sjmp . Bank 1: movc a,@a+dptr; sjmp .
+    machine.load(&Image::from_binary(0x8000, &[0x74, 0x00, 0x80, 0xfe]));
+    machine.load(&Image::from_binary(0x1_0000, &[0x93, 0x80, 0xfe]));
+    machine.pc = 0x8000;
+    machine.step().unwrap();
+    assert!(machine.is_halted());
+    machine.device.0 = 1;
+    machine.pc = 0x8000;
+    machine.bus.sfr[DPH] = 0x80;
+    machine.step().unwrap();
+    assert_eq!((machine.pc, machine.bus.sfr[ACC]), (0x8001, 0x93));
+    assert!(machine.is_halted());
+    machine.pc = 0x8003;
+    assert_fault(&mut machine, Fault::NoCode { pc: 0x8003, address: 0x8003 });
+}
+
+#[test]
+fn each_instruction_takes_the_time_of_the_configuration() {
+    // nop; mul ab; ljmp
+    let mut machine = machine_with(Lines::default(), &[0x00, 0xa4, 0x02, 0x00, 0x00]);
+    for _ in 0..3 {
+        machine.step().unwrap();
+    }
+    assert_eq!(machine.device.advances, [(12, 12), (48, 60), (24, 84)]);
+
+    let mut machine = with_interrupts(0x81, 0, &[]);
+    machine.config.clocks_per_cycle = 1;
+    machine.config.cycles[0x00] = 3;
+    machine.config.cycles[0x12] = 5;
+    machine.step().unwrap();
+    machine.device.requests = 1;
+    machine.step().unwrap();
+    assert_eq!(machine.device.advances, [(3, 3), (5, 8)]);
+}
+
+#[test]
+fn a_device_sees_where_the_program_is() {
+    struct Trace(Vec<u16>);
+    impl Device for Trace {
+        fn advance(&mut self, _: u32, bus: &mut Bus) {
+            self.0.push(bus.pc);
+        }
+    }
+    let mut machine = machine_with(Trace(Vec::new()), &[0x74, 0x01, 0x80, 0xfc]);
+    for _ in 0..3 {
+        machine.step().unwrap();
+    }
+    assert_eq!(machine.device.0, [START, START + 2, START]);
+}
+
+#[test]
+fn stack_peak_is_the_highest_value_after_a_push_or_a_call() {
+    // push 0; pop 0; mov sp,#0x40; acall 0x100
+    let mut machine = machine_with((), &[0xc0, 0x00, 0xd0, 0x00, 0x75, 0x81, 0x40, 0x31, 0x00]);
+    let peaks: Vec<_> = std::iter::from_fn(|| machine.step().ok().map(|()| machine.stack_peak)).collect();
+    assert_eq!(peaks, [8, 8, 8, 0x42]);
+}
+
+#[test]
+fn a_reset_starts_over_but_keeps_ram() {
+    let mut machine = with_interrupts(0x81, 0x01, &[]);
+    machine.device.requests = 1;
+    machine.step().unwrap();
+    machine.step().unwrap();
+    let ram = machine.bus.iram;
+    machine.reset();
+    let mut registers = sfr::Registers::default();
+    registers[SP] = 7;
+    assert_eq!(machine.bus.sfr, registers);
+    assert_eq!((machine.pc, machine.bus.clock, machine.stack_peak, machine.bus.iram), (0, 0, 0, ram));
+    // The handler that ran does not keep its interrupt out any more.
+    machine.bus.sfr[IE] = 0x81;
+    machine.device.requests = 1;
+    machine.step().unwrap();
+    assert_eq!(machine.pc, 0x03);
+}
+
+#[test]
+fn an_enabled_interrupt_ends_both_kinds_of_sleep() {
+    for (pcon, advances) in [(0x81, 3), (0x82, 0), (0x83, 0)] {
+        let mut machine = with_interrupts(0x82, 0, &[1]);
+        // mov pcon,#pcon; mov 0x30,#0x77
+        machine.load(&Image::from_binary(START.into(), &[0x75, 0x87, pcon, 0x75, 0x30, 0x77]));
+        machine.step().unwrap();
+        machine.device.advances.clear();
+        let clock = machine.bus.clock;
+        // Interrupt 0 is not enabled.
+        machine.device.requests = 1 << 0;
+        for _ in 0..3 {
+            machine.step().unwrap();
+        }
+        assert_eq!((machine.pc, machine.bus.clock - clock), (START + 3, 36), "PCON {pcon:#x}");
+        assert_eq!(machine.device.advances.len(), advances, "PCON {pcon:#x}");
+
+        machine.device.requests = 1 << 1;
+        machine.step().unwrap();
+        assert_eq!((machine.pc, machine.bus.sfr[PCON]), (0x0b, 0x80));
+        assert_eq!(machine.device.advances.len(), advances + 1);
+        machine.step().unwrap();
+        machine.step().unwrap();
+        assert_eq!((machine.pc, machine.bus.iram[0x30]), (START + 6, 0x77));
+    }
+}
+
+#[test]
+fn a_run_ends_in_power_down() {
+    let mut machine = with_interrupts(0x82, 0, &[]);
+    machine.bus.sfr[PCON] = 0x02;
+    machine.run_for(Duration::from_millis(1)).unwrap();
+    assert_eq!((machine.bus.clock, machine.pc), (12_000, START));
+}
+
+#[test]
+fn a_program_is_halted_if_no_interrupt_can_come() {
+    // Code at START, PCON, IE, IP, and whether it is the end.
+    let sjmp = &[0x80, 0xfe][..];
+    for (code, pcon, ie, ip, halted) in [
+        (sjmp, 0, 0x00, 0, true),
+        (&[0x02, 0x01, 0x23], 0, 0x00, 0, true), // ljmp .
+        (&[0x21, 0x23], 0, 0x00, 0, true),       // ajmp .
+        (&[0x80, 0xfd], 0, 0x00, 0, false),
+        (&[0x02, 0x01, 0x24], 0, 0x00, 0, false),
+        (&[0x41, 0x23], 0, 0x00, 0, false),
+        (&[0x30, 0x90, 0xfd], 0, 0x00, 0, false), // jnb p1.0,.
+        (&[0x00], 0, 0x00, 0, false),
+        (&[], 0, 0x00, 0, false),
+        (&[0x00], 0x01, 0x00, 0, true),
+        (&[0x00], 0x02, 0x00, 0, true),
+        // EA without an interrupt, an interrupt without EA, and both.
+        (sjmp, 0, 0x80, 0, true),
+        (sjmp, 0, 0x3f, 0, true),
+        (sjmp, 0, 0x81, 0, false),
+        (&[0x00], 0x01, 0x81, 0, false),
+        (&[0x00], 0x02, 0x81, 0, false),
+    ] {
+        let mut machine = machine_with((), code);
+        for (address, value) in [(PCON, pcon), (IE, ie), (IP, ip)] {
+            machine.bus.sfr[address] = value;
+        }
+        assert_eq!(machine.is_halted(), halted, "{code:02x?} with PCON {pcon:#x} and IE {ie:#x}");
+    }
+    // In a handler of low priority only an interrupt of high priority can still come, in one of high priority none.
+    for (ie, ip, halted) in [(0x83, 0x00, true), (0x83, 0x02, false), (0x81, 0x02, true), (0x83, 0x03, true)] {
+        let mut machine = with_interrupts(ie, ip, &[]);
+        machine.load(&Image::from_binary(0x03, sjmp));
+        machine.device.requests = 1;
+        machine.step().unwrap();
+        assert_eq!((machine.pc, machine.is_halted()), (0x03, halted), "IE {ie:#x}, IP {ip:#x}");
+    }
+}
