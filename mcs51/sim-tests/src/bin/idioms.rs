@@ -7,8 +7,8 @@
 
 use core::cell::{Cell, RefCell};
 use critical_section::Mutex;
+use mcs51::Xdata;
 use mcs51::reg51::P1;
-use mcs51::{Code, Xdata};
 use mcs51_sim_tests::put;
 
 mcs51::place! {

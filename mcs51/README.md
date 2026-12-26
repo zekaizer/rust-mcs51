@@ -61,7 +61,7 @@ handles `Xdata`, `Idata` and `Code` reach the other memories and the registers o
 one from an address is `unsafe`, using it is not.
 
 ```
-use mcs51::{Code, Xdata};
+use mcs51::Xdata;
 
 /// SAFETY: from the data sheet.
 const FIFO: Xdata<[u8; 64]> = unsafe { Xdata::new(0x8000) };
@@ -77,7 +77,8 @@ for (to, level) in FIFO.iter().zip(GAMMA) {
 FRAME.at(7).write(GAMMA.at(3).read());
 ```
 
-Accesses are volatile and go from the lowest address to the highest, each byte once.
+`place!` knows the names of the memories without `use`. Accesses are volatile and go from the lowest address to the
+highest, each byte once.
 
 ## Interrupts
 

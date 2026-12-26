@@ -3,7 +3,6 @@
 #![no_main]
 // AT 5 ms: xdata 7c00 = 00  01 02 03 04  0A000000  FC  2C01
 
-use mcs51::Idata;
 use mcs51::reg51::P1;
 use mcs51_sim_tests::put;
 

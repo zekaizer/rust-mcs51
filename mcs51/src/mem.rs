@@ -33,8 +33,6 @@
 //! [`place!`](crate::place) puts a variable or a table into one of the memories and gives you the handle.
 //!
 //! ```
-//! use mcs51::{Code, Xdata};
-//!
 //! mcs51::place! {
 //!     /// No value: the start-up code clears it.
 //!     static BUFFER: Xdata<[u8; 256]>;
@@ -352,11 +350,10 @@ impl<T: Copy> Iterator for CodeIter<T> {
     }
 }
 
-/// Puts variables into internal RAM or XDATA and tables into program memory.
+/// Puts variables into internal RAM or XDATA and tables into program memory. It knows the names of the memories without
+/// `use`.
 ///
 /// ```
-/// use mcs51::{Code, Idata, Xdata};
-///
 /// mcs51::place! {
 ///     static FRAME: Xdata<[u8; 512]>;
 ///     static LEVEL: Xdata<u16> = 512;
