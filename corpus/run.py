@@ -149,7 +149,7 @@ def build(source, work, level, args=(), ram='xdata', interrupts=False):
 
 
 def simulate(work, timeout=20):
-    """Runs work/t.ihx until `halt`."""
+    """Runs work/t.ihx until `halt`, for `timeout` seconds of processor time: the load of the computer must not count."""
     sym = {}
     for line in tool([BIN / 'llvm-nm', 't.elf'], work).splitlines():
         *addr, _, name = line.split()
@@ -161,10 +161,11 @@ def simulate(work, timeout=20):
     # Erased code is 0xff, `mov r7, a`: a program that jumps there runs on to the last address.
     cmds = [f'break 0x{sym["halt"] & 0xffff:04x}', 'break 0xffff', 'run',
             'dump xram 0x7c00 0x7cff', 'dump xram 0x7d00 0x7d0f', 'dump iram 0 0xff', 'dump sfr 0x81 0x81', 'state', 'quit']
-    try:
-        log = execute(['s51', '-t', '8052', 't.ihx'], work, timeout, '\n'.join(cmds) + '\n').stdout
-    except subprocess.TimeoutExpired:
+    r = execute(['prlimit', f'--cpu={timeout}:{timeout + 1}', 's51', '-t', '8052', 't.ihx'], work, None,
+                '\n'.join(cmds) + '\n')
+    if r.returncode == -signal.SIGXCPU:
         return Outcome(b'', rom, 0, f'does not halt in {timeout} s')
+    log = r.stdout
     (work / 'sim.log').write_text(log)
     xram, iram = {}, {}
     for m in re.finditer(r'(?m)^0x([0-9a-f]{4}|[0-9a-f]{2}) {5,}((?:[0-9a-f]{2} ){8})', log):
