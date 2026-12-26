@@ -1,0 +1,581 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Luke Lee <zekaizer@gmail.com>
+Date: Sun, 27 Dec 2026 05:16:40 +0900
+Subject: [PATCH] MCS51: Take bytes between fixed registers without another one
+
+An argument of a C function of SDCC went from where it was computed through a
+direct byte or R0 to DPL, DPH and B, and a result went back the same way. These
+registers are reserved, so neither the coalescer nor the propagation of copies
+looks at them. The pass that folds addresses into DPTR now takes the byte from
+the first register to the last one, and computes it there if it can:
+`mov a, x; mov r0, a; mov 130, r0` is `mov 130, x`.
+
+A function that passes results on through four calls: 54 -> 28 bytes.
+Corpus: 1499329 -> 1497624 bytes. RTL8188E firmware, which calls nothing of
+SDCC: 15127 / 11922 / 14732 -> 15125 / 11921 / 14729 bytes.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ lld/test/ELF/lto/mcs51-sdcc-parameters.ll     |   3 +-
+ llvm/lib/Target/MCS51/MCS51AddressFolding.cpp | 281 +++++++++++++++++-
+ llvm/test/CodeGen/8051/icall-arg-registers.ll |  10 +-
+ llvm/test/CodeGen/8051/indexed-address.ll     |   2 +-
+ llvm/test/CodeGen/8051/sdcc-copies.ll         | 186 ++++++++++++
+ 5 files changed, 473 insertions(+), 9 deletions(-)
+ create mode 100644 llvm/test/CodeGen/8051/sdcc-copies.ll
+
+diff --git a/lld/test/ELF/lto/mcs51-sdcc-parameters.ll b/lld/test/ELF/lto/mcs51-sdcc-parameters.ll
+index 2900aa44e..bbd5d033c 100644
+--- a/lld/test/ELF/lto/mcs51-sdcc-parameters.ll
++++ b/lld/test/ELF/lto/mcs51-sdcc-parameters.ll
+@@ -32,8 +32,7 @@
+ ; RUN: llvm-objdump -dt called-small | FileCheck %s --check-prefix=SMALL
+ ; SMALL: 0000004{{.*}} _called_PARM_2
+ ; SMALL: <_called>:
+-; SMALL-NEXT: mov r0, 130
+-; SMALL-NEXT: mov a, r0
++; SMALL-NEXT: mov a, 130
+ ; SMALL-NEXT: xrl a, 65
+ ; RUN: ld.lld -m elf32-mcs51 -T script.ld -mllvm -mcs51-sdcc-model=large calls.bc c.o caller.o model-small.o -o called-small
+ ; RUN: llvm-objdump -dt called-small | FileCheck %s --check-prefix=SMALL
+diff --git a/llvm/lib/Target/MCS51/MCS51AddressFolding.cpp b/llvm/lib/Target/MCS51/MCS51AddressFolding.cpp
+index aecb87f10..f86492738 100644
+--- a/llvm/lib/Target/MCS51/MCS51AddressFolding.cpp
++++ b/llvm/lib/Target/MCS51/MCS51AddressFolding.cpp
+@@ -18,6 +18,9 @@
+ //  - The bytes of the address of a memory access go from the accumulator to DPL
+ //    and DPH, which takes two bytes each where a move from a direct byte takes
+ //    three.
++//  - So do the arguments of C functions of SDCC, and their results come from
++//    there. A byte that goes from one fixed register to another needs none
++//    between them if both can hold it.
+ //
+ // It runs on SSA form, before the pairs are allocated.
+ //
+@@ -65,9 +68,12 @@ public:
+           Changed |= computeInDptr(MI);
+       if (Changed)
+         eraseUnusedBytes(MBB);
++      for (MachineInstr &MI : make_early_inc_range(MBB))
++        Changed |= foldFixedCopy(MI);
+     }
+     if (Changed)
+-      for (MCRegister Reg : {MCS51::A, MCS51::B, MCS51::C})
++      for (MCRegister Reg : {MCS51::A, MCS51::B, MCS51::C, MCS51::DPL,
++                             MCS51::DPH, MCS51::DPTR})
+         MRI->clearKillFlags(Reg);
+     return Changed;
+   }
+@@ -348,6 +354,275 @@ private:
+     return Changed;
+   }
+ 
++  static bool isFixedByte(Register Reg) {
++    return Reg == MCS51::A || Reg == MCS51::B || Reg == MCS51::DPL ||
++           Reg == MCS51::DPH;
++  }
++
++  static unsigned getDirectAddress(Register Reg) {
++    return Reg == MCS51::B ? 0xf0 : Reg == MCS51::DPL ? 0x82 : 0x83;
++  }
++
++  /// The instructions after \p From and in front of \p To in one block.
++  static auto between(MachineInstr &From, MachineInstr &To) {
++    return instructionsWithoutDebug(std::next(From.getIterator()),
++                                    To.getIterator());
++  }
++
++  /// Whether no instruction between them reads or writes \p Reg.
++  bool isUntouched(MCRegister Reg, MachineInstr &From, MachineInstr &To) const {
++    return none_of(between(From, To), [&](const MachineInstr &MI) {
++      return mayWrite(MI, Reg) || MI.readsRegister(Reg, TRI);
++    });
++  }
++
++  /// Whether no instruction between them writes \p Reg, or needs the
++  /// accumulator for a virtual register while \p Reg is that.
++  bool isUnchanged(MCRegister Reg, MachineInstr &From, MachineInstr &To) const {
++    return none_of(between(From, To), [&](const MachineInstr &MI) {
++      return mayWrite(MI, Reg) || (Reg == MCS51::A &&
++                                   hasOperandIn(MI, MCS51::MCS51ARegRegClass));
++    });
++  }
++
++  /// Whether an operand of \p MI is a virtual register of \p RC.
++  bool hasOperandIn(const MachineInstr &MI,
++                    const TargetRegisterClass &RC) const {
++    return any_of(MI.operands(), [&](const MachineOperand &MO) {
++      return MO.isReg() && MO.getReg().isVirtual() &&
++             RC.hasSubClassEq(MRI->getRegClass(MO.getReg()));
++    });
++  }
++
++  bool isWord(Register Reg) const {
++    return Reg.isVirtual()
++               ? TRI->getRegSizeInBits(*MRI->getRegClass(Reg)) == 16
++               : Reg == MCS51::DPTR;
++  }
++
++  /// Whether \p Reg, or its half \p SubReg, is read in one place only.
++  bool hasOneUse(Register Reg, unsigned SubReg) const {
++    return hasSingleElement(make_filter_range(
++        MRI->use_nodbg_operands(Reg), [&](const MachineOperand &Use) {
++          return !SubReg || !Use.getSubReg() || Use.getSubReg() == SubReg;
++        }));
++  }
++
++  static bool hasCallBetween(MachineInstr &From, MachineInstr &To) {
++    return any_of(between(From, To),
++                  [](const MachineInstr &MI) { return MI.isCall(); });
++  }
++
++  /// Where a byte comes from, seen through copies and words.
++  struct ByteSource {
++    MachineInstr *Def = nullptr; // Makes the byte.
++    Register Fixed;              // The physical register that Def copies.
++    Register Reg;                // The virtual register that Def sets,
++    unsigned SubReg = 0;         // and the half of it.
++    bool OnlyUse = true; // No other instruction reads what is on the way.
++  };
++
++  ByteSource getSource(Register Reg, unsigned SubReg) const {
++    ByteSource Result;
++    while (true) {
++      Result.Reg = Reg;
++      Result.SubReg = SubReg;
++      Result.OnlyUse &= hasOneUse(Reg, SubReg);
++      MachineInstr *Def = Result.Def = MRI->getVRegDef(Reg);
++      const MachineOperand *From = nullptr;
++      if (Def && Def->isRegSequence() && SubReg) {
++        for (unsigned I = 1; I != Def->getNumOperands(); I += 2)
++          if (Def->getOperand(I + 1).getImm() == SubReg)
++            From = &Def->getOperand(I);
++        SubReg = 0;
++      } else if (Def && Def->isCopy() && !Def->getOperand(0).getSubReg()) {
++        // A copy between a byte and a word is a conversion.
++        From = &Def->getOperand(1);
++        if (isWord(Reg) != (isWord(From->getReg()) && !From->getSubReg()) ||
++            isWord(Reg) != (SubReg != 0))
++          return Result;
++      }
++      if (!From)
++        return Result;
++      if (From->getReg().isPhysical()) {
++        Result.Fixed = SubReg ? Register(TRI->getSubReg(From->getReg(), SubReg))
++                              : From->getReg();
++        return Result;
++      }
++      Reg = From->getReg();
++      if (From->getSubReg())
++        SubReg = From->getSubReg();
++    }
++  }
++
++  void buildCopy(MachineInstr &Before, Register To, Register From,
++                 unsigned SubReg = 0) {
++    MachineBasicBlock &MBB = *Before.getParent();
++    if (From == MCS51::A && To == MCS51::B)
++      BuildMI(MBB, Before, Before.getDebugLoc(), TII->get(MCS51::MOV_B_A));
++    else if (From == MCS51::B && To == MCS51::A)
++      BuildMI(MBB, Before, Before.getDebugLoc(), TII->get(MCS51::MOV_A_B), To);
++    else
++      BuildMI(MBB, Before, Before.getDebugLoc(), TII->get(TargetOpcode::COPY),
++              To)
++          .addReg(From, RegState{}, SubReg);
++  }
++
++  /// Makes the byte in \p To, which \p Use sets, where it is computed. Nothing
++  /// else may read the byte: its register has no value then.
++  bool computeInFixedByte(MachineInstr &Use, Register To,
++                          const ByteSource &From) {
++    MachineInstr *Def = From.Def;
++    if (To == MCS51::A || !From.OnlyUse || !Def ||
++        Def->getParent() != Use.getParent() || !isUntouched(To, *Def, Use))
++      return false;
++    MachineBasicBlock &MBB = *Def->getParent();
++    MachineInstr *Load = Def;
++    if (From.Fixed == MCS51::A)
++      while (Load != &MBB.front() && (Load == Def || Load->isDebugInstr()))
++        Load = Load->getPrevNode();
++    // MOV direct,direct is as large as the load of a direct byte alone.
++    if (Def->getOpcode() == MCS51::MOV_IM_DIRECT ||
++        (Load->getOpcode() == MCS51::MOV_A_DIRECT &&
++         !isLive(MCS51::A, std::next(Def->getIterator()), MBB))) {
++      BuildMI(MBB, *Def, Def->getDebugLoc(), TII->get(MCS51::MOV_SFR_SFR))
++          .addImm(getDirectAddress(To))
++          .add(Load->getOperand(1))
++          .addReg(To, RegState::ImplicitDefine);
++      if (Load != Def)
++        Load->eraseFromParent();
++    } else if (From.Fixed == MCS51::A) {
++      buildCopy(*Def, To, MCS51::A);
++    } else {
++      return false;
++    }
++    BuildMI(MBB, *Def, Def->getDebugLoc(),
++            TII->get(TargetOpcode::IMPLICIT_DEF), From.Reg);
++    Def->eraseFromParent();
++    return true;
++  }
++
++  /// Sets the fixed register \p To in front of \p Use to the byte in \p Reg
++  /// without a register between, or returns false.
++  bool setFixedByte(MachineInstr &Use, Register To, Register Reg,
++                    unsigned SubReg) {
++    ByteSource From = getSource(Reg, SubReg);
++    if (!From.Def)
++      return false;
++    bool IsFixed = isFixedByte(From.Fixed) &&
++                   From.Def->getParent() == Use.getParent() &&
++                   isUnchanged(From.Fixed, *From.Def, Use);
++    if (IsFixed && From.Fixed == To)
++      return true;
++    if (computeInFixedByte(Use, To, From))
++      return true;
++    // One of R0 to R7 that others read too is shorter to read.
++    if (IsFixed && (From.OnlyUse || From.Fixed == MCS51::A ||
++                    isDirectByte(Reg) || isWord(Reg))) {
++      buildCopy(Use, To, From.Fixed);
++      return true;
++    }
++    // Take the byte past a copy or a word. A register that is saved for the
++    // caller once can hold a copy over a call, and one in the accumulator has
++    // to leave that.
++    MachineInstr *Last = MRI->getVRegDef(Reg);
++    if (From.Reg == Reg || !From.OnlyUse ||
++        MRI->getRegClass(From.Reg) == &MCS51::MCS51ARegRegClass ||
++        Last->getParent() != Use.getParent() ||
++        (Last->isCopy() && hasCallBetween(*Last, Use)))
++      return false;
++    // R0 takes a byte less than a direct byte to write and to read. The
++    // function has to save the other working registers for its caller.
++    bool IsForR0 =
++        From.Fixed == MCS51::A && isDirectByte(From.Reg) &&
++        From.Def->getParent() == Use.getParent() &&
++        none_of(between(*From.Def, Use), [&](const MachineInstr &MI) {
++          return mayWrite(MI, MCS51::R0) ||
++                 hasOperandIn(MI, MCS51::MCS51GPR8RegClass);
++        });
++    // The halves of a word are as good as direct bytes, and share a place when
++    // they are spilled.
++    if (Last->isRegSequence() && isDirectByte(From.Reg) && !IsForR0)
++      return false;
++    MRI->clearKillFlags(From.Reg);
++    // A register of MCS51GPR8 could become the half of DPTR.
++    if (MRI->getRegClass(From.Reg) == &MCS51::MCS51GPR8RegClass)
++      MRI->setRegClass(From.Reg, &MCS51::MCS51WorkingRegRegClass);
++    buildCopy(Use, To, From.Reg, From.SubReg);
++    if (IsForR0)
++      MRI->setRegClass(From.Reg, &MCS51::MCS51WorkingRegRegClass);
++    return true;
++  }
++
++  /// Takes a byte or a word that \p MI moves to a fixed register past the
++  /// virtual registers on its way.
++  bool foldFixedCopy(MachineInstr &MI) {
++    Register To;
++    const MachineOperand *From;
++    if (MI.getOpcode() == MCS51::MOV_A_RN) {
++      To = MCS51::A;
++      From = &MI.getOperand(0);
++    } else if (MI.isCopy()) {
++      To = MI.getOperand(0).getReg();
++      From = &MI.getOperand(1);
++    }
++    if (!To || !From->getReg().isVirtual())
++      return false;
++    Register Reg = From->getReg();
++    if (isFixedByte(To)) {
++      if (isWord(Reg) != (From->getSubReg() != 0) ||
++          !setFixedByte(MI, To, Reg, From->getSubReg()))
++        return false;
++      MI.eraseFromParent();
++      eraseUnused(Reg);
++      return true;
++    }
++    if (To != MCS51::DPTR || From->getSubReg())
++      return false;
++    MachineBasicBlock &MBB = *MI.getParent();
++    MachineInstr *Def = MRI->getVRegDef(Reg);
++    if (!Def || Def->getParent() != &MBB)
++      return false;
++    if (Def->isCopy() && Def->getOperand(1).getReg() == MCS51::DPTR) {
++      if (!isUnchanged(MCS51::DPTR, *Def, MI))
++        return false;
++      MI.eraseFromParent();
++      eraseUnused(Reg);
++      return true;
++    }
++    if (!Def->isRegSequence() || !MRI->hasOneNonDBGUse(Reg))
++      return false;
++    bool Low = setFixedByte(MI, MCS51::DPL, Reg, MCS51::sub_lo);
++    bool High = setFixedByte(MI, MCS51::DPH, Reg, MCS51::sub_hi);
++    if (!Low && !High)
++      return false;
++    if (!Low)
++      buildCopy(MI, MCS51::DPL, Reg, MCS51::sub_lo);
++    if (!High)
++      buildCopy(MI, MCS51::DPH, Reg, MCS51::sub_hi);
++    MI.eraseFromParent();
++    eraseUnused(Reg);
++    return true;
++  }
++
++  /// Erases the copies and the words on the way to \p Reg that nothing reads
++  /// any more.
++  void eraseUnused(Register Reg) {
++    if (!Reg.isVirtual() || !MRI->use_nodbg_empty(Reg))
++      return;
++    MachineInstr *Def = MRI->getVRegDef(Reg);
++    if (!Def || !(Def->isCopy() || Def->isRegSequence() ||
++                  Def->isImplicitDef()))
++      return;
++    SmallVector<Register, 2> Sources;
++    for (const MachineOperand &Source : Def->all_uses())
++      Sources.push_back(Source.getReg());
++    MRI->markUsesInDebugValueAsUndef(Reg);
++    Def->eraseFromParent();
++    for (Register Source : Sources)
++      eraseUnused(Source);
++  }
++
+   /// Erases the copies from the accumulator and the words that nothing reads
+   /// any more, and the loads of the accumulator from B for them.
+   void eraseUnusedBytes(MachineBasicBlock &MBB) {
+@@ -388,6 +663,10 @@ private:
+   /// Whether an operand of \p MI may be the direct address of \p Reg or of one
+   /// of its bits, which can stand for the register without being described.
+   static bool hasAddressOf(const MachineInstr &MI, MCRegister Reg) {
++    if (Reg == MCS51::DPL || Reg == MCS51::DPH)
++      return any_of(MI.explicit_operands(), [&](const MachineOperand &MO) {
++        return MO.isImm() && (MO.getImm() & 0xff) == getDirectAddress(Reg);
++      });
+     int64_t First = Reg == MCS51::A      ? 0xe0
+                     : Reg == MCS51::B    ? 0xf0
+                     : Reg == MCS51::C    ? 0xd0
+diff --git a/llvm/test/CodeGen/8051/icall-arg-registers.ll b/llvm/test/CodeGen/8051/icall-arg-registers.ll
+index ffa95e71c..2ef76d22c 100644
+--- a/llvm/test/CodeGen/8051/icall-arg-registers.ll
++++ b/llvm/test/CodeGen/8051/icall-arg-registers.ll
+@@ -10,11 +10,11 @@ target triple = "mcs51"
+ @r = global i16 0
+ 
+ ; CHECK-LABEL: call_reg_args:
+-; CHECK: mov r7, a
+-; CHECK: mov 48, #1
+-; CHECK: mov 50, #2
+-; CHECK: mov 130,
+-; CHECK: mov 131,
++; CHECK-DAG: mov r7, a
++; CHECK-DAG: mov 48, #1
++; CHECK-DAG: mov 50, #2
++; CHECK-DAG: mov 130,
++; CHECK-DAG: mov 131,
+ ; CHECK: lcall .Lcall_reg_args.mcs51.icall
+ ; CHECK: .Lcall_reg_args.mcs51.icall:
+ ; CHECK-NEXT: clr a
+diff --git a/llvm/test/CodeGen/8051/indexed-address.ll b/llvm/test/CodeGen/8051/indexed-address.ll
+index 0d0a777d9..d72a3eeba 100644
+--- a/llvm/test/CodeGen/8051/indexed-address.ll
++++ b/llvm/test/CodeGen/8051/indexed-address.ll
+@@ -112,7 +112,7 @@ define i8 @fixed_address(i8 %i) {
+ ; CHECK-LABEL: kept_address:
+ ; CHECK:         add a, #xlo8(buf)
+ ; CHECK-DAG:     mov 130, a
+-; CHECK-DAG:     mov [[KEPT:[0-9]+]], a
++; CHECK-DAG:     mov [[KEPT:r0]], a
+ ; CHECK:         addc a, #xhi8(buf)
+ ; CHECK-DAG:     mov 131, a
+ ; CHECK-DAG:     mov {{[0-9]+}}, a
+diff --git a/llvm/test/CodeGen/8051/sdcc-copies.ll b/llvm/test/CodeGen/8051/sdcc-copies.ll
+new file mode 100644
+index 000000000..6f11d1dd2
+--- /dev/null
++++ b/llvm/test/CodeGen/8051/sdcc-copies.ll
+@@ -0,0 +1,186 @@
++; The arguments and the results of C functions of SDCC go to and from DPL, DPH, B
++; and A without another register where nothing else needs that.
++; RUN: llc -mtriple=mcs51 -mcs51-ram=xdata -verify-machineinstrs < %s | FileCheck %s
++
++declare x86_stdcallcc void @_give8(i8)
++declare x86_stdcallcc void @_give16(i16)
++declare x86_stdcallcc void @_give32(i32)
++declare x86_stdcallcc i8 @_get8()
++declare x86_stdcallcc i32 @_get32()
++declare x86_stdcallcc i8 @_pass8(i8)
++declare x86_stdcallcc i16 @_pass16(i16)
++@d8 = external addrspace(1) global i8
++@d16 = external addrspace(1) global i16
++@x8 = external addrspace(4) global i8
++@x16 = external addrspace(4) global i16
++@x32 = external addrspace(4) global i32
++
++; CHECK-LABEL: byte_from_data:
++; CHECK: mov 130, d8
++; CHECK-NEXT: lcall _give8
++define void @byte_from_data() {
++  %v = load i8, ptr addrspace(1) @d8
++  call x86_stdcallcc void @_give8(i8 %v)
++  ret void
++}
++
++; CHECK-LABEL: byte_from_xdata:
++; CHECK: movx a, @dptr
++; CHECK-NEXT: mov 130, a
++; CHECK-NEXT: lcall _give8
++define void @byte_from_xdata() {
++  %v = load i8, ptr addrspace(4) @x8
++  call x86_stdcallcc void @_give8(i8 %v)
++  ret void
++}
++
++; CHECK-LABEL: sum:
++; CHECK: add a, #3
++; CHECK-NEXT: mov 130, a
++; CHECK-NEXT: lcall _give8
++define void @sum(i8 %x) {
++  %v = add i8 %x, 3
++  call x86_stdcallcc void @_give8(i8 %v)
++  ret void
++}
++
++; CHECK-LABEL: word_from_data:
++; CHECK: mov 130, d16
++; CHECK-NEXT: mov 131, d16+1
++; CHECK-NEXT: lcall _give16
++define void @word_from_data() {
++  %v = load i16, ptr addrspace(1) @d16
++  call x86_stdcallcc void @_give16(i16 %v)
++  ret void
++}
++
++; The first byte waits for the last use of DPTR as an address.
++; CHECK-LABEL: word_from_xdata:
++; CHECK: movx a, @dptr
++; CHECK-NEXT: mov [[LO:r[0-7]]], a
++; CHECK-NEXT: inc dptr
++; CHECK-NEXT: movx a, @dptr
++; CHECK-DAG: mov 131, a
++; CHECK-DAG: mov 130, [[LO]]
++; CHECK-NEXT: lcall _give16
++define void @word_from_xdata() {
++  %v = load i16, ptr addrspace(4) @x16
++  call x86_stdcallcc void @_give16(i16 %v)
++  ret void
++}
++
++; CHECK-LABEL: long_from_xdata:
++; CHECK: movx a, @dptr
++; CHECK: movx a, @dptr
++; CHECK: movx a, @dptr
++; CHECK-NEXT: mov 240, a
++; CHECK-NEXT: inc dptr
++; CHECK-NEXT: movx a, @dptr
++; CHECK-NOT: a
++; CHECK: lcall _give32
++define void @long_from_xdata() {
++  %v = load i32, ptr addrspace(4) @x32
++  call x86_stdcallcc void @_give32(i32 %v)
++  ret void
++}
++
++; CHECK-LABEL: result_to_data:
++; CHECK: lcall _get8
++; CHECK-NEXT: mov a, 130
++; CHECK-NEXT: mov d8, a
++define void @result_to_data() {
++  %v = call x86_stdcallcc i8 @_get8()
++  store i8 %v, ptr addrspace(1) @d8
++  ret void
++}
++
++; CHECK-LABEL: result_tested:
++; CHECK: lcall _get8
++; CHECK-NEXT: mov a, 130
++; CHECK-NEXT: xrl a, #5
++define i8 @result_tested() {
++  %v = call x86_stdcallcc i8 @_get8()
++  %c = icmp eq i8 %v, 5
++  %r = select i1 %c, i8 1, i8 2
++  ret i8 %r
++}
++
++; CHECK-LABEL: results_passed_on:
++; CHECK: lcall _pass16
++; CHECK-NEXT: lcall _pass16
++; CHECK-NEXT: lcall _pass8
++; CHECK-NEXT: lcall _pass8
++define i8 @results_passed_on(i16 %x) {
++  %a = call x86_stdcallcc i16 @_pass16(i16 %x)
++  %b = call x86_stdcallcc i16 @_pass16(i16 %a)
++  %c = trunc i16 %b to i8
++  %d = call x86_stdcallcc i8 @_pass8(i8 %c)
++  %e = call x86_stdcallcc i8 @_pass8(i8 %d)
++  ret i8 %e
++}
++
++; CHECK-LABEL: _double:
++; CHECK: mov a, 130
++; CHECK-NEXT: clr c
++; CHECK-NEXT: rlc a
++; CHECK-NEXT: mov 130, a
++; CHECK-NEXT: ret
++define x86_stdcallcc i8 @_double(i8 %a) {
++  %r = shl i8 %a, 1
++  ret i8 %r
++}
++
++; What is needed after the next call leaves DPL.
++; CHECK-LABEL: result_kept:
++; CHECK: lcall _get8
++; CHECK-NEXT: mov {{r[0-7]}}, 130
++; CHECK: mov 130, #1
++; CHECK-NEXT: lcall _give8
++define i8 @result_kept() {
++  %v = call x86_stdcallcc i8 @_get8()
++  call x86_stdcallcc void @_give8(i8 1)
++  ret i8 %v
++}
++
++; What is needed after another use of B leaves B.
++; CHECK-LABEL: result_in_b:
++; CHECK: lcall _get32
++; CHECK-NEXT: mov [[TOP:[^ ]+]], 240
++; CHECK: mul ab
++; CHECK: mov a, [[TOP]]
++define i8 @result_in_b() {
++  %v = call x86_stdcallcc i32 @_get32()
++  call void asm sideeffect "mul ab", "~{a},~{b}"()
++  %s = lshr i32 %v, 16
++  %top = trunc i32 %s to i8
++  ret i8 %top
++}
++
++; Nor does an argument go to DPL before another use of DPTR.
++; CHECK-LABEL: address_between:
++; CHECK: mov [[ARG:[^ ]+]], a
++; CHECK: movx @dptr, a
++; CHECK: mov 130, [[ARG]]
++; CHECK-NEXT: lcall _give8
++define void @address_between(i8 %x) {
++  %v = add i8 %x, 3
++  call void asm sideeffect "nop", "a"(i8 %v)
++  store volatile i8 1, ptr addrspace(4) @x8
++  call x86_stdcallcc void @_give8(i8 %v)
++  ret void
++}
++
++; The load from the stack can only write R0 to R7, not a half of DPTR.
++; CHECK-LABEL: from_stack:
++; CHECK: mov a, @r1
++; CHECK-NEXT: mov r[[HIGH:[0-7]]], a
++; CHECK: mov a, @r1
++; CHECK-NEXT: mov r[[LOW:[0-7]]], a
++; CHECK-NEXT: mov 130, r[[LOW]]
++; CHECK-NEXT: mov 131, r[[HIGH]]
++; CHECK-NEXT: lcall _give16
++@pointer = global ptr @from_stack
++define internal x86_stdcallcc void @from_stack(i8 %a, i16 %b) {
++  call x86_stdcallcc void @_give16(i16 %b)
++  ret void
++}
