@@ -18,6 +18,9 @@ pub struct Profile {
     pub startup: Startup,
     pub interrupts: Interrupts,
     pub budget: Budget,
+    /// Internal RAM that the linked objects need at places of their own. Not a key of the file.
+    #[serde(skip)]
+    pub reserved: Vec<Span>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Deserialize)]
@@ -112,8 +115,12 @@ impl Span {
         self.start <= other.start && other.end <= self.end
     }
 
+    pub fn overlaps(&self, other: Span) -> bool {
+        self.start < other.end && other.start < self.end
+    }
+
     /// What is left without `hole`.
-    fn without(self, hole: Span) -> impl Iterator<Item = Span> {
+    pub fn without(self, hole: Span) -> impl Iterator<Item = Span> {
         let below = Span::new(self.start, self.end.min(hole.start));
         let above = Span::new(self.start.max(hole.end), self.end);
         [below, above].into_iter().filter(|s| s.start < s.end)
@@ -149,6 +156,7 @@ impl Default for Profile {
             startup: Startup::default(),
             interrupts: Interrupts::default(),
             budget: Budget::default(),
+            reserved: Vec::new(),
         }
     }
 }
@@ -172,7 +180,7 @@ impl Default for Interrupts {
 }
 
 /// `startup.s` has code for this many ranges of each memory.
-const MAX_RANGES: usize = 8;
+pub const MAX_RANGES: usize = 8;
 
 /// Bytes of the jump at the start of CODE and of each interrupt vector.
 pub const JUMP: u32 = 3;
@@ -305,11 +313,13 @@ impl Profile {
         first + u32::from(number) * u32::from(self.interrupts.step)
     }
 
-    /// Internal RAM for variables: the ranges without the virtual registers and without the stacks at fixed places.
+    /// Internal RAM for variables: the ranges without the virtual registers, the stacks at fixed places and what is
+    /// reserved.
     pub fn iram_for_variables(&self) -> Vec<Span> {
         let mut free = self.iram.ranges();
         cut(&mut free, self.iram.registers.span());
         self.fixed_stacks().for_each(|(_, stack)| cut(&mut free, stack));
+        self.reserved.iter().for_each(|place| cut(&mut free, *place));
         free
     }
 
@@ -319,7 +329,7 @@ impl Profile {
     }
 
     /// The stacks that have a range in the profile, with the name of its table.
-    fn fixed_stacks(&self) -> impl Iterator<Item = (String, Span)> {
+    pub fn fixed_stacks(&self) -> impl Iterator<Item = (String, Span)> {
         let tasks = self.tasks.iter().filter_map(|(name, task)| Some((format!("[tasks.{name}]"), task.range?)));
         self.stack.range.map(|range| ("[stack]".into(), range)).into_iter().chain(tasks)
     }

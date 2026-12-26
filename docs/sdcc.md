@@ -1,0 +1,123 @@
+# C and assembly from SDCC
+
+`mcs51-ld` links object files (`.rel`) and libraries of SDCC 4.5.0 together with Rust. It reads them, writes an ELF file
+for each one into the folder `<output>.sdcc/`, and passes those to `ld.lld`. ADR 0006 has the reasons.
+
+This is about linking only. A function with parameters or a result needs the calling convention of SDCC, which
+`extern "C"` does not have yet. Functions without either, and variables in XDATA, work in both directions.
+
+## Pass the files
+
+From a build script, in the crate of the program or in one that it depends on:
+
+```rust
+println!("cargo::rustc-link-arg=part.rel");          // an object, only in the crate of the program
+println!("cargo::rustc-link-lib=static=part");       // libpart.a, made with sdar; becomes a part of the crate
+println!("cargo::rustc-link-search=/usr/share/sdcc/lib/small");
+println!("cargo::rustc-link-lib=long");              // liblong.lib, stays where it is
+```
+
+`-l NAME` finds `libNAME.a`, `NAME.lib` or `libNAME.lib` in the folders of `-L`. The linker looks at the contents of a
+file, not at its name.
+
+A project in C changes only its last step. The program is linked by `mcs51-ld`, which is in `lib/rustlib/<host>/bin` of
+the toolchain, with a Rust crate of the type `staticlib`:
+
+```
+sdcc -mmcs51 -c main.c
+cargo build --release
+mcs51-ld -o prog.elf -L . main.rel libpart.a -L /usr/share/sdcc/lib/small -l mcs51 -l long
+```
+
+One of the folders after `-L` has the profile `mcs51.toml`. The results are those of every link: `prog.hex`, `prog.bin`,
+`prog.map` and `prog.size`.
+
+The libraries of SDCC are never added on their own. A program needs
+
+- `mcs51` for calls through pointers and for handlers in C that call functions,
+- `libint`, `liblong`, `liblonglong` and `libfloat` for arithmetic,
+- `libsdcc` for the C library.
+
+All objects must have the same memory model, small or large. A C function is `_name` for Rust.
+
+## What becomes of each area
+
+| Area | Section | Place |
+|---|---|---|
+| `CSEG`, `HOME`, own areas in CODE | `.text.MODULE.AREA` | with the code of Rust |
+| `CONST` | `.mcs51.code.rodata.*` | with the code |
+| `GSINIT` | `.mcs51.start.init.*` | in the startup code, after memory is cleared and copied, before `main` |
+| `DSEG`, `OSEG`, own areas in internal RAM | `.mcs51.data1.bss.*` | internal RAM below 0x80 |
+| `ISEG` | `.mcs51.data2.bss.*` | internal RAM |
+| `BSEG` | `.mcs51.bit.bss.*` | bits of 0x20 to 0x2f. Sizes and addresses count bits |
+| `XSEG`, own areas in XDATA | `.mcs51.xdata.bss.*` | XDATA |
+| `XISEG` with the values of `XINIT` | `.mcs51.xdata.init.*` | XDATA, copied by the startup code |
+| absolute areas in CODE | `.mcs51.code.at.*` | their address |
+| absolute areas in RAM, `REG_BANK_n`, `BIT_BANK` | none | reserved, see below |
+
+`SSEG` and the startup code of SDCC are left out: the profile and the startup code of this toolchain take their place.
+SDCC puts the vectors into the object with `main`. Each handler there becomes a section `.mcs51.vector.N`, like one of
+the compiler.
+
+`OSEG` has the parameters and locals of functions that do not call each other. `sdld` puts those of all objects at one
+place. Here they do not overlap, as nothing shows the linker that no handler and no other task gets in between. This
+takes more internal RAM.
+
+## Internal RAM
+
+The linker keeps these bytes free of other variables, if an object in the program needs them:
+
+- register banks 1 to 3. The profile must leave them to variables, and `[iram] registers` must be elsewhere;
+- variables with an initial value at a fixed address (`__data __at`);
+- one byte that all objects share for bits in registers, and the bytes for bit variables behind it. They are next to
+  each other, as high as possible in 0x20 to 0x2f.
+
+`prog.size` counts them as `banks, bits, fixed`.
+
+## Fixed addresses in CODE and XDATA
+
+The linker does not move other things out of the way. Leave a hole in the profile:
+
+```toml
+[code]
+ranges = [[0x0000, 0x07ff], [0x0803, 0x1fff]]   # for __code __at(0x0800) char version[3]
+```
+
+An overlap is an error.
+
+## Errors
+
+An object that needs something else is an error with the file and the line, such as
+`part.rel:13: the area PSEG (1 bytes) is not supported`. For a member of a library it is one only if the program uses the
+member. Not supported are
+
+- variables in PDATA, and with them `--model-medium`;
+- `--model-huge` and `--xstack`;
+- parts of the startup code, `GSINIT0` to `GSINIT5`, and a function `__sdcc_external_startup`;
+- areas of your own with `OVR`, and absolute areas in bits or PDATA;
+- bits of a variable in assembly (`name[0]`) that has no fixed address.
+
+`[startup] copy = false` or `clear = false` in the profile rejects C variables as it does those of Rust.
+
+A call through a pointer in C, or a handler in C that calls a function of another file, needs `[stack] size` in the
+profile. SDCC puts or changes a return address on the stack there, and the linker cannot tell how deep the stack gets.
+
+## What the linker does not check
+
+Nothing warns about these things. The first two will become errors (ADR 0006); an object file does not say the others.
+
+- **A C function that two contexts call**, such as `main` and a handler (`docs/contexts.md`). Its locals and its
+  parameters after the first one have fixed places unless it is `__reentrant`. This also holds for the libraries of SDCC.
+- **A handler in C that calls Rust.** It does not save the virtual registers.
+- **Variables without an initial value at a fixed address.** The file has only a number, as for a register. Leave a hole
+  for them in `[iram]` or `[xdata]`. The startup code does not clear them.
+- **`--stack-auto`.** It changes where a function finds its parameters after the first one. Caller and function need the
+  same setting.
+- **The interrupt of a handler** in an object without `main`. Add the vector in an assembly file for `sdas8051`: an area
+  `.mcs51.vector.N` becomes the section of that name.
+
+  ```
+  .globl _timer
+  .area .mcs51.vector.1 (CODE)
+  ljmp _timer
+  ```

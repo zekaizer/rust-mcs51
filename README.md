@@ -28,9 +28,9 @@ Compiles Rust into firmware images for chips with an 8051 (MCS-51) core.
 ## Status
 
 The `mcs51` target builds images for chips with XDATA and for chips that have only internal RAM.
-`docs/adr/0002`, `0003` and `0004` decide the structure; `docs/interrupts.md` describes interrupts. The older `t51`, a
-translator that borrows the msp430 target of the stock `rustc`, stays until its tests pass on the new target; the last
-part of this file describes it.
+`docs/adr/0002`, `0003` and `0004` decide the structure; `docs/interrupts.md` describes interrupts, and `docs/sdcc.md`
+how to link with C and assembly from SDCC. The older `t51`, a translator that borrows the msp430 target of the stock
+`rustc`, stays until its tests pass on the new target; the last part of this file describes it.
 
 ## Build the toolchain
 

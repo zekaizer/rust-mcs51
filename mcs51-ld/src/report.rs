@@ -14,6 +14,8 @@ pub struct Usage {
     statics: u32,
     locals: u32,
     variables: u32,
+    /// Register banks, bits and variables at fixed addresses, of objects that are not ours.
+    reserved: u32,
     /// The places of the stacks, but not one that only whoever starts the image knows.
     stacks: BTreeMap<Context, Span>,
     need: Need,
@@ -42,6 +44,7 @@ impl Usage {
             statics: sum(DATA) + sum(BSS),
             locals: sum(LOCALS),
             variables: sum(IRAM),
+            reserved: profile.reserved.iter().map(|r| r.end - r.start).sum(),
             stacks: need.stacks().filter_map(|(context, _)| place(context)).collect(),
             need,
         }
@@ -54,7 +57,7 @@ impl Usage {
             ("XDATA", self.statics + self.locals, size(&profile.xdata()), profile.budget.xdata),
             (
                 "IRAM",
-                BANK + u32::from(profile.iram.registers.count) + self.variables,
+                BANK + u32::from(profile.iram.registers.count) + self.variables + self.reserved,
                 profile.iram.size(),
                 profile.budget.iram,
             ),
@@ -123,10 +126,12 @@ impl Usage {
 
     pub fn text(&self, profile: &Profile) -> String {
         let registers = profile.iram.registers.count;
+        let reserved =
+            if self.reserved == 0 { String::new() } else { format!(", banks, bits, fixed {}", self.reserved) };
         let parts = [
             format!("program {}, initial values {}", self.program, self.initial_values),
             format!("statics {}, locals {}", self.statics, self.locals),
-            format!("R0 to R7 {BANK}, virtual registers {registers}, variables {}", self.variables),
+            format!("R0 to R7 {BANK}, virtual registers {registers}, variables {}{reserved}", self.variables),
         ];
         let mut out = String::from("memory   used  budget  exists  bytes\n");
         for ((memory, used, exists, budget), parts) in self.totals(profile).into_iter().zip(parts) {

@@ -1,0 +1,448 @@
+//! C and assembly of SDCC in the link. `docs/sdcc.md` is about the use.
+//!
+//! `ld.lld` reads ELF files only. So this puts an ELF file in the place of each `.rel` file, and an archive of ELF files
+//! in that of each library with such files. What the objects need beyond that depends on which of them the program
+//! uses, so the answer comes from a first linked program.
+
+mod archive;
+mod elf;
+mod object;
+mod rel;
+
+use std::collections::BTreeMap;
+use std::fmt::Write;
+use std::fs;
+use std::path::{Path, PathBuf};
+
+use crate::elf::Elf;
+use crate::profile::{MAX_RANGES, Profile, Span};
+use crate::script::{BITS, BSS, DATA, LOCALS};
+use archive::Member;
+use object::Facts;
+use rel::Module;
+
+/// The objects of SDCC on the command line and in its libraries.
+#[derive(Default)]
+pub struct Objects {
+    /// By the name that messages use, `file.rel` or `library.lib(member.rel)`. The error is for a member of a library
+    /// that cannot be converted. It does not matter unless the program needs the member.
+    objects: BTreeMap<String, Result<Facts, String>>,
+}
+
+impl Objects {
+    /// Converts what `args` name, into files in `directory`, and names these instead.
+    pub fn convert(args: &mut Vec<String>, directory: &Path) -> Result<Objects, String> {
+        let mut objects = Objects::default();
+        let folders = crate::values(args, "-L").map(PathBuf::from).collect::<Vec<_>>();
+        let mut converted = Vec::new();
+        // rustc names a library once for each crate that wants it.
+        let mut known = BTreeMap::new();
+        let mut rest = std::mem::take(args).into_iter();
+        while let Some(arg) = rest.next() {
+            let mut given = vec![arg];
+            let file = match given[0].strip_prefix("-l") {
+                Some("") => {
+                    given.extend(rest.next());
+                    given.get(1).and_then(|name| library(name, &folders))
+                }
+                Some(name) => library(name, &folders),
+                None => Some(PathBuf::from(&given[0])).filter(|file| !given[0].starts_with('-') && file.is_file()),
+            };
+            let file = match file {
+                Some(file) => {
+                    let path = fs::canonicalize(&file).map_err(|e| format!("{}: {e}", file.display()))?;
+                    if !known.contains_key(&path) {
+                        known.insert(path.clone(), objects.file(&file, directory)?);
+                    }
+                    known[&path].clone()
+                }
+                None => None,
+            };
+            match file {
+                Some(file) => converted.push(file.display().to_string()),
+                None => converted.extend(given),
+            }
+        }
+        *args = converted;
+        Ok(objects)
+    }
+
+    /// `None` for a file without objects of SDCC.
+    fn file(&mut self, file: &Path, directory: &Path) -> Result<Option<PathBuf>, String> {
+        let contents = crate::read(file)?;
+        let name = file.display().to_string();
+        let stem = file.file_stem().unwrap_or_default().display();
+        // Files of the same name can come from several folders.
+        let number = self.objects.len();
+        let (elf, to) = if rel::is_object(&contents) {
+            let (elf, facts) = self.object(name, &contents)?;
+            facts?;
+            (elf, format!("{number}-{stem}.o"))
+        } else {
+            // `ld.lld` reports a damaged archive.
+            let members = archive::read(&contents).unwrap_or_default();
+            if !members.iter().any(|m| rel::is_object(m.contents)) {
+                return Ok(None);
+            }
+            let mut converted = Vec::new();
+            for Member { name: member, contents } in members {
+                let contents = match rel::is_object(contents) {
+                    true => self.object(format!("{name}({member})"), contents)?.0,
+                    false => contents.to_vec(),
+                };
+                converted.push(Member { name: member, contents });
+            }
+            (archive::write(&converted), format!("{number}-{stem}.a"))
+        };
+        let to = directory.join(to);
+        fs::create_dir_all(directory).map_err(|e| format!("{}: {e}", directory.display()))?;
+        crate::write(&to, elf)?;
+        Ok(Some(to))
+    }
+
+    /// The ELF file for the object `name`. The second value is an error if that is only a stand-in.
+    fn object(&mut self, mut name: String, contents: &[u8]) -> Result<(Vec<u8>, Result<(), String>), String> {
+        if self.objects.contains_key(&name) {
+            // A library can have several members of one name.
+            name += &format!("#{}", self.objects.len());
+        }
+        let problem = |problem| format!("{name}:{problem}");
+        let module = Module::parse(&String::from_utf8_lossy(contents)).map_err(problem)?;
+        let (object, problem) = match object::convert(&module, &name, self.objects.len()) {
+            Ok(object) => (object, None),
+            Err(e) => (object::placeholder(&module, &name), Some(problem(e))),
+        };
+        let elf = elf::write(&object.sections, &object.symbols);
+        self.objects.insert(name, problem.clone().map_or(Ok(object.facts), Err));
+        Ok((elf, problem.map_or(Ok(()), Err)))
+    }
+
+    /// The objects that are in the linked program, by name.
+    fn linked<'a>(&'a self, elf: &Elf) -> Result<Vec<(&'a str, &'a Facts)>, String> {
+        let used = self.objects.iter().filter(|(name, _)| elf.files.contains(name));
+        used.map(|(name, facts)| Ok((name.as_str(), facts.as_ref().map_err(String::clone)?))).collect()
+    }
+
+    /// Finds what does not fit together in the linked program.
+    pub fn check(&self, elf: &Elf, profile: &Profile) -> Result<(), String> {
+        let linked = self.linked(elf)?;
+
+        let mut models = linked.iter().filter_map(|(name, facts)| Some((name, facts.model.as_ref()?)));
+        if let Some((first, model)) = models.next()
+            && let Some((other, another)) = models.find(|(_, another)| *another != model)
+        {
+            return Err(format!("{first} is compiled for --model-{model}, but {other} for --model-{another}"));
+        }
+
+        // Many objects define the same registers, and usually nobody else uses that. Then a difference does no harm.
+        let mut numbers = BTreeMap::new();
+        for (name, facts) in &linked {
+            for (symbol, value) in &facts.numbers {
+                let (other, first) = *numbers.entry(symbol).or_insert((name, value));
+                if first != value && linked.iter().any(|(_, facts)| facts.uses.contains(symbol)) {
+                    return Err(format!("{symbol} is {first:#x} in {other}, but {value:#x} in {name}"));
+                }
+            }
+        }
+
+        let ranges = &profile.code.ranges;
+        let code = Span::new(ranges[0].start, ranges[ranges.len() - 1].end);
+        let variables = elf.sections.iter().filter(|s| [DATA, BSS, LOCALS].iter().any(|x| s.name.starts_with(x)));
+        for (name, facts) in &linked {
+            if let Some((_, place)) = facts.code.iter().find(|(_, place)| !code.contains(*place)) {
+                return Err(format!("{name} has CODE at {place}, which is not within the [code] of the profile"));
+            }
+            for place in &facts.external {
+                if variables.clone().any(|s| s.address < place.end && place.start < s.address + s.size) {
+                    return Err(format!(
+                        "{name} has a variable at {place} in XDATA, where the linker has put other variables. Leave a \
+                         hole for it in the ranges of [xdata]"
+                    ));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Internal RAM that the linked program needs at places of its own. `profile` is the one without any of these.
+    pub fn places(&self, elf: &Elf, profile: &Profile) -> Result<Places, String> {
+        let linked = self.linked(elf)?;
+        let mut free = profile.iram_for_variables();
+        let mut reserved = Vec::<Span>::new();
+        let mut reserve = |free: &mut Vec<Span>, place: Span| {
+            *free = free.iter().flat_map(|f| f.without(place)).collect();
+            if !reserved.contains(&place) {
+                reserved.push(place);
+            }
+        };
+
+        let whole = free.clone();
+        for (name, facts) in &linked {
+            for bank in &facts.banks {
+                let place = Span::new(8 * bank, 8 * bank + 8);
+                // Bank 0 is what the compiler calls R0 to R7.
+                if *bank != 0 && !whole.iter().any(|f| f.contains(place)) {
+                    return Err(format!(
+                        "{name} uses register bank {bank}, {place}. The profile must leave these bytes to variables"
+                    ));
+                }
+                if *bank != 0 {
+                    reserve(&mut free, place);
+                }
+            }
+            for place in &facts.internal {
+                let stacks = profile.fixed_stacks().map(|(_, stack)| stack);
+                let mut taken = [profile.iram.registers.span()].into_iter().chain(stacks);
+                if let Some(other) = taken.find(|other| other.overlaps(*place)) {
+                    return Err(format!(
+                        "{name} has a variable at {place}, but the profile has the virtual registers or a stack at {other}"
+                    ));
+                }
+                reserve(&mut free, *place);
+            }
+        }
+
+        let bank = u32::from(linked.iter().any(|(_, facts)| facts.bit_bank));
+        let bits = elf.sections.iter().find(|s| s.name == BITS).map_or(0, |s| s.size);
+        let bytes = bank + bits.div_ceil(8);
+        let mut bit_bytes = BIT_BYTES;
+        if bytes > 0 {
+            // At the end of a range they do not split it.
+            let ends = free.iter().map(|f| Span::new(f.start.max(BIT_BYTES.start), f.end.min(BIT_BYTES.end)));
+            let place = ends.filter(|f| f.start + bytes <= f.end).map(|f| Span::new(f.end - bytes, f.end)).next_back();
+            bit_bytes = place.ok_or_else(|| {
+                format!("the bit variables need {bytes} bytes next to each other in {BIT_BYTES} of internal RAM")
+            })?;
+            reserve(&mut free, bit_bytes);
+        }
+        if free.len() > MAX_RANGES {
+            return Err(format!("the objects leave more than {MAX_RANGES} ranges of internal RAM for variables"));
+        }
+        Ok(Places { reserved, bank: bit_bytes.start, bits: Span::new(bit_bytes.start + bank, bit_bytes.end) })
+    }
+
+    /// What the linker script needs for the objects: memory regions, and output sections.
+    pub fn script(&self, places: &Places) -> (String, String) {
+        let bit = |byte: u32| (byte - BIT_BYTES.start) * 8;
+        let Places { bank, bits, .. } = places;
+        let regions = format!(
+            "  BITS : ORIGIN = {:#x}, LENGTH = {:#x}\n  FIXED : ORIGIN = 0, LENGTH = 0x10000\n",
+            bit(bits.start),
+            bit(bits.end) - bit(bits.start)
+        );
+        let mut sections = format!(
+            "  {} = {bank:#x};\n  {} = {:#x};\n  {BITS} (NOLOAD) : {{ *(.mcs51.bit.bss .mcs51.bit.bss.*) }} > BITS\n",
+            object::BIT_BANK,
+            object::BIT_BANK_BITS,
+            bit(*bank)
+        );
+        // A handler repeats an atomic operation that it has interrupted. They are in the object with `main` in C.
+        for symbol in ["start", "end"] {
+            writeln!(sections, "  PROVIDE(sdcc_atomic_exchange_rollback_{symbol} = 0);").unwrap();
+        }
+        let mut code = self.objects.values().flatten().flat_map(|facts| &facts.code).collect::<Vec<_>>();
+        // `ld.lld` puts neighbours in one segment, whose size is wrong if the addresses do not ascend.
+        code.sort_by_key(|(_, place)| place.start);
+        for (section, place) in code {
+            let output = section.replace(".mcs51.code.at", FIXED_CODE);
+            writeln!(sections, "  {output} {:#x} : {{ KEEP(*({section})) }} > FIXED", place.start).unwrap();
+        }
+        (regions, sections)
+    }
+}
+
+/// Output sections for code at a fixed address.
+pub const FIXED_CODE: &str = ".text.at";
+
+/// The bytes whose bits have addresses.
+const BIT_BYTES: Span = Span::new(0x20, 0x30);
+
+/// Places in internal RAM that do not come from the profile alone.
+#[derive(Debug, PartialEq)]
+pub struct Places {
+    /// Bytes that no other variable may have.
+    pub reserved: Vec<Span>,
+    /// The byte that all objects of SDCC share for bits in registers.
+    bank: u32,
+    /// The bytes with the bit variables.
+    pub bits: Span,
+}
+
+impl Default for Places {
+    /// For the first link, which shows what the program needs. All sections have the same size there.
+    fn default() -> Places {
+        Places { reserved: Vec::new(), bank: BIT_BYTES.start, bits: BIT_BYTES }
+    }
+}
+
+/// The library for `-l name`. The files of SDCC are called `name.lib` or `libname.lib`.
+fn library(name: &str, folders: &[PathBuf]) -> Option<PathBuf> {
+    let names = match name.strip_prefix(':') {
+        Some(file) => vec![file.to_string()],
+        None => vec![format!("lib{name}.a"), format!("{name}.lib"), format!("lib{name}.lib")],
+    };
+    folders.iter().flat_map(|folder| names.iter().map(|name| folder.join(name))).find(|file| file.is_file())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::elf::Section;
+
+    /// Linked from `objects` with these sections.
+    fn linked(objects: &[(&str, Facts)], sections: &[(&str, u32, u32)]) -> (Objects, Elf) {
+        let section = |(name, address, size): &(&str, u32, u32)| Section {
+            name: name.to_string(),
+            address: *address,
+            size: *size,
+        };
+        let sections = sections.iter().map(section).collect();
+        let files = objects.iter().map(|(name, _)| name.to_string()).collect();
+        let objects = objects.iter().map(|(name, facts)| (name.to_string(), Ok(facts.clone()))).collect();
+        (Objects { objects }, Elf { files, sections, ..Elf::default() })
+    }
+
+    fn places(profile: &str, facts: Facts, bits: u32) -> Result<Places, String> {
+        let (objects, elf) = linked(&[("a.rel", facts)], &[(BITS, 0, bits)]);
+        objects.places(&elf, &Profile::parse(profile).unwrap())
+    }
+
+    #[test]
+    fn a_program_without_sdcc_reserves_nothing() {
+        assert_eq!(places("", Facts::default(), 0), Ok(Places::default()));
+    }
+
+    #[test]
+    fn banks_variables_and_bits_reserve_internal_ram() {
+        let facts = Facts { banks: vec![0, 1], internal: vec![Span::new(0x50, 0x52)], ..Facts::default() };
+        let expected = Places { reserved: vec![Span::new(8, 16), Span::new(0x50, 0x52)], ..Places::default() };
+        assert_eq!(places("", facts, 0), Ok(expected));
+
+        // The bytes with bits are as high as they can be. That for registers is the first of them.
+        let facts = Facts { bit_bank: true, internal: vec![Span::new(0x2f, 0x30)], ..Facts::default() };
+        let reserved = vec![Span::new(0x2f, 0x30), Span::new(0x2c, 0x2f)];
+        assert_eq!(places("", facts, 9), Ok(Places { reserved, bank: 0x2c, bits: Span::new(0x2d, 0x2f) }));
+    }
+
+    #[test]
+    fn internal_ram_that_the_profile_needs_itself_is_an_error() {
+        let bank = Facts { banks: vec![3], ..Facts::default() };
+        let problem = places("[iram]\nregisters = { first = 0x18, count = 8 }", bank, 0).unwrap_err();
+        assert!(problem.starts_with("a.rel uses register bank 3, 0x0018 to 0x001f."), "{problem}");
+
+        let fixed = |at| Facts { internal: vec![Span::new(at, at + 1)], ..Facts::default() };
+        for (profile, at) in
+            [("", 0x30), ("[stack]\nrange = [0xc0, 0xff]", 0xc0), ("[tasks.a]\nrange = [0x80, 0x8f]", 0x8f)]
+        {
+            let problem = places(profile, fixed(at), 0).unwrap_err();
+            assert!(problem.contains("has the virtual registers or a stack at"), "{problem}");
+        }
+
+        let problem = places("[iram]\nranges = [[0x30, 0xff]]", Facts::default(), 1).unwrap_err();
+        assert!(problem.starts_with("the bit variables need 1 bytes next to each other in 0x0020 to 0x002f"));
+    }
+
+    fn check(objects: &[(&str, Facts)], sections: &[(&str, u32, u32)]) -> Result<(), String> {
+        let (objects, elf) = linked(objects, sections);
+        objects.check(&elf, &Profile::parse("[code]\nranges = [[0, 0x7fff]]").unwrap())
+    }
+
+    #[test]
+    fn all_objects_have_one_memory_model() {
+        let model = |name: &str| Facts { model: Some(name.into()), ..Facts::default() };
+        assert_eq!(
+            check(&[("a.rel", model("small")), ("b.rel", Facts::default()), ("c.rel", model("small"))], &[]),
+            Ok(())
+        );
+        let problem = "a.rel is compiled for --model-small, but b.rel for --model-large";
+        assert_eq!(check(&[("a.rel", model("small")), ("b.rel", model("large"))], &[]), Err(problem.into()));
+    }
+
+    #[test]
+    fn a_number_that_an_object_uses_is_the_same_in_all() {
+        let number = |value| Facts { numbers: vec![("_x".into(), value)], ..Facts::default() };
+        let mut objects = vec![("a.rel", number(1)), ("b.rel", number(2))];
+        assert_eq!(check(&objects, &[]), Ok(()));
+        objects.push(("c.rel", Facts { uses: vec!["_x".into()], ..Facts::default() }));
+        assert_eq!(check(&objects, &[]), Err("_x is 0x1 in a.rel, but 0x2 in b.rel".into()));
+    }
+
+    #[test]
+    fn a_fixed_place_is_free_and_within_the_memory() {
+        let variable = Facts { external: vec![Span::new(0x100, 0x102)], ..Facts::default() };
+        assert_eq!(check(&[("a.rel", variable.clone())], &[(BSS, 1, 0xff)]), Ok(()));
+        let problem = check(&[("a.rel", variable)], &[(BSS, 1, 0x100)]).unwrap_err();
+        assert!(problem.starts_with("a.rel has a variable at 0x0100 to 0x0101 in XDATA"), "{problem}");
+
+        let code = |at| Facts { code: vec![("s".into(), Span::new(at, at + 2))], ..Facts::default() };
+        assert_eq!(check(&[("a.rel", code(0x7ffe))], &[]), Ok(()));
+        let problem = check(&[("a.rel", code(0x7fff))], &[]).unwrap_err();
+        assert!(problem.starts_with("a.rel has CODE at 0x7fff to 0x8000, which is not within"), "{problem}");
+    }
+
+    #[test]
+    fn a_member_that_cannot_be_converted_matters_only_if_it_is_linked() {
+        let (mut objects, mut elf) = linked(&[], &[]);
+        objects.objects.insert("a.lib(b.rel)".into(), Err("a.lib(b.rel):7: it is not supported".into()));
+        assert_eq!(objects.check(&elf, &Profile::parse("").unwrap()), Ok(()));
+        elf.files.push("a.lib(b.rel)".into());
+        let problem = "a.lib(b.rel):7: it is not supported";
+        assert_eq!(objects.check(&elf, &Profile::parse("").unwrap()), Err(problem.into()));
+    }
+
+    /// An object with a byte at the fixed `address` in CODE.
+    fn fixed(address: u32) -> Vec<u8> {
+        let area = format!("A CABS size 1 flags 28 addr {address:X}\nT 00 {:02X} 00 01\n", address >> 8);
+        format!("XH3\nH 1 areas 0 global symbols\n{area}R 00 00 00 00\n").into_bytes()
+    }
+
+    #[test]
+    fn each_object_on_the_command_line_is_converted_once() {
+        let folder = std::env::temp_dir().join(format!("mcs51-ld-test-{}", std::process::id()));
+        fs::create_dir_all(folder.join("lib")).unwrap();
+        let path = |name: &str| folder.join(name).display().to_string();
+        let member = |address| Member { name: "a.rel".into(), contents: fixed(address) };
+        fs::write(path("a.rel"), fixed(0x100)).unwrap();
+        fs::write(path("lib/one.lib"), archive::write(&[member(0x200), member(0x300)])).unwrap();
+        fs::write(path("lib/libone.a"), archive::write(&[member(0x400)])).unwrap();
+        fs::write(path("other.a"), archive::write(&[Member { name: "b.o".into(), contents: b"\x7fELF" }])).unwrap();
+
+        let l = format!("-L{}", path("lib"));
+        let args =
+            [&*path("a.rel"), &*l, "-l", "one", "-l:one.lib", "-lone", "-l:one.lib", "-lnone", &*path("other.a")];
+        let mut converted = args.map(String::from).to_vec();
+        let objects = Objects::convert(&mut converted, &folder.join("out"));
+        let objects = objects.unwrap().objects;
+        fs::remove_dir_all(&folder).unwrap();
+
+        let (one, two) = (path("out/1-libone.a"), path("out/2-one.a"));
+        assert_eq!(converted, [&*path("out/0-a.o"), &*l, &*one, &*two, &*one, &*two, "-lnone", &*path("other.a")]);
+        let mut places = objects.into_values().map(|facts| facts.unwrap().code[0].clone()).collect::<Vec<_>>();
+        places.sort_by(|a, b| a.0.cmp(&b.0));
+        let expected = [0x100, 0x400, 0x200, 0x300].iter().zip(0..);
+        let place = |(at, i): (&u32, usize)| (format!(".mcs51.code.at.{i}.0"), Span::new(*at, at + 1));
+        assert_eq!(places, expected.map(place).collect::<Vec<_>>());
+    }
+
+    /// Without SDCC there is nothing to test.
+    #[test]
+    fn the_libraries_of_sdcc_can_be_converted() {
+        for folder in ["small", "medium", "large", "small-stack-auto", "large-stack-auto"] {
+            let mut objects = Objects::default();
+            for file in fs::read_dir(format!("/usr/share/sdcc/lib/{folder}")).into_iter().flatten().flatten() {
+                for member in archive::read(&fs::read(file.path()).unwrap()).unwrap_or_default() {
+                    let name = format!("{}({})", file.path().display(), member.name);
+                    drop(objects.object(name, member.contents).unwrap());
+                }
+            }
+            // The startup code, which this linker replaces, and variables in PDATA.
+            let is_known = |problem: &String| {
+                problem.contains("(crt")
+                    || problem.contains("(_startup.rel)")
+                    || folder == "medium" && problem.contains("PSEG")
+            };
+            let mut problems = objects.objects.values().filter_map(|object| object.as_ref().err());
+            assert_eq!(problems.find(|problem| !is_known(problem)), None);
+        }
+    }
+}

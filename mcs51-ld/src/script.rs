@@ -5,6 +5,7 @@ use std::fmt::Write;
 
 use crate::elf::Elf;
 use crate::profile::{JUMP, Profile, Span};
+use crate::sdcc::{Objects, Places};
 use crate::stack::Context;
 
 /// Output sections. `numbered` gives those for the second range of a memory and later ones a name of their own.
@@ -16,6 +17,8 @@ pub const BSS: &str = ".bss";
 pub const LOCALS: &str = ".locals";
 pub const IRAM_DATA: &str = ".iram.data";
 pub const IRAM: &str = ".iram";
+/// Variables of one bit. Addresses and sizes count bits.
+pub const BITS: &str = ".bits";
 
 /// Patterns for the sections that the backend, the runtime library and other objects use.
 const CODE_SECTIONS: &str = "*(.mcs51.common .mcs51.common.* .text .text.* .rodata .rodata.* .mcs51.code.rodata \
@@ -28,6 +31,9 @@ const IRAM_DIRECT_DATA_SECTIONS: &str = "*(.mcs51.data1 .mcs51.data1.init .mcs51
 const IRAM_DATA_SECTIONS: &str = "*(.mcs51.data2 .mcs51.data2.init .mcs51.data2.init.*)";
 const IRAM_DIRECT_SECTIONS: &str = "*(.mcs51.data1.bss .mcs51.data1.bss.*)";
 const IRAM_SECTIONS: &str = "*(.mcs51.data2.bss .mcs51.data2.bss.*)";
+
+/// Code of other compilers that gives variables their values. It runs behind our steps and falls through at its end.
+const INIT_SECTIONS: &str = "*(.mcs51.start.init .mcs51.start.init.*)";
 
 const NO_COPY: &str = "a static has an initial value, but the profile has [startup] copy = false";
 
@@ -57,12 +63,22 @@ pub fn startup(profile: &Profile) -> Vec<Step> {
     each(profile.startup.clear, "clear", BSS, xdata);
     each(profile.startup.copy, "copy_iram", IRAM_DATA, iram);
     each(profile.startup.clear, "clear_iram", IRAM, iram);
+    if profile.startup.clear {
+        steps.push(step("clear_iram.bits".into(), vec![BITS.into()]));
+    }
     steps
 }
 
 /// The linker script for `profile`, whose origin the first line names, with these steps of the startup code and with
-/// this many bytes for the stack of each task.
-pub fn generate(profile: &Profile, origin: &str, startup: &[Step], tasks: &BTreeMap<String, u32>) -> String {
+/// this many bytes for the stack of each task. `objects` are those of SDCC, and `places` what they need.
+pub fn generate(
+    profile: &Profile,
+    origin: &str,
+    startup: &[Step],
+    tasks: &BTreeMap<String, u32>,
+    objects: &Objects,
+    places: &Places,
+) -> String {
     let mut script = Script { text: String::new(), asserts: String::new() };
     // No object may touch two addresses: at 0 a reference would be null, and an end at 0x10000 does not fit in a
     // pointer. In CODE, 0 is the place of the reset vector.
@@ -90,12 +106,14 @@ pub fn generate(profile: &Profile, origin: &str, startup: &[Step], tasks: &BTree
             ));
         }
     }
+    let (regions, sections) = objects.script(places);
     // Only for the message about what is in it: the linker wants a region for every section.
-    script.line("  UNSUPPORTED : ORIGIN = 0, LENGTH = 0x10000\n}\nSECTIONS {");
+    script.line(&format!("{regions}  UNSUPPORTED : ORIGIN = 0, LENGTH = 0x10000\n}}\nSECTIONS {{\n{sections}"));
     script.vectors(profile, code[0].start, startup);
     script.code(profile, code.len(), startup);
     script.xdata(profile, xdata.len(), code.len() - 1);
     script.iram(profile, &iram, code.len() - 1, tasks);
+    script.bits(profile, places.bits);
     script.line("}");
     script.text + &script.asserts
 }
@@ -106,7 +124,7 @@ fn numbered(section: &str, range: usize) -> String {
 
 /// False for a section that the script did not mention: the linker puts it anywhere.
 pub fn has_place_for(section: &str) -> bool {
-    [RESET, VECTOR, TEXT, DATA, BSS, LOCALS, IRAM].iter().any(|s| section.starts_with(s))
+    [RESET, VECTOR, TEXT, DATA, BSS, LOCALS, IRAM, BITS].iter().any(|s| section.starts_with(s))
 }
 
 /// What the variables left of the last range of internal RAM. The stacks without a range in the profile are here.
@@ -198,7 +216,13 @@ impl Script {
         for step in startup.iter().filter(|s| s.name != "reset") {
             self.line(&format!("    KEEP(*(.mcs51.start.{}))", step.name));
         }
-        self.line(&format!("    KEEP(*(.mcs51.start.main))\n    {CODE_SECTIONS}\n  }} > CODE0"));
+        self.line(&format!(
+            "    __mcs51_init_start = .;\n    KEEP({INIT_SECTIONS})\n    __mcs51_init_end = .;\n    \
+             KEEP(*(.mcs51.start.main))\n    {CODE_SECTIONS}\n  }} > CODE0"
+        ));
+        if !profile.startup.copy {
+            self.assert("__mcs51_init_start == __mcs51_init_end", NO_COPY);
+        }
         for i in 1..ranges {
             self.line(&format!("  {} : {{ {CODE_SECTIONS} }} > CODE{i}", numbered(TEXT, i)));
         }
@@ -274,8 +298,25 @@ impl Script {
             }
         }
         self.stacks(profile, ranges, tasks);
-        self.line("  .unsupported (NOLOAD) : { *(.mcs51.pdata* .mcs51.bit*) } > UNSUPPORTED");
-        self.assert("SIZEOF(.unsupported) == 0", "a variable is in PDATA or in bits: the startup code cannot do it");
+        self.line("  .unsupported (NOLOAD) : { *(.mcs51.pdata* .mcs51.bit .mcs51.bit.init*) } > UNSUPPORTED");
+        self.assert(
+            "SIZEOF(.unsupported) == 0",
+            "a variable is in PDATA, or a bit has an initial value: the startup code cannot do it",
+        );
+    }
+
+    /// The step of the startup code for bit variables clears their bytes.
+    fn bits(&mut self, profile: &Profile, bytes: Span) {
+        self.line(&format!(
+            "  __mcs51_clear_iram_bits_start_lo = {:#x};\n  __mcs51_clear_iram_bits_end_lo = {:#x};",
+            bytes.start, bytes.end
+        ));
+        if !profile.startup.clear {
+            self.assert(
+                &format!("SIZEOF({BITS}) == 0"),
+                "a bit variable needs to be cleared, but the profile has [startup] clear = false",
+            );
+        }
     }
 
     /// The stacks of the tasks follow the variables, and that of the program follows them.
@@ -313,10 +354,15 @@ impl Script {
 mod tests {
     use super::*;
 
+    fn script(profile: &str, tasks: &BTreeMap<String, u32>) -> String {
+        let (objects, places) = (Objects::default(), Places::default());
+        generate(&Profile::parse(profile).unwrap(), "a test", &[], tasks, &objects, &places)
+    }
+
     #[test]
     fn the_image_says_which_memory_the_chip_has() {
         let profile = "[iram]\nsize = 128\n[xdata]\nranges = [[0x0000, 0x07ff], [0xfff0, 0xffff]]";
-        let script = generate(&Profile::parse(profile).unwrap(), "a test", &[], &BTreeMap::new());
+        let script = script(profile, &BTreeMap::new());
         for symbol in [
             "__mcs51_iram_size = 0x80;",
             "__mcs51_xdata_0_first = 0x0;",
@@ -331,7 +377,7 @@ mod tests {
     /// The assignments of the script to symbols for stacks.
     fn stacks(profile: &str, tasks: &[(&str, u32)]) -> Vec<String> {
         let tasks = tasks.iter().map(|(name, size)| (name.to_string(), *size)).collect();
-        let script = generate(&Profile::parse(profile).unwrap(), "a test", &[], &tasks);
+        let script = script(profile, &tasks);
         let is_stack = |line: &&str| line.contains("_stack_") && line.contains(" = ") && !line.contains("ASSERT");
         script.lines().filter(is_stack).map(|line| line.trim().to_string()).collect()
     }

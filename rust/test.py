@@ -9,6 +9,7 @@ import os
 import pathlib
 import re
 import shutil
+import struct
 import subprocess
 import sys
 import tempfile
@@ -499,9 +500,9 @@ class Linking(unittest.TestCase):
                       self.with_assembly(assembly, '[startup]\nclear = false', body, items).rejected())
 
     def test_memories_without_a_place_are_an_error(self):
-        for section in ['.mcs51.pdata.bss,"awR",@nobits', '.mcs51.bit.bss,"awR",@nobits']:
+        for section in ['.mcs51.pdata.bss,"awR",@nobits\n.space 1', '.mcs51.bit.init,"awR",@progbits\n.byte 1']:
             with self.subTest(section):
-                p = self.with_assembly(f'.section {section}\n.space 1\n', '')
+                p = self.with_assembly(f'.section {section}\n', '')
                 self.assertIn('the startup code cannot do it', p.rejected())
 
     def test_a_vector_without_a_jump_is_an_error(self):
@@ -790,6 +791,13 @@ class Linking(unittest.TestCase):
         self.assertEqual(stacks, {'program': 2 + 2 + 2 + 5, 'task blink': 1 + 2 + 5, 'task send': 2 + 3 + 2 + 5})
         self.assertEqual(self.used(folder), stacks)
 
+    def test_bit_variables_beside_tasks(self):
+        """Only the first link shows both, and each of them changes the linker script."""
+        bits = '\n.section .mcs51.bit.bss,"awR",@nobits\n.space 9\n'
+        folder = self.with_tasks(assembly=self.TASKS + bits).build()
+        self.assertIn('banks, bits, fixed 2\n', (folder / 'app.size').read_text())
+        self.assertEqual(self.used(folder), {what: needs for what, (needs, _, _) in self.stacks(folder).items()})
+
     def test_the_place_of_a_stack_in_the_profile(self):
         folder = self.with_tasks('[tasks.send]\nrange = [0x08, 0x27]\n[stack]\nrange = [0xe0, 0xff]',
                                  self.TASKS.replace('#__mcs51_task_send_stack_end', '#__mcs51_task_blink_stack_end')).build()
@@ -848,6 +856,303 @@ class Linking(unittest.TestCase):
         r = cargo(p.path, 'build', '--release')
         self.assertNotEqual(r.returncode, 0)
         self.assertIn('two profiles', r.stderr)
+
+
+SDCC_LIBRARIES = pathlib.Path('/usr/share/sdcc/lib')
+
+
+@unittest.skipUnless(shutil.which('sdcc') and SDCC_LIBRARIES.is_dir(), 'needs sdcc')
+class Sdcc(unittest.TestCase):
+    """Objects and libraries of SDCC in the link, see docs/sdcc.md."""
+
+    def project(self, sources, files=()):
+        """Compiles `sources`, by name."""
+        p = Project(self, {'mcs51.toml': '', **sources, **dict(files)})
+        for name in sources:
+            self.compile(p, name)
+        return p
+
+    def compile(self, project, name, *options):
+        tool = ['sdas8051', '-plosgff'] if name.endswith('.asm') else ['sdcc', '-mmcs51', '-c', *options]
+        subprocess.run([*tool, name], cwd=project.path, check=True, capture_output=True)
+
+    def link(self, project, *args):
+        """Links as a project in C does, without cargo."""
+        linker, = Project.toolchain.glob('lib/rustlib/*/bin/mcs51-ld')
+        return subprocess.run([linker, '-o', 'app.elf', '-L', '.', *args], cwd=project.path, text=True, capture_output=True)
+
+    def linked(self, project, *args):
+        r = self.link(project, *args)
+        self.assertEqual((r.returncode, r.stderr), (0, ''))
+        return project.path / 'app.hex'
+
+    PART = """
+        __data unsigned char direct = 5;
+        __idata unsigned char indirect = 6;
+        __xdata unsigned int external = 0x0708;
+        __xdata __at(0x0800) unsigned char fixed[2] = {9, 10};
+        __bit flag = 1, cleared;
+        static __code const unsigned char table[] = {11, 12, 13};
+        __xdata unsigned char seen[10];
+        unsigned long factor = 100000;
+        extern void from_rust(void);
+        static void other_bank(void) __using(1) { seen[7] += table[2]; }
+        void part(void) {
+            unsigned char i = seen[0];
+            seen[1] = direct; seen[2] = indirect; seen[3] = external; seen[4] = fixed[1];
+            seen[5] = table[i]; seen[6] = flag + cleared * 2;
+            other_bank();
+            factor *= external;
+            seen[8] = factor >> 24;
+            from_rust();
+        }"""
+    ITEMS = """
+        unsafe extern "C" {
+            #[link_name = "_part"] fn part();
+            #[link_name = "_seen"] static mut SEEN: [u8; 10];
+        }
+        #[unsafe(export_name = "_from_rust")] extern "C" fn from_rust() { unsafe { SEEN[9] = 42 } }
+        """
+    BODY = 'unsafe { SEEN[0] = 1; part(); for i in 1..10 { out((&raw const SEEN[i]).read_volatile()); } }'
+    SEEN = bytes([5, 6, 8, 10, 12, 1, 13, 0x0a, 42])
+
+    def test_an_object_in_a_rust_program(self):
+        script = PROFILE_HERE.replace('}\n', """
+            println!("cargo::rustc-link-arg={}/part.rel", env!("CARGO_MANIFEST_DIR"));
+            println!("cargo::rustc-link-search=%s/small");
+            println!("cargo::rustc-link-lib=long");
+        }\n""" % SDCC_LIBRARIES)
+        hole = '[xdata]\nranges = [[0, 0x7ff], [0x802, 0xfff]]'
+        p = self.project({'part.c': self.PART},
+                         {'src/main.rs': program(self.BODY, self.ITEMS), 'build.rs': script, 'mcs51.toml': hole})
+        folder = p.build()
+        self.assertEqual(results(folder / 'app.hex'), self.SEEN)
+        # Bank 1 and one byte with bits.
+        self.assertIn('banks, bits, fixed 9', (folder / 'app.size').read_text())
+
+    def test_a_library_in_a_crate(self):
+        """rustc puts the objects of a static library into that of the crate. SDCC calls its own `name.lib`."""
+        script = 'fn main() { let here = env!("CARGO_MANIFEST_DIR"); println!("cargo::rustc-link-search={here}/..");\n' \
+                 'println!("cargo::rustc-link-search=%s/small"); println!("cargo::rustc-link-lib=long");\n' \
+                 'println!("cargo::rustc-link-lib=%s"); }'
+        crate = {'c/Cargo.toml': '[package]\nname = "c"\nversion = "0.1.0"\nedition = "2024"\n',
+                 'c/src/lib.rs': '#![no_std]' + self.ITEMS.replace('fn part', 'pub fn part').replace('static', 'pub static'),
+                 'Cargo.toml': MANIFEST + '[dependencies]\nc = { path = "c" }\n',
+                 'src/main.rs': program(self.BODY, 'use c::*;')}
+        p = self.project({'part.c': self.PART}, crate)
+        for library, kind in [('libpart.a', 'static=part'), ('part.lib', 'static:+verbatim=part.lib'), ('other.lib', 'other')]:
+            with self.subTest(kind):
+                subprocess.run(['sdar', '-rc', library, 'part.rel'], cwd=p.path, check=True)
+                p.write({'c/build.rs': script % (SDCC_LIBRARIES, kind)})
+                self.assertEqual(results(p.build() / 'app.hex'), self.SEEN)
+
+    def test_a_program_in_c(self):
+        """`main` and the handlers of interrupts are in C, and a static library in Rust. Timer 0 runs until it has
+        overflown three times."""
+        main = """
+            #include <8052.h>
+            extern void from_rust(void);
+            __xdata unsigned char seen[10];
+            __data volatile unsigned char ticks;
+            static void tick(void) { ticks++; }
+            void timer(void) __interrupt(1) __using(2) { ticks++; }
+            void serial(void) __interrupt(4) { tick(); }
+            void main(void) {
+                TMOD = 2; TH0 = 0x80; TR0 = 1; ET0 = 1; EA = 1;
+                while (ticks < 3);
+                ET0 = 0; ticks = 10; TI = 1; ES = 1;
+                while (ticks == 10);
+                seen[0] = 1;
+                from_rust();
+                while (1);
+            }"""
+        library = HEAD.replace('#![no_main]\n', '') + self.ITEMS.replace('#[link_name = "_part"] fn part();', '')
+        p = self.project({'main.c': main}, {
+            'Cargo.toml': MANIFEST + '[lib]\ncrate-type = ["staticlib"]\npath = "lib.rs"\n', 'lib.rs': library})
+        rust = p.build() / 'libapp.a'
+        image = self.linked(p, 'main.rel', rust, '-L', SDCC_LIBRARIES / 'small', '-l', 'mcs51')
+        self.assertEqual(simulate_symbol(image, '_seen', 10)[::9], bytes([1, 42]))
+        used = code(image)
+        self.assertEqual([a for a in range(0x2b) if a in used and a < 0x26], [0, 1, 2, 0xb, 0xc, 0xd, 0x23, 0x24, 0x25])
+
+    def test_a_handler_in_c_for_a_program_in_rust(self):
+        """Only the object with `main` has vectors, so assembly adds the one for the handler."""
+        part = """
+            #include <8052.h>
+            __data volatile unsigned char ticks;
+            __xdata unsigned char seen;
+            void timer(void) __interrupt(1) { ticks++; }
+            void part(void) { TMOD = 2; TH0 = 0x80; TR0 = 1; ET0 = 1; EA = 1; while (ticks < 3); EA = 0; seen = 7; }"""
+        vector = '.globl _timer\n.area .mcs51.vector.1 (CODE)\nljmp _timer\n'
+        script = PROFILE_HERE.replace('}\n', """
+            for file in ["part.rel", "vector.rel"] {
+                println!("cargo::rustc-link-arg={}/{file}", env!("CARGO_MANIFEST_DIR"));
+            }
+        }\n""")
+        items = 'unsafe extern "C" { #[link_name = "_part"] fn part(); #[link_name = "_seen"] static SEEN: u8; }'
+        p = self.project({'part.c': part, 'vector.asm': vector}, {
+            'src/main.rs': program('unsafe { part(); out((&raw const SEEN).read_volatile()); }', items), 'build.rs': script})
+        self.assertEqual(results(p.build() / 'app.hex'), b'\7')
+
+    COMPARED = {
+        'main.c': """
+            #include <8052.h>
+            __xdata __at(0x1000) unsigned char fixed_x[16];
+            __xdata __at(0x1100) unsigned char set_x[3] = {1, 2, 3};
+            __code __at(0x0800) const unsigned char fixed_c[3] = {7, 8, 9};
+            __data __at(0x35) unsigned char fixed_d;
+            __idata __at(0x90) unsigned char fixed_i[4];
+            __bit __at(0x10) fixed_b;
+            __bit flag, other;
+            __sbit __at(0x90) pin;
+            __data unsigned char direct = 9;
+            __idata unsigned int indirect = 0x1234;
+            __xdata unsigned int external = 0x5678;
+            __xdata unsigned char *__code pointers[2] = { fixed_x, set_x + 1 };
+            extern void part(void);
+            void (*__code functions[2])(void) = { part, part };
+            unsigned char bits(__bit b) __reentrant { other = b; return b ? direct : 3; }
+            void timer(void) __interrupt(1) __using(2) { flag = 1; fixed_d++; }
+            void serial(void) __interrupt(4) { part(); }
+            void main(void) {
+                P1 = fixed_c[P0 & 1];
+                if (bits(flag)) fixed_x[1] = set_x[2];
+                fixed_i[1] = indirect + external; pin = fixed_b; *pointers[P0] = 1;
+                while (1);
+            }""",
+        'part.c': """
+            unsigned long product;
+            static __xdata unsigned char many[40];
+            static const char text[] = "text";
+            unsigned char choose(unsigned char a) {
+                switch (a) {
+                case 0: return 7;
+                case 1: product++;
+                case 2: return 9;
+                case 3: return 1;
+                case 4: return 2;
+                }
+                return many[a];
+            }
+            void part(void) { const char *p = text; product *= choose(many[1]); while (*p) many[2] += *p++; }""",
+        'forms.asm': """
+                .module forms
+                .globl  _part
+                .area   BIT_BANK (REL,OVR,DATA)
+            bits:
+                .ds     1
+                first = bits[0]
+                fourth = bits[3]
+                .area   DSEG (DATA)
+            _near:: .ds 3
+                .area   IABS (ABS,DATA)
+                .org    0x24
+            _fixed:: .ds 1
+                .area   XABS (ABS,XDATA)
+                .org    0x1200
+            _far::  .ds 2
+                .area   CSEG (CODE)
+            _forms::
+                setb    first
+                mov     c,fourth
+                mov     a,bits
+                push    bits
+                mov     a,_fixed
+                mov     dptr,#(_far + 1)
+                mov     a,#_far
+                mov     a,#(_far >> 8)
+                mov     a,_near + 1
+                ajmp    _forms
+                acall   next
+                mov     r0,#_part
+                mov     a,#(_part >> 8)
+                mov     dptr,#_table
+                sjmp    next
+            next:
+                ret
+                .area   CABS (ABS,CODE)
+                .org    0x0900
+            _table:: .db 1,2,3
+                ljmp    _forms
+                ljmp    _table
+                .area   USER (REL,CON,XDATA)
+            _user:: .ds 4
+            """}
+
+    def test_the_image_is_that_of_sdld(self):
+        """The same objects at the same places give the same bytes."""
+        for model in ['small', 'large']:
+            with self.subTest(model):
+                self.compare(self.project(self.COMPARED), model)
+
+    def compare(self, p, model):
+        for name in ('main.c', 'part.c'):
+            self.compile(p, name, f'--model-{model}')
+        objects = ['main.rel', 'part.rel', 'forms.rel']
+        subprocess.run(['sdcc', '-mmcs51', f'--model-{model}', *objects, '-o', 'sdld.ihx'], cwd=p.path, check=True)
+        p.write({'mcs51.toml': '[code]\nranges = [[0, 0x7ff], [0x803, 0x8ff], [0x909, 0x7fff]]\n'
+                               '[xdata]\nranges = [[0, 0xfff]]\n[stack]\nsize = 32\n'
+                               '[iram]\nregisters = { first = 0x60, count = 8 }\n'})
+        self.linked(p, *objects, '-L', SDCC_LIBRARIES / model, '-l', 'mcs51', '-l', 'long')
+
+        at = {name: int(address, 16) for address, name in
+              re.findall(r'(?m)^(?:[A-Z]:)? +([0-9A-F]{8})  (\S+)', (p.path / 'sdld.map').read_text())}
+        code_area = {'CSEG': '.text', 'CONST': '.mcs51.code.rodata', 'GSINIT': '.mcs51.start.init'}
+        places = [(at[f's_{area}'], f'{prefix}.*.{area}') for area, prefix in code_area.items()]
+        places += [(at['sdcc_atomic_exchange_rollback_st'], '.text.*.HOME'), (at['_direct'], '.mcs51.data1.bss.*.DSEG'),
+                   (at['s_ISEG'], '.mcs51.data2.bss.*.ISEG'), (at['s_XSEG'], '.mcs51.xdata.bss.*.XSEG'),
+                   (at['s_USER'], '.mcs51.xdata.bss.*.USER'), (at['s_BSEG'], '.mcs51.bit.bss.*'),
+                   (0x0b, '.mcs51.vector.1'), (0x23, '.mcs51.vector.4')]
+        # sdld puts these of all objects at the same place.
+        places += [(at['s_OSEG'], f'.mcs51.data1.bss.{module}.OSEG') for module in ('part', '_mullong')]
+        fixed = re.findall(r'(?m)^  \.text\.at\S+ (\w+) : { KEEP\(\*\((.*)\)\)', (p.path / 'app.ld').read_text())
+        places += [(int(at, 16), section) for at, section in fixed]
+        script = ''.join(f'__mcs51_data_{name} = 0;' for name in ('start', 'end', 'load')) + '\nSECTIONS {\n'
+        script += ''.join(f'.o{i} {at:#x} : AT({at:#x}) {{ *({section}) }}\n' for i, (at, section) in enumerate(places))
+        script += f'.data {at["s_XISEG"]:#x} : AT({at["s_XINIT"]:#x}) {{ *(.mcs51.xdata.init.*) }}\n'
+        script += f'__mcs51_bit_bank = {at["s_BIT_BANK"]:#x}; __mcs51_bit_bank_bits = {(at["s_BIT_BANK"] - 0x20) * 8:#x};\n}}'
+        p.write({'same.ld': script})
+        converted = sorted((p.path / 'app.sdcc').iterdir(), key=lambda f: int(f.name.split('-')[0]))
+        linker = Project.toolchain / 'lib/rustlib' / TARGET / 'llvm/bin/ld.lld'
+        r = subprocess.run([linker, '-m', 'elf32-mcs51', '-T', 'same.ld', '--no-check-sections', '-e', '0',
+                            '-o', 'same.elf', *converted], cwd=p.path, text=True, capture_output=True)
+        self.assertEqual((r.returncode, r.stderr), (0, ''))
+        elf, ours = (p.path / 'same.elf').read_bytes(), {}
+        headers, count = struct.unpack_from('<I12xH', elf, 28)
+        for i in range(count):
+            kind, offset, _, address, size = struct.unpack_from('<5I', elf, headers + 32 * i)
+            ours |= dict(enumerate(elf[offset:offset + size], address)) if kind == 1 else {}
+        theirs = code(p.path / 'sdld.ihx')
+        different = {a for a in ours.keys() | theirs.keys() if ours.get(a, 0) != theirs.get(a, 0)}
+        startup = {0, 1, 2, 3, 0x13, 0x1b, *range(at['s_GSINIT0'], at['s_GSINIT']), *range(at['s_GSFINAL'], at['s_CSEG']),
+                   *range(at['___sdcc_external_startup'], at['s_CONST'])}
+        self.assertEqual(sorted(map(hex, different - startup)), [])
+        self.assertGreater(len(theirs.keys() - startup), 500)
+
+    def test_what_cannot_be_linked_is_an_error(self):
+        main = 'extern void part(void); void main(void) { part(); while (1); }\n'
+        for part, profile, message in [
+                ('__pdata unsigned char x; void part(void) { x++; }', '',
+                 r'part\.rel:\d+: the area PSEG \(1 bytes\) is not supported'),
+                ('__xdata __at(1) char x = 1; __xdata char y; void part(void) { y = x; }', '',
+                 r'part\.rel has a variable at 0x0001 to 0x0001 in XDATA.* Leave a hole for it in the ranges of \[xdata\]'),
+                ('__code __at(0x20) const char x = 1; void part(void) { P1 = x; }', '[code]\nranges = [[0, 0x1fff]]',
+                 r'CODE at a fixed address\. Leave a hole for it in the ranges of \[code\]'),
+                ('void part(void) __using(1) {}', '[iram]\nranges = [[0x10, 0xff]]', r'part\.rel uses register bank 1'),
+                ('__bit x; void part(void) { x = 1; }', '[startup]\nclear = false', 'a bit variable needs to be cleared'),
+                ('__data char x = 1; void part(void) { x++; }', '[startup]\ncopy = false', 'has an initial value')]:
+            with self.subTest(message):
+                p = self.project({'main.c': main, 'part.c': '#include <8052.h>\n' + part}, {'mcs51.toml': profile})
+                self.assertRegex(self.link(p, 'main.rel', 'part.rel').stderr, message)
+                self.assertFalse((p.path / 'app.elf').exists())
+
+        p = self.project({'main.c': main, 'part.c': 'void part(void) {}'})
+        self.compile(p, 'part.c', '--model-large')
+        self.assertIn('main.rel is compiled for --model-small, but part.rel for --model-large',
+                      self.link(p, 'main.rel', 'part.rel').stderr)
+        lines = (p.path / 'part.rel').read_text().splitlines()
+        p.write({'part.rel': '\n'.join(lines[:-1])})
+        self.assertIn(f'error: part.rel:{len(lines) - 1}: the file is not complete', self.link(p, 'main.rel', 'part.rel').stderr)
 
 
 class InternalRam(unittest.TestCase):

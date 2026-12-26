@@ -7,6 +7,8 @@
 //! The profile is the file `mcs51.toml` in one of the directories that rustc passes with `-L`. A build script adds such
 //! a directory with `cargo::rustc-link-search`, in the crate of the program or in any crate it depends on. Without a
 //! profile the program is for the plain 8052 of `default.toml`.
+//!
+//! Object files and libraries of SDCC can be among the files, see `docs/sdcc.md`.
 
 mod cargo;
 mod elf;
@@ -15,6 +17,7 @@ mod map;
 mod profile;
 mod report;
 mod script;
+mod sdcc;
 mod stack;
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -26,6 +29,7 @@ use elf::Elf;
 use map::Names;
 use profile::{Profile, Ram};
 use report::Usage;
+use sdcc::{FIXED_CODE, Objects, Places};
 use stack::{Context, Need};
 
 const PROFILE: &str = "mcs51.toml";
@@ -45,12 +49,13 @@ fn main() -> ExitCode {
     }
 }
 
-fn link(args: Vec<String>) -> Result<(), String> {
+fn link(mut args: Vec<String>) -> Result<(), String> {
     if let Some(file) = args.iter().find(|a| a.starts_with('@')) {
         return Err(format!("arguments in a file ({file}) are not supported"));
     }
     let output = PathBuf::from(values(&args, "-o").next().ok_or("rustc passed no output file (-o)")?);
-    let (profile, origin) = find_profile(values(&args, "-L"))?;
+    let (mut profile, origin) = find_profile(values(&args, "-L"))?;
+    let objects = Objects::convert(&mut args, &output.with_extension("sdcc"))?;
 
     let ram = match profile.ram {
         Ram::Xdata => "-mcs51-ram=xdata",
@@ -63,7 +68,7 @@ fn link(args: Vec<String>) -> Result<(), String> {
         count => format!("libmcs51rt-{count}.a"),
     };
     let root = target_root()?;
-    let command = || {
+    let command = |profile: &Profile| {
         let mut lld = Command::new(root.join("llvm/bin/ld.lld"));
         // Symbols say where calls through pointers go. The image has none of them anyway.
         lld.args(args.iter().map(|arg| if arg == "--strip-all" { "--strip-debug" } else { arg }))
@@ -83,8 +88,8 @@ fn link(args: Vec<String>) -> Result<(), String> {
         }
         lld
     };
-    let outputs =
-        run_linker(&profile, &origin, &output, command).and_then(|(elf, need)| finish(&profile, &elf, need, &output));
+    let outputs = run_linker(&mut profile, &origin, &output, &objects, command)
+        .and_then(|(elf, need)| finish(&profile, &elf, need, &output));
     if outputs.is_err() && output.exists() {
         // An ELF file that breaks a rule of the profile must not be taken for a good one.
         fs::remove_file(&output).map_err(|e| format!("{}: {e}", output.display()))?;
@@ -95,19 +100,22 @@ fn link(args: Vec<String>) -> Result<(), String> {
 }
 
 /// Runs `ld.lld`, which `command` makes, until the linker script fits the program. Only the linked program shows which
-/// steps of the startup code have something to do, which tasks there are and how much stack each of them needs.
+/// steps of the startup code have something to do, which tasks there are and how much stack each of them needs, and which
+/// bytes its `objects` reserve in `profile`.
 fn run_linker(
-    profile: &Profile,
+    profile: &mut Profile,
     origin: &str,
     output: &Path,
-    command: impl Fn() -> Command,
+    objects: &Objects,
+    command: impl Fn(&Profile) -> Command,
 ) -> Result<(Elf, Need), String> {
+    let (given, mut places) = (profile.clone(), Places::default());
     let mut startup = script::startup(profile);
     let mut tasks = BTreeMap::new();
     let mut is_first = true;
     loop {
-        write(&output.with_extension("ld"), script::generate(profile, origin, &startup, &tasks))?;
-        let mut lld = command();
+        write(&output.with_extension("ld"), script::generate(profile, origin, &startup, &tasks, objects, &places))?;
+        let mut lld = command(profile);
         if is_first {
             // The program may use the symbols for the stacks of its tasks. The next link has them, and rejects the
             // program if it still misses a symbol.
@@ -121,6 +129,14 @@ fn run_linker(
                 .unwrap_or_else(|| format!("ld.lld failed ({})", result.status)));
         }
         let elf = Elf::parse(&read(output)?).ok_or("ld.lld wrote a file that is not a 32-bit ELF file")?;
+        objects.check(&elf, &given)?;
+        let needed = objects.places(&elf, &given)?;
+        if needed != places {
+            places = needed;
+            profile.reserved = places.reserved.clone();
+            startup = script::startup(profile);
+            continue;
+        }
         let need = Need::of(&elf, &names(output)?, profile)?;
 
         let all = startup.len();
@@ -192,6 +208,9 @@ fn names(file: &Path) -> Result<Names, String> {
 
 /// `ld.lld` names only the section and the region. This names the variables behind them.
 fn what_does_not_fit(messages: &str, map: &Path) -> Option<String> {
+    if messages.contains(FIXED_CODE) && messages.contains("overlaps") {
+        return Some("an object has CODE at a fixed address. Leave a hole for it in the ranges of [code]".into());
+    }
     let (_, memory) = [("XDATA", "XDATA"), ("IRAM", "internal RAM")]
         .into_iter()
         .find(|(region, _)| messages.contains(&format!("will not fit in region '{region}")))?;

@@ -28,6 +28,8 @@ pub struct Elf {
     pub symbols: BTreeMap<String, u32>,
     /// What the compiler says about calls through pointers, see [`crate::stack`].
     pub calls: Vec<u8>,
+    /// The names of the source files that the objects in the program give.
+    pub files: Vec<String>,
 }
 
 const CALLS: &str = ".mcs51.calls";
@@ -37,6 +39,7 @@ const SHT_SYMTAB: u32 = 2;
 const SHT_NOBITS: u32 = 8;
 /// The type of the symbols for `address_taken`, the first one for the use of a processor.
 const STT_MCS51_ADDRESS: u8 = 13;
+const STT_FILE: u8 = 4;
 
 impl Elf {
     /// Reads a 32-bit little-endian ELF file. `None` if it is something else or damaged.
@@ -68,6 +71,7 @@ impl Elf {
         let names = u32_at(headers.get(usize::from(u16_at(50)?))? + 16)?;
         let (mut sections, mut code) = (Vec::new(), Vec::new());
         let (mut address_taken, mut symbols, mut calls) = (Vec::new(), BTreeMap::new(), Vec::new());
+        let mut files = Vec::new();
         for &header in &headers {
             let size = u32_at(header + 20)?;
             let name = text_at(names + u32_at(header)?)?;
@@ -81,7 +85,9 @@ impl Elf {
                 for symbol in table {
                     let [name, value] = [0, 4].map(|at| u32::from_le_bytes(std::array::from_fn(|i| symbol[at + i])));
                     let name = text_at(names + name)?;
-                    if name.starts_with("__mcs51_") {
+                    if symbol[12] & 15 == STT_FILE {
+                        files.push(name);
+                    } else if name.starts_with("__mcs51_") {
                         symbols.insert(name, value);
                     }
                 }
@@ -101,6 +107,6 @@ impl Elf {
             }
         }
         code.sort_by_key(|c| c.address);
-        Some(Elf { sections, code, entry: u32_at(24)? as u16, address_taken, symbols, calls })
+        Some(Elf { sections, code, entry: u32_at(24)? as u16, address_taken, symbols, calls, files })
     }
 }
