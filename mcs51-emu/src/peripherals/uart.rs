@@ -357,6 +357,8 @@ mod tests {
     fn mode_2_takes_its_rate_from_the_oscillator() {
         for (smod, clocks) in [(0, 11 * 64), (SMOD, 11 * 32)] {
             let mut machine = machine(smod, MODES[2]);
+            // RCLK and TCLK have no meaning here.
+            machine.bus.sfr[T2CON] = 0x30;
             machine.program_writes(SBUF, b'x');
             assert_eq!(until(&mut machine, 1, TI), clocks);
         }

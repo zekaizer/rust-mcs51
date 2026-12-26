@@ -285,6 +285,19 @@ mod tests {
     }
 
     #[test]
+    fn a_pulse_between_two_samples_is_lost() {
+        let mut machine = machine(0, 0);
+        machine.program_writes(T2CON, COUNT_T2 | EXEN2 | TR2);
+        machine.pass_cycles(1);
+        for level in [false, true] {
+            machine.bus.pins.drive(pins::T2, level);
+            machine.bus.pins.drive(pins::T2EX, level);
+            machine.pass_clocks(6);
+        }
+        assert_eq!((count(&machine), machine.bus.sfr[T2CON]), (0, COUNT_T2 | EXEN2 | TR2));
+    }
+
+    #[test]
     fn for_a_baud_rate_it_counts_every_second_clock_and_sets_no_flag() {
         for source in [RCLK, TCLK, RCLK | TCLK] {
             let mut machine = machine(0xffff, 0xfff0);

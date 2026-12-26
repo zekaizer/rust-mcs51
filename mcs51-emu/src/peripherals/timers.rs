@@ -318,6 +318,17 @@ mod tests {
     }
 
     #[test]
+    fn a_pulse_between_two_samples_is_lost() {
+        let mut machine = machine(&[(TMOD, 0x05), (TCON, TR0)]);
+        machine.pass_cycles(1);
+        machine.bus.pins.drive(pins::T0, false);
+        machine.pass_clocks(6);
+        machine.bus.pins.drive(pins::T0, true);
+        machine.pass_clocks(6);
+        assert_eq!(machine.bus.sfr[TL0], 0);
+    }
+
+    #[test]
     fn a_long_advance_is_as_exact_as_many_short_ones() {
         let run = |tmod, steps: &[u32]| {
             let mut machine = machine(&[(TMOD, tmod), (TH0, 0xff), (TL0, 0xff), (TH1, 0xff), (TCON, TR0 | TR1)]);
