@@ -1,0 +1,335 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Luke Lee <zekaizer@gmail.com>
+Date: Sun, 27 Dec 2026 04:02:09 +0900
+Subject: [PATCH] MCS51: Keep what an add behind a call leaves in A and C
+
+The peephole that moves `mov a,rN; add a,#k; mov rN,a` from behind a call to
+where the byte is still in A dropped all three instructions, although later
+ones could read the sum from A or the carry of the add. The program then went
+on with whatever the call left there. It also did not look at whether the call
+itself reads A or C.
+
+Add isLiveAfter, which looks through the successors, and use it here. The sum
+stays in A with one byte.
+
+RTL8188E firmware: 16063 / 12667 / 15682 bytes before and after, no function
+changes. Corpus: 1471046 -> 1471050 bytes, all in the new case.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ llvm/lib/Target/MCS51/MCS51TargetMachine.cpp  | 111 +++++++++---
+ .../CodeGen/8051/delayed-add-across-call.mir  | 169 ++++++++++++++++++
+ 2 files changed, 257 insertions(+), 23 deletions(-)
+ create mode 100644 llvm/test/CodeGen/8051/delayed-add-across-call.mir
+
+diff --git a/llvm/lib/Target/MCS51/MCS51TargetMachine.cpp b/llvm/lib/Target/MCS51/MCS51TargetMachine.cpp
+index ed6c5b4c1..d59d18574 100644
+--- a/llvm/lib/Target/MCS51/MCS51TargetMachine.cpp
++++ b/llvm/lib/Target/MCS51/MCS51TargetMachine.cpp
+@@ -85,6 +85,80 @@ static bool writesSPDirect(const MachineInstr &MI) {
+   }
+ }
+ 
++/// Whether MI accesses Reg by its address as a special function register.
++static bool addressesRegister(const MachineInstr &MI, MCRegister Reg,
++                              const TargetRegisterInfo &TRI) {
++  if (!MI.mayLoadOrStore())
++    return false;
++  return any_of(MI.explicit_operands(), [&](const MachineOperand &MO) {
++    if (!MO.isImm())
++      return false;
++    unsigned Address = MO.getImm() & 0xff;
++    // The bits of a register have its address and the seven behind it.
++    switch (Address & 0xf8) {
++    case 0x80:
++      return (Address == 0x81 && Reg == MCS51::SP) ||
++             (Address == 0x82 && TRI.regsOverlap(Reg, MCS51::DPL)) ||
++             (Address == 0x83 && TRI.regsOverlap(Reg, MCS51::DPH));
++    case 0xd0:
++      return Reg == MCS51::PSW || Reg == MCS51::C;
++    case 0xe0:
++      return Reg == MCS51::A;
++    case 0xf0:
++      return Reg == MCS51::B;
++    default:
++      return false;
++    }
++  });
++}
++
++/// Whether anything can read what Reg holds after MI. The live-ins of the
++/// blocks must be complete.
++static bool isLiveAfter(const MachineInstr &MI, MCRegister Reg) {
++  const MachineBasicBlock &MBB = *MI.getParent();
++  const MachineRegisterInfo &MRI = MBB.getParent()->getRegInfo();
++  const TargetRegisterInfo &TRI = *MRI.getTargetRegisterInfo();
++  // The halves of a pair can end at different places.
++  for (MCPhysReg Part : TRI.subregs_inclusive(Reg)) {
++    if (!TRI.subregs(Part).empty())
++      continue;
++    SmallVector<MachineBasicBlock::const_iterator, 4> Starts(
++        1, std::next(MI.getIterator()));
++    SmallVector<const MachineBasicBlock *, 4> Blocks(1, &MBB);
++    SmallPtrSet<const MachineBasicBlock *, 8> Seen;
++    while (!Blocks.empty()) {
++      const MachineBasicBlock *Block = Blocks.pop_back_val();
++      MachineBasicBlock::const_iterator I = Starts.pop_back_val();
++      for (; I != Block->end(); ++I) {
++        if (I->readsRegister(Part, &TRI) || addressesRegister(*I, Part, TRI))
++          return true;
++        if (I->modifiesRegister(Part, &TRI))
++          break;
++      }
++      if (I != Block->end())
++        continue;
++      // A function that changes such a register restores it before it returns.
++      if (Block->isReturnBlock())
++        for (const MCPhysReg *Saved = MRI.getCalleeSavedRegs(); *Saved; ++Saved)
++          if (*Saved == Part)
++            return true;
++      for (const MachineBasicBlock *Succ : Block->successors()) {
++        if (!MRI.isReserved(Part)) {
++          if (any_of(Succ->liveins(), [&](const auto &LiveIn) {
++                return TRI.regsOverlap(LiveIn.PhysReg, Part);
++              }))
++            return true;
++        } else if (Seen.insert(Succ).second) {
++          // No live-in list has a reserved register.
++          Blocks.push_back(Succ);
++          Starts.push_back(Succ->begin());
++        }
++      }
++    }
++  }
++  return false;
++}
++
+ namespace {
+ class MCS51RemoveOptNone final : public FunctionPass {
+ public:
+@@ -1225,28 +1299,15 @@ public:
+             continue;
+           }
+ 
+-          // The post-call value is only a delayed byte add if the original
+-          // register value and A/C are unobserved between its definition and
+-          // the call. In that case perform the add while the load is still in
+-          // A, then discard the post-call round trip.
+-          bool SafeToHoist = true;
+-          bool ARedefined = false;
+-          bool CRedefined = false;
+-          for (MachineInstr *J = Def->getNextNode(); J != Call;
+-               J = J->getNextNode()) {
+-            if (J->readsRegister(Reg, TRI) || J->modifiesRegister(Reg, TRI)) {
+-              SafeToHoist = false;
+-              break;
+-            }
+-            if ((!ARedefined && J->readsRegister(MCS51::A, TRI)) ||
+-                (!CRedefined && J->readsRegister(MCS51::C, TRI))) {
+-              SafeToHoist = false;
+-              break;
+-            }
+-            ARedefined |= J->modifiesRegister(MCS51::A, TRI);
+-            CRedefined |= J->modifiesRegister(MCS51::C, TRI);
+-          }
+-          for (MachineInstr *J = Call->getNextNode(); SafeToHoist && J != I;
++          // The post-call value is only a delayed byte add if nothing sees the
++          // register between its definition and the original add. In that case
++          // perform the add while the byte is still in A. A must not be read
++          // there again, and neither the carry that the early add changes nor
++          // the one that the late add leaves.
++          bool SafeToHoist = !isLiveAfter(*Def, MCS51::A) &&
++                             !isLiveAfter(*Def, MCS51::C) &&
++                             !isLiveAfter(*Store, MCS51::C);
++          for (MachineInstr *J = Def->getNextNode(); SafeToHoist && J != I;
+                J = J->getNextNode())
+             if (J->readsRegister(Reg, TRI) || J->modifiesRegister(Reg, TRI))
+               SafeToHoist = false;
+@@ -1259,7 +1320,11 @@ public:
+                   MCS51::A)
+               .add(Add->getOperand(1));
+           MachineInstr *AfterStore = Store->getNextNode();
+-          I->eraseFromParent();
++          // The sum is in A as well after the original add.
++          if (isLiveAfter(*Store, MCS51::A))
++            I->clearRegisterKills(Reg, TRI);
++          else
++            I->eraseFromParent();
+           Add->eraseFromParent();
+           Store->eraseFromParent();
+           I = AfterStore;
+diff --git a/llvm/test/CodeGen/8051/delayed-add-across-call.mir b/llvm/test/CodeGen/8051/delayed-add-across-call.mir
+new file mode 100644
+index 000000000..3c298203e
+--- /dev/null
++++ b/llvm/test/CodeGen/8051/delayed-add-across-call.mir
+@@ -0,0 +1,169 @@
++# RUN: llc -mtriple=mcs51 -verify-machineinstrs -start-after=patchable-function \
++# RUN:   -stop-before=branch-relaxation %s -o - | FileCheck %s
++
++# A constant that is added to a register behind a call is added in front of the
++# call if the byte is still in A there.
++
++--- |
++  define void @hoisted() { ret void }
++  define void @sum_in_a() { ret void }
++  define void @sum_in_a_of_successor() { ret void }
++  define void @carry_of_add() { ret void }
++  define void @carry_of_add_in_successor() { ret void }
++  define void @call_reads_a() { ret void }
++  define void @call_reads_c() { ret void }
++  declare void @g()
++...
++
++# CHECK-LABEL: name: hoisted
++# CHECK:       ADD_A_IMM 3
++# CHECK-NEXT:  MOV_RN_A
++# CHECK-NEXT:  LCALL
++# CHECK-NOT:   MOV_A_RN
++# CHECK:       RET_NOA
++---
++name:            hoisted
++tracksRegLiveness: true
++body:             |
++  bb.0:
++    liveins: $a
++    $r5 = MOV_RN_A implicit killed $a
++    LCALL @g, implicit-def dead $a, implicit-def dead $b, implicit-def dead $c, implicit-def dead $dptr, implicit-def dead $sp, implicit-def dead $r0, implicit-def dead $r1, implicit-def dead $im0, implicit-def dead $im1, implicit-def dead $im2, implicit-def dead $im3, implicit-def dead $im4, implicit-def dead $im5, implicit-def dead $im6, implicit-def dead $im7, implicit $sp
++    MOV_A_RN killed $r5, implicit-def $a
++    $a = ADD_A_IMM 3, implicit-def $a, implicit-def dead $c, implicit $a
++    $r5 = MOV_RN_A implicit killed $a
++    RET_NOA implicit $r5
++...
++
++# The sum stays in A.
++# CHECK-LABEL: name: sum_in_a
++# CHECK:       ADD_A_IMM 3
++# CHECK-NEXT:  MOV_RN_A
++# CHECK-NEXT:  LCALL
++# CHECK-NEXT:  MOV_A_RN $r5
++# CHECK-NEXT:  ANL_A_IMM 3
++---
++name:            sum_in_a
++tracksRegLiveness: true
++body:             |
++  bb.0:
++    liveins: $a
++    $r5 = MOV_RN_A implicit killed $a
++    LCALL @g, implicit-def dead $a, implicit-def dead $b, implicit-def dead $c, implicit-def dead $dptr, implicit-def dead $sp, implicit-def dead $r0, implicit-def dead $r1, implicit-def dead $im0, implicit-def dead $im1, implicit-def dead $im2, implicit-def dead $im3, implicit-def dead $im4, implicit-def dead $im5, implicit-def dead $im6, implicit-def dead $im7, implicit $sp
++    MOV_A_RN killed $r5, implicit-def $a
++    $a = ADD_A_IMM 3, implicit-def $a, implicit-def dead $c, implicit $a
++    $r5 = MOV_RN_A implicit $a
++    $a = ANL_A_IMM 3, implicit-def $a, implicit $a
++    RET_NOA implicit $a, implicit $r5
++...
++
++# CHECK-LABEL: name: sum_in_a_of_successor
++# CHECK:       ADD_A_IMM 3
++# CHECK-NEXT:  MOV_RN_A
++# CHECK-NEXT:  LCALL
++# CHECK-NEXT:  MOV_A_RN $r5
++# CHECK-NOT:   ADD_A_IMM
++# CHECK:       RET_NOA
++---
++name:            sum_in_a_of_successor
++tracksRegLiveness: true
++body:             |
++  bb.0:
++    successors: %bb.1
++    liveins: $a
++    $r5 = MOV_RN_A implicit killed $a
++    LCALL @g, implicit-def dead $a, implicit-def dead $b, implicit-def dead $c, implicit-def dead $dptr, implicit-def dead $sp, implicit-def dead $r0, implicit-def dead $r1, implicit-def dead $im0, implicit-def dead $im1, implicit-def dead $im2, implicit-def dead $im3, implicit-def dead $im4, implicit-def dead $im5, implicit-def dead $im6, implicit-def dead $im7, implicit $sp
++    MOV_A_RN killed $r5, implicit-def $a
++    $a = ADD_A_IMM 3, implicit-def $a, implicit-def dead $c, implicit $a
++    $r5 = MOV_RN_A implicit $a
++
++  bb.1:
++    liveins: $a, $r5
++    RET_NOA implicit $a, implicit $r5
++...
++
++# The carry of the late add counts.
++# CHECK-LABEL: name: carry_of_add
++# CHECK-NOT:   ADD_A_IMM
++# CHECK:       LCALL
++# CHECK-NEXT:  MOV_A_RN
++# CHECK-NEXT:  ADD_A_IMM 3
++# CHECK:       ADDC_A_IMM 0
++---
++name:            carry_of_add
++tracksRegLiveness: true
++body:             |
++  bb.0:
++    liveins: $a, $r4
++    $r5 = MOV_RN_A implicit killed $a
++    LCALL @g, implicit-def dead $a, implicit-def dead $b, implicit-def dead $c, implicit-def dead $dptr, implicit-def dead $sp, implicit-def dead $r0, implicit-def dead $r1, implicit-def dead $im0, implicit-def dead $im1, implicit-def dead $im2, implicit-def dead $im3, implicit-def dead $im4, implicit-def dead $im5, implicit-def dead $im6, implicit-def dead $im7, implicit $sp
++    MOV_A_RN killed $r5, implicit-def $a
++    $a = ADD_A_IMM 3, implicit-def $a, implicit-def $c, implicit $a
++    $r5 = MOV_RN_A implicit killed $a
++    MOV_A_RN killed $r4, implicit-def $a
++    $a = ADDC_A_IMM 0, implicit-def $a, implicit-def dead $c, implicit $a, implicit $c
++    RET_NOA implicit $a, implicit $r5
++...
++
++# CHECK-LABEL: name: carry_of_add_in_successor
++# CHECK-NOT:   ADD_A_IMM
++# CHECK:       LCALL
++# CHECK-NEXT:  MOV_A_RN
++# CHECK-NEXT:  ADD_A_IMM 3
++# CHECK:       RET_NOA
++---
++name:            carry_of_add_in_successor
++tracksRegLiveness: true
++body:             |
++  bb.0:
++    successors: %bb.1
++    liveins: $a
++    $r5 = MOV_RN_A implicit killed $a
++    LCALL @g, implicit-def dead $a, implicit-def dead $b, implicit-def dead $c, implicit-def dead $dptr, implicit-def dead $sp, implicit-def dead $r0, implicit-def dead $r1, implicit-def dead $im0, implicit-def dead $im1, implicit-def dead $im2, implicit-def dead $im3, implicit-def dead $im4, implicit-def dead $im5, implicit-def dead $im6, implicit-def dead $im7, implicit $sp
++    MOV_A_RN killed $r5, implicit-def $a
++    $a = ADD_A_IMM 3, implicit-def $a, implicit-def $c, implicit $a
++    $r5 = MOV_RN_A implicit killed $a
++
++  bb.1:
++    liveins: $r5, $c
++    RET_NOA implicit $c, implicit $r5
++...
++
++# The call gets the byte without the constant.
++# CHECK-LABEL: name: call_reads_a
++# CHECK-NOT:   ADD_A_IMM
++# CHECK:       LCALL
++# CHECK-NEXT:  MOV_A_RN
++# CHECK-NEXT:  ADD_A_IMM 3
++---
++name:            call_reads_a
++tracksRegLiveness: true
++body:             |
++  bb.0:
++    liveins: $a
++    $r5 = MOV_RN_A implicit $a
++    LCALL @g, implicit-def dead $a, implicit-def dead $b, implicit-def dead $c, implicit-def dead $dptr, implicit-def dead $sp, implicit-def dead $r0, implicit-def dead $r1, implicit-def dead $im0, implicit-def dead $im1, implicit-def dead $im2, implicit-def dead $im3, implicit-def dead $im4, implicit-def dead $im5, implicit-def dead $im6, implicit-def dead $im7, implicit $sp, implicit $a
++    MOV_A_RN killed $r5, implicit-def $a
++    $a = ADD_A_IMM 3, implicit-def $a, implicit-def dead $c, implicit $a
++    $r5 = MOV_RN_A implicit killed $a
++    RET_NOA implicit $r5
++...
++
++# CHECK-LABEL: name: call_reads_c
++# CHECK-NOT:   ADD_A_IMM
++# CHECK:       LCALL
++# CHECK-NEXT:  MOV_A_RN
++# CHECK-NEXT:  ADD_A_IMM 3
++---
++name:            call_reads_c
++tracksRegLiveness: true
++body:             |
++  bb.0:
++    liveins: $a, $c
++    $r5 = MOV_RN_A implicit killed $a
++    LCALL @g, implicit-def dead $a, implicit-def dead $b, implicit-def dead $c, implicit-def dead $dptr, implicit-def dead $sp, implicit-def dead $r0, implicit-def dead $r1, implicit-def dead $im0, implicit-def dead $im1, implicit-def dead $im2, implicit-def dead $im3, implicit-def dead $im4, implicit-def dead $im5, implicit-def dead $im6, implicit-def dead $im7, implicit $sp, implicit $c
++    MOV_A_RN killed $r5, implicit-def $a
++    $a = ADD_A_IMM 3, implicit-def $a, implicit-def dead $c, implicit $a
++    $r5 = MOV_RN_A implicit killed $a
++    RET_NOA implicit $r5
++...
