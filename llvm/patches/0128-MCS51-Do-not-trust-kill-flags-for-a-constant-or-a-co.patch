@@ -1,0 +1,214 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Luke Lee <zekaizer@gmail.com>
+Date: Sun, 27 Dec 2026 05:48:04 +0900
+Subject: [PATCH] MCS51: Do not trust kill flags for a constant or a copy
+
+A copy back to the register it came from goes away, and a constant goes into A
+without the register that held it. Both asked the kill flag of that register,
+which the rules before them leave stale. The register could then lack a value
+that is read later, or stay for nothing.
+
+They ask isLiveAfter now, and so do the groups of equal constants, which
+followed A by hand.
+
+In front of a call the constants are now grouped too: gcc-torture gets 4405
+bytes shorter in four functions, one of them 4098 times. No function of the
+reference firmware changes.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ llvm/lib/Target/MCS51/MCS51TargetMachine.cpp  | 56 ++++----------
+ .../8051/peephole-register-liveness.mir       | 73 +++++++++++++++++++
+ 2 files changed, 87 insertions(+), 42 deletions(-)
+
+diff --git a/llvm/lib/Target/MCS51/MCS51TargetMachine.cpp b/llvm/lib/Target/MCS51/MCS51TargetMachine.cpp
+index 71a9b32e5..1702ea813 100644
+--- a/llvm/lib/Target/MCS51/MCS51TargetMachine.cpp
++++ b/llvm/lib/Target/MCS51/MCS51TargetMachine.cpp
+@@ -1993,11 +1993,15 @@ public:
+           Register PrevReg = Prev->getOperand(0).getReg();
+           Register Reg = MI.getOperand(0).getReg();
+           if (PrevReg == Reg) {
+-            bool Killed = Opc == MCS51::MOV_A_RN && MI.getOperand(0).isKill();
++            bool Needed = Opc == MCS51::MOV_RN_A || isLiveAfter(MI, Reg);
+             MI.eraseFromParent();
+             // With the register dead afterwards, the store was only for MI.
+-            if (Killed)
++            if (!Needed)
+               Prev->eraseFromParent();
++            else if (Opc == MCS51::MOV_RN_A)
++              Prev->clearRegisterKills(Reg, TRI);
++            else
++              Prev->clearRegisterKills(MCS51::A, TRI);
+             ++NumRepeatedCopies;
+             Changed = true;
+             Prev = nullptr;
+@@ -2015,22 +2019,7 @@ public:
+           Register R = MI.getOperand(0).getReg();
+           if (Load && Load->getOpcode() == MCS51::MOV_A_RN &&
+               Load->getOperand(0).getReg() == R) {
+-            // A must be dead after the sequence.
+-            bool ADead = true;
+-            auto It = std::next(MI.getIterator());
+-            for (; It != MBB.end(); ++It) {
+-              if (It->isDebugInstr())
+-                continue;
+-              if (It->readsRegister(MCS51::A, TRI)) {
+-                ADead = false;
+-                break;
+-              }
+-              if (It->isCall() || It->modifiesRegister(MCS51::A, TRI))
+-                break;
+-            }
+-            if (ADead && It == MBB.end())
+-              for (MachineBasicBlock *Succ : MBB.successors())
+-                ADead &= !Succ->isLiveIn(MCS51::A);
++            bool ADead = !isLiveAfter(MI, MCS51::A);
+             bool IsInc = Prev->getOpcode() == MCS51::INC_A;
+             BuildMI(MBB, MI, MI.getDebugLoc(),
+                     TII.get(IsInc ? MCS51::INC_RN : MCS51::DEC_RN), R)
+@@ -2051,7 +2040,7 @@ public:
+         if (Prev && Prev->getOpcode() == MCS51::MOV_RN_IMM &&
+             Opc == MCS51::MOV_A_RN && Prev->getOperand(1).isImm() &&
+             Prev->getOperand(0).getReg() == MI.getOperand(0).getReg() &&
+-            MI.getOperand(0).isKill()) {
++            !isLiveAfter(MI, MI.getOperand(0).getReg())) {
+           BuildMI(MBB, MI, MI.getDebugLoc(), TII.get(MCS51::MOV_A_IMM),
+                   MCS51::A)
+               .addImm(Prev->getOperand(1).getImm());
+@@ -2147,10 +2136,8 @@ public:
+         if (!isCandidate(*I))
+           continue;
+         int64_t Value = I->getOperand(1).getImm();
+-        // Gather the stores of Value up to the first instruction touching A,
+-        // which must overwrite A (or the block must end with A dead).
++        // Gather the stores of Value up to the first instruction touching A.
+         SmallVector<MachineInstr *, 8> Group;
+-        bool ADead = false;
+         auto J = I;
+         for (; J != MBB.end(); ++J) {
+           if (J->isDebugInstr())
+@@ -2160,30 +2147,15 @@ public:
+               Group.push_back(&*J);
+             continue;
+           }
+-          if (J->isInlineAsm() || J->readsRegister(MCS51::A, TRI) ||
+-              J->isCall() ||
+-              llvm::any_of(J->explicit_operands(),
+-                           [](const MachineOperand &MO) {
+-                             return MO.isImm() && MO.getImm() == 0xe0;
+-                           })) {
+-            ADead = J->isCall() && !J->readsRegister(MCS51::A, TRI) &&
+-                    J->definesRegister(MCS51::A, TRI);
+-            break;
+-          }
+-          if (J->modifiesRegister(MCS51::A, TRI)) {
+-            ADead = true;
++          if (J->isInlineAsm() || J->isCall() ||
++              J->readsRegister(MCS51::A, TRI) ||
++              J->modifiesRegister(MCS51::A, TRI) ||
++              addressesRegister(*J, MCS51::A, *TRI))
+             break;
+-          }
+-        }
+-        if (J == MBB.end()) {
+-          ADead = true;
+-          for (MachineBasicBlock *Succ : MBB.successors())
+-            ADead &= !Succ->isLiveIn(MCS51::A);
+         }
+         unsigned Needed = Value == 0 ? 2 : 3;
+-        if (!ADead || Group.size() < Needed) {
++        if (Group.size() < Needed || isLiveAfter(*Group.back(), MCS51::A))
+           continue;
+-        }
+         const DebugLoc &DL = I->getDebugLoc();
+         if (Value == 0)
+           BuildMI(MBB, *Group.front(), DL, TII.get(MCS51::CLR_A));
+diff --git a/llvm/test/CodeGen/8051/peephole-register-liveness.mir b/llvm/test/CodeGen/8051/peephole-register-liveness.mir
+index 23fcd9cb2..9459d42af 100644
+--- a/llvm/test/CodeGen/8051/peephole-register-liveness.mir
++++ b/llvm/test/CodeGen/8051/peephole-register-liveness.mir
+@@ -16,6 +16,10 @@
+   define void @round_trip() { ret void }
+   define void @round_trip_over_step() { ret void }
+   define void @round_trip_over_step_r1() { ret void }
++  define void @copy_back() { ret void }
++  define void @constant_in_a() { ret void }
++  define void @constants() { ret void }
++  define void @constants_around_bit() { ret void }
+ ...
+ 
+ # An address in R1 is reached from the one before it, if nothing reads the sum in A
+@@ -258,3 +262,72 @@ body:             |
+     MOV_R1_IND_IMM 7, implicit $r1
+     RET_NOA implicit $a, implicit $r5
+ ...
++
++# The copy back is not needed; then R5 lives on behind the first copy.
++# CHECK-LABEL: name: copy_back
++# CHECK:       MOV_A_RN $r5
++# CHECK-NEXT:  RET_NOA
++---
++name:            copy_back
++tracksRegLiveness: true
++body:             |
++  bb.0:
++    liveins: $r5
++    MOV_A_RN killed $r5, implicit-def $a
++    $r5 = MOV_RN_A implicit $a
++    RET_NOA implicit $a, implicit $r5
++...
++
++# CHECK-LABEL: name: constant_in_a
++# CHECK:       MOV_A_IMM 7
++# CHECK-NOT:   MOV_RN_IMM
++# CHECK:       RET_NOA
++---
++name:            constant_in_a
++tracksRegLiveness: true
++body:             |
++  bb.0:
++    $r5 = MOV_RN_IMM 7
++    MOV_A_RN $r5, implicit-def $a
++    RET_NOA implicit $a
++...
++
++# Equal constants go through A, unless A holds a value.
++# CHECK-LABEL: name: constants
++# CHECK:       CLR_A
++# CHECK-COUNT-3: MOV_IM_A
++---
++name:            constants
++tracksRegLiveness: true
++body:             |
++  bb.0:
++    $im8 = MOV_IM_IMM 0
++    $im9 = MOV_IM_IMM 0
++    $im10 = MOV_IM_IMM 0
++    RET_NOA implicit $im8, implicit $im9, implicit $im10
++...
++
++# CHECK-LABEL: name: constants_around_bit
++# CHECK-NOT:   CLR_A
++# CHECK-COUNT-3: MOV_IM_IMM
++# CHECK:       JB 227
++---
++name:            constants_around_bit
++tracksRegLiveness: true
++body:             |
++  bb.0:
++    successors: %bb.1, %bb.2
++    liveins: $a
++    $im8 = MOV_IM_IMM 0
++    $im9 = MOV_IM_IMM 0
++    $im10 = MOV_IM_IMM 0
++    JB 227, %bb.2, implicit $a
++
++  bb.1:
++    liveins: $im8, $im9, $im10
++    RET_NOA implicit $im8, implicit $im9, implicit $im10
++
++  bb.2:
++    liveins: $im8, $im9, $im10
++    RET_NOA implicit $im8, implicit $im9, implicit $im10
++...
