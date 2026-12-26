@@ -1,0 +1,129 @@
+# mcs51
+
+Firmware for the 8051 and its descendants in ordinary Rust: registers, the memories a reference does not reach,
+interrupts, exact delays and panics.
+
+```rust,ignore
+#![no_std]
+#![no_main]
+
+use mcs51::{delay::Delay, reg51::P1};
+
+/// 12 MHz, 12 clocks per machine cycle
+const DELAY: Delay<1_000_000> = Delay;
+
+#[mcs51::entry]
+fn main() -> ! {
+    let led = P1.bit::<0>();
+    loop {
+        led.toggle();
+        DELAY.ms(100);
+    }
+}
+```
+
+## Registers
+
+`reg51` has the registers of the 8051, `reg52` those of the 8052 as well. An access is one instruction.
+
+```no_run
+use mcs51::reg51::*;
+
+TMOD.write(0x21);
+TMOD.set_bits(0x80); // orl TMOD, #0x80: no interrupt comes in between
+P1.modify(|v| v.rotate_left(1)); // reads, then writes: an interrupt can come in between
+TR0.set();
+while !TF0.take() {} // jbc: tests and clears at once
+```
+
+Chips have registers of their own. Only an address divisible by 8 has bits; anything else does not compile.
+
+```
+mcs51::sfr! {
+    // SAFETY: from the data sheet; writing them cannot break Rust code.
+    unsafe {
+        /// Auxiliary register
+        pub AUXR = 0x8E;
+        pub P4 = 0xC0 { INT3 = 3, INT2 = 2 };
+    }
+}
+```
+
+Writing `IE`, `SP`, `PSW` and `EA` is `unsafe`: it can end a critical section or move the stack.
+
+## Memories
+
+A reference means the RAM of the program. The handles `Xdata`, `Idata` and `Code` reach the other memories and the
+registers of peripherals; making one from an address is `unsafe`, using it is not.
+
+```
+use mcs51::{Code, Xdata};
+
+/// SAFETY: from the data sheet.
+const FIFO: Xdata<[u8; 64]> = unsafe { Xdata::new(0x8000) };
+
+mcs51::place! {
+    static FRAME: Xdata<[u8; 256]>;
+    static GAMMA: Code<[u8; 4]> = [0, 12, 80, 255];
+}
+
+for (to, level) in FIFO.iter().zip(GAMMA) {
+    to.write(level);
+}
+FRAME.at(7).write(GAMMA.at(3).read());
+```
+
+Accesses are volatile and go from the lowest address to the highest, each byte once.
+
+## Interrupts
+
+```no_run
+use core::cell::Cell;
+use critical_section::Mutex;
+use mcs51::reg51::*;
+
+static TICKS: Mutex<Cell<u16>> = Mutex::new(Cell::new(0));
+
+#[mcs51::interrupt(TIMER0)]
+fn tick() {
+    critical_section::with(|cs| TICKS.borrow(cs).update(|n| n + 1));
+}
+
+ET0.set();
+// SAFETY: not in a critical section.
+unsafe { mcs51::interrupt::enable() };
+```
+
+A critical section clears `EA` and puts it back to what it was, so sections can be nested and used in handlers.
+
+## Time, power, panics
+
+- `delay::cycles::<N>()` takes exactly `N` machine cycles. `Delay<CYCLES>` has milliseconds.
+- `power::idle()` and `power::power_down()`.
+- A panic needs one of: the feature `panic-halt`; `panic_code!(P1 = 0xEE);`, which shows a code first; or a
+  `#[panic_handler]`. An index that has to be checked takes 26 bytes in the first program that has one, handler
+  included; `get` takes 10.
+
+## Features
+
+| Feature | |
+|---|---|
+| `critical-section` (default) | implements the crate `critical-section` by clearing `EA` |
+| `embedded-hal` | `OutputPin` and `InputPin` for bits of ports, `DelayNs` for `Delay` |
+| `panic-halt` | a panic disables the interrupts and stops the program |
+
+## What it needs from the toolchain
+
+- The functions of `rt/mcs51/intrinsics.ll` in the run-time library. They are LLVM IR, because Rust has no name for the
+  address spaces of the 8051. They belong to the toolchain, not to this crate: they depend on its LLVM, and a program is
+  built without one of its own. Being bitcode, they are inlined.
+- Start-up code that calls `main`, and an interrupt vector for each static `__mcs51_vector_N`. That static is in the
+  section `.mcs51.vector.N` and holds the address of the handler, an `extern "C" fn()`.
+- The sections `.mcs51.xdata.bss`, `.mcs51.xdata.init`, `.mcs51.data2.bss` and `.mcs51.code.rodata`.
+
+## Tests
+
+`cargo test --features embedded-hal,panic-halt` tests on the host, with simulated memories.
+`sim-tests/run.py` builds the programs of `sim-tests` for the 8051, runs them in ucsim, compares
+instructions, and checks that the programs of `misuse` do not build. `XFAIL` in a program names what the backend cannot
+do yet.

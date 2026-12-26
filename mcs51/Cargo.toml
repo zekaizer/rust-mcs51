@@ -1,0 +1,38 @@
+[package]
+name = "mcs51"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.100"
+description = "Registers, memories, interrupts and start-up of the 8051 (MCS-51)"
+
+[workspace]
+members = ["macros", "sim-tests", "misuse"]
+default-members = [".", "macros"]
+
+[features]
+default = ["critical-section"]
+# Implements the crate `critical-section` by disabling all interrupts. Turn it off when something else, such as a
+# scheduler, has to implement it.
+critical-section = ["dep:critical-section", "critical-section/restore-state-bool"]
+# Traits of `embedded-hal` for port pins and delays.
+embedded-hal = ["dep:embedded-hal"]
+# A panic disables the interrupts and stops the program.
+panic-halt = []
+
+[dependencies]
+critical-section = { version = "1.2", optional = true }
+embedded-hal = { version = "1", optional = true }
+mcs51-macros = { path = "macros" }
+
+[dev-dependencies]
+critical-section = "1.2"
+
+[profile.release]
+opt-level = "z"
+
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(target_arch, values("mcs51"))'] }
+
+[lints.cargo]
+# On the host only the documentation uses `critical-section`.
+unused_dependencies = "allow"

@@ -1,0 +1,45 @@
+/* An 8052 with 256 bytes of internal RAM and 32 KiB of XDATA, half of them for the program. */
+ENTRY(reset)
+MEMORY {
+  CODE (rx) : ORIGIN = 0, LENGTH = 0x10000
+  XRAM (rw) : ORIGIN = 0, LENGTH = 0x4000
+  IRAM (rw) : ORIGIN = 0, LENGTH = 0x100
+}
+SECTIONS {
+  .vectors 0 : { KEEP(*(.vectors)) } > CODE
+  .vector0 0x03 : { KEEP(*(.mcs51.vector.0)) } > CODE
+  .vector1 0x0b : { KEEP(*(.mcs51.vector.1)) } > CODE
+  .vector2 0x13 : { KEEP(*(.mcs51.vector.2)) } > CODE
+  .vector3 0x1b : { KEEP(*(.mcs51.vector.3)) } > CODE
+  .vector4 0x23 : { KEEP(*(.mcs51.vector.4)) } > CODE
+  .vector5 0x2b : { KEEP(*(.mcs51.vector.5)) } > CODE
+  .startup 0x33 : { *(.startup) } > CODE
+  .text : {
+    *(.mcs51.common .mcs51.common.*) *(.text .text.*)
+    *(.rodata .rodata.* .mcs51.code.rodata .mcs51.code.rodata.*)
+  } > CODE
+  .data : {
+    __mcs51_data_start = .;
+    *(.data .data.* .mcs51.xdata.init .mcs51.xdata.init.*)
+    __mcs51_data_end = .;
+  } > XRAM AT> CODE
+  __mcs51_data_load = LOADADDR(.data);
+  __mcs51_data_size = SIZEOF(.data);
+  .bss (NOLOAD) : {
+    __bss_start = .;
+    *(.bss .bss.* .mcs51.xdata.bss .mcs51.xdata.bss.* COMMON)
+  } > XRAM
+  __bss_size = SIZEOF(.bss);
+  /* Virtual registers: 0x30 to 0x47. The start-up code clears internal RAM. */
+  .iram 0x48 (NOLOAD) : { *(.mcs51.data1.bss .mcs51.data2.bss) __stack_start = .; } > IRAM
+  .comment 0 : { *(.comment) }
+  .symtab 0 : { *(.symtab) }
+  .strtab 0 : { *(.strtab) }
+  .shstrtab 0 : { *(.shstrtab) }
+  .unsupported : { *(.mcs51.data1 .mcs51.data2 .mcs51.pdata* .mcs51.bit*) }
+}
+ASSERT(SIZEOF(.unsupported) == 0, "the start-up code of the simulator tests does not copy values to internal RAM")
+/* A backend that does not know the section leaves the address of the handler there, and the processor would run it. */
+ASSERT(SIZEOF(.vector0) != 2 && SIZEOF(.vector1) != 2 && SIZEOF(.vector2) != 2
+       && SIZEOF(.vector3) != 2 && SIZEOF(.vector4) != 2 && SIZEOF(.vector5) != 2,
+       "the backend does not make interrupt vectors")
