@@ -15,6 +15,8 @@ GENERATOR   program                                  expected output from
     ir      LLVM IR that the other two do not reach  llubi, the interpreter of LLVM that stops at undefined behaviour
     mixed   Rust and C of SDCC that call each other  the generator itself; the virtual registers are 0x08:8 by default,
                                                      which leaves room for the parameters of C
+    mir     machine functions for the passes that    the same functions without these passes
+            run after register allocation
 
 The same seed gives the same program. A failure is a kind and, where there is one, the message of the compiler without
 numbers and names; equal ones count as one cause. The kinds:
@@ -33,6 +35,11 @@ numbers and names; equal ones count as one cause. The kinds:
 --keep writes the failure into the case, `fails: KIND: MESSAGE`, by which a survey recognises it, and leaves `cause:` to be
 filled in by hand. Three cases with one message are enough; it refuses a fourth.
 
+The functions of `mir` do not run in ucsim but in fuzz/cpu.py, which also notes the order of volatile accesses, what memory
+holds at each of them, and the use of anything that a call or an interrupt may change. The survey ends with how often each
+peephole applied. --keep writes the reduced functions to mir-SEED.mir here, for a test in llvm/test/CodeGen/8051. Of the
+options only -j counts.
+
 --t51 builds the Rust programs with t51 instead, a second opinion on the oracle. It needs `cargo build` in the root and in
 firmware/. Tools and their variables are those of run.py, and llubi and llvm-reduce in MCS51_BIN.
 """
@@ -41,7 +48,7 @@ import argparse, collections, concurrent.futures, os, pathlib, re, shlex, subpro
 import run
 
 sys.path.insert(0, str(run.ROOT / 'fuzz'))
-import gen, gen_ir, gen_mixed, gen_rust, reduce
+import gen, gen_ir, gen_mir, gen_mixed, gen_rust, reduce
 
 VECTORS = bytes(gen.VA + gen.VB)
 STORE = run.HERE / 'cases/fuzz'
@@ -53,8 +60,8 @@ class Invalid(Exception):
 
 
 class Failure(Exception):
-    def __init__(self, kind, cause):
-        self.kind, self.cause = kind, cause
+    def __init__(self, kind, cause, detail=''):
+        self.kind, self.cause, self.detail = kind, cause, detail
 
     def __str__(self):
         return f'{self.kind}: {self.cause}' if self.cause else self.kind
@@ -204,7 +211,84 @@ class Mixed:
         return text
 
 
-GENERATORS = {'c': C, 'rust': Rust, 'ir': IR, 'mixed': Mixed}
+class MIR:
+    """Machine functions, not programs: they run in the interpreter of gen_mir.py, with the passes and without them."""
+    suffix, levels, known = '.mir', '2', None
+
+    def __init__(self, base):
+        self.base, self.applied = base, collections.Counter()
+
+    def source(self, seed):
+        return gen_mir.Module(seed).text
+
+    def build(self, source, work, name, *options):
+        """The code from address 0 on, the symbols, and how often each peephole applies."""
+        r = subprocess.run([str(run.BIN / 'llc'), '-mtriple=mcs51', *options, '-filetype=obj', source, '-o', f'{name}.o'],
+                           cwd=work, capture_output=True, text=True)
+        if r.returncode:
+            why = re.findall(r'\*\*\* Bad machine code: (.*) \*\*\*|(.*(?:error:|Assertion).*)', r.stderr)
+            raise run.BuildError(f'llc: LLVM ERROR: {"".join(why[0]) if why else r.stderr[:200]}')
+        applied = {what: int(n) for n, what in re.findall(r'(?m)^ *(\d+) mcs51-peephole +- (.*)$', r.stderr)}
+        places = [f'--defsym={g}={at}' for g, at in gen_mir.callees(source.read_text()).items()] + ['--defsym=port=0x90', run.RT]
+        run.tool([run.BIN / 'ld.lld', '-m', 'elf32-mcs51', '-T', run.HERE / 'support/xdata.ld', '-e', '0',
+                  '--defsym=__mcs51_registers=0x30', '--defsym=__mcs51_registers_end=0x48', f'{name}.o', *places, '-o', 't.elf'],
+                 work)
+        run.tool([run.BIN / 'llvm-objcopy', '-O', 'binary', '-j', '.text', 't.elf', 't.bin'], work)
+        return (b'\xa5' * 0x30 + (work / 't.bin').read_bytes(), run.symbols(work)), applied
+
+    def judge(self, source, work):
+        # The sharing of branch islands has no name and is the only one of these passes behind the branch relaxation.
+        text = source.read_text()
+        relaxed, plain = work / 'relaxed.mir', work / 'plain.mir'
+        plain.write_text(gen_mir.plain(text))
+        try:
+            run.tool([run.BIN / 'llc', '-mtriple=mcs51', '-verify-machineinstrs', '-start-before=branch-relaxation',
+                      '-stop-after=branch-relaxation', plain, '-o', relaxed], work)
+            before, _ = self.build(relaxed, work, 'without', '-start-before=funclet-layout')
+        except run.BuildError as e:
+            raise Invalid(str(e))
+        passes = f'-start-after={"stack-slot-coloring" if gen_mir.is_early(text) else "patchable-function"}'
+        try:
+            after, applied = self.build(source, work, 'with', passes, '-stats')
+        except run.BuildError as e:
+            raise Failure(*cause(str(e)))
+        self.applied.update(applied)
+        try:
+            different = list(gen_mir.compare(text, before, after))
+        except gen_mir.Undefined as e:
+            raise Invalid(str(e))
+        if different:
+            raise Failure('wrong result', '', '; '.join(f'{name} {how}' for name, how in different))
+        try:
+            self.build(source, work, 'verified', passes, '-verify-machineinstrs')
+        except run.BuildError as e:
+            raise Failure(*cause(str(e)))
+
+    def reduce(self, text, fails, pool, width, log):
+        """Leaves out functions, then lines."""
+        head, *functions = re.split(r'(?m)^(?=---\n)', text)
+
+        def alone(f):
+            name = re.search(r'(?m)^name: +(\w+)', f)[1]
+            return re.sub(rf'(?m)^  define void @(?!{name}\().*\n', '', head) + f
+        small = next((t for t in map(alone, functions) if fails(t)), text)
+        head, *functions = re.split(r'(?m)^(?=---\n)', small)
+        lines = ''.join(functions).splitlines(True)
+        size = len(lines)
+        while size:
+            at = 0
+            while at < len(lines):
+                less = lines[:at] + lines[at + size:]
+                if fails(head + ''.join(less)):
+                    lines = less
+                    log(f'{len(lines)} lines')
+                else:
+                    at += size
+            size //= 2
+        return head + ''.join(lines)
+
+
+GENERATORS = {'c': C, 'rust': Rust, 'ir': IR, 'mixed': Mixed, 'mir': MIR}
 
 
 def cause(message):
@@ -296,7 +380,7 @@ class Bench:
     def __init__(self, name, base, ram, t51):
         self.name, self.ram = name, ram
         self.gen, self.base, self.t51 = GENERATORS[name](base), base, t51
-        self.compared = []      # bytes of output that each passing program got right
+        self.compared = []      # bytes of output that each passing program got right; for mir, functions
 
     def expect(self, text, work):
         want = self.gen.expect(text, work)
@@ -311,6 +395,10 @@ class Bench:
             source = work / f'case{self.gen.suffix}'
             source.write_text(text)
             try:
+                if self.name == 'mir':
+                    self.gen.judge(source, work)
+                    self.compared.append(text.count('\n---\n'))
+                    return None
                 if first and first.kind in ('crash', 'rejected'):
                     try:
                         attempt(source, work, level, b'', self.ram, self.t51)
@@ -347,7 +435,7 @@ def survey(bench, name, todo, jobs):
     with concurrent.futures.ThreadPoolExecutor(jobs) as pool:
         for (seed, level), bad in zip(todo, pool.map(lambda t: bench.seed(*t), todo)):
             if bad:
-                print(f'{name} {seed} -O{level}: {bad}', flush=True)
+                print(f'{name} {seed} -O{level}: {bad}{" (" + bad.detail + ")" if bad.detail else ""}', flush=True)
                 failures[bad.kind, str(bad)].append((seed, level))
     kinds = collections.Counter()
     for (kind, _), seeds in failures.items():
@@ -355,7 +443,10 @@ def survey(bench, name, todo, jobs):
     right = sorted(bench.compared) or [0]
     several = len({l for _, l in todo}) > 1
     print(f'\n{len(todo)} programs, {len(todo) - sum(kinds.values())} pass; '
-          f'they compare {sum(right)} bytes, {right[0]} to {right[-1]} each')
+          f'they compare {sum(right)} {"functions" if name == "mir" else "bytes"}, {right[0]} to {right[-1]} each')
+    if name == 'mir':
+        for what in sorted(bench.gen.applied):
+            print(f'{bench.gen.applied[what]:8} {what}')
     for kind, n in kinds.most_common():
         print(f'{n:6} {kind}')
         for (k, text), seeds in sorted(failures.items(), key=lambda x: -len(x[1])):
@@ -392,7 +483,7 @@ def keep(bench, name, seed, levels, jobs):
     """Reduces the program of a seed, or the one in a file, and stores it."""
     if seed.isdigit():
         text = bench.gen.source(int(seed))
-        path = STORE / f'{name}-{seed}{bench.gen.suffix}'
+        path = (pathlib.Path() if name == 'mir' else STORE) / f'{name}-{seed}{bench.gen.suffix}'
     else:
         text = re.sub(r'(?m)^(?://|;) (?:RUN|XFAIL|fails|cause)\b.*\n', '', pathlib.Path(seed).read_text())
         path = STORE / pathlib.Path(seed).name
@@ -410,8 +501,12 @@ def keep(bench, name, seed, levels, jobs):
     with concurrent.futures.ThreadPoolExecutor(jobs) as pool:
         small = bench.gen.reduce(text, lambda t: str(bench.judge(t, level, first=first)) == str(first), pool, jobs,
                                  lambda s: print(f'\r{s}      ', end='', file=sys.stderr, flush=True))
-    small = re.sub(r'\n{3,}', '\n\n', small).lstrip()
     print(file=sys.stderr)
+    if name == 'mir':
+        path.write_text(small)
+        print(path, bench.judge(small, level).detail, sep='\n')
+        return
+    small = re.sub(r'\n{3,}', '\n\n', small).lstrip()
     with tempfile.TemporaryDirectory(dir=bench.base) as work:
         want = bench.expect(small, pathlib.Path(work))
     failing = ''.join(l for l in dict.fromkeys(bench.gen.levels + level) if bench.judge(small, l))
