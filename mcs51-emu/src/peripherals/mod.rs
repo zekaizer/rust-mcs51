@@ -4,14 +4,18 @@ mod external_interrupt;
 mod ports;
 mod timer2;
 mod timers;
+mod uart;
 
 pub use external_interrupt::{ExternalInterrupt, ExternalInterruptConfig};
 pub use ports::Ports;
 pub use timer2::{Timer2, Timer2Config};
 pub use timers::{Timers, TimersConfig};
+pub use uart::{Uart, UartConfig};
 
-/// The clocks in which the timers and mode 0 of the serial port count.
+/// Clocks of the oscillator in a machine cycle and in a state, for the parts that count them. The timers of many chips
+/// keep to these even if the processor is faster.
 const MACHINE_CYCLE: u32 = 12;
+const STATE: u32 = 2;
 
 /// Divides the pulses of a clock by `by`. `rest` keeps those that are not enough for one more.
 fn divide(rest: &mut u32, by: u32, pulses: u32) -> u32 {

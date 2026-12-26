@@ -1,8 +1,5 @@
-use super::{MACHINE_CYCLE, divide, falls};
+use super::{MACHINE_CYCLE, STATE, divide, falls};
 use crate::{Bit, Bus, Device, pins, sfr};
-
-/// Clocks in a state, a sixth of a machine cycle.
-const STATE: u32 = 2;
 
 /// Bits of `T2CON`.
 const OVERFLOW: u8 = 0x80;
