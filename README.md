@@ -1,4 +1,35 @@
-# Rust/C -> LLVM IR -> 8051 (t51)
+# Rust toolchain for the 8051
+
+Compiles Rust into firmware images for chips with an 8051 (MCS-51) core.
+
+## Goals
+
+- **A real target in `rustc`.** `mcs51` is a target of its own with an LLVM backend behind it, as AVR and MSP430 have.
+  `core` and `cargo build` work the usual way.
+- **Next to the stock toolchain.** It installs as one more rustup toolchain. A project picks it in
+  `rust-toolchain.toml`; the stock `rustc` stays the default.
+- **Many 8051 configurations, chosen by settings.** Size of the internal RAM, place of the stack and of the registers
+  the compiler keeps in RAM, XDATA or none, start and banks of the code, interrupt vectors. The compiler holds no value
+  that fits only one chip. An image that exceeds its memory does not link.
+- **Small code and little internal RAM come first**, before speed.
+- **Real firmware is the measure.** First the RTL8188E: at most 1.15 times the code size of SDCC, and Rust can replace
+  the C firmware one part at a time. Then the MS2131, with the whole image in Rust. See `docs/requirements.md`.
+
+## Non-goals
+
+- **Going upstream.** The changes to `rustc` and LLVM stay here, as small patches on pinned versions.
+- **Speed for its own sake.** Timing counts only where it is fixed: interrupt handlers and delay loops.
+- **Firmware.** Code for a chip lives in the project that uses it. This repository has only the toolchain and its tests.
+- **`std`, threads and unwinding.** Programs use `core`, and a panic aborts.
+- **A C compiler.** C parts come from SDCC and are linked in.
+- **Other instruction sets** of the family, such as the 80251 and the 80C51XA.
+
+## Status
+
+The `mcs51` target does not exist yet; its structure is under review. What works today is `t51`, a translator that
+borrows the msp430 target of the stock `rustc`. The rest of this file describes it.
+
+## t51
 
 `t51` translates LLVM IR (from stock rustc or clang, msp430 target: 16-bit
 pointers) into sdas8051 assembly. No LLVM fork; links against LLVM 22 or 23.
