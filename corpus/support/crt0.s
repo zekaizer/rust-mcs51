@@ -1,0 +1,130 @@
+/* Startup for a plain 8052 under ucsim. Stack: from the end of the DATA globals up to 0xff,
+   painted with 0xa5 so that the harness can read the high-water mark. */
+.section .vectors,"ax"
+.globl reset
+reset:
+  ljmp __mcs51_start
+
+.section .text.startup,"ax"
+.globl __mcs51_start
+__mcs51_start:
+  mov dptr, #__stack_start
+  mov r0, dpl
+.Lpaint:
+  mov @r0, #0xa5
+  inc r0
+  cjne r0, #0, .Lpaint
+  mov a, dpl
+  dec a
+  mov sp, a
+
+  mov dptr, #__mcs51_data_start
+  mov r2, dpl
+  mov r3, dph
+  mov dptr, #__mcs51_data_end
+  mov r4, dpl
+  mov r5, dph
+  mov dptr, #__mcs51_data_load
+  mov r0, dpl
+  mov r1, dph
+.Lcopy:
+  mov a, r2
+  xrl a, r4
+  jnz .Lcopy1
+  mov a, r3
+  xrl a, r5
+  jz .Lbss
+.Lcopy1:
+  mov dpl, r0
+  mov dph, r1
+  clr a
+  movc a, @a+dptr
+  inc dptr
+  mov r0, dpl
+  mov r1, dph
+  mov dpl, r2
+  mov dph, r3
+  movx @dptr, a
+  inc dptr
+  mov r2, dpl
+  mov r3, dph
+  sjmp .Lcopy
+
+.Lbss:
+  mov dptr, #__bss_end
+  mov r4, dpl
+  mov r5, dph
+  mov dptr, #__bss_start
+.Lbss1:
+  mov a, dpl
+  xrl a, r4
+  jnz .Lbss2
+  mov a, dph
+  xrl a, r5
+  jz .Lrun
+.Lbss2:
+  clr a
+  movx @dptr, a
+  inc dptr
+  sjmp .Lbss1
+
+/* Same two input vectors and calls as ctest/main.c. The callee-saved bytes R2-R7 and 0x38-0x47
+   are set to known values before each call; the harness checks them and SP at the end. */
+.Lrun:
+  mov dptr, #vectors_a
+  lcall load
+  lcall seed_saved
+  lcall run_tests
+  mov dptr, #vectors_b
+  lcall load
+  lcall seed_saved
+  lcall run_tests
+.globl halt
+halt:
+  sjmp halt
+
+load:
+  mov r2, #0
+.Lload1:
+  mov a, r2
+  movc a, @a+dptr
+  mov r3, a
+  mov r4, dpl
+  mov r5, dph
+  mov dpl, r2
+  mov dph, #0x7d
+  mov a, r3
+  movx @dptr, a
+  mov dpl, r4
+  mov dph, r5
+  inc r2
+  cjne r2, #16, .Lload1
+  ret
+
+seed_saved:
+  mov r0, #2
+.Lseed1:
+  mov a, r0
+  orl a, #0x50
+  mov @r0, a
+  inc r0
+  cjne r0, #8, .Lseed1
+  mov r0, #0x38
+.Lseed2:
+  mov a, r0
+  orl a, #0x80
+  mov @r0, a
+  inc r0
+  cjne r0, #0x48, .Lseed2
+  ret
+
+vectors_a:
+  .byte 0xF0,0x05,0x34,0x92,0xA7,0x3B,0x78,0x56,0x34,0x12,0x07,0x00,0x1D,0x0B,0x05,0x02
+vectors_b:
+  .byte 0x7F,0x80,0xFF,0xFF,0x00,0x80,0x01,0x00,0x00,0x80,0xFD,0xFF,0x21,0x03,0xFA,0x09
+
+/* llvm.trap; in its own section so that it is dropped when unused. Shows up as HANG. */
+.section .text.abort,"ax"
+.globl abort
+abort:
+  sjmp abort

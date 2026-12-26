@@ -11,3 +11,9 @@ w/
 !/rt/rt51.bc
 /rt/sat.c
 /rt/*.tmp
+
+# the pinned LLVM (llvm/build.sh) and the assembled toolchain
+/llvm/src
+/llvm/build
+/toolchain/
+__pycache__/

@@ -1,0 +1,195 @@
+#!/usr/bin/env python3
+"""Compiles the cases of the corpus for the 8051, runs them in ucsim and compares what they write.
+
+usage: run.py [-j N] [-O LEVELS] [-k WORK_DIR] [FILE or DIR]...     default: every file of corpus/cases
+
+A case is a .ll, .c or .rs file that defines `run_tests` and says in comments what to expect:
+    RUN: ARGS => 05 7f        these bytes at XDATA 0x7C00 when the program halts
+    REJECT: ARGS => TEXT      the build fails with a message that contains TEXT
+    XFAIL: ARGS => 05 7f      a RUN that is known to fail; an error once it passes
+ARGS go to clang or rustc and may be empty. The program is called twice, with the input vectors of support/crt0.s at
+XDATA 0x7D00. It fails as well when it does not halt, runs out of stack or loses a register that a callee keeps.
+
+Tools: MCS51_BIN (llc, ld.lld and others, default llvm/build/bin), CLANG (any clang 23, for the IR of C cases),
+MCS51_RUSTC (a rustc that knows mcs51-unknown-none), MCS51_RT (the runtime library).
+"""
+import argparse, concurrent.futures, dataclasses, os, pathlib, re, shlex, subprocess, sys, tempfile
+
+HERE = pathlib.Path(__file__).resolve().parent
+ROOT = HERE.parent
+BIN = pathlib.Path(os.environ.get('MCS51_BIN', ROOT / 'llvm/build/bin'))
+CLANG = os.environ.get('CLANG', '/usr/lib/llvm-23/bin/clang')
+RUSTC = os.environ.get('MCS51_RUSTC', str(ROOT / 'toolchain/bin/rustc'))
+RT = os.environ.get('MCS51_RT', str(ROOT / 'rt/mcs51/libmcs51rt.a'))
+INPUT = bytes.fromhex('7f80ffff0080010000 80fdff2103fa09'.replace(' ', ''))  # the second vector of crt0.s
+DATALAYOUT = ('e-p:16:8-p1:8:8-p2:8:8-p3:8:8-p4:16:8-p5:16:8-p6:8:8-p7:8:8-p8:32:8-A2-'
+              'i1:8-i8:8-i16:8-i32:8-i64:8-f32:8-f64:8-n8:16')
+LEVELS = {'ll': '02', 'c': '02', 'rs': 'z'}
+
+
+class BuildError(Exception):
+    pass
+
+
+@dataclasses.dataclass
+class Case:
+    path: pathlib.Path
+    kind: str            # RUN, REJECT or XFAIL
+    args: list
+    expect: str
+
+    def __str__(self):
+        p = self.path
+        return f'{p.relative_to(ROOT) if p.is_relative_to(ROOT) else p} {shlex.join(self.args)}'.strip()
+
+
+@dataclasses.dataclass
+class Outcome:
+    out: bytes           # XDATA 0x7C00-0x7CFF
+    rom: int
+    stack: int           # deepest use in bytes
+    problem: str = ''    # why the run does not count, whatever it wrote
+
+
+def cases(path):
+    found = re.findall(r'^\s*(?://|;)\s*(RUN|REJECT|XFAIL):(.*?)=>[ \t]*(.*?)\s*$', path.read_text(), re.M)
+    if not found:
+        raise SystemExit(f'{path}: no RUN, REJECT or XFAIL line')
+    return [Case(path, kind, shlex.split(args), expect) for kind, args, expect in found]
+
+
+def tool(cmd, cwd, timeout=120, env=None):
+    try:
+        r = subprocess.run([str(c) for c in cmd], cwd=cwd, capture_output=True, text=True, errors='replace',
+                           timeout=timeout, env=env)
+    except subprocess.TimeoutExpired:
+        raise BuildError(f'{pathlib.Path(cmd[0]).name}: no end after {timeout} s')
+    if r.returncode:
+        lines = r.stderr.splitlines()
+        why = [l.strip() for l in lines
+               if re.search(r'error|Assertion|UNREACHABLE', l, re.I) and not re.match(r' *#\d', l)]
+        raise BuildError(f'{pathlib.Path(cmd[0]).name}: ' + ' | '.join(why[:3] or lines[:3] or [f'exit {r.returncode}']))
+    return r.stdout
+
+
+def retarget(ir):
+    """IR for msp430, the 16-bit target of a stock clang, as IR for mcs51."""
+    ir = re.sub(r'(?m)^target datalayout = .*', f'target datalayout = "{DATALAYOUT}"', ir)
+    ir = re.sub(r'(?m)^target triple = .*', 'target triple = "mcs51"', ir)
+    return re.sub(r' "target-(?:cpu|features)"="[^"]*"', '', ir)
+
+
+def build(source, work, level, args=()):
+    """Builds the image work/t.elf and work/t.ihx from a .ll, .c or .rs file."""
+    work.mkdir(parents=True, exist_ok=True)
+    script = HERE / 'support/xdata.ld'
+    crt0 = work / 'crt0.o'
+    tool([BIN / 'llvm-mc', '-triple=mcs51', '-filetype=obj', HERE / 'support/crt0.s', '-o', crt0], work)
+    link = ['-T', script, '--gc-sections', '--no-check-sections', '-Map=t.map']
+    if source.suffix == '.rs':
+        flags = [f'-Clink-arg={a}' for a in ['-melf32-mcs51', RT, crt0, *link]]
+        env = {**os.environ, 'RUSTC_BOOTSTRAP': '1', 'RUSTC_ICE': '0'}
+        tool([RUSTC, '-Zunstable-options', '--edition=2024', '--target=mcs51-unknown-none', f'-Copt-level={level}',
+              '-Cpanic=abort', '-Awarnings', '-Ccodegen-units=1', '-Clto=fat', f'-Clinker={BIN / "ld.lld"}', *flags,
+              *args, source, '-o', 't.elf'], work, env=env)
+    else:
+        ir = source
+        if source.suffix == '.c':
+            opt = {'0': '-O0', '2': '-Oz'}[level]
+            tool([CLANG, '--target=msp430-none-elf', opt, '-ffreestanding', '-w', *args, '-S', '-emit-llvm', source,
+                  '-o', 'm.ll'], work)
+            ir = work / 't.ll'
+            ir.write_text(retarget((work / 'm.ll').read_text()))
+        tool([BIN / 'llc', f'-O{level}', '-filetype=obj', ir, '-o', 't.o'], work)
+        tool([BIN / 'ld.lld', '-m', 'elf32-mcs51', *link, 'crt0.o', 't.o', RT, '-o', 't.elf'], work)
+    tool([BIN / 'llvm-objcopy', '-O', 'ihex', 't.elf', 't.ihx'], work)
+
+
+def simulate(work, timeout=20):
+    """Runs work/t.ihx until `halt`."""
+    sym = {}
+    for line in tool([BIN / 'llvm-nm', 't.elf'], work).splitlines():
+        *addr, _, name = line.split()
+        if addr:
+            sym[name] = int(addr[0], 16)
+    start = sym['__stack_start'] & 0xff
+    rom = sum(int(m[1]) for m in re.finditer(r'(?m)^\.(?:vectors|text|data) +(\d+)',
+                                             tool([BIN / 'llvm-size', '-A', 't.elf'], work)))
+    cmds = [f'break 0x{sym["halt"] & 0xffff:04x}', 'run', 'dump xram 0x7c00 0x7cff', 'dump xram 0x7d00 0x7d0f',
+            'dump iram 0 0xff', 'dump sfr 0x81 0x81', 'state', 'quit']
+    try:
+        log = subprocess.run(['s51', '-t', '8052', 't.ihx'], cwd=work, input='\n'.join(cmds) + '\n', text=True,
+                             capture_output=True, errors='replace', timeout=timeout).stdout
+    except subprocess.TimeoutExpired:
+        return Outcome(b'', rom, 0, f'does not halt in {timeout} s')
+    (work / 'sim.log').write_text(log)
+    xram, iram = {}, {}
+    for m in re.finditer(r'(?m)^0x([0-9a-f]{4}|[0-9a-f]{2}) {5,}((?:[0-9a-f]{2} ){8})', log):
+        for k, byte in enumerate(m[2].split()):
+            (xram if len(m[1]) == 4 else iram)[int(m[1], 16) + k] = int(byte, 16)
+    sp = re.search(r'(?m)^0x81 SP:.* 0x([0-9a-f]{2}) ', log)
+    top = re.search(r'Most value of stack pointer= 0x([0-9a-f]+)', log)
+    if not (sp and top and re.search(r'(?m)^Stop at .*Breakpoint', log)):
+        return Outcome(b'', rom, 0, 'does not reach halt')
+    top = int(top[1], 16)
+    result = Outcome(bytes(xram[0x7c00 + k] for k in range(256)), rom, top - start + 1)
+    lost = [f'R{k}' for k in range(2, 8) if iram[k] != k | 0x50]
+    lost += [f'0x{k:02x}' for k in range(0x38, 0x48) if iram[k] != k | 0x80]
+    if int(sp[1], 16) != start - 1:
+        lost.append('SP')
+    if top >= 0xff:
+        result.problem = 'stack reaches the end of internal RAM'
+    elif lost:
+        result.problem = 'changed for the caller: ' + ' '.join(lost)
+    elif bytes(xram[0x7d00 + k] for k in range(16)) != INPUT:
+        result.problem = 'wrote to its input'
+    return result
+
+
+def judge(case, level, work):
+    """'' when the case behaves as its comment says, else what is wrong. The second value is the size of the image."""
+    try:
+        build(case.path, work, level, case.args)
+    except BuildError as e:
+        if case.kind == 'REJECT':
+            return ('' if case.expect in str(e) else f'fails with another message: {e}'), 0
+        return ('' if case.kind == 'XFAIL' else str(e)), 0
+    if case.kind == 'REJECT':
+        return 'builds, but must be rejected', 0
+    r = simulate(work)
+    want = bytes.fromhex(case.expect)
+    wrong = r.problem or (f'\n    want {want.hex(" ")}\n    got  {r.out[:len(want)].hex(" ")}'
+                          if r.out[:len(want)] != want else '')
+    if case.kind == 'XFAIL':
+        return ('' if wrong else 'passes now: turn XFAIL into RUN'), r.rom
+    return wrong, r.rom
+
+
+def main():
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument('-j', type=int, default=8)
+    ap.add_argument('-O', help='optimization levels, such as 02 or z; default: 0 and 2 for .ll and .c, z for .rs')
+    ap.add_argument('-k', type=pathlib.Path, help='keep the work files here')
+    ap.add_argument('paths', nargs='*', type=pathlib.Path, default=[HERE / 'cases'])
+    a = ap.parse_args()
+    files = sorted(f.resolve() for p in a.paths
+                   for f in ([p] if p.is_file() else p.rglob('*')) if f.suffix in ('.ll', '.c', '.rs'))
+    todo = [(c, l) for f in files for c in cases(f) for l in a.O or LEVELS[f.suffix[1:]]]
+    if not todo:
+        raise SystemExit('no cases')
+    with tempfile.TemporaryDirectory() as tmp, concurrent.futures.ThreadPoolExecutor(a.j) as pool:
+        base = (a.k or pathlib.Path(tmp)).resolve()
+        results = list(pool.map(lambda t: judge(t[1][0], t[1][1], base / f'{t[0]:05}'), enumerate(todo)))
+    bad = 0
+    for (case, level), (wrong, _) in zip(todo, results):
+        if wrong:
+            bad += 1
+            print(f'FAIL {case} -O{level}: {wrong}')
+    known = sum(c.kind == 'XFAIL' for c, _ in todo)
+    print(f'{len(todo) - bad} of {len(todo)} pass, {known} of them known failures; '
+          f'{sum(rom for _, rom in results)} bytes of code')
+    sys.exit(bad > 0)
+
+
+if __name__ == '__main__':
+    main()
