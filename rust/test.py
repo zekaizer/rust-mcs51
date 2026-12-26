@@ -1285,7 +1285,7 @@ class Sdcc(unittest.TestCase):
                    (at['s_USER'], '.mcs51.xdata.bss.*.USER'), (at['s_BSEG'], '.mcs51.bit.bss.*'),
                    (0x0b, '.mcs51.vector.1'), (0x23, '.mcs51.vector.4')]
         # sdld puts these of all objects at the same place.
-        places += [(at['s_OSEG'], f'.mcs51.data1.bss.{module}.OSEG') for module in ('part', '_mullong')]
+        places += [(at['s_OSEG'], f'.mcs51.data1.bss.{module}.OSEG.*') for module in ('part', '_mullong')]
         fixed = re.findall(r'(?m)^  \.text\.at\S+ (\w+) : { KEEP\(\*\((.*)\)\)', (p.path / 'app.ld').read_text())
         places += [(int(at, 16), section) for at, section in fixed]
         script = ''.join(f'__mcs51_data_{name} = 0;' for name in ('start', 'end', 'load')) + '\nSECTIONS {\n'
@@ -1440,6 +1440,89 @@ class Sdcc(unittest.TestCase):
         self.assertRegex(r.stderr, r'^error: the handler of interrupt 1 is in C and gets to Rust, whose registers it does '
                                    r'not save: _timer -> a static function in main.rel \(0x\w+\) -> _from_rust\n')
         self.assertFalse((p.path / 'app.elf').exists())
+
+    # Functions of three objects, each with parameters and locals in OSEG.
+    LEAVES = {f'{name}.c': """
+            unsigned char NAME(unsigned char a, unsigned char b) NOOVERLAY {
+                unsigned char t[SIZE], i;
+                for (i = 0; i < SIZE; i++) t[i] = a + i;
+                BODY
+                for (i = 0; i < SIZE; i++) b += t[i];
+                return b;
+            }""".replace('NAME', name).replace('SIZE', str(size)) for name, size in [('one', 5), ('two', 9), ('three', 20)]}
+    USE_LEAVES = """
+        #include <8052.h>
+        unsigned char one(unsigned char a, unsigned char b), two(unsigned char a, unsigned char b),
+                      three(unsigned char a, unsigned char b);
+        __data unsigned char other[OTHER], ticks;
+        __xdata unsigned char seen[3];
+        void timer(void) __interrupt(1) { HANDLER }
+        void main(void) {
+            unsigned char i;
+            TMOD = 2; TR0 = 1; ET0 = 1; EA = 1;
+            for (i = 0; i < 50; i++) { LOCK; seen[0] = one(1, 2); seen[1] = two(i, 0); EA = 1; }
+            EA = 0;
+            seen[2] = three(seen[1], 3);
+            while (1);
+        }"""
+    # 2 + 5 * 1 + 10, 9 * 49 + 36, 3 + 20 * (477 % 256) + 190
+    LEAVES_GIVE = bytes([17, 477 % 256, (3 + 20 * (477 % 256) + 190) % 256])
+
+    def leaves(self, is_tight=False, handler='other[0]++;', body='', profile='', lock=''):
+        """A program with the functions, compiled. `body` goes into `one`. `lock` comes before `main` calls `one` and `two`.
+        With `is_tight` there are 40 and 56 bytes for direct addresses, and other variables take 14 and 54."""
+        sources = {name: text.replace('BODY', body if name == 'one.c' else '').replace('NOOVERLAY', '')
+                   for name, text in self.LEAVES.items()}
+        sources['main.c'] = self.USE_LEAVES.replace('OTHER', str(53 if is_tight else 1)).replace('HANDLER', handler).replace('LOCK', lock)
+        sources['more.c'] = f'__data unsigned char more[{14 if is_tight else 1}];'
+        return self.project(sources, {'mcs51.toml': profile})
+
+    def link_leaves(self, project):
+        return self.link(project, 'main.rel', 'more.rel', 'one.rel', 'two.rel', 'three.rel', '-L', SDCC_LIBRARIES / 'small', '-l', 'mcs51')
+
+    def check_leaves(self, project):
+        """Runs the program and returns its report about OSEG."""
+        r = self.link_leaves(project)
+        self.assertEqual((r.returncode, r.stderr), (0, ''))
+        self.assertEqual(simulate_symbol(project.path / 'app.hex', '_seen', 3), self.LEAVES_GIVE)
+        return re.search(r'(?m)^OSEG: .*(\n  .*)*', (project.path / 'app.size').read_text())[0]
+
+    def test_objects_share_the_place_of_their_locals(self):
+        # Each function has the parameter `b` and an array.
+        self.assertEqual(self.check_leaves(self.leaves()), 'OSEG: 21 bytes, which 3 objects share. Apart they would take 37')
+        self.check_leaves(self.leaves(is_tight=True))
+
+    CURE = 'Compile one of these functions as __reentrant or with #pragma nooverlay, or call it only in critical sections ' \
+           'and add it to [interrupts] protected in mcs51.toml'
+
+    def test_objects_do_not_share_if_a_handler_can_come_between(self):
+        why = 'two contexts can run _one and _three at the same time\n  program: _main -> _one\n  interrupt 1: _timer -> _three'
+        # The program calls `three` too, while interrupts are off.
+        handler = 'if (!(++ticks & 15)) other[0] = three(1, 2);'
+        protected = '[interrupts]\nprotected = ["_three"]\n'
+        report = self.check_leaves(self.leaves(handler=handler, profile=protected))
+        self.assertEqual(report, 'OSEG: 37 bytes for 3 objects. They could share 21, but ' + why)
+
+        p = self.leaves(handler=handler, profile=protected, is_tight=True)
+        r = self.link_leaves(p)
+        self.assertIn('do not fit', r.stderr)
+        self.assertIn('\nOSEG takes 37 bytes instead of 21, because ' + why + '\n' + self.CURE, r.stderr)
+        self.assertFalse((p.path / 'app.elf').exists())
+
+        protected = '[interrupts]\nprotected = ["_one", "_two", "_three"]\n'
+        report = self.check_leaves(self.leaves(handler=handler, profile=protected, is_tight=True, lock='EA = 0'))
+        self.assertIn('which 3 objects share', report)
+
+    def test_objects_do_not_share_if_a_function_there_calls_another(self):
+        """SDCC does not look into assembly, and sdld puts the variables of both at one place."""
+        report = self.check_leaves(self.leaves(body='__asm\n mov _two_PARM_2,#1\n mov dpl,#7\n lcall _two\n __endasm;'))
+        self.assertRegex(report, r'^OSEG: 37 bytes for 3 objects. They could share 21, but '
+                                 r'_two writes to variables of two.rel, over those of one.rel that _one still needs$')
+
+    def test_objects_do_not_share_if_the_calls_are_not_known(self):
+        body = 'if (a == 200) one(1, 2);'
+        report = self.check_leaves(self.leaves(body=body, profile='[stack]\nsize = 32\n'))
+        self.assertRegex(report, r'^OSEG: \d+ bytes for 2 objects. They could share 21, but it is not known what the program calls$')
 
     def test_what_cannot_be_linked_is_an_error(self):
         main = 'extern void part(void); void main(void) { part(); while (1); }\n'

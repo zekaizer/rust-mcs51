@@ -7,6 +7,7 @@ mod calls;
 mod conflicts;
 mod machine;
 mod search;
+mod sharing;
 mod trace;
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -45,6 +46,16 @@ pub struct Need {
     handlers: Result<Handlers, String>,
     /// What goes wrong where contexts share functions of C.
     pub conflicts: Vec<String>,
+    /// Why objects cannot share the bytes that they share in this program.
+    pub unshared: Option<Reason>,
+}
+
+/// Why objects do not share the place of their `OSEG`.
+#[derive(Clone)]
+pub struct Reason {
+    pub why: String,
+    /// What to do about it. It is only worth the trouble if the internal RAM is too small.
+    pub cure: &'static str,
 }
 
 /// The handlers of interrupts. They run on the stack that is in use when the interrupt comes.
@@ -55,6 +66,8 @@ struct Handlers {
     at_once: usize,
     /// Why it is this number.
     reason: String,
+    /// Those that let others in before they are done, themselves included.
+    lets_in: Option<String>,
 }
 
 /// The deepest chain of calls: the functions and the bytes that each has on the stack.
@@ -153,19 +166,31 @@ impl Need {
             let runs_alone = chains.len() == in_image && profile.starts_at_reset();
             let is_followed = !search.has_lost_switch && contexts.values().all(Result::is_ok);
             let (mut at_once, mut reason) = priorities(profile, search.sets_priority, names, runs_alone, is_followed);
-            if !lets_in.is_empty() {
-                at_once += lets_in.len();
-                let places = lets_in.iter().map(|at| format!("{} lets others in at {at:#06x}", names.at(*at)));
-                reason += &format!(", but {}", places.collect::<Vec<_>>().join(" and "));
+            at_once += lets_in.len();
+            let places = lets_in.iter().map(|at| format!("{} lets others in at {at:#06x}", names.at(*at)));
+            let lets_in = Some(places.collect::<Vec<_>>().join(" and ")).filter(|places| !places.is_empty());
+            if let Some(places) = &lets_in {
+                reason += &format!(", but {places}");
             }
-            Ok(Handlers { chains, at_once, reason })
+            Ok(Handlers { chains, at_once, reason, lets_in })
         };
         let handlers = handlers();
-        let conflicts = match search.layout {
-            Some(layout) => conflicts(&mut search, layout, elf, names, profile, &handlers),
-            None => Vec::new(),
-        };
-        Ok(Need { contexts, handlers, conflicts })
+        let mut need = Need { contexts, handlers, conflicts: Vec::new(), unshared: None };
+        if let Some(layout) = search.layout {
+            (need.conflicts, need.unshared) = conflicts(&mut search, layout, elf, names, profile, &need);
+        }
+        Ok(need)
+    }
+
+    /// Why nobody can tell what else uses the bytes that objects share.
+    fn hidden(&self) -> Option<String> {
+        if let Some((context, _)) = self.contexts.iter().find(|(_, chain)| chain.is_err()) {
+            return Some(format!("it is not known what the {context} calls"));
+        }
+        match &self.handlers {
+            Ok(handlers) => handlers.lets_in.clone(),
+            Err(_) => Some("it is not known what the handlers of interrupts call".into()),
+        }
     }
 
     /// Each context with the bytes that its stack needs, those of the handlers that can run at once included.
@@ -191,7 +216,7 @@ impl Need {
                 write(context, chain);
             }
         }
-        if let Ok(Handlers { chains, at_once, reason }) = &self.handlers {
+        if let Ok(Handlers { chains, at_once, reason, .. }) = &self.handlers {
             chains.iter().for_each(|(name, chain)| write(name, chain));
             if chains.len() > *at_once {
                 let number = if *at_once == 1 { String::new() } else { format!("{at_once} ") };
@@ -225,15 +250,15 @@ fn priorities(
     (all, format!("one for each priority, as {reason}"))
 }
 
-/// What goes wrong where contexts share functions of C.
+/// What goes wrong where contexts share functions of C, and why objects cannot share bytes. `need` has the rest.
 fn conflicts(
     search: &mut Search,
     layout: &Layout,
     elf: &Elf,
     names: &Names,
     profile: &Profile,
-    handlers: &Result<Handlers, String>,
-) -> Vec<String> {
+    need: &Need,
+) -> (Vec<String>, Option<Reason>) {
     let context = |name, entry, is_handler| conflicts::Context { name, entry, is_handler };
     let tasks = search.records.tasks.iter().map(|(name, entry)| context(format!("task {name}"), *entry, false));
     let mut contexts = vec![context("program".into(), elf.entry, false)];
@@ -250,9 +275,23 @@ fn conflicts(
         contexts.push(context(format!("interrupt {name}"), *entry, true));
     }
     let protected = profile.interrupts.protected.iter().flat_map(|name| names.find(name)).collect();
-    let nests = handlers.as_ref().map_or(true, |handlers| handlers.at_once > 1);
-    Contexts::new(search, layout, &protected).problems(&contexts, nests, names)
+    let nests = need.handlers.as_ref().map_or(true, |handlers| handlers.at_once > 1);
+    let all = Contexts::new(search, layout, &protected);
+    let (problems, avoidable) = all.problems(&contexts, nests, names);
+    let Some(shared) = &layout.shared else { return (problems, None) };
+    let reason = |cure| move |why| Reason { why, cure };
+    let unshared = need.hidden().map(reason(FOLLOW)).or(avoidable.map(reason(KEEP_APART))).or_else(|| {
+        let loss = sharing::loss(search, layout, &contexts)?;
+        Some(reason(NO_OVERLAY)(all.loss(loss, shared, names)))
+    });
+    (problems, unshared)
 }
+
+const FOLLOW: &str = "The linker must be able to follow all calls for that";
+const KEEP_APART: &str = "Compile one of these functions as __reentrant or with #pragma nooverlay, or call it only in \
+                          critical sections and add it to [interrupts] protected in mcs51.toml";
+const NO_OVERLAY: &str = "Use #pragma nooverlay for functions of C with assembly that calls others, and put the variables \
+                          of other assembly into DSEG";
 
 fn explain(unknown: &Unknown, names: &Names) -> String {
     let at = unknown.at;
@@ -371,12 +410,14 @@ mod tests {
             ..Elf::default()
         };
         let part = |mark: &str, memory, size| Part {
+            section: String::new(),
             mark: mark.into(),
             memory,
             size,
             is_overlay: false,
             symbols: Vec::new(),
             variables: Vec::new(),
+            outside: Vec::new(),
         };
         let mut layout = Layout::default();
         let parts = [part("code", Memory::Code, 5), part("data", Memory::Data, 1)];
@@ -388,6 +429,61 @@ mod tests {
         assert!(conflict.starts_with("two contexts can run _add at the same time"), "{conflict}");
         assert!(conflict.contains("\n  interrupt 1: tick -> _add\n"), "{conflict}");
         assert_eq!(conflicts("[interrupts]\nprotected = ['_add']"), <[&str; 0]>::default());
+    }
+
+    #[test]
+    fn why_objects_cannot_share_bytes() {
+        let map = "
+      10       10        5     1 CODE                 0-a.o:(.text.a.CSEG)
+      10       10        5     1 CODE                         _a
+      18       18        5     1 CODE                 1-b.o:(.text.b.CSEG)
+      18       18        5     1 CODE                         _b
+      20       20        8     1 CODE                 app.o:(.text.tick)
+      20       20        8     1 CODE                         tick
+";
+        let part = |mark: &str, memory| Part {
+            section: String::new(),
+            mark: mark.into(),
+            memory,
+            size: 5,
+            is_overlay: memory == Memory::Data,
+            symbols: Vec::new(),
+            variables: vec![(1, 1, 0), (3, 1, 0)].into_iter().filter(|_| memory == Memory::Code).collect(),
+            outside: Vec::new(),
+        };
+        let mut layout = Layout::new(Some(crate::profile::Span::new(0x50, 0x55)));
+        for (name, start) in [("a.rel", 0x10), ("b.rel", 0x18)] {
+            let parts = [part("code", Memory::Code), part("shared", Memory::Data)];
+            layout.add(name, true, &parts, |mark| Some(if mark == "code" { start } else { 0x50 }));
+        }
+        // The program calls _a and goes on with `rest`. The handler is at 20.
+        let why = |profile: &str, rest: &[u8], handler: &[u8]| {
+            let chunk = |address, bytes: &[u8]| Chunk { address, bytes: bytes.to_vec() };
+            let elf = Elf {
+                code: vec![
+                    chunk(0x00, &[&[0x12, 0x00, 0x10], rest, &[0x80, 0xfe]].concat()),
+                    chunk(0x10, &[0x8f, 0x50, 0xe5, 0x50, 0x22]), // mov 50, r7; mov a, 50; ret
+                    chunk(0x18, &[0x8f, 0x50, 0xe5, 0x50, 0x22]),
+                    chunk(0x20, handler),
+                ],
+                sections: vec![Section { name: ".vector.1".into(), address: 0x20, size: 3 }],
+                ..Elf::default()
+            };
+            let need = Need::of(&elf, &Names::parse(map), &Profile::parse(profile).unwrap(), &layout).unwrap();
+            need.unshared.map(|reason| reason.why)
+        };
+        const CALLS_B: [u8; 4] = [0x12, 0x00, 0x18, 0x32]; // lcall 18; reti
+        assert_eq!(why("", &[], &[0x32]), None);
+        assert_eq!(
+            why("", &[], &CALLS_B).unwrap(),
+            "two contexts can run _a and _b at the same time\n  program: ? -> _a\n  interrupt 1: tick -> _b"
+        );
+        assert_eq!(why("[interrupts]\nprotected = ['_a']", &[], &CALLS_B), None);
+        // clr a; jmp @a+dptr
+        assert_eq!(why("", &[0xe4, 0x73], &[0x32]).unwrap(), "it is not known what the program calls");
+        assert_eq!(why("", &[], &[0xe4, 0x73]).unwrap(), "it is not known what the handlers of interrupts call");
+        // The next interrupt can come before the end of the handler: lcall 24; reti; 24: reti
+        assert_eq!(why("", &[], &[0x12, 0x00, 0x24, 0x32, 0x32]).unwrap(), "tick lets others in at 0x0020");
     }
 
     const PUSHES: [u8; 5] = [0xc0, 0xe0, 0xd0, 0xe0, 0x22];

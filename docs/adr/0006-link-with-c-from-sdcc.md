@@ -78,7 +78,9 @@ today. A test program printed `100 15` and `307 61` instead of `307 8`.
 - A Rust function that C calls has fixed places for its further arguments, so the rule for two contexts applies to it.
 - A project in C has to give its last step to `mcs51-ld`. In return the checks of the profile and of the stack cover
   the C code as well.
-- `OSEG` saves RAM only if `mcs51-ld` writes the overlay from the call graph of the C objects.
+- `mcs51-ld` puts the `OSEG` of all objects at one place, as `sdld` does, or that of none. It starts with the first and
+  takes the second if contexts or hidden calls can mix the variables up. So a call in a handler can cost internal RAM
+  far from it, and `prog.size` names the cause.
 - Only SDCC 4.5.0 was examined. Another version needs the tests of the convention and of the converter first.
 - `e_flags` costs no byte in the image. Objects from before this change count as independent of the settings, so
   prebuilt libraries have to be built again once.

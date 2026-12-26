@@ -138,7 +138,7 @@ enum Kind {
 }
 
 pub struct Search<'a> {
-    machine: Machine<'a>,
+    pub machine: Machine<'a>,
     /// The start of the program.
     program: u16,
     /// The program gives the stack pointer a fixed value at its start.
@@ -501,6 +501,22 @@ impl Walk {
         }
     }
 
+    /// Notes that `at` ends the functions of all `calls` but the first `rest`. `None` stands for that of the walk as well.
+    fn note_ends(&mut self, search: &Search, mut at: u16, calls: &[Call], rest: Option<usize>) {
+        if search.layout.is_none() {
+            return;
+        }
+        for depth in (rest.map_or(0, |rest| rest + 1)..=calls.len()).rev() {
+            let last = depth.checked_sub(1).map(|index| &calls[index]);
+            // Such a call is within the function before it.
+            if last.is_none_or(|call| !call.is_address) {
+                let frame = self.trace.frame(self.entry, &calls[..depth]);
+                self.trace.frames[frame].ends.insert(at);
+                at = last.map_or(at, |call| call.at);
+            }
+        }
+    }
+
     fn note_call(&mut self, search: &Search, at: u16, calls: &[Call], callee: Callee) {
         if search.layout.is_some() {
             let frame = self.trace.frame(self.entry, calls);
@@ -631,6 +647,7 @@ impl Walk {
                 self.detour = Some(Detour { at, to });
             }
             self.ends_in_reti |= is_reti;
+            self.note_ends(search, at, calls, None);
             match self.ends.iter_mut().find(|end| end.sp == state.sp) {
                 Some(end) => _ = end.join(&state),
                 None => self.ends.push(state),
@@ -642,6 +659,7 @@ impl Walk {
             let (rest, done) = calls.split_at(returned);
             let from = done.iter().find(|call| !call.is_address).map_or(at, |call| call.at);
             self.note_step(search, from, state.pc, rest);
+            self.note_ends(search, at, calls, Some(returned));
             self.go(at, state, rest.to_vec());
         } else if !is_reti && search.is_pointer(to) {
             self.enter_unlisted(search, at, &state, calls)?;

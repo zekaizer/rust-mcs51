@@ -4,7 +4,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use super::machine::{Machine, State, length};
 use super::search::Call;
-use crate::sdcc::{Layout, Memory, Place};
+use crate::sdcc::{Layout, Memory, Place, Shared};
 
 /// The first frame is the one that the walk began with.
 #[derive(Default)]
@@ -20,7 +20,12 @@ pub struct Frame {
     pub steps: BTreeMap<u16, Step>,
     /// The calls, by their instruction.
     pub calls: BTreeSet<(u16, Callee)>,
+    /// The instructions behind which it returns. A call is one if the function that it calls returns for both.
+    pub ends: BTreeSet<u16>,
 }
+
+/// A frame: where its walk began, and its index there.
+pub type Id = (u16, usize);
 
 /// An instruction.
 #[derive(Default)]
@@ -28,6 +33,17 @@ pub struct Step {
     /// What can run after it in the same function.
     pub next: BTreeSet<u16>,
     pub uses: BTreeSet<(Place, Access)>,
+    /// What it does with the bytes that objects share, in this order.
+    pub touches: Vec<Touch>,
+}
+
+/// An operand that is one of the bytes that objects share, or the address of one.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Touch {
+    pub address: u16,
+    pub access: Access,
+    /// The index of the object whose variable it is. `None` if the operand is only a number.
+    pub owner: Option<usize>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -36,6 +52,16 @@ pub enum Callee {
     Function(u16),
     /// A frame of the same walk.
     Frame(usize),
+}
+
+impl Callee {
+    /// The frame, for a call in the frame `caller`.
+    pub fn id(self, caller: Id) -> Id {
+        match self {
+            Callee::Function(entry) => (entry, 0),
+            Callee::Frame(index) => (caller.0, index),
+        }
+    }
 }
 
 /// What an instruction does with a variable.
@@ -56,7 +82,7 @@ impl Trace {
         let calls = calls.iter().filter(|call| !call.is_address).cloned().collect::<Vec<_>>();
         *self.by_calls.entry(calls).or_insert_with_key(|calls| {
             let function = calls.last().map_or(entry, |call| call.function);
-            self.frames.push(Frame { function, steps: BTreeMap::new(), calls: BTreeSet::new() });
+            self.frames.push(Frame { function, steps: BTreeMap::new(), calls: BTreeSet::new(), ends: BTreeSet::new() });
             self.frames.len() - 1
         })
     }
@@ -67,6 +93,9 @@ impl Frame {
         let step = self.steps.entry(state.pc).or_default();
         if layout.code(state.pc).is_some() {
             step.uses.extend(uses(state, machine, layout));
+        }
+        if let Some(shared) = &layout.shared {
+            step.touches = touches(state.pc, machine, shared);
         }
     }
 
@@ -105,6 +134,15 @@ fn indirect(opcode: u8) -> Option<Access> {
     }
 }
 
+/// Where the operand of an instruction is that is a number.
+fn immediate(opcode: u8) -> Option<u16> {
+    match opcode {
+        0x43 | 0x53 | 0x63 | 0x75 => Some(2),
+        0x24 | 0x34 | 0x44 | 0x54 | 0x64 | 0x74 | 0x76..=0x7f | 0x90 | 0x94 | 0xb4 | 0xb6..=0xbf => Some(1),
+        _ => None,
+    }
+}
+
 /// What the next instruction does with variables, as far as its operands and the values of the registers tell.
 fn uses(state: &State, machine: &Machine, layout: &Layout) -> Vec<(Place, Access)> {
     let byte = |offset| machine.byte(state.pc.wrapping_add(offset)).unwrap_or(0);
@@ -125,18 +163,31 @@ fn uses(state: &State, machine: &Machine, layout: &Layout) -> Vec<(Place, Access
     };
     add(Memory::Xdata, state.dptr(), external);
 
-    let immediate = match opcode {
-        0x43 | 0x53 | 0x63 | 0x75 => Some(2),
-        0x24 | 0x34 | 0x44 | 0x54 | 0x64 | 0x74 | 0x76..=0x7f | 0x90 | 0x94 | 0xb4 | 0xb6..=0xbf => Some(1),
-        _ => None,
-    };
-    let variable = immediate.and_then(|offset| layout.address_of(state.pc.wrapping_add(offset)));
+    let variable = immediate(opcode).and_then(|offset| layout.address_of(state.pc.wrapping_add(offset)));
     if let Some(variable) = variable
         && !is_for_operand(state.pc, machine)
     {
         uses.push((variable, Access::Address));
     }
     uses
+}
+
+/// What the instruction at `at` does with the bytes that objects share. The operands say it, so it is always the same.
+fn touches(at: u16, machine: &Machine, shared: &Shared) -> Vec<Touch> {
+    let byte = |offset| machine.byte(at.wrapping_add(offset)).unwrap_or(0);
+    let opcode = byte(0);
+    let operand = |offset: u16, access| {
+        let owner = shared.target(at.wrapping_add(offset)).map(|(object, _)| object);
+        let address = byte(offset).into();
+        shared.has((Memory::Data, address)).then_some(Touch { address, access, owner })
+    };
+    let pointer = |offset: u16| {
+        let (object, address) = shared.target(at.wrapping_add(offset))?;
+        Some(Touch { address, access: Access::Address, owner: Some(object) })
+    };
+    let direct = direct(opcode).and_then(|access| operand(1, access));
+    let to = (opcode == 0x85).then(|| operand(2, Access::Write)).flatten();
+    [direct, to, immediate(opcode).and_then(pointer)].into_iter().flatten().collect()
 }
 
 /// Whether the instruction at `at` loads DPTR, R0 or R1 only to have the operand of an instruction soon after it.

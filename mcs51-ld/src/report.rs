@@ -6,7 +6,56 @@ use std::fmt::Write;
 use crate::elf::Elf;
 use crate::profile::{Profile, Span};
 use crate::script::{self, BSS, DATA, IRAM, IRAM_DATA, LOCALS};
-use crate::stack::{Context, Need};
+use crate::sdcc::{Objects, Places};
+use crate::stack::{Context, Need, Reason};
+
+/// The parameters and locals in `OSEG`, if several objects of SDCC have some.
+pub struct Overlay {
+    objects: usize,
+    /// Bytes of all, and of the largest.
+    all: u32,
+    largest: u32,
+    is_shared: bool,
+    reason: Option<Reason>,
+}
+
+impl Overlay {
+    /// `reason` says why the objects do not share these bytes, if there is more to it than the room.
+    pub fn of(elf: &Elf, objects: &Objects, places: &Places, reason: Option<Reason>) -> Result<Overlay, String> {
+        let parts = objects.shareable(elf)?;
+        let sizes = parts.iter().map(|part| part.size);
+        Ok(Overlay {
+            objects: parts.len(),
+            all: sizes.clone().sum(),
+            largest: sizes.max().unwrap_or(0),
+            is_shared: places.shared().is_some(),
+            reason,
+        })
+    }
+
+    /// The bytes that several objects share.
+    fn shared(&self) -> u32 {
+        if self.is_shared { self.largest } else { 0 }
+    }
+
+    fn text(&self) -> String {
+        let Overlay { objects, all, largest, .. } = self;
+        let why = self.reason.as_ref().map_or("then the variables do not fit", |reason| &reason.why);
+        match self {
+            Overlay { objects: 0 | 1, .. } => String::new(),
+            Overlay { is_shared: true, .. } => {
+                format!("OSEG: {largest} bytes, which {objects} objects share. Apart they would take {all}\n")
+            }
+            _ => format!("OSEG: {all} bytes for {objects} objects. They could share {largest}, but {why}\n"),
+        }
+    }
+
+    /// For an error, if the internal RAM is too small.
+    pub fn note(&self) -> String {
+        let Some(Reason { why, cure }) = &self.reason else { return String::new() };
+        format!("\nOSEG takes {} bytes instead of {}, because {why}\n{cure}", self.all, self.largest)
+    }
+}
 
 pub struct Usage {
     program: u32,
@@ -19,6 +68,7 @@ pub struct Usage {
     /// The places of the stacks, but not one that only whoever starts the image knows.
     stacks: BTreeMap<Context, Span>,
     need: Need,
+    overlay: Overlay,
 }
 
 /// A range of internal RAM, for messages.
@@ -33,7 +83,7 @@ pub fn internal(Span { start, end }: Span) -> String {
 const BANK: u32 = 8;
 
 impl Usage {
-    pub fn of(elf: &Elf, profile: &Profile, need: Need) -> Usage {
+    pub fn of(elf: &Elf, profile: &Profile, need: Need, overlay: Overlay) -> Usage {
         let sum = |part: &str| elf.sections.iter().filter(|s| s.name.starts_with(part)).map(|s| s.size).sum::<u32>();
         let code = elf.code.iter().map(|c| c.bytes.len() as u32).sum::<u32>();
         let initial_values = sum(DATA) + sum(IRAM_DATA);
@@ -43,10 +93,11 @@ impl Usage {
             initial_values,
             statics: sum(DATA) + sum(BSS),
             locals: sum(LOCALS),
-            variables: sum(IRAM),
-            reserved: profile.reserved.iter().map(|r| r.end - r.start).sum(),
+            variables: sum(IRAM) + overlay.shared(),
+            reserved: profile.reserved.iter().map(|r| r.end - r.start).sum::<u32>() - overlay.shared(),
             stacks: need.stacks().filter_map(|(context, _)| place(context)).collect(),
             need,
+            overlay,
         }
     }
 
@@ -85,10 +136,11 @@ impl Usage {
             };
             match need {
                 Ok(bytes) if bytes > place.end - place.start => problems.push(format!(
-                    "the {context} needs {bytes} bytes of stack, but there are only {}{}\n{}",
+                    "the {context} needs {bytes} bytes of stack, but there are only {}{}\n{}{}",
                     internal(*place),
                     self.stacks_before(context, profile),
-                    self.need.chains(|shown| shown == context).trim_end()
+                    self.need.chains(|shown| shown == context).trim_end(),
+                    self.overlay.note()
                 )),
                 Err(reason) if !is_claimed => problems.push(format!(
                     "it is not known how much stack the {context} needs: {reason}\nIf you know it, say it with {key} \
@@ -119,7 +171,8 @@ impl Usage {
     pub fn over_budget(&self, profile: &Profile) -> Vec<String> {
         let over = |(memory, used, _, budget): (&str, u32, u32, Option<u32>)| {
             let budget = budget.filter(|b| used > *b)?;
-            Some(format!("the program takes {used} bytes of {memory}, {} more than its budget", used - budget))
+            let note = if memory == "IRAM" { self.overlay.note() } else { String::new() };
+            Some(format!("the program takes {used} bytes of {memory}, {} more than its budget{note}", used - budget))
         };
         self.totals(profile).into_iter().filter_map(over).collect()
     }
@@ -138,6 +191,7 @@ impl Usage {
             let budget = budget.map_or("-".into(), |b| b.to_string());
             writeln!(out, "{memory:6} {used:6}  {budget:>6}  {exists:6}  {parts}").unwrap();
         }
+        out += &self.overlay.text();
         for (context, need) in self.need.stacks() {
             let place =
                 self.stacks.get(context).map_or("set by whoever starts the image".into(), |place| internal(*place));

@@ -17,14 +17,13 @@ use std::path::{Path, PathBuf};
 
 use crate::elf::Elf;
 use crate::profile::{MAX_RANGES, Profile, Span};
-use crate::script::{BITS, BSS, DATA, LOCALS};
+use crate::script::{BITS, BSS, DATA, LOCALS, OVERLAY};
 use archive::Member;
 use object::Facts;
 use rel::Module;
 
-pub use layout::{Layout, Place, Variable};
+pub use layout::{Layout, Place, Shared, Variable, short};
 pub use object::MARK;
-#[cfg(test)]
 pub use object::Part;
 pub use rel::Memory;
 
@@ -164,9 +163,15 @@ impl Objects {
         Ok(())
     }
 
+    /// The sections of the linked program that objects can have at one place.
+    pub fn shareable<'a>(&'a self, elf: &Elf) -> Result<Vec<&'a Part>, String> {
+        let parts = self.linked(elf)?.into_iter().flat_map(|(_, facts)| &facts.parts);
+        Ok(parts.filter(|part| part.is_shared() && elf.symbols.contains_key(&part.mark)).collect())
+    }
+
     /// Where the sections of the objects are in the linked program.
-    pub fn layout(&self, elf: &Elf) -> Result<Layout, String> {
-        let mut layout = Layout::default();
+    pub fn layout(&self, elf: &Elf, places: &Places) -> Result<Layout, String> {
+        let mut layout = Layout::new(places.shared());
         for (name, facts) in self.linked(elf)? {
             layout.add(name, facts.is_c, &facts.parts, |mark| elf.symbols.get(mark).copied());
         }
@@ -174,7 +179,7 @@ impl Objects {
     }
 
     /// Internal RAM that the linked program needs at places of its own. `profile` is the one without any of these.
-    pub fn places(&self, elf: &Elf, profile: &Profile) -> Result<Places, String> {
+    pub fn places(&self, elf: &Elf, profile: &Profile, wish: &Wish) -> Result<Places, String> {
         let linked = self.linked(elf)?;
         let mut free = profile.iram_for_variables();
         let mut reserved = Vec::<Span>::new();
@@ -224,16 +229,41 @@ impl Objects {
             })?;
             reserve(&mut free, bit_bytes);
         }
+        let overlay = self.overlay(elf, &free, wish)?;
+        if let Overlay::Shared(place, _) = overlay {
+            reserve(&mut free, place);
+        }
         if free.len() > MAX_RANGES {
             return Err(format!("the objects leave more than {MAX_RANGES} ranges of internal RAM for variables"));
         }
-        Ok(Places { reserved, bank: bit_bytes.start, bits: Span::new(bit_bytes.start + bank, bit_bytes.end) })
+        let bits = Span::new(bit_bytes.start + bank, bit_bytes.end);
+        Ok(Places { reserved, bank: bit_bytes.start, bits, overlay })
+    }
+
+    fn overlay(&self, elf: &Elf, free: &[Span], wish: &Wish) -> Result<Overlay, String> {
+        let parts = self.shareable(elf)?;
+        let Some(size) = parts.iter().map(|part| part.size).max() else { return Ok(Overlay::Open) };
+        // Direct addresses end at 80.
+        let place = |f: &Span| Some(Span::new(f.start, f.start + size)).filter(|place| place.end <= f.end.min(0x80));
+        // The stack is in the last range, behind the variables. A place there costs its bytes. One before costs nothing if
+        // the other variables leave the room, or more if one of them has to go.
+        let is_free = |f: &Span| {
+            let taken = wish.taken.iter().find(|(range, _)| range.contains(*f));
+            taken.is_some_and(|(_, taken)| taken + size <= f.end - f.start) && Some(f) != free.last()
+        };
+        let (mut places, others) = free.iter().rev().partition::<Vec<_>, _>(|f| is_free(f));
+        places.extend(others);
+        let places = places.into_iter().filter_map(place).collect::<Vec<_>>();
+        let place = wish.place.filter(|_| parts.len() > 1).and_then(|number| places.get(number).copied());
+        Ok(place.map_or(Overlay::Apart, |place| {
+            Overlay::Shared(place, parts.iter().map(|part| part.section.clone()).collect())
+        }))
     }
 
     /// What the linker script needs for the objects: memory regions, and output sections.
     pub fn script(&self, places: &Places) -> (String, String) {
         let bit = |byte: u32| (byte - BIT_BYTES.start) * 8;
-        let Places { bank, bits, .. } = places;
+        let Places { bank, bits, overlay, .. } = places;
         let regions = format!(
             "  BITS : ORIGIN = {:#x}, LENGTH = {:#x}\n  FIXED : ORIGIN = 0, LENGTH = 0x10000\n",
             bit(bits.start),
@@ -256,6 +286,22 @@ impl Objects {
             let output = section.replace(".mcs51.code.at", FIXED_CODE);
             writeln!(sections, "  {output} {:#x} : {{ KEEP(*({section})) }} > FIXED", place.start).unwrap();
         }
+        match overlay {
+            Overlay::Open => {
+                let parts = self.objects.values().flatten().flat_map(|facts| &facts.parts);
+                for (i, part) in parts.filter(|part| part.is_shared()).enumerate() {
+                    writeln!(sections, "  {OVERLAY}.{i} (INFO) : {{ *({}) }}", part.section).unwrap();
+                }
+            }
+            Overlay::Shared(place, parts) => {
+                writeln!(sections, "  OVERLAY {:#x} : {{", place.start).unwrap();
+                for (i, section) in parts.iter().enumerate() {
+                    writeln!(sections, "    {OVERLAY}.{i} {{ *({section}) }}").unwrap();
+                }
+                writeln!(sections, "  }} > FIXED").unwrap();
+            }
+            Overlay::Apart => {}
+        }
         (regions, sections)
     }
 }
@@ -275,12 +321,43 @@ pub struct Places {
     bank: u32,
     /// The bytes with the bit variables.
     pub bits: Span,
+    overlay: Overlay,
+}
+
+/// Where objects should have the bytes that they share.
+#[derive(Default)]
+pub struct Wish {
+    /// The number of the place, with the best one first. `None` if they must not share any.
+    pub place: Option<usize>,
+    /// The ranges of internal RAM in the first link, with the bytes that other variables take there.
+    pub taken: Vec<(Span, u32)>,
+}
+
+/// Where `OSEG` is, the parameters and locals of functions that call no others.
+#[derive(Debug, PartialEq)]
+enum Overlay {
+    /// Which objects have it is only known behind the first link. There it has no place, and takes no memory.
+    Open,
+    /// The objects have it at one place, in these sections.
+    Shared(Span, Vec<String>),
+    /// Each object has bytes of its own.
+    Apart,
 }
 
 impl Default for Places {
     /// For the first link, which shows what the program needs. All sections have the same size there.
     fn default() -> Places {
-        Places { reserved: Vec::new(), bank: BIT_BYTES.start, bits: BIT_BYTES }
+        Places { reserved: Vec::new(), bank: BIT_BYTES.start, bits: BIT_BYTES, overlay: Overlay::Open }
+    }
+}
+
+impl Places {
+    /// The bytes that several objects share.
+    pub fn shared(&self) -> Option<Span> {
+        match self.overlay {
+            Overlay::Shared(place, _) => Some(place),
+            _ => None,
+        }
     }
 }
 
@@ -313,7 +390,7 @@ mod tests {
 
     fn places(profile: &str, facts: Facts, bits: u32) -> Result<Places, String> {
         let (objects, elf) = linked(&[("a.rel", facts)], &[(BITS, 0, bits)]);
-        objects.places(&elf, &Profile::parse(profile).unwrap())
+        objects.places(&elf, &Profile::parse(profile).unwrap(), &Wish::default())
     }
 
     #[test]
@@ -330,7 +407,88 @@ mod tests {
         // The bytes with bits are as high as they can be. That for registers is the first of them.
         let facts = Facts { bit_bank: true, internal: vec![Span::new(0x2f, 0x30)], ..Facts::default() };
         let reserved = vec![Span::new(0x2f, 0x30), Span::new(0x2c, 0x2f)];
-        assert_eq!(places("", facts, 9), Ok(Places { reserved, bank: 0x2c, bits: Span::new(0x2d, 0x2f) }));
+        assert_eq!(
+            places("", facts, 9),
+            Ok(Places { reserved, bank: 0x2c, bits: Span::new(0x2d, 0x2f), ..Places::default() })
+        );
+    }
+
+    /// An object with this many bytes in `OSEG`.
+    fn overlay(name: &str, size: u32) -> Facts {
+        let part = Part {
+            section: format!(".mcs51.data1.bss.{name}.OSEG"),
+            mark: format!("{MARK}{name}"),
+            memory: Memory::Data,
+            size,
+            is_overlay: true,
+            symbols: Vec::new(),
+            variables: Vec::new(),
+            outside: Vec::new(),
+        };
+        Facts { parts: vec![part], ..Facts::default() }
+    }
+
+    /// Those of a program with objects that have this many bytes in `OSEG`. The last one has a section that the linker
+    /// has left out.
+    fn overlays(sizes: &[u32], place: Option<usize>, taken: &[(Span, u32)]) -> Places {
+        let names = ["a", "b", "c", "d"];
+        let facts = names.iter().zip(sizes).map(|(name, size)| (*name, overlay(name, *size))).collect::<Vec<_>>();
+        let (objects, mut elf) = linked(&facts, &[]);
+        elf.symbols = facts[..facts.len() - 1].iter().map(|(name, _)| (format!("{MARK}{name}"), 0)).collect();
+        let wish = Wish { place, taken: taken.into() };
+        objects.places(&elf, &Profile::parse("").unwrap(), &wish).unwrap()
+    }
+
+    #[test]
+    fn objects_share_the_place_of_the_largest() {
+        let shared = |start, end| {
+            let place = Span::new(start, end);
+            let sections = ["a", "b"].map(|name| format!(".mcs51.data1.bss.{name}.OSEG")).into();
+            Places { reserved: vec![place], overlay: Overlay::Shared(place, sections), ..Places::default() }
+        };
+        // The stack is in the last range. There these bytes cost no more than their number, and that is certain. Before it
+        // they cost nothing if the other variables leave so many.
+        let first = Span::new(0x08, 0x30);
+        assert_eq!(overlays(&[5, 9, 30], Some(0), &[(first, 0x1f)]), shared(0x08, 0x11));
+        assert_eq!(overlays(&[5, 9, 30], Some(1), &[(first, 0x1f)]), shared(0x48, 0x51));
+        assert_eq!(overlays(&[5, 9, 30], Some(0), &[(first, 0x20)]), shared(0x48, 0x51));
+        assert_eq!(overlays(&[5, 9, 30], Some(1), &[(first, 0x20)]), shared(0x08, 0x11));
+        // Only the bytes below 80 have direct addresses.
+        assert_eq!(overlays(&[5, 0x38, 30], Some(0), &[(first, 0)]), shared(0x48, 0x80));
+        let apart = || Places { overlay: Overlay::Apart, ..Places::default() };
+        assert_eq!(overlays(&[5, 0x39, 30], Some(0), &[]), apart());
+        assert_eq!(overlays(&[5, 9, 30], Some(2), &[]), apart());
+        assert_eq!(overlays(&[5, 9, 30], None, &[]), apart());
+        // Nobody to share with.
+        assert_eq!(overlays(&[5, 30], Some(0), &[]), apart());
+        assert_eq!(overlays(&[30], Some(0), &[]), Places::default());
+    }
+
+    #[test]
+    fn the_script_puts_shared_bytes_at_one_place() {
+        let (objects, _) = linked(&[("a.rel", overlay("a", 5)), ("b.rel", overlay("b", 9))], &[]);
+        let lines = |overlay| {
+            let (_, sections) = objects.script(&Places { overlay, ..Places::default() });
+            sections
+                .lines()
+                .filter(|line| line.contains("OSEG"))
+                .map(|line| line.trim().to_string())
+                .collect::<Vec<_>>()
+        };
+        // Without a place they cannot be too many for the memory, or for an address of one byte.
+        assert_eq!(
+            lines(Overlay::Open),
+            [
+                ".overlay.0 (INFO) : { *(.mcs51.data1.bss.a.OSEG) }",
+                ".overlay.1 (INFO) : { *(.mcs51.data1.bss.b.OSEG) }"
+            ]
+        );
+        let sections = ["a", "b"].map(|name| format!(".mcs51.data1.bss.{name}.OSEG")).into();
+        assert_eq!(
+            lines(Overlay::Shared(Span::new(0x48, 0x51), sections)),
+            [".overlay.0 { *(.mcs51.data1.bss.a.OSEG) }", ".overlay.1 { *(.mcs51.data1.bss.b.OSEG) }"]
+        );
+        assert_eq!(lines(Overlay::Apart), [""; 0]);
     }
 
     #[test]

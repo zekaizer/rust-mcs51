@@ -47,7 +47,8 @@ All objects must have the same memory model, small or large. A C function is `_n
 | `CSEG`, `HOME`, own areas in CODE | `.text.MODULE.AREA` | with the code of Rust |
 | `CONST` | `.mcs51.code.rodata.*` | with the code |
 | `GSINIT` | `.mcs51.start.init.*` | in the startup code, after memory is cleared and copied, before `main` |
-| `DSEG`, `OSEG`, own areas in internal RAM | `.mcs51.data1.bss.*` | internal RAM below 0x80 |
+| `DSEG`, own areas in internal RAM | `.mcs51.data1.bss.*` | internal RAM below 0x80 |
+| `OSEG` | `.mcs51.data1.bss.MODULE.OSEG.N` | the same, at one place for all objects if possible |
 | `ISEG` | `.mcs51.data2.bss.*` | internal RAM |
 | `BSEG` | `.mcs51.bit.bss.*` | bits of 0x20 to 0x2f. Sizes and addresses count bits |
 | `XSEG`, own areas in XDATA | `.mcs51.xdata.bss.*` | XDATA |
@@ -59,9 +60,34 @@ All objects must have the same memory model, small or large. A C function is `_n
 SDCC puts the vectors into the object with `main`. Each handler there becomes a section `.mcs51.vector.N`, like one of
 the compiler.
 
-`OSEG` has the parameters and locals of functions that do not call each other. `sdld` puts those of all objects at one
-place. Here they do not overlap, as nothing shows the linker that no handler and no other task gets in between. This
-takes more internal RAM.
+### OSEG
+
+SDCC puts the parameters and locals of a function that calls no other into `OSEG`, and `sdld` puts the `OSEG` of all
+objects at one place. This linker does so too if it is safe. If not, each object has bytes of its own. There is nothing
+between the two. The objects cannot share the bytes in these cases:
+
+- Two contexts can run functions of two objects at the same time (see Contexts).
+- A function overwrites what another one still needs. SDCC does not look into inline assembly, so a function that calls
+  others there has its variables in `OSEG` all the same. The linker follows the values through the machine code.
+- The linker does not know all calls: the depth of a stack is not known, or a handler lets others in before it ends.
+
+`prog.size` says what became of it:
+
+```
+OSEG: 21 bytes, which 3 objects share. Apart they would take 37
+```
+
+```
+OSEG: 37 bytes for 3 objects. They could share 21, but two contexts can run _one and _three at the same time
+  program: _main -> _one
+  interrupt 1: _timer -> _three
+```
+
+The second case is an error only if the internal RAM is too small, and then the message has the reason too. Compile one
+of the functions as `__reentrant` or with `#pragma nooverlay`, or protect it.
+
+The functions of one object share their bytes in the `.rel` file already, and the linker cannot change that. Inline
+assembly that calls a function of the same object needs `#pragma nooverlay`. The linker does not notice if it is missing.
 
 ## Internal RAM
 
@@ -90,8 +116,8 @@ What the linker cannot follow is an error that says where. `[stack] size` in the
 ## Contexts
 
 A function in C that is not `__reentrant` has its parameters after the first one, and locals, at fixed places. The link
-fails if a context (`docs/contexts.md`) can interrupt it there and runs it as well, or runs another function that has
-its own at the same place in `OSEG`:
+fails if a context (`docs/contexts.md`) can interrupt it there and runs it as well, or runs another function of the same
+object that has its own at the same place in `OSEG`:
 
 ```
 error: two contexts can run _add at the same time, but its parameters or locals have a fixed place

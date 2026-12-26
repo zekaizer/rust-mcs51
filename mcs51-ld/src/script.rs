@@ -19,6 +19,8 @@ pub const IRAM_DATA: &str = ".iram.data";
 pub const IRAM: &str = ".iram";
 /// Variables of one bit. Addresses and sizes count bits.
 pub const BITS: &str = ".bits";
+/// Bytes of internal RAM that objects share. Each object has a section at that place.
+pub const OVERLAY: &str = ".overlay";
 
 /// Patterns for the sections that the backend, the runtime library and other objects use.
 const CODE_SECTIONS: &str = "*(.mcs51.common .mcs51.common.* .text .text.* .rodata .rodata.* .mcs51.code.rodata \
@@ -124,7 +126,7 @@ fn numbered(section: &str, range: usize) -> String {
 
 /// False for a section that the script did not mention: the linker puts it anywhere.
 pub fn has_place_for(section: &str) -> bool {
-    [RESET, VECTOR, TEXT, DATA, BSS, LOCALS, IRAM, BITS].iter().any(|s| section.starts_with(s))
+    [RESET, VECTOR, TEXT, DATA, BSS, LOCALS, IRAM, BITS, OVERLAY].iter().any(|s| section.starts_with(s))
 }
 
 /// What the variables left of the last range of internal RAM. The stacks without a range in the profile are here.
@@ -134,6 +136,13 @@ pub fn room_for_stacks(profile: &Profile, elf: &Elf) -> Span {
     let names = [IRAM_DATA, IRAM].map(|s| numbered(s, ranges.len() - 1));
     let variables = elf.sections.iter().filter(|s| names.contains(&s.name));
     Span::new(variables.map(|s| s.address + s.size).max().unwrap_or(last.start), last.end)
+}
+
+/// The ranges of internal RAM for variables, with the bytes that these take there.
+pub fn taken(profile: &Profile, elf: &Elf) -> Vec<(Span, u32)> {
+    let size = |section: String| elf.sections.iter().filter(|s| s.name == section).map(|s| s.size).sum::<u32>();
+    let ranges = profile.iram_for_variables().into_iter().enumerate();
+    ranges.map(|(i, range)| (range, size(numbered(IRAM_DATA, i)) + size(numbered(IRAM, i)))).collect()
 }
 
 /// The place of the stack of `context`. `None` if only whoever starts the image knows it, or if another linker script

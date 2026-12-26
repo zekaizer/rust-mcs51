@@ -5,9 +5,10 @@ use std::collections::btree_map::Entry;
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 
 use super::search::Search;
-use super::trace::{Access, Callee, Frame, Trace};
+use super::sharing::Loss;
+use super::trace::{Access, Frame, Id, Trace};
 use crate::map::Names;
-use crate::sdcc::{Layout, Place, Variable};
+use crate::sdcc::{Layout, Place, Shared, Variable, short};
 
 /// Code that others can interrupt.
 pub struct Context {
@@ -25,6 +26,8 @@ pub struct Conflict {
     /// Indices of the contexts. For each one the instructions that lead there: a call, the first one of the function that
     /// it calls, a call in that function or in one that it jumps to, and so on. The last one uses the variable.
     pub sides: [(usize, Vec<u16>); 2],
+    /// The variable is among the bytes that objects share, so it can be that of another object.
+    is_shared: bool,
 }
 
 /// Everything that a search knows, for the questions below.
@@ -36,9 +39,6 @@ pub struct Contexts<'a> {
     /// The frames in which another task can go on.
     waiting: BTreeSet<Id>,
 }
-
-/// A frame: where its walk began, and its index there.
-type Id = (u16, usize);
 
 /// The frames that a context gets to, each with the call that leads there.
 type Reached = BTreeMap<Id, Option<(Id, u16)>>;
@@ -81,7 +81,7 @@ impl<'a> Contexts<'a> {
         loop {
             let waits = |(id, frame): &(Id, &Frame)| {
                 let is_switch = |at: &u16| search.records.switches.contains_key(at);
-                let mut callees = frame.calls.iter().map(|(_, callee)| target(*id, *callee));
+                let mut callees = frame.calls.iter().map(|(_, callee)| callee.id(*id));
                 frame.steps.keys().any(is_switch)
                     || callees.any(|callee| is_switch(&callee.0) || contexts.waiting.contains(&callee))
             };
@@ -93,8 +93,9 @@ impl<'a> Contexts<'a> {
         }
     }
 
-    /// What is wrong, in words. `nests` says that a handler can interrupt another one.
-    pub fn problems(&self, contexts: &[Context], nests: bool, names: &Names) -> Vec<String> {
+    /// What is wrong, in words. `nests` says that a handler can interrupt another one. The second value is the first
+    /// conflict that may be gone if the objects share no bytes.
+    pub fn problems(&self, contexts: &[Context], nests: bool, names: &Names) -> (Vec<String>, Option<String>) {
         let line = |chain: &[u16]| {
             let mut functions = chain.iter().map(|at| self.name(*at, names)).collect::<Vec<_>>();
             functions.dedup();
@@ -113,8 +114,8 @@ impl<'a> Contexts<'a> {
         }
 
         let mut known = BTreeSet::new();
-        let mut shared = Vec::new();
-        for Conflict { sides } in self.conflicts(contexts, nests) {
+        let (mut shared, mut avoidable) = (Vec::new(), None);
+        for Conflict { sides, is_shared } in self.conflicts(contexts, nests) {
             let chains = sides.each_ref().map(|(_, chain)| line(chain));
             let mut functions = chains.each_ref().map(|chain| chain[chain.len() - 1].clone());
             functions.sort_unstable();
@@ -122,18 +123,20 @@ impl<'a> Contexts<'a> {
                 continue;
             }
             let [a, b] = &functions;
-            let what = match a == b {
-                true => format!(
-                    "two contexts can run {a} at the same time, but its parameters or locals have a fixed place"
-                ),
-                false => format!(
-                    "two contexts can run {a} and {b} at the same time, but these have parameters or locals at the same place"
-                ),
+            let (what, but) = match a == b {
+                true => (a.clone(), "its parameters or locals have a fixed place"),
+                false => (format!("{a} and {b}"), "these have parameters or locals at the same place"),
             };
+            let what = format!("two contexts can run {what} at the same time");
             let sides = sides.iter().zip(&chains);
             let sides =
                 sides.map(|((index, _), chain)| format!("\n  {}: {}", contexts[*index].name, chain.join(" -> ")));
-            shared.push(what + &sides.collect::<String>());
+            let sides = sides.collect::<String>();
+            if is_shared {
+                avoidable.get_or_insert(what + &sides);
+                continue;
+            }
+            shared.push(format!("{what}, but {but}{sides}"));
             known.insert(functions);
         }
         if let Some(last) = shared.last_mut() {
@@ -141,7 +144,24 @@ impl<'a> Contexts<'a> {
                       protected in mcs51.toml";
         }
         problems.extend(shared);
-        problems
+        (problems, avoidable)
+    }
+
+    /// Why the objects cannot share the bytes, in words.
+    pub fn loss(&self, loss: Loss, shared: &Shared, names: &Names) -> String {
+        match loss {
+            Loss::Overwritten { reader, writer, objects } => {
+                let [needed, other] = objects.map(|object| &shared.objects[object].name);
+                format!(
+                    "{} writes to variables of {other}, over those of {needed} that {} still needs",
+                    self.name(writer, names),
+                    self.name(reader, names)
+                )
+            }
+            Loss::Unclear(at) => {
+                format!("nothing says whose variable {} uses at {at:#06x}", self.name(at, names))
+            }
+        }
     }
 
     /// The function with the instruction at `at`. An object of SDCC has no symbol for one that is `static`.
@@ -151,8 +171,7 @@ impl<'a> Contexts<'a> {
         let function = functions.filter(|function| (start..=at).contains(function)).max();
         match (function, self.layout.code(at)) {
             (Some(function), Some(code)) if function > start || name.starts_with('.') => {
-                let object = code.object.rsplit('/').next().unwrap_or_default();
-                format!("a static function in {object} ({function:#06x})")
+                format!("a static function in {} ({function:#06x})", short(&code.object))
             }
             _ => name.into(),
         }
@@ -163,6 +182,7 @@ impl<'a> Contexts<'a> {
     pub fn conflicts(&self, contexts: &[Context], nests: bool) -> Vec<Conflict> {
         let uses = |scope| contexts.iter().map(|context| self.uses(context.entry, scope)).collect::<Vec<_>>();
         let [any, interrupted, waiting] = [Scope::Any, Scope::Interrupted, Scope::Waiting].map(uses);
+        let bytes = self.layout.shared.as_ref().map(|shared| Variable::Overlay(shared.place.start as u16));
         let mut conflicts = Vec::new();
         for (first, one) in contexts.iter().enumerate() {
             for (second, other) in contexts.iter().enumerate().filter(|(second, _)| *second != first) {
@@ -189,7 +209,7 @@ impl<'a> Contexts<'a> {
                             (second, self.chain(&any[second].reached, other.frame, other.at)),
                         ];
                         sides.sort_unstable();
-                        Conflict { sides }
+                        Conflict { sides, is_shared: bytes == Some(*variable) }
                     }));
                 }
             }
@@ -251,7 +271,7 @@ impl<'a> Contexts<'a> {
             order.push(id);
             let steps = self.steps(id, leave_out);
             for (at, callee) in frame.calls.iter().filter(|(at, _)| steps.contains(at)) {
-                let callee = target(id, *callee);
+                let callee = callee.id(id);
                 let is_left_out = self.frame(callee).is_some_and(|frame| leave_out.contains(&frame.function));
                 if let Entry::Vacant(place) = reached.entry(callee)
                     && !is_left_out
@@ -327,14 +347,6 @@ fn arrives(frame: &Frame, uses: &[(u16, Access)]) -> bool {
     false
 }
 
-/// The frame that a call in the frame `caller` leads to.
-fn target(caller: Id, callee: Callee) -> Id {
-    match callee {
-        Callee::Function(entry) => (entry, 0),
-        Callee::Frame(index) => (caller.0, index),
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -362,21 +374,25 @@ mod tests {
         vec![Chunk { address: 0, bytes }]
     }
 
-    /// All code below 80 comes from C. `symbols` are those of the variables, `addresses` the places in CODE with the
+    /// All code below 80 comes from C. `symbols` are those of the variables, with `true` for a parameter, `addresses` the places in CODE with the
     /// address of the first one.
     fn layout(symbols: &[(u32, bool)], addresses: &[u32]) -> Layout {
         let part = |mark: &str, memory, size| Part {
+            section: String::new(),
             mark: mark.into(),
             memory,
             size,
             is_overlay: mark == "overlay",
             symbols: Vec::new(),
             variables: Vec::new(),
+            outside: Vec::new(),
         };
         let variables = addresses.iter().map(|at| (*at, 1, 0)).collect();
+        let name = |is_parameter: &bool| if *is_parameter { "_f_PARM_2" } else { "_x" }.to_string();
+        let symbols = symbols.iter().map(|(at, is_parameter)| (*at, name(is_parameter)));
         let parts = [
             Part { variables, ..part("code", Memory::Code, 0x80) },
-            Part { symbols: symbols.to_vec(), ..part("variables", Memory::Data, 8) },
+            Part { symbols: symbols.collect(), ..part("variables", Memory::Data, 8) },
             part("overlay", Memory::Data, 4),
         ];
         let mut layout = Layout::default();
@@ -521,7 +537,10 @@ mod tests {
             search.function(0x10).unwrap();
             let protected = BTreeSet::new();
             let conflicts = Contexts::new(search, &layout, &protected).conflicts(&contexts, false);
-            assert_eq!(conflicts, [Conflict { sides: [(0, vec![0x00, 0x20, 0x2c]), (1, vec![0x10, 0x20, 0x2c])] }]);
+            assert_eq!(
+                conflicts,
+                [Conflict { sides: [(0, vec![0x00, 0x20, 0x2c]), (1, vec![0x10, 0x20, 0x2c])], is_shared: false }]
+            );
         });
     }
 

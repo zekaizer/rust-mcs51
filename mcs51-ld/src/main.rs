@@ -28,8 +28,9 @@ use std::{env, fs};
 use elf::Elf;
 use map::Names;
 use profile::{Profile, Ram};
-use report::Usage;
-use sdcc::{FIXED_CODE, Layout, Objects, Places};
+use report::{Overlay, Usage};
+use script::Step;
+use sdcc::{FIXED_CODE, Layout, Objects, Places, Wish};
 use stack::{Context, Need};
 
 const PROFILE: &str = "mcs51.toml";
@@ -89,7 +90,7 @@ fn link(mut args: Vec<String>) -> Result<(), String> {
         lld
     };
     let outputs = run_linker(&mut profile, &origin, &output, &objects, command)
-        .and_then(|(elf, need)| finish(&profile, &elf, need, &output));
+        .and_then(|(elf, need, overlay)| finish(&profile, &elf, need, overlay, &output));
     if outputs.is_err() && output.exists() {
         // An ELF file that breaks a rule of the profile must not be taken for a good one.
         fs::remove_file(&output).map_err(|e| format!("{}: {e}", output.display()))?;
@@ -100,19 +101,23 @@ fn link(mut args: Vec<String>) -> Result<(), String> {
 }
 
 /// Runs `ld.lld`, which `command` makes, until the linker script fits the program. Only the linked program shows which
-/// steps of the startup code have something to do, which tasks there are and how much stack each of them needs, and which
-/// bytes its `objects` reserve in `profile`.
+/// steps of the startup code have something to do, which tasks there are and how much stack each of them needs, which
+/// bytes its `objects` reserve in `profile`, and whether they can share some.
 fn run_linker(
     profile: &mut Profile,
     origin: &str,
     output: &Path,
     objects: &Objects,
     command: impl Fn(&Profile) -> Command,
-) -> Result<(Elf, Need), String> {
+) -> Result<(Elf, Need, Overlay), String> {
     let (given, mut places) = (profile.clone(), Places::default());
     let mut startup = script::startup(profile);
     let mut tasks = BTreeMap::new();
     let mut is_first = true;
+    // The program that says what `places` has to have.
+    let mut linked = None;
+    // Objects share bytes until there is a reason against it, or no place is left.
+    let (mut wish, mut reason) = (Wish { place: Some(0), taken: Vec::new() }, None);
     loop {
         write(&output.with_extension("ld"), script::generate(profile, origin, &startup, &tasks, objects, &places))?;
         let mut lld = command(profile);
@@ -124,30 +129,61 @@ fn run_linker(
         let result = lld.output().map_err(|e| format!("{}: {e}", lld.get_program().display()))?;
         let messages = String::from_utf8_lossy(&result.stderr);
         if !result.status.success() {
+            let lacks_room = messages.contains("region 'IRAM") || messages.contains("internal RAM");
+            if let Some(elf) = linked.as_ref().filter(|_| lacks_room && places.shared().is_some()) {
+                wish.place = wish.place.map(|place| place + 1);
+                places = objects.places(elf, &given, &wish)?;
+                startup = reserve(profile, &places);
+                continue;
+            }
             eprint!("{messages}");
-            return Err(what_does_not_fit(&messages, &output.with_extension("map"))
-                .unwrap_or_else(|| format!("ld.lld failed ({})", result.status)));
+            let problem = what_does_not_fit(&messages, &output.with_extension("map"))
+                .unwrap_or_else(|| format!("ld.lld failed ({})", result.status));
+            let note = match &linked {
+                Some(elf) if lacks_room => Overlay::of(elf, objects, &places, reason)?.note(),
+                _ => String::new(),
+            };
+            return Err(problem + &note);
         }
         let elf = Elf::parse(&read(output)?).ok_or("ld.lld wrote a file that is not a 32-bit ELF file")?;
         objects.check(&elf, &given)?;
-        let needed = objects.places(&elf, &given)?;
+        if linked.is_none() {
+            wish.taken = script::taken(profile, &elf);
+        }
+        let needed = objects.places(&elf, &given, &wish)?;
         if needed != places {
             places = needed;
-            profile.reserved = places.reserved.clone();
-            startup = script::startup(profile);
+            startup = reserve(profile, &places);
+            linked = Some(elf);
             continue;
         }
-        let need = Need::of(&elf, &names(output)?, profile, &objects.layout(&elf)?)?;
+        let mut need = Need::of(&elf, &names(output)?, profile, &objects.layout(&elf, &places)?)?;
 
         let all = startup.len();
         startup.retain(|step| step.is_needed(&elf));
         let misses_symbols = is_first && messages.contains("undefined symbol: ");
         is_first = false;
-        if !grow_stacks(&mut tasks, &need, &elf, profile)? && startup.len() == all && !misses_symbols {
-            eprint!("{messages}");
-            return Ok((elf, need));
+        let overlay = Overlay::of(&elf, objects, &places, reason.clone())?;
+        let has_grown = grow_stacks(&mut tasks, &need, &elf, profile).map_err(|problem| problem + &overlay.note())?;
+        if has_grown || startup.len() != all || misses_symbols {
+            continue;
         }
+        if places.shared().is_some() && need.unshared.is_some() {
+            (wish.place, reason) = (None, need.unshared.take());
+            places = objects.places(&elf, &given, &wish)?;
+            startup = reserve(profile, &places);
+            linked = Some(elf);
+            continue;
+        }
+        eprint!("{messages}");
+        return Ok((elf, need, overlay));
     }
+}
+
+/// Keeps the variables away from the `places`, and gives the steps of the startup code for what is left.
+fn reserve(profile: &mut Profile, places: &Places) -> Vec<Step> {
+    profile.reserved = places.reserved.clone();
+    script::startup(profile)
 }
 
 /// Gives the stack of each task the bytes that it needs in this program, or those of the profile. False if it has them
@@ -221,12 +257,12 @@ fn what_does_not_fit(messages: &str, map: &Path) -> Option<String> {
 }
 
 /// Checks the linked program and writes the files made from it.
-fn finish(profile: &Profile, elf: &Elf, need: Need, output: &Path) -> Result<(), String> {
+fn finish(profile: &Profile, elf: &Elf, need: Need, overlay: Overlay, output: &Path) -> Result<(), String> {
     if let Some(s) = elf.sections.iter().find(|s| !script::has_place_for(&s.name)) {
         return Err(format!("the profile gives no place to the section {} ({} bytes)", s.name, s.size));
     }
     let mut problems = need.conflicts.clone();
-    let usage = Usage::of(elf, profile, need);
+    let usage = Usage::of(elf, profile, need, overlay);
     problems.extend(usage.over_budget(profile).into_iter().chain(usage.stack_problems(profile)));
     if !problems.is_empty() {
         return Err(problems.join("\nerror: "));

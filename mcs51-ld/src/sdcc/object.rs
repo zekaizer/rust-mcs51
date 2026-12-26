@@ -38,16 +38,27 @@ pub struct Facts {
 /// What the file says about the variables in a section and in its code.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Part {
+    /// The name of the section.
+    pub section: String,
     /// The symbol at its beginning.
     pub mark: String,
     pub memory: Memory,
     pub size: u32,
     /// Functions that do not call each other have their parameters and locals at the same places.
     pub is_overlay: bool,
-    /// The places of the symbols that other objects can use, and whether each is the parameter of a function.
-    pub symbols: Vec<(u32, bool)>,
+    /// The symbols that other objects can use.
+    pub symbols: Vec<(u32, String)>,
     /// Where the address of a variable of this object is, or a half of it: the part with the variable, and its place there.
     pub variables: Vec<(u32, usize, u32)>,
+    /// The same for a symbol of another object.
+    pub outside: Vec<(u32, String)>,
+}
+
+impl Part {
+    /// Parameters and locals of functions that call no others, says the compiler. Those of all objects can be at one place.
+    pub fn is_shared(&self) -> bool {
+        self.is_overlay && self.memory == Memory::Data
+    }
 }
 
 /// Symbols for the shared byte: its address, and that of its first bit.
@@ -185,8 +196,10 @@ impl Converter<'_> {
                 Ok(bank @ 0..=3) if area.size <= 8 => self.facts.banks.push(bank),
                 _ => return unsupported("this is no register bank of an 8051"),
             },
-            // Without the call graph of the C code, those of other objects cannot be at the same place.
-            (Memory::Data, "OSEG") => self.ram(index, section(".mcs51.data1.bss")),
+            // The linker script tells those of the objects apart, and names of modules can be the same.
+            (Memory::Data, "OSEG") => {
+                self.ram(index, format!("{}.{}", section(".mcs51.data1.bss"), self.number));
+            }
             _ if area.overlay => return unsupported("it shares its place with the same area of other objects"),
             (Memory::Data, "ISEG") => self.ram(index, section(".mcs51.data2.bss")),
             (Memory::Data, _) => self.ram(index, section(".mcs51.data1.bss")),
@@ -369,15 +382,20 @@ impl Converter<'_> {
         let symbols = self.module.symbols.iter().filter(|s| !is_debug(s)).filter_map(|s| match s.place {
             Place::Area(area, address) => {
                 let (_, at) = self.find(area, address).filter(|(section, _)| *section == index)?;
-                Some((at, is_parameter(&s.name)))
+                Some((at, s.name.clone()))
             }
             _ => None,
         });
+        let mut outside = Vec::new();
         let variables = self.relocations(piece).flat_map(|relocation| {
             let (area, offset) = match relocation.target {
                 Target::Area(area) => (area, 0),
-                Target::Symbol(symbol) => match self.module.symbols[symbol].place {
-                    Place::Area(area, offset) => (area, offset as i32),
+                Target::Symbol(symbol) => match &self.module.symbols[symbol] {
+                    Symbol { place: Place::Area(area, offset), .. } => (*area, *offset as i32),
+                    Symbol { place: Place::Outside, name, .. } => {
+                        outside.push((relocation.offset - piece.range.start, name.clone()));
+                        return None;
+                    }
                     _ => return None,
                 },
             };
@@ -386,12 +404,14 @@ impl Converter<'_> {
             is_ram.then_some((relocation.offset - piece.range.start, section, at))
         });
         Part {
+            section: piece.name.clone(),
             mark: self.mark(index),
             memory: area.memory,
             size: piece.range.end - piece.range.start,
             is_overlay: area.overlay,
             symbols: symbols.collect(),
             variables: variables.collect(),
+            outside,
         }
     }
 
@@ -507,11 +527,6 @@ impl Converter<'_> {
     }
 }
 
-/// SDCC calls the parameters of `f` after the first one `_f_PARM_2` and so on.
-fn is_parameter(symbol: &str) -> bool {
-    symbol.rsplit_once("_PARM_").is_some_and(|(_, number)| number.parse::<u8>().is_ok())
-}
-
 /// `sdcc --debug` describes the source in symbols such as `G$main$0$0`. No name in C has this character.
 fn is_debug(symbol: &Symbol) -> bool {
     symbol.name.contains('$')
@@ -557,7 +572,7 @@ mod tests {
     fn each_area_has_its_section() {
         let areas = [
             ("DSEG", "0", ".mcs51.data1.bss.a_b.DSEG"),
-            ("OSEG", "4", ".mcs51.data1.bss.a_b.OSEG"),
+            ("OSEG", "4", ".mcs51.data1.bss.a_b.OSEG.7"),
             ("ISEG", "0", ".mcs51.data2.bss.a_b.ISEG"),
             ("BSEG", "80", ".mcs51.bit.bss.a_b.BSEG"),
             ("XSEG", "40", ".mcs51.xdata.bss.a_b.XSEG"),
