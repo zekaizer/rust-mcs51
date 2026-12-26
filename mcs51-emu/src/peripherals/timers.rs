@@ -1,4 +1,4 @@
-use super::{MACHINE_CYCLE, divide, falls};
+use super::{MACHINE_CYCLE, divide, falls, in_power_down};
 use crate::{Bit, Bus, Device, pins, sfr};
 
 /// Bits of `TCON` for timer 0. Those for timer 1 are two places higher.
@@ -149,6 +149,9 @@ impl Device for Timers {
     }
 
     fn interrupts(&self, bus: &Bus) -> u32 {
+        if in_power_down(bus) {
+            return 0;
+        }
         let flag = |timer: usize| u32::from(bus.sfr[self.config.control] & OVERFLOW << (2 * timer) != 0);
         flag(0) << self.config.interrupts[0] | flag(1) << self.config.interrupts[1]
     }

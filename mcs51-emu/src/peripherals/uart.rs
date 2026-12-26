@@ -1,6 +1,6 @@
 use std::collections::VecDeque;
 
-use super::{MACHINE_CYCLE, STATE, divide};
+use super::{MACHINE_CYCLE, STATE, divide, in_power_down};
 use crate::{Bit, Bus, Device, pins, sfr};
 
 /// Bits of `SCON`.
@@ -26,14 +26,16 @@ const BIT: u32 = 16;
 /// let config = Config { oscillator_hz: 11_059_200, ..Config::default() };
 /// let mut machine = Machine::new(config, (Timers::default(), Uart::default()));
 /// machine.load(&Image::from_binary(0, &[
-///     0x75, 0x98, 0x50, //       mov SCON, #0x50 ; mode 1, receiver on
+///     0x75, 0x98, 0x52, //       mov SCON, #0x52 ; mode 1, receiver on, ready to send
 ///     0x75, 0x89, 0x20, //       mov TMOD, #0x20
 ///     0x75, 0x8d, 0xfd, //       mov TH1, #0xfd ; 9600 baud
 ///     0xd2, 0x8e, //             setb TR1
 ///     0x30, 0x98, 0xfd, // next: jnb RI, .
 ///     0xc2, 0x98, //             clr RI
+///     0x30, 0x99, 0xfd, //       jnb TI, .
+///     0xc2, 0x99, //             clr TI
 ///     0x85, 0x99, 0x99, //       mov SBUF, SBUF
-///     0x80, 0xf6, //             sjmp next
+///     0x80, 0xf1, //             sjmp next
 /// ]));
 ///
 /// machine.device.1.receive("hello");
@@ -284,7 +286,8 @@ impl Device for Uart {
     }
 
     fn interrupts(&self, bus: &Bus) -> u32 {
-        u32::from(bus.sfr[self.config.control] & (SENT | RECEIVED) != 0) << self.config.interrupt
+        let requests = bus.sfr[self.config.control] & (SENT | RECEIVED) != 0 && !in_power_down(bus);
+        u32::from(requests) << self.config.interrupt
     }
 }
 

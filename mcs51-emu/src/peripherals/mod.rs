@@ -1,16 +1,139 @@
 //! The peripherals of the 8051 and the 8052.
+//!
+//! [`Standard8052`] has them all, and a chip adds its own parts to it as a pair: `(Standard8052::default(), Radio::new())`.
+//!
+//! # Parts of a chip
+//!
+//! Each part is a [`Device`](crate::Device) that works alone. Its `Config` says where it is in the chip: the addresses of
+//! its registers, its pins, the number of its interrupt. The default is the place in the 8052, so a chip that has one
+//! twice names only what is different.
+//!
+//! No part knows another one. What they share is on the [`Bus`]:
+//!
+//! - [`Bus::sfr`]: the registers. `TCON` serves the timers and the external interrupts, `T2CON` timer 2 and the serial
+//!   port.
+//! - [`Bus::pins`]: the levels on the pins. [`Ports`] puts out what the program writes, a test or a model of something
+//!   outside pulls pins low, and the timers and external interrupts watch them.
+//! - [`Bus::overflows`]: how often each timer has overflowed. The serial port divides it to its baud rate.
+//!
+//! So a chip that has something else in the place of one part leaves that part out and puts its own there. This one has a
+//! baud rate generator instead of timer 1:
+//!
+//! ```
+//! use mcs51_emu::peripherals::{Ports, Uart};
+//! use mcs51_emu::{Bus, Config, Device, Image, Machine};
+//! use std::time::Duration;
+//!
+//! /// Overflows every `256 - BRL` clocks.
+//! #[derive(Default)]
+//! struct BaudRateGenerator {
+//!     count: u32,
+//! }
+//!
+//! const BRL: u8 = 0x9a;
+//!
+//! impl Device for BaudRateGenerator {
+//!     fn advance(&mut self, clocks: u32, bus: &mut Bus) {
+//!         let period = 256 - u32::from(bus.sfr[BRL]);
+//!         self.count += clocks;
+//!         bus.overflows[1] = self.count / period;
+//!         self.count %= period;
+//!     }
+//! }
+//!
+//! // The generator stands before the serial port, which uses the overflows of the same moment.
+//! let chip = (Ports::default(), (BaudRateGenerator::default(), Uart::default()));
+//! let mut machine = Machine::new(Config::default(), chip);
+//! machine.load(&Image::from_binary(0, &[
+//!     0x75, 0x9a, 0xd9, // mov BRL, #0xd9 ; 12 MHz / 39 / 32 = 9615 baud
+//!     0x75, 0x98, 0x40, // mov SCON, #0x40
+//!     0x75, 0x99, 0x41, // mov SBUF, #'A'
+//!     0x80, 0xfe, //       sjmp .
+//! ]));
+//! machine.run_for(Duration::from_millis(2))?;
+//!
+//! let (_ports, (_generator, uart)) = &machine.device;
+//! assert_eq!(uart.sent(), b"A");
+//! # Ok::<(), mcs51_emu::Fault>(())
+//! ```
+//!
+//! # Names for the parts
+//!
+//! Pairs are enough for a few parts. A struct gives them names, so that a test can say `machine.device.radio`. It passes
+//! each call on to its parts, which is short with a pair of references:
+//!
+//! ```
+//! use mcs51_emu::peripherals::Standard8052;
+//! use mcs51_emu::{Bus, Config, Device, Machine};
+//!
+//! # #[derive(Default)]
+//! # struct Radio;
+//! # impl Device for Radio {}
+//! #[derive(Default)]
+//! struct Chip {
+//!     standard: Standard8052,
+//!     radio: Radio,
+//! }
+//!
+//! impl Chip {
+//!     fn parts(&mut self) -> impl Device {
+//!         (&mut self.standard, &mut self.radio)
+//!     }
+//! }
+//!
+//! impl Device for Chip {
+//!     fn reset(&mut self, bus: &mut Bus) {
+//!         self.parts().reset(bus);
+//!     }
+//!
+//!     fn read_xdata(&mut self, address: u16, bus: &mut Bus) -> Option<u8> {
+//!         self.parts().read_xdata(address, bus)
+//!     }
+//!
+//!     fn write_xdata(&mut self, address: u16, value: u8, bus: &mut Bus) -> bool {
+//!         self.parts().write_xdata(address, value, bus)
+//!     }
+//!
+//!     fn read_sfr(&mut self, address: u8, latch: bool, bus: &mut Bus) -> Option<u8> {
+//!         self.parts().read_sfr(address, latch, bus)
+//!     }
+//!
+//!     fn write_sfr(&mut self, address: u8, value: u8, bus: &mut Bus) -> bool {
+//!         self.parts().write_sfr(address, value, bus)
+//!     }
+//!
+//!     fn advance(&mut self, clocks: u32, bus: &mut Bus) {
+//!         self.parts().advance(clocks, bus);
+//!     }
+//!
+//!     fn interrupts(&self, bus: &Bus) -> u32 {
+//!         self.standard.interrupts(bus) | self.radio.interrupts(bus)
+//!     }
+//!
+//!     fn enter_interrupt(&mut self, number: u8, bus: &mut Bus) {
+//!         self.parts().enter_interrupt(number, bus);
+//!     }
+//! }
+//!
+//! let machine = Machine::new(Config::default(), Chip::default());
+//! assert_eq!(machine.device.standard.uart.sent(), b"");
+//! ```
 
 mod external_interrupt;
 mod ports;
+mod standard;
 mod timer2;
 mod timers;
 mod uart;
 
 pub use external_interrupt::{ExternalInterrupt, ExternalInterruptConfig};
 pub use ports::Ports;
+pub use standard::Standard8052;
 pub use timer2::{Timer2, Timer2Config};
 pub use timers::{Timers, TimersConfig};
 pub use uart::{Uart, UartConfig};
+
+use crate::{Bus, sfr};
 
 /// Clocks of the oscillator in a machine cycle and in a state, for the parts that count them. The timers of many chips
 /// keep to these even if the processor is faster.
@@ -27,6 +150,11 @@ fn divide(rest: &mut u32, by: u32, pulses: u32) -> u32 {
 /// Takes a sample of a pin. True if the pin was high in the sample before, which `sampled` holds, and is low now.
 fn falls(sampled: &mut bool, level: bool) -> bool {
     std::mem::replace(sampled, level) && !level
+}
+
+/// Whether the oscillator stands still. A part that needs it asks for no interrupt then, as that would wake the processor.
+fn in_power_down(bus: &Bus) -> bool {
+    bus.sfr[sfr::PCON] & 0x02 != 0
 }
 
 /// Plays the processor and lets time pass, for a device alone.

@@ -1,4 +1,4 @@
-use super::{MACHINE_CYCLE, STATE, divide, falls};
+use super::{MACHINE_CYCLE, STATE, divide, falls, in_power_down};
 use crate::{Bit, Bus, Device, pins, sfr};
 
 /// Bits of `T2CON`.
@@ -138,7 +138,8 @@ impl Device for Timer2 {
     }
 
     fn interrupts(&self, bus: &Bus) -> u32 {
-        u32::from(bus.sfr[self.config.control] & (OVERFLOW | TRIGGERED) != 0) << self.config.interrupt
+        let requests = bus.sfr[self.config.control] & (OVERFLOW | TRIGGERED) != 0 && !in_power_down(bus);
+        u32::from(requests) << self.config.interrupt
     }
 }
 

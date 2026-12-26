@@ -1,8 +1,5 @@
-use super::falls;
+use super::{falls, in_power_down};
 use crate::{Bit, Bus, Device, pins, sfr};
-
-/// The bit PD of PCON.
-const POWER_DOWN: u8 = 0x02;
 
 /// An interrupt that a pin requests, by its low level or by its falling edge.
 ///
@@ -85,9 +82,13 @@ impl Device for ExternalInterrupt {
     }
 
     fn interrupts(&self, bus: &Bus) -> u32 {
-        let power_down = bus.sfr[sfr::PCON] & POWER_DOWN != 0;
-        let low_level = !bus.sfr.bit(self.config.edge) && !bus.pins.level(self.config.pin);
-        u32::from(bus.sfr.bit(self.config.request) || power_down && low_level) << self.config.interrupt
+        let requests = if in_power_down(bus) {
+            // Nothing samples the pin there, but a low level gets through.
+            !bus.sfr.bit(self.config.edge) && !bus.pins.level(self.config.pin)
+        } else {
+            bus.sfr.bit(self.config.request)
+        };
+        u32::from(requests) << self.config.interrupt
     }
 
     fn enter_interrupt(&mut self, number: u8, bus: &mut Bus) {
@@ -172,7 +173,6 @@ mod tests {
         }
     }
 
-    /// Nothing samples the pin in power-down, but a low level gets through.
     #[test]
     fn a_low_level_ends_power_down() {
         for (mut machine, number, pin, _, edge) in both() {
