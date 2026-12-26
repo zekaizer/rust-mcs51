@@ -149,7 +149,7 @@ pub struct Search<'a> {
     pub sets_priority: Option<u16>,
     /// A switch goes where nothing can follow it.
     pub has_lost_switch: bool,
-    /// The variables of C. `None` if nobody asks who uses them.
+    /// The variables of C. `None` if nobody asks what contexts do to each other.
     pub layout: Option<&'a Layout>,
     /// What the walks went through, by where they began. A walk without an answer has a part of it.
     pub traces: HashMap<u16, Trace>,
@@ -561,7 +561,8 @@ impl Walk {
             return Err(Unknown { why: Why::Recursion, at, path: path.split_off(first) });
         }
 
-        let is_address = search.layout.is_some() && search.machine.goes_over(state.pc, function);
+        let has_c = search.layout.is_some_and(|layout| !layout.is_empty());
+        let is_address = has_c && search.machine.goes_over(state.pc, function);
         if !self.is_detailed && !is_address {
             match search.summary(function) {
                 Ok(known) if known.detour.is_none() => {

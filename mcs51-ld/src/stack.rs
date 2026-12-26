@@ -120,7 +120,8 @@ impl Need {
         let search = |detours| {
             let mut search = Search::new(machine, elf.entry, &records);
             search.detours = detours;
-            search.layout = Some(layout).filter(|layout| !layout.is_empty());
+            // Without either nothing can go wrong between contexts.
+            search.layout = Some(layout).filter(|layout| !layout.is_empty() || !records.switches.is_empty());
             search
         };
         let mut finder = search(BTreeSet::new());
@@ -599,6 +600,23 @@ mod tests {
             "    4  interrupt tick\n        2  the entry outside of the image, without what it saves\n        2  \
              app::tick\n"
         ));
+    }
+
+    #[test]
+    fn a_handler_must_not_switch() {
+        // At 11 a handler, which calls the function at 15. That one jumps to the switch.
+        let f = [0x22, 0x12, 0x00, 0x15, 0x32, 0x02, 0x00, 0x50];
+        let conflicts = |profile: &str, handlers: &[_], records: &[_]| {
+            need_on(profile, &f, handlers, &[&TASK[..], records].concat()).conflicts
+        };
+        let none = <[&str; 0]>::default();
+        assert_eq!(conflicts("", &[(1, 0x20)], &[]), none);
+        for profile in ["", "[interrupts]\nprotected = ['app::f', 'swap']"] {
+            let [problem] = &conflicts(profile, &[(1, 0x11), (2, 0x20)], &[])[..] else { panic!() };
+            assert!(problem.starts_with("interrupt 1 switches to another task: app::f -> swap\n"), "{problem}");
+        }
+        let [problem] = &conflicts("", &[], &[(0x11, "interrupt rx")])[..] else { panic!() };
+        assert!(problem.starts_with("interrupt rx switches to another task: "), "{problem}");
     }
 
     #[test]

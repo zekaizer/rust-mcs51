@@ -1,5 +1,5 @@
 //! Finds functions of C that two contexts can run at the same time although their parameters or locals have fixed
-//! places, and handlers in C that get to Rust.
+//! places, handlers in C that get to Rust, and handlers that switch to another task.
 
 use std::collections::btree_map::Entry;
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
@@ -36,6 +36,7 @@ pub struct Contexts<'a> {
     layout: &'a Layout,
     /// The functions that no other context can interrupt.
     protected: &'a BTreeSet<u16>,
+    switches: &'a HashMap<u16, u8>,
     /// The frames in which another task can go on.
     waiting: BTreeSet<Id>,
 }
@@ -70,7 +71,8 @@ enum Scope {
 
 impl<'a> Contexts<'a> {
     pub fn new(search: &'a Search, layout: &'a Layout, protected: &'a BTreeSet<u16>) -> Contexts<'a> {
-        let mut contexts = Contexts { traces: &search.traces, layout, protected, waiting: BTreeSet::new() };
+        let switches = &search.records.switches;
+        let mut contexts = Contexts { traces: &search.traces, layout, protected, switches, waiting: BTreeSet::new() };
         let frames = || {
             let frames = |(entry, trace): (&u16, &'a Trace)| {
                 let entry = *entry;
@@ -80,7 +82,7 @@ impl<'a> Contexts<'a> {
         };
         loop {
             let waits = |(id, frame): &(Id, &Frame)| {
-                let is_switch = |at: &u16| search.records.switches.contains_key(at);
+                let is_switch = |at: &u16| switches.contains_key(at);
                 let mut callees = frame.calls.iter().map(|(_, callee)| callee.id(*id));
                 frame.steps.keys().any(is_switch)
                     || callees.any(|callee| is_switch(&callee.0) || contexts.waiting.contains(&callee))
@@ -103,6 +105,15 @@ impl<'a> Contexts<'a> {
         };
         let mut problems = Vec::new();
         for context in contexts.iter().filter(|context| context.is_handler) {
+            if let Some(way) = self.way_to_switch(context.entry) {
+                problems.push(format!(
+                    "{} switches to another task: {}\n\
+                     A handler runs on the stack of what it interrupts, and must return to it. Set a variable that a task \
+                     looks at",
+                    context.name,
+                    line(&way).join(" -> ")
+                ));
+            }
             if let Some(way) = self.way_to_rust(context.entry) {
                 problems.push(format!(
                     "the handler of {} is in C and gets to Rust, whose registers it does not save: {}\n\
@@ -230,6 +241,15 @@ impl<'a> Contexts<'a> {
         }
         order.iter().find_map(|id| {
             let at = *self.steps(*id, &BTreeSet::new()).iter().find(|at| is_rust(at) && **at != entry)?;
+            Some(self.chain(&reached, *id, at))
+        })
+    }
+
+    /// Where the handler at `entry` gets to a switch. The instructions are as in [`Conflict`].
+    fn way_to_switch(&self, entry: u16) -> Option<Vec<u16>> {
+        let (reached, order) = self.reach(entry, &BTreeSet::new());
+        order.iter().find_map(|id| {
+            let at = *self.frame(*id)?.steps.keys().find(|at| self.switches.contains_key(at))?;
             Some(self.chain(&reached, *id, at))
         })
     }
@@ -374,8 +394,8 @@ mod tests {
         vec![Chunk { address: 0, bytes }]
     }
 
-    /// All code below 80 comes from C. `symbols` are those of the variables, with `true` for a parameter, `addresses` the places in CODE with the
-    /// address of the first one.
+    /// All code below 80 comes from C. `symbols` are those of the variables, with `true` for a parameter, `addresses` the
+    /// places in CODE with the address of the first one.
     fn layout(symbols: &[(u32, bool)], addresses: &[u32]) -> Layout {
         let part = |mark: &str, memory, size| Part {
             section: String::new(),

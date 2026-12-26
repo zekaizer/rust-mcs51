@@ -41,6 +41,9 @@ change is lost. A new task begins with that value as well.
 The compiler takes a call for a point where other tasks run if it is this one, or if it goes to a function that is
 neither in the program nor in the runtime library. At every other point only interrupts can come.
 
+A handler must not switch, as it runs on the stack of what it interrupts: the link fails if one gets to a function with
+the record `switch N`, and `[interrupts] protected` does not change this.
+
 ## Functions in C
 
 Those of SDCC can have parameters and locals at fixed places. The link fails if two contexts can use the same ones at the

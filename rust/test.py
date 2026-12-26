@@ -462,6 +462,17 @@ class Tasks(unittest.TestCase):
             }''').build()
         self.assertEqual(simulate_symbol(folder / 'app.hex', 'OUT', 2), bytes([5 + 5 + 6, 1 + 4 + 3]))
 
+    def test_a_handler_must_not_switch(self):
+        source = self.SOURCE.replace('#[mcs51::entry]', '''
+            #[inline(never)]
+            fn poll() { unsafe { core::mem::zeroed::<Task<blink>>().switch() } }
+            #[mcs51::interrupt(TIMER0)]
+            fn tick() { if COUNT.read() == 1 { poll() } }
+            #[mcs51::entry]''')
+        for profile in ['', '[interrupts]\nprotected = ["app::poll", "app::tick", "__mcs51_task_swap"]\n']:
+            message = Crate.project(self, source, profile).rejected()
+            self.assertRegex(message, r'interrupt 1 switches to another task: .*\bpoll -> __mcs51_task_swap\n')
+
     # Main and three tasks. `turn` waits, two calls deep in `pause`, and `brief` does not wait. The handler comes again
     # after every instruction, and calls `mix` as the others do. All of these have locals.
     THREE = '''
