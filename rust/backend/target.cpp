@@ -63,6 +63,20 @@ public:
   }
 };
 
+// The functions of `rt/mcs51/intrinsics.ll` put arguments into instructions, which works only with constants. This
+// optimizer sees declarations. It would make one call out of the arms of `match n { 0 => P1.read(), _ => P2.read() }`,
+// with an address that the program computes. Every call has to be there when linking.
+struct KeepCallsPass : PassInfoMixin<KeepCallsPass> {
+  static bool isRequired() { return true; }
+
+  PreservedAnalyses run(Module &M, ModuleAnalysisManager &) {
+    for (Function &F : M)
+      if (F.getName().starts_with("__mcs51_"))
+        F.addFnAttr(Attribute::NoMerge);
+    return PreservedAnalyses::none();
+  }
+};
+
 class MCS51TargetMachine final : public TargetMachine {
 public:
   MCS51TargetMachine(const Target &T, const Triple &TT, StringRef CPU, StringRef FS, const TargetOptions &Options,
@@ -76,10 +90,11 @@ public:
     return TargetTransformInfo(std::make_unique<MCS51Costs>(F));
   }
 
-  // Without this pass, a write to byte 300 of a local goes to byte 44. The header, from our LLVM, says why.
+  // Without MCS51PlainLocalsPass, a write to byte 300 of a local goes to byte 44. The header, from our LLVM, says why.
   void registerPassBuilderCallbacks(PassBuilder &PB) override {
     PB.registerPipelineStartEPCallback([](ModulePassManager &MPM, OptimizationLevel) {
       MPM.addPass(createModuleToFunctionPassAdaptor(MCS51PlainLocalsPass()));
+      MPM.addPass(KeepCallsPass());
     });
   }
 };
