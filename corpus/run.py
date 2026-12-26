@@ -168,17 +168,17 @@ def simulate(work, timeout=20):
             (xram if len(m[1]) == 4 else iram)[int(m[1], 16) + k] = int(byte, 16)
     sp = re.search(r'(?m)^0x81 SP:.* 0x([0-9a-f]{2}) ', log)
     top = re.search(r'Most value of stack pointer= 0x([0-9a-f]+)', log)
-    if not (sp and top and re.search(r'(?m)^Stop at .*Breakpoint', log)):
+    top = int(top[1], 16) if top else 0
+    if top >= 0xff:  # the program goes on with whatever it wrote over
+        return Outcome(b'', rom, top - start + 1, 'stack reaches the end of internal RAM')
+    if not (sp and re.search(r'(?m)^Stop at .*Breakpoint', log)):
         return Outcome(b'', rom, 0, 'does not reach halt')
-    top = int(top[1], 16)
     result = Outcome(bytes(xram[0x7c00 + k] for k in range(256)), rom, top - start + 1)
     lost = [f'R{k}' for k in range(2, 8) if iram[k] != k | 0x50]
     lost += [f'0x{k:02x}' for k in range(0x38, 0x48) if iram[k] != k | 0x80]
     if int(sp[1], 16) != start - 1:
         lost.append('SP')
-    if top >= 0xff:
-        result.problem = 'stack reaches the end of internal RAM'
-    elif lost:
+    if lost:
         result.problem = 'changed for the caller: ' + ' '.join(lost)
     elif bytes(xram[0x7d00 + k] for k in range(16)) != INPUT:
         result.problem = 'wrote to its input'
