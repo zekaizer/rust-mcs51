@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Compiles the cases of the corpus for the 8051, runs them in ucsim and compares what they write.
 
-usage: run.py [-j N] [-O LEVELS] [-k WORK_DIR] [FILE or DIR]...     default: every file of corpus/cases
+usage: run.py [-j N] [-O LEVELS] [-k WORK_DIR] [--interrupts] [FILE or DIR]...     default: every file of corpus/cases
 
 A case is a .ll, .c or .rs file that defines `run_tests` and says in comments what to expect:
     RUN: ARGS => 05 7f        these bytes at XDATA 0x7C00 when the program halts
@@ -83,13 +83,16 @@ def retarget(ir):
     return re.sub(r' "target-(?:cpu|features)"="[^"]*"', '', ir)
 
 
-def build(source, work, level, args=()):
+def build(source, work, level, args=(), interrupts=False):
     """Builds the image work/t.elf and work/t.ihx from a .ll, .c or .rs file."""
     work.mkdir(parents=True, exist_ok=True)
     script = HERE / 'support/xdata.ld'
     crt0 = work / 'crt0.o'
     tool([BIN / 'llvm-mc', '-triple=mcs51', '-filetype=obj', HERE / 'support/crt0.s', '-o', crt0], work)
     link = ['-T', script, '--gc-sections', '-Map=t.map']
+    if interrupts:
+        tool([BIN / 'llc', '-O2', '-filetype=obj', HERE / 'support/interrupts.ll', '-o', 'interrupts.o'], work)
+        link += ['--wrap=run_tests', work / 'interrupts.o']
     if source.suffix == '.rs':
         tool([BIN / 'llvm-as', HERE / 'support/io.ll', '-o', 'io.bc'], work)
         env = {**os.environ, 'RUSTC_BOOTSTRAP': '1', 'RUSTC_ICE': '0'}
@@ -120,7 +123,7 @@ def simulate(work, timeout=20):
         if addr:
             sym[name] = int(addr[0], 16)
     start = sym['__stack_start'] & 0xff
-    rom = sum(int(m[1]) for m in re.finditer(r'(?m)^\.(?:vectors|text|data) +(\d+)',
+    rom = sum(int(m[1]) for m in re.finditer(r'(?m)^\.(?:vectors|vector\d+|text|data) +(\d+)',
                                              tool([BIN / 'llvm-size', '-A', 't.elf'], work)))
     cmds = [f'break 0x{sym["halt"] & 0xffff:04x}', 'run', 'dump xram 0x7c00 0x7cff', 'dump xram 0x7d00 0x7d0f',
             'dump iram 0 0xff', 'dump sfr 0x81 0x81', 'state', 'quit']
@@ -153,30 +156,30 @@ def simulate(work, timeout=20):
     return result
 
 
-def debug_problem(case, level, work):
+def debug_problem(case, level, work, interrupts):
     """What is wrong with the debug information of work/t.elf, or ''."""
     verify = subprocess.run([str(BIN / 'llvm-dwarfdump'), '--verify', 't.elf'], cwd=work, capture_output=True, text=True)
     if verify.returncode or 'No errors.' not in verify.stdout:
         return 'llvm-dwarfdump --verify: ' + ' | '.join(re.findall(r'error: .*', verify.stdout + verify.stderr)[:3])
     plain = [a for a in case.args if not re.match(r'-g|-Cdebuginfo=', a)]
-    build(case.path, work / 'plain', level, plain)
+    build(case.path, work / 'plain', level, plain, interrupts)
     same = (work / 'plain/t.ihx').read_bytes() == (work / 't.ihx').read_bytes()
     return '' if same else 'debug information changes the image'
 
 
-def judge(case, level, work):
+def judge(case, level, work, interrupts):
     """'' when the case behaves as its comment says, else what is wrong. The second value is the size of the image."""
     try:
-        build(case.path, work, level, case.args)
+        build(case.path, work, level, case.args, interrupts)
     except BuildError as e:
         if case.kind == 'REJECT':
             return ('' if case.expect in str(e) else f'fails with another message: {e}'), 0
         return ('' if case.kind == 'XFAIL' else str(e)), 0
     if case.kind == 'REJECT':
         return 'builds, but must be rejected', 0
-    r = simulate(work)
+    r = simulate(work, 120 if interrupts else 20)
     if not r.problem and any(re.match(r'-g|-Cdebuginfo=', a) for a in case.args):
-        r.problem = debug_problem(case, level, work)
+        r.problem = debug_problem(case, level, work, interrupts)
     want = bytes.fromhex(case.expect)
     wrong = r.problem or (f'\n    want {want.hex(" ")}\n    got  {r.out[:len(want)].hex(" ")}'
                           if r.out[:len(want)] != want else '')
@@ -190,16 +193,19 @@ def main():
     ap.add_argument('-j', type=int, default=8)
     ap.add_argument('-O', help='optimization levels, such as 02 or z; default: 0 and 2 for .ll and .c, z for .rs')
     ap.add_argument('-k', type=pathlib.Path, help='keep the work files here')
+    ap.add_argument('--interrupts', action='store_true',
+                    help='run an interrupt handler after every instruction; leaves out interrupt-*')
     ap.add_argument('paths', nargs='*', type=pathlib.Path, default=[HERE / 'cases'])
     a = ap.parse_args()
     files = sorted(f.resolve() for p in a.paths
-                   for f in ([p] if p.is_file() else p.rglob('*')) if f.suffix in ('.ll', '.c', '.rs'))
+                   for f in ([p] if p.is_file() else p.rglob('*')) if f.suffix in ('.ll', '.c', '.rs')
+                   and not (a.interrupts and f.name.startswith('interrupt-')))
     todo = [(c, l) for f in files for c in cases(f) for l in a.O or LEVELS[f.suffix[1:]]]
     if not todo:
         raise SystemExit('no cases')
     with tempfile.TemporaryDirectory() as tmp, concurrent.futures.ThreadPoolExecutor(a.j) as pool:
         base = (a.k or pathlib.Path(tmp)).resolve()
-        results = list(pool.map(lambda t: judge(t[1][0], t[1][1], base / f'{t[0]:05}'), enumerate(todo)))
+        results = list(pool.map(lambda t: judge(t[1][0], t[1][1], base / f'{t[0]:05}', a.interrupts), enumerate(todo)))
     bad = 0
     for (case, level), (wrong, _) in zip(todo, results):
         if wrong:

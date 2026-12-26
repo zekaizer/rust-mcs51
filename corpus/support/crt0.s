@@ -128,3 +128,20 @@ vectors_b:
 .globl abort
 abort:
   sjmp abort
+
+/* Timer 0 for cases with interrupts: interrupt 1 every 256 - R7 machine cycles. */
+.section .text.start_timer,"ax"
+.globl start_timer
+start_timer:
+  mov 0x8c, r7      ; TH0
+  mov 0x8a, r7      ; TL0
+  mov 0x89, #2      ; TMOD: 8 bits with reload
+  orl 0xa8, #0x82   ; IE: EA, ET0
+  setb 0x8c         ; TR0
+  ret
+.section .text.stop_timer,"ax"
+.globl stop_timer
+stop_timer:
+  clr 0x8c
+  clr 0xaf
+  ret
