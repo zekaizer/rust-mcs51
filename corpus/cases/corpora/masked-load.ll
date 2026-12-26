@@ -1,6 +1,6 @@
-; XFAIL: => 01 09 03 04
-; Wrong code. llvm.masked.load, as core::simd makes it, reads through a plain pointer, but the memory model does not know
-; it as an access: it reads XDATA, although the pointer means a constant in CODE. A constant index would be folded away.
+; RUN: => 01 09 03 04
+; llvm.masked.load, as core::simd makes it, reads through a plain pointer, but the memory model did not know it as an
+; access: it read XDATA, although the pointer means a constant in CODE. A constant index would be folded away.
 target datalayout = "e-p:16:8-p1:8:8-p2:8:8-p3:8:8-p4:16:8-p5:16:8-p6:8:8-p7:8:8-p8:32:8-A2-i1:8-i8:8-i16:8-i32:8-i64:8-f32:8-f64:8-n8:16"
 target triple = "mcs51"
 @text = internal constant [4 x i8] c"\01\02\03\04"

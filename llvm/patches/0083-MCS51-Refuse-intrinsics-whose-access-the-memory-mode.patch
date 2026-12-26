@@ -1,0 +1,152 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Luke Lee <zekaizer@gmail.com>
+Date: Sat, 26 Dec 2026 22:48:15 +0900
+Subject: [PATCH] MCS51: Refuse intrinsics whose access the memory model does
+ not know
+
+The accesses of an intrinsic that the memory model does not know kept a plain
+pointer, which means XDATA behind it, whatever the pointer meant. They are an
+error now. The attributes of an intrinsic say whether it accesses memory. Some
+say so but only name a place, such as llvm.prefetch.
+
+llvm.ptr.annotation does not merge its pointer with that of the text any more,
+which is in CODE.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ llvm/lib/Target/MCS51/MCS51MemoryModel.cpp    | 33 +++++++++++
+ llvm/lib/Target/MCS51/MCS51PointsTo.cpp       |  6 +-
+ .../CodeGen/8051/memory-model-intrinsics.ll   | 56 +++++++++++++++++++
+ 3 files changed, 93 insertions(+), 2 deletions(-)
+ create mode 100644 llvm/test/CodeGen/8051/memory-model-intrinsics.ll
+
+diff --git a/llvm/lib/Target/MCS51/MCS51MemoryModel.cpp b/llvm/lib/Target/MCS51/MCS51MemoryModel.cpp
+index 261af77ae..39eea9090 100644
+--- a/llvm/lib/Target/MCS51/MCS51MemoryModel.cpp
++++ b/llvm/lib/Target/MCS51/MCS51MemoryModel.cpp
+@@ -192,6 +192,35 @@ static bool isDangling(const Object &O) {
+          isPowerOf2_64(O.Address);
+ }
+ 
++// Whether I accesses memory behind a plain pointer in a way that forEachAccess
++// does not know.
++static bool isUnknownAccess(const Instruction &I) {
++  auto *Call = dyn_cast<IntrinsicInst>(&I);
++  if (!Call || isa<MemIntrinsic>(Call) ||
++      !isModOrRefSet(
++          Call->getMemoryEffects().getModRef(IRMemLocation::ArgMem)))
++    return false;
++  switch (Call->getIntrinsicID()) {
++  // These only name a place. Their attributes say more than they do.
++  case Intrinsic::clear_cache:
++  case Intrinsic::invariant_end:
++  case Intrinsic::invariant_start:
++  case Intrinsic::lifetime_end:
++  case Intrinsic::lifetime_start:
++  case Intrinsic::prefetch:
++  case Intrinsic::stackrestore:
++  case Intrinsic::vaend:
++    return false;
++  default:
++    return llvm::any_of(Call->args(), [&](const Use &Actual) {
++      Type *Ty = Actual->getType();
++      return Ty->isPtrOrPtrVectorTy() &&
++             Ty->getPointerAddressSpace() == Default &&
++             !Call->doesNotAccessMemory(Call->getArgOperandNo(&Actual));
++    });
++  }
++}
++
+ //===----------------------------------------------------------------------===//
+ // Normal form: every local is an alloca on the stack, used through one plain
+ // pointer.
+@@ -936,6 +965,10 @@ void MemoryModel::check() {
+             Size > MaxInternalObject)
+           error(I, describe({Object::Local, Local}) + TooLarge(Size) +
+                        whyOnStack(&F));
++      if (isUnknownAccess(I))
++        error(I, cast<IntrinsicInst>(I).getCalledFunction()->getName() +
++                     " accesses memory in a way that is not supported with "
++                     "-mcs51-ram");
+       auto *Call = dyn_cast<CallBase>(&I);
+       if (!Call || !PT->leavesModule(*Call))
+         continue;
+diff --git a/llvm/lib/Target/MCS51/MCS51PointsTo.cpp b/llvm/lib/Target/MCS51/MCS51PointsTo.cpp
+index 10a22de63..7ce97b0f0 100644
+--- a/llvm/lib/Target/MCS51/MCS51PointsTo.cpp
++++ b/llvm/lib/Target/MCS51/MCS51PointsTo.cpp
+@@ -660,8 +660,10 @@ void PointsTo::call(const CallBase &Call) {
+     if (auto *Transfer = dyn_cast<AnyMemTransferInst>(II))
+       copy(Transfer->getRawDest(), Transfer->getRawSource(),
+            Transfer->getLength());
+-    else if (II->getType()->isPointerTy() && II->arg_size() == 1)
+-      addTo(&Call, 0, get(II->getArgOperand(0))); // launder, strip
++    else if (II->getType()->isPointerTy() &&
++             (II->arg_size() == 1 || // launder, strip
++              II->getIntrinsicID() == Intrinsic::ptr_annotation))
++      addTo(&Call, 0, get(II->getArgOperand(0)));
+     else
+       All();
+     return;
+diff --git a/llvm/test/CodeGen/8051/memory-model-intrinsics.ll b/llvm/test/CodeGen/8051/memory-model-intrinsics.ll
+new file mode 100644
+index 000000000..ec228f737
+--- /dev/null
++++ b/llvm/test/CodeGen/8051/memory-model-intrinsics.ll
+@@ -0,0 +1,56 @@
++; RUN: split-file %s %t
++; RUN: llc -mtriple=mcs51 -mcs51-ram=xdata %t/no-access.ll -o - | FileCheck %t/no-access.ll
++; RUN: llc -mtriple=mcs51 -mcs51-ram=idata %t/no-access.ll -o - | FileCheck %t/no-access.ll
++; RUN: not llc -mtriple=mcs51 -mcs51-ram=xdata %t/atomic-copy.ll -o /dev/null 2>&1 | FileCheck %t/atomic-copy.ll
++; RUN: not llc -mtriple=mcs51 -mcs51-ram=idata %t/atomic-copy.ll -o /dev/null 2>&1 | FileCheck %t/atomic-copy.ll
++; RUN: not llc -mtriple=mcs51 -mcs51-ram=xdata %t/matrix.ll -o /dev/null 2>&1 | FileCheck %t/matrix.ll
++; RUN: not llc -mtriple=mcs51 -mcs51-ram=idata %t/matrix.ll -o /dev/null 2>&1 | FileCheck %t/matrix.ll
++
++; An intrinsic that accesses memory in a way that the memory model does not know
++; is an error. One that only takes a pointer is not.
++
++;--- no-access.ll
++@text = internal constant [4 x i8] c"\01\02\03\04"
++@name = internal constant [2 x i8] c"n\00"
++@ram = internal global i8 0
++; CHECK-LABEL: read:
++; CHECK-NOT: movx
++; CHECK: movc a, @a+dptr
++; CHECK-NOT: movx
++; CHECK: ret
++define i8 @read(i16 %i) {
++  %p = getelementptr i8, ptr @text, i16 %i
++  %inv = call ptr @llvm.invariant.start.p0(i64 1, ptr %p)
++  call void @llvm.prefetch.p0(ptr %p, i32 0, i32 3, i32 1)
++  call void @llvm.var.annotation.p0.p0(ptr %p, ptr @name, ptr @name, i32 1, ptr null)
++  call void (...) @llvm.fake.use(ptr %p)
++  %q = call ptr @llvm.launder.invariant.group.p0(ptr %p)
++  %r = call ptr @llvm.ptrmask.p0.i16(ptr %q, i16 -1)
++  %v = load i8, ptr %r
++  call void @llvm.invariant.end.p0(ptr %inv, i64 1, ptr %p)
++  ret i8 %v
++}
++; CHECK-LABEL: annotated:
++; CHECK-NOT: movc
++; CHECK: ret
++define i8 @annotated() {
++  %p = call ptr @llvm.ptr.annotation.p0.p0(ptr @ram, ptr @name, ptr @name, i32 1, ptr null)
++  %v = load i8, ptr %p
++  ret i8 %v
++}
++
++;--- atomic-copy.ll
++; CHECK: error: in 'copy': llvm.memcpy.element.unordered.atomic.p0.p0.i16 accesses memory in a way that is not supported with -mcs51-ram
++@text = internal constant [4 x i8] c"\01\02\03\04"
++define void @copy(ptr %p) {
++  call void @llvm.memcpy.element.unordered.atomic.p0.p0.i16(ptr align 1 %p, ptr align 1 @text, i16 4, i32 1)
++  ret void
++}
++
++;--- matrix.ll
++; CHECK: error: in 'read': llvm.matrix.column.major.load.v4i8.i16 accesses memory in a way that is not supported with -mcs51-ram
++@text = internal constant [4 x i8] c"\01\02\03\04"
++define <4 x i8> @read() {
++  %v = call <4 x i8> @llvm.matrix.column.major.load.v4i8.i16(ptr @text, i16 2, i1 false, i32 2, i32 2)
++  ret <4 x i8> %v
++}

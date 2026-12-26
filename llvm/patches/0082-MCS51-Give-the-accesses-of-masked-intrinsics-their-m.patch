@@ -1,0 +1,148 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Luke Lee <zekaizer@gmail.com>
+Date: Sat, 26 Dec 2026 22:48:14 +0900
+Subject: [PATCH] MCS51: Give the accesses of masked intrinsics their memory
+
+The memory model did not know llvm.masked.load, store, gather, scatter,
+expandload and compressstore, nor what llvm.vp.* and the histograms become
+before it. They were expanded behind it and always meant XDATA: a constant came
+from there, and with -mcs51-ram=idata RAM objects went there.
+
+They are now expanded ahead of the memory model, to loads and stores like all
+others.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ llvm/lib/Target/MCS51/MCS51TargetMachine.cpp  |   2 +
+ llvm/test/CodeGen/8051/memory-model-masked.ll | 109 ++++++++++++++++++
+ 2 files changed, 111 insertions(+)
+ create mode 100644 llvm/test/CodeGen/8051/memory-model-masked.ll
+
+diff --git a/llvm/lib/Target/MCS51/MCS51TargetMachine.cpp b/llvm/lib/Target/MCS51/MCS51TargetMachine.cpp
+index 349a75a88..59e42a3f1 100644
+--- a/llvm/lib/Target/MCS51/MCS51TargetMachine.cpp
++++ b/llvm/lib/Target/MCS51/MCS51TargetMachine.cpp
+@@ -2987,6 +2987,8 @@ public:
+       // Locals that need no address must be gone before the rest get places.
+       if (getOptLevel() == CodeGenOptLevel::None)
+         addPass(new MCS51RemoveOptNone());
++      // Its loads and stores get their memory like all others.
++      addPass(createScalarizeMaskedMemIntrinLegacyPass());
+       addPass(createSROAPass());
+       addPass(createMCS51MemoryModelPass());
+     } else {
+diff --git a/llvm/test/CodeGen/8051/memory-model-masked.ll b/llvm/test/CodeGen/8051/memory-model-masked.ll
+new file mode 100644
+index 000000000..0b40a4d60
+--- /dev/null
++++ b/llvm/test/CodeGen/8051/memory-model-masked.ll
+@@ -0,0 +1,109 @@
++; RUN: llc -mtriple=mcs51 -mcs51-ram=xdata < %s | FileCheck %s --check-prefixes=CHECK,XDATA
++; RUN: llc -mtriple=mcs51 -mcs51-ram=idata < %s | FileCheck %s --check-prefixes=CHECK,IDATA
++; RUN: llc -mtriple=mcs51 -mcs51-ram=xdata -O0 < %s | FileCheck %s --check-prefixes=CHECK,XDATA
++; RUN: llc -mtriple=mcs51 -mcs51-ram=idata -O0 < %s | FileCheck %s --check-prefixes=CHECK,IDATA
++
++; Intrinsics that access memory for the elements of a vector that a mask names,
++; like any other access.
++
++@text = internal constant [4 x i8] c"\01\02\03\04"
++@ram = internal global [4 x i8] zeroinitializer
++
++; CHECK-LABEL: load:
++; CHECK-NOT: movx a, @dptr
++; CHECK: movc a, @a+dptr
++; CHECK-NOT: movx a, @dptr
++; CHECK: ret
++define <2 x i8> @load(i16 %i, <2 x i1> %mask) {
++  %p = getelementptr i8, ptr @text, i16 %i
++  %v = call <2 x i8> @llvm.masked.load.v2i8.p0(ptr align 1 %p, <2 x i1> %mask, <2 x i8> zeroinitializer)
++  ret <2 x i8> %v
++}
++
++; CHECK-LABEL: expandload:
++; CHECK-NOT: movx a, @dptr
++; CHECK: movc a, @a+dptr
++; CHECK-NOT: movx a, @dptr
++; CHECK: ret
++define <2 x i8> @expandload(i16 %i, <2 x i1> %mask) {
++  %p = getelementptr i8, ptr @text, i16 %i
++  %v = call <2 x i8> @llvm.masked.expandload.v2i8.p0(ptr %p, <2 x i1> %mask, <2 x i8> zeroinitializer)
++  ret <2 x i8> %v
++}
++
++; CHECK-LABEL: vp_load:
++; CHECK-NOT: movx a, @dptr
++; CHECK: movc a, @a+dptr
++; CHECK-NOT: movx a, @dptr
++; CHECK: ret
++define <2 x i8> @vp_load(i16 %i, <2 x i1> %mask, i32 %n) {
++  %p = getelementptr i8, ptr @text, i16 %i
++  %v = call <2 x i8> @llvm.vp.load.v2i8.p0(ptr %p, <2 x i1> %mask, i32 %n)
++  ret <2 x i8> %v
++}
++
++; CHECK-LABEL: gather:
++; CHECK-NOT: movx a, @dptr
++; CHECK: movc a, @a+dptr
++; CHECK-NOT: movx a, @dptr
++; CHECK: ret
++define <2 x i8> @gather(<2 x i16> %i) {
++  %p = getelementptr i8, ptr @text, <2 x i16> %i
++  %v = call <2 x i8> @llvm.masked.gather.v2i8.v2p0(<2 x ptr> align 1 %p, <2 x i1> splat (i1 true), <2 x i8> poison)
++  ret <2 x i8> %v
++}
++
++; CHECK-LABEL: store:
++; XDATA: movx @dptr, a
++; IDATA-NOT: movx
++; IDATA: mov @r{{[01]}}, a
++; CHECK: ret
++define void @store(<2 x i8> %v, i16 %i, <2 x i1> %mask) {
++  %p = getelementptr i8, ptr @ram, i16 %i
++  call void @llvm.masked.store.v2i8.p0(<2 x i8> %v, ptr align 1 %p, <2 x i1> %mask)
++  ret void
++}
++
++; CHECK-LABEL: compressstore:
++; XDATA: movx @dptr, a
++; IDATA-NOT: movx
++; IDATA: mov @r{{[01]}}, a
++; CHECK: ret
++define void @compressstore(<2 x i8> %v, i16 %i, <2 x i1> %mask) {
++  %p = getelementptr i8, ptr @ram, i16 %i
++  call void @llvm.masked.compressstore.v2i8.p0(<2 x i8> %v, ptr %p, <2 x i1> %mask)
++  ret void
++}
++
++; CHECK-LABEL: scatter:
++; XDATA: movx @dptr, a
++; IDATA-NOT: movx
++; IDATA: mov @r{{[01]}}, a
++; CHECK: ret
++define void @scatter(<2 x i8> %v, <2 x i16> %i) {
++  %p = getelementptr i8, ptr @ram, <2 x i16> %i
++  call void @llvm.masked.scatter.v2i8.v2p0(<2 x i8> %v, <2 x ptr> align 1 %p, <2 x i1> splat (i1 true))
++  ret void
++}
++
++; CHECK-LABEL: vp_scatter:
++; XDATA: movx @dptr, a
++; IDATA-NOT: movx
++; IDATA: mov @r{{[01]}}, a
++; CHECK: ret
++define void @vp_scatter(<2 x i8> %v, <2 x i16> %i, <2 x i1> %mask, i32 %n) {
++  %p = getelementptr i8, ptr @ram, <2 x i16> %i
++  call void @llvm.vp.scatter.v2i8.v2p0(<2 x i8> %v, <2 x ptr> %p, <2 x i1> %mask, i32 %n)
++  ret void
++}
++
++; CHECK-LABEL: histogram:
++; XDATA: movx @dptr, a
++; IDATA-NOT: movx
++; IDATA: {{inc|mov}} @r{{[01]}}
++; CHECK: ret
++define void @histogram(<2 x i16> %i, <2 x i1> %mask) {
++  %p = getelementptr i8, ptr @ram, <2 x i16> %i
++  call void @llvm.experimental.vector.histogram.add.v2p0.i8(<2 x ptr> %p, i8 1, <2 x i1> %mask)
++  ret void
++}
