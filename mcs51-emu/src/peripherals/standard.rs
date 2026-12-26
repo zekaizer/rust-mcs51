@@ -93,8 +93,8 @@ mod tests {
     use std::time::Duration;
 
     use super::*;
-    use crate::peripherals::Bench;
-    use crate::{Config, Image, Machine, pins, sfr};
+    use crate::peripherals::{Bench, Timer2Config, TimersConfig, UartConfig};
+    use crate::{Access, Config, Image, Machine, Recorder, pins, sfr};
 
     fn machine(program: &[(usize, &[u8])]) -> Machine<Standard8052> {
         let mut machine = Machine::new(Config::default(), Standard8052::default());
@@ -149,6 +149,65 @@ mod tests {
             machine.run_for(Duration::from_micros(150)).unwrap();
         }
         assert_eq!((machine.device.uart.sent(), machine.device.uart.lost()), (&b"IBM"[..], 0));
+    }
+
+    /// Everything happens in the same machine cycle as in the original.
+    #[test]
+    fn a_chip_with_6_clocks_in_a_machine_cycle_takes_half_the_time() {
+        let run = |clocks_per_cycle, chip: Standard8052, scon: u8, t2con: u8| -> Vec<Access> {
+            let config = Config { clocks_per_cycle, ..Config::default() };
+            let mut machine = Machine::new(config, Recorder::new(chip));
+            machine.load(&Image::from_binary(
+                0,
+                &[
+                    0x75, 0x89, 0x21, //       mov TMOD, #0x21
+                    0x75, 0x8d, 0xfd, //       mov TH1, #0xfd
+                    0x75, 0xcb, 0xff, //       mov RCAP2H, #0xff
+                    0x75, 0xca, 0xf1, //       mov RCAP2L, #0xf1
+                    0x75, 0xc8, t2con, //      mov T2CON, #t2con
+                    0x75, 0x88, 0x50, //       mov TCON, #0x50
+                    0x75, 0x98, scon, //       mov SCON, #scon
+                    0x75, 0x99, 0x11, // next: mov SBUF, #0x11
+                    0xe5, 0x8a, //       wait: mov a, TL0
+                    0xe5, 0x8b, //             mov a, TL1
+                    0xe5, 0xcc, //             mov a, TL2
+                    0xe5, 0x98, //             mov a, SCON
+                    0x30, 0x99, 0xf5, //       jnb TI, wait
+                    0x75, 0x98, scon, //       mov SCON, #scon
+                    0x80, 0xed, //             sjmp next
+                ],
+            ));
+            machine.device.inner.uart.receive([0x22; 100]);
+            machine.run_until(Duration::from_secs(1), |machine| machine.device.inner.uart.sent().len() == 5).unwrap();
+            machine.device.accesses().to_vec()
+        };
+        for mode in [0x10, 0x50, 0x90, 0xd0] {
+            for t2con in [0x04, 0x34] {
+                let chip = Standard8052 {
+                    timers: Timers::new(TimersConfig { clocks_per_count: [6; 2], ..Default::default() }),
+                    timer2: Timer2::new(Timer2Config {
+                        clocks_per_count: 6,
+                        clocks_per_baud_count: 1,
+                        ..Default::default()
+                    }),
+                    uart: Uart::new(UartConfig {
+                        clocks_per_mode_0_bit: 6,
+                        clocks_per_mode_2_pulse: 1,
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                };
+                let mut original = run(12, Standard8052::default(), mode, t2con);
+                for access in &mut original {
+                    access.clock /= 2;
+                }
+                assert!(original.len() > 50);
+                let faster = run(6, chip, mode, t2con);
+                let difference = faster.iter().zip(&original).find(|(faster, original)| faster != original);
+                assert_eq!(difference, None, "SCON {mode:#x}, T2CON {t2con:#x}");
+                assert_eq!(faster.len(), original.len());
+            }
+        }
     }
 
     #[test]

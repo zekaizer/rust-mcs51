@@ -1,4 +1,4 @@
-use super::{MACHINE_CYCLE, check, divide, falls, in_power_down};
+use super::{MACHINE_CYCLE, check, check_clocks, divide, falls, in_power_down};
 use crate::{Bit, Bus, Device, pins, sfr};
 
 /// Bits of `TCON` for timer 0. Those for timer 1 are two places higher.
@@ -34,8 +34,8 @@ const MODE: u8 = 0x03;
 #[derive(Clone, Debug, Default)]
 pub struct Timers {
     config: TimersConfig,
-    /// Clocks since the last count.
-    phase: u32,
+    /// Clocks since the last count of each.
+    phases: [u32; 2],
     /// The levels of the inputs when they were last sampled.
     sampled: [bool; 2],
 }
@@ -68,6 +68,10 @@ pub struct TimersConfig {
     pub interrupts: [u8; 2],
     /// The entries of the timers in [`Bus::overflows`], below 8.
     pub numbers: [usize; 2],
+    /// Clocks of the oscillator from one count to the next, and from one look at the pins to the next: 12 in the
+    /// original. [`Config::clocks_per_cycle`](crate::Config::clocks_per_cycle) does not change it, see
+    /// [Clocks](super#clocks).
+    pub clocks_per_count: [u32; 2],
 }
 
 impl Default for TimersConfig {
@@ -81,6 +85,7 @@ impl Default for TimersConfig {
             gates: [pins::INT0, pins::INT1],
             interrupts: [1, 3],
             numbers: [0, 1],
+            clocks_per_count: [MACHINE_CYCLE; 2],
         }
     }
 }
@@ -90,10 +95,11 @@ impl Timers {
     ///
     /// # Panics
     ///
-    /// If `config` has a register below 0x80, a bit or a number above 7 or an interrupt above 31.
+    /// If `config` has a register below 0x80, a bit or a number above 7, an interrupt above 31 or a count of 0 clocks.
     pub fn new(config: TimersConfig) -> Self {
-        let TimersConfig { control, mode, low, high, inputs, gates, interrupts, numbers } = config;
+        let TimersConfig { control, mode, low, high, inputs, gates, interrupts, numbers, clocks_per_count } = config;
         check(&[control, mode, low[0], low[1], high[0], high[1]], &[inputs, gates].concat(), &numbers, &interrupts);
+        check_clocks(&clocks_per_count);
         Timers { config, ..Timers::default() }
     }
 
@@ -103,26 +109,25 @@ impl Timers {
         [control, mode].contains(&address) || low.contains(&address) || high.contains(&address)
     }
 
-    fn machine_cycle(&mut self, bus: &mut Bus) {
+    /// Lets a timer look at its pins and count if it has to.
+    fn pulse(&mut self, timer: usize, bus: &mut Bus) {
         let TimersConfig { control, mode, inputs, gates, numbers, .. } = self.config;
         let (run, modes) = (bus.sfr[control], bus.sfr[mode]);
         // In mode 3 the upper half of timer 0 is a timer that has the run bit and the flag of timer 1.
         let split = modes & MODE == 3;
-        for timer in 0..2 {
-            let mode = modes >> (4 * timer);
-            let lost_its_bits = timer == 1 && split;
-            let falls = falls(&mut self.sampled[timer], bus.pins.level(inputs[timer]));
-            let runs = (run & RUN << (2 * timer) != 0 || lost_its_bits)
-                && (mode & GATE == 0 || bus.pins.level(gates[timer]))
-                && (mode & COUNTER == 0 || falls);
-            if runs && self.count(timer, mode & MODE, bus) {
-                bus.overflows[numbers[timer]] += 1;
-                if !lost_its_bits {
-                    bus.sfr[control] |= OVERFLOW << (2 * timer);
-                }
+        let mode = modes >> (4 * timer);
+        let lost_its_bits = timer == 1 && split;
+        let falls = falls(&mut self.sampled[timer], bus.pins.level(inputs[timer]));
+        let runs = (run & RUN << (2 * timer) != 0 || lost_its_bits)
+            && (mode & GATE == 0 || bus.pins.level(gates[timer]))
+            && (mode & COUNTER == 0 || falls);
+        if runs && self.count(timer, mode & MODE, bus) {
+            bus.overflows[numbers[timer]] += 1;
+            if !lost_its_bits {
+                bus.sfr[control] |= OVERFLOW << (2 * timer);
             }
         }
-        if split && run & RUN << 2 != 0 && increment(&mut bus.sfr[self.config.high[0]]) {
+        if timer == 0 && split && run & RUN << 2 != 0 && increment(&mut bus.sfr[self.config.high[0]]) {
             bus.sfr[control] |= OVERFLOW << 2;
         }
     }
@@ -175,8 +180,10 @@ impl Device for Timers {
         for number in self.config.numbers {
             bus.overflows[number] = 0;
         }
-        for _ in 0..divide(&mut self.phase, MACHINE_CYCLE, clocks) {
-            self.machine_cycle(bus);
+        for timer in 0..2 {
+            for _ in 0..divide(&mut self.phases[timer], self.config.clocks_per_count[timer], clocks) {
+                self.pulse(timer, bus);
+            }
         }
     }
 
@@ -326,6 +333,41 @@ mod tests {
         machine.bus.pins.drive(pins::T0, true);
         machine.pass_clocks(6);
         assert_eq!(machine.bus.sfr[TL0], 0);
+    }
+
+    #[test]
+    fn each_timer_can_have_its_own_clocks_per_count() {
+        let run = |tmod, steps: &[u32]| {
+            let timers = Timers::new(TimersConfig { clocks_per_count: [6, 1], ..TimersConfig::default() });
+            let mut machine = Machine::new(Config::default(), timers);
+            for (address, value) in [(TMOD, tmod), (TH0, 0xff), (TL0, 0xfe), (TH1, 0xff), (TCON, TR0 | TR1)] {
+                machine.program_writes(address, value);
+            }
+            for clocks in steps {
+                machine.pass_clocks(*clocks);
+            }
+            [TCON, TL0, TH0, TL1, TH1].map(|address| machine.bus.sfr[address])
+        };
+        let both = TR0 | TR1;
+        for steps in [&[30][..], &[1; 30], &[7, 5, 11, 7]] {
+            assert_eq!(run(0x11, steps), [both | TF0, 3, 0, 30, 0xff], "mode 1, steps {steps:?}");
+            assert_eq!(run(0x23, steps), [both | TF0 | TF1, 3, 4, 30, 0xff], "mode 3, steps {steps:?}");
+        }
+    }
+
+    #[test]
+    fn a_faster_timer_sees_a_shorter_pulse() {
+        let timers = Timers::new(TimersConfig { clocks_per_count: [6, 12], ..TimersConfig::default() });
+        let mut machine = Machine::new(Config::default(), timers);
+        machine.program_writes(TMOD, 0x55);
+        machine.program_writes(TCON, TR0 | TR1);
+        machine.pass_cycles(1);
+        for level in [false, true] {
+            machine.bus.pins.drive(pins::T0, level);
+            machine.bus.pins.drive(pins::T1, level);
+            machine.pass_clocks(6);
+        }
+        assert_eq!((machine.bus.sfr[TL0], machine.bus.sfr[TL1]), (1, 0));
     }
 
     #[test]

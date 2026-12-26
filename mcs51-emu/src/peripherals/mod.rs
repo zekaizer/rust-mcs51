@@ -57,6 +57,46 @@
 //! # Ok::<(), mcs51_emu::Fault>(())
 //! ```
 //!
+//! # Clocks
+//!
+//! [`Config::clocks_per_cycle`](crate::Config::clocks_per_cycle) is the speed of the processor alone. The timers and the
+//! serial port count the clocks of the oscillator by themselves, and their configuration says how many make one count:
+//! many chips with a faster processor leave that at the 12 clocks of the original. A chip in which everything is faster
+//! sets both. This one is an 8052 with 6 clocks in a machine cycle:
+//!
+//! ```
+//! use mcs51_emu::peripherals::{Standard8052, Timer2, Timer2Config, Timers, TimersConfig, Uart, UartConfig};
+//! use mcs51_emu::{Config, Image, Machine};
+//! use std::time::Duration;
+//!
+//! let config = Config { oscillator_hz: 11_059_200, clocks_per_cycle: 6, ..Config::default() };
+//! let chip = Standard8052 {
+//!     timers: Timers::new(TimersConfig { clocks_per_count: [6; 2], ..Default::default() }),
+//!     timer2: Timer2::new(Timer2Config { clocks_per_count: 6, clocks_per_baud_count: 1, ..Default::default() }),
+//!     uart: Uart::new(UartConfig { clocks_per_mode_0_bit: 6, clocks_per_mode_2_pulse: 1, ..Default::default() }),
+//!     ..Default::default()
+//! };
+//! let mut machine = Machine::new(config, chip);
+//! machine.load(&Image::from_binary(0, &[
+//!     0x75, 0x89, 0x20, //       mov TMOD, #0x20
+//!     0x75, 0x8d, 0xfd, //       mov TH1, #0xfd ; 9600 baud in the original
+//!     0xd2, 0x8e, //             setb TR1
+//!     0x75, 0x98, 0x42, //       mov SCON, #0x42 ; mode 1, ready to send
+//!     0x30, 0x99, 0xfd, // next: jnb TI, .
+//!     0xc2, 0x99, //             clr TI
+//!     0x75, 0x99, 0x55, //       mov SBUF, #0x55
+//!     0x80, 0xf6, //             sjmp next
+//! ]));
+//!
+//! // At 19200 baud a second has room for 1920 bytes of 10 bits. The last one is still on its way.
+//! machine.run_for(Duration::from_secs(1))?;
+//! assert_eq!(machine.device.uart.sent().len(), 1919);
+//! # Ok::<(), mcs51_emu::Fault>(())
+//! ```
+//!
+//! Where a register chooses the clocks while the program runs, a [`Device`](crate::Device) around the timers makes them
+//! anew with [`Timers::new`] or [`Timer2::new`] when the program writes that register, as the counts are on the bus.
+//!
 //! # Names for the parts
 //!
 //! Pairs are enough for a few parts. A struct gives them names, so that a test can say `machine.device.radio`. It passes
@@ -135,8 +175,7 @@ pub use uart::{Uart, UartConfig};
 
 use crate::{Bit, Bus, sfr};
 
-/// Clocks of the oscillator in a machine cycle and in a state, for the parts that count them. The timers of many chips
-/// keep to these even if the processor is faster.
+/// Clocks of the oscillator in a machine cycle and in a state of the original, the defaults of what the parts count.
 const MACHINE_CYCLE: u32 = 12;
 const STATE: u32 = 2;
 
@@ -171,6 +210,11 @@ fn check(registers: &[u8], bits: &[Bit], timers: &[usize], interrupts: &[u8]) {
     for interrupt in interrupts {
         assert!(*interrupt < 32, "the interrupt {interrupt} is above 31");
     }
+}
+
+/// Refuses a part whose time stands still.
+fn check_clocks(clocks: &[u32]) {
+    assert!(!clocks.contains(&0), "a count or a bit takes at least one clock");
 }
 
 /// Plays the processor and lets time pass, for a device alone.
@@ -223,7 +267,7 @@ mod tests {
     use std::panic::{UnwindSafe, catch_unwind};
 
     use super::*;
-    use crate::pins;
+    use crate::{Config, Device, Machine, pins};
 
     #[test]
     fn a_part_at_an_impossible_place_is_refused() {
@@ -265,5 +309,48 @@ mod tests {
         assert!(refuses(|| Timer2::new(Timer2Config { interrupt: 32, ..Default::default() })));
         assert!(refuses(|| Uart::new(UartConfig { interrupt: 32, ..Default::default() })));
         assert!(!refuses(|| Uart::new(UartConfig { interrupt: 31, ..Default::default() })));
+        assert!(refuses(|| Timers::new(TimersConfig { clocks_per_count: [12, 0], ..Default::default() })));
+        assert!(refuses(|| Timer2::new(Timer2Config { clocks_per_count: 0, ..Default::default() })));
+        assert!(refuses(|| Timer2::new(Timer2Config { clocks_per_baud_count: 0, ..Default::default() })));
+        assert!(refuses(|| Uart::new(UartConfig { clocks_per_mode_0_bit: 0, ..Default::default() })));
+        assert!(refuses(|| Uart::new(UartConfig { clocks_per_mode_2_pulse: 0, ..Default::default() })));
+    }
+
+    /// The way that the documentation of the module gives.
+    #[test]
+    fn a_register_can_choose_the_clocks_of_a_timer() {
+        /// Each bit makes one of the timers count every clock.
+        const FAST: u8 = 0xf8;
+
+        #[derive(Default)]
+        struct Chip {
+            timers: Timers,
+        }
+
+        impl Device for Chip {
+            fn write_sfr(&mut self, address: u8, value: u8, bus: &mut Bus) -> bool {
+                if address != FAST {
+                    return self.timers.write_sfr(address, value, bus);
+                }
+                bus.sfr[FAST] = value;
+                let clocks_per_count = [0, 1].map(|timer| if value >> timer & 1 != 0 { 1 } else { 12 });
+                self.timers = Timers::new(TimersConfig { clocks_per_count, ..Default::default() });
+                true
+            }
+
+            fn advance(&mut self, clocks: u32, bus: &mut Bus) {
+                self.timers.advance(clocks, bus);
+            }
+        }
+
+        let mut machine = Machine::new(Config::default(), Chip::default());
+        for (address, value) in [(sfr::TMOD, 0x11), (sfr::TCON, 0x50)] {
+            machine.program_writes(address, value);
+        }
+        for (fast, counts) in [(0b00, [2, 2]), (0b10, [4, 26]), (0b01, [28, 28]), (0b00, [30, 30])] {
+            machine.program_writes(FAST, fast);
+            machine.pass_cycles(2);
+            assert_eq!([machine.bus.sfr[sfr::TL0], machine.bus.sfr[sfr::TL1]], counts);
+        }
     }
 }

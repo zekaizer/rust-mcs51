@@ -98,6 +98,10 @@ pub struct Config {
     /// [`Machine::run_for`] and [`Machine::run_until`].
     pub oscillator_hz: u32,
     /// Clocks of the oscillator in a machine cycle: 12 in the original, 1 in many newer chips.
+    ///
+    /// This is the speed of the processor alone. The timers and the serial port count the clocks by themselves and stay
+    /// as fast as in the original, as they do in many chips with a faster processor. Where they do not, their
+    /// configuration says so: see [Clocks](crate::peripherals#clocks), with a whole chip as an example.
     pub clocks_per_cycle: u32,
     /// The length of each instruction in machine cycles, by its first byte. The default is that of the original.
     ///

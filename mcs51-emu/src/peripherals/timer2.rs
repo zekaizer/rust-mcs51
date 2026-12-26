@@ -1,4 +1,4 @@
-use super::{MACHINE_CYCLE, STATE, check, divide, falls, in_power_down};
+use super::{MACHINE_CYCLE, STATE, check, check_clocks, divide, falls, in_power_down};
 use crate::{Bit, Bus, Device, pins, sfr};
 
 /// Bits of `T2CON`.
@@ -33,9 +33,9 @@ const CAPTURE: u8 = 0x01;
 #[derive(Clone, Debug, Default)]
 pub struct Timer2 {
     config: Timer2Config,
-    /// Clocks since the last machine cycle and since the last state began.
-    cycle_phase: u32,
-    state_phase: u32,
+    /// Clocks since the last count, without and with a baud rate.
+    phase: u32,
+    baud_phase: u32,
     /// The levels of the pins when they were last sampled.
     input: bool,
     trigger: bool,
@@ -80,6 +80,12 @@ pub struct Timer2Config {
     pub interrupt: u8,
     /// Its entry in [`Bus::overflows`], below 8.
     pub number: usize,
+    /// Clocks of the oscillator from one count to the next, and from one look at the pins to the next: 12 in the
+    /// original. [`Config::clocks_per_cycle`](crate::Config::clocks_per_cycle) does not change it, see
+    /// [Clocks](super#clocks).
+    pub clocks_per_count: u32,
+    /// The same for the counts while it gives a baud rate: 2 in the original.
+    pub clocks_per_baud_count: u32,
 }
 
 impl Default for Timer2Config {
@@ -94,6 +100,8 @@ impl Default for Timer2Config {
             trigger: pins::T2EX,
             interrupt: 5,
             number: 2,
+            clocks_per_count: MACHINE_CYCLE,
+            clocks_per_baud_count: STATE,
         }
     }
 }
@@ -103,10 +111,12 @@ impl Timer2 {
     ///
     /// # Panics
     ///
-    /// If `config` has a register below 0x80, a bit or a number above 7 or an interrupt above 31.
+    /// If `config` has a register below 0x80, a bit or a number above 7, an interrupt above 31 or a count of 0 clocks.
     pub fn new(config: Timer2Config) -> Self {
-        let Timer2Config { control, low, high, capture_low, capture_high, input, trigger, interrupt, number } = config;
+        let Timer2Config { control, low, high, capture_low, capture_high, input, trigger, interrupt, number, .. } =
+            config;
         check(&[control, low, high, capture_low, capture_high], &[input, trigger], &[number], &[interrupt]);
+        check_clocks(&[config.clocks_per_count, config.clocks_per_baud_count]);
         Timer2 { config, ..Timer2::default() }
     }
 
@@ -137,11 +147,11 @@ impl Device for Timer2 {
         let Timer2Config { control: address, low, high, capture_low, capture_high, number, .. } = self.config;
         let control = bus.sfr[address];
         let gives_baud_rate = control & BAUD_RATE != 0;
-        let cycles = divide(&mut self.cycle_phase, MACHINE_CYCLE, clocks);
-        let states = divide(&mut self.state_phase, STATE, clocks);
+        let pulses = divide(&mut self.phase, self.config.clocks_per_count, clocks);
+        let baud_pulses = divide(&mut self.baud_phase, self.config.clocks_per_baud_count, clocks);
         // A pin changes only between two calls, so there is at most one edge in each.
-        let input_falls = cycles > 0 && falls(&mut self.input, bus.pins.level(self.config.input));
-        let trigger_falls = cycles > 0 && falls(&mut self.trigger, bus.pins.level(self.config.trigger));
+        let input_falls = pulses > 0 && falls(&mut self.input, bus.pins.level(self.config.input));
+        let trigger_falls = pulses > 0 && falls(&mut self.trigger, bus.pins.level(self.config.trigger));
 
         if control & TRIGGER_ENABLE != 0 && trigger_falls {
             bus.sfr[address] |= TRIGGERED;
@@ -159,9 +169,9 @@ impl Device for Timer2 {
         } else if control & COUNTER != 0 {
             input_falls.into()
         } else if gives_baud_rate {
-            states
+            baud_pulses
         } else {
-            cycles
+            pulses
         };
         for _ in 0..counts {
             let count = u16::from_le_bytes([bus.sfr[low], bus.sfr[high]]).wrapping_add(1);
@@ -314,6 +324,20 @@ mod tests {
             machine.bus.pins.drive(pins::T2EX, false);
             machine.pass_clocks(12);
             assert_eq!((count(&machine), machine.bus.sfr[T2CON]), (0xfff6, source | EXEN2 | TR2 | EXF2));
+        }
+    }
+
+    #[test]
+    fn it_can_have_its_own_clocks_per_count() {
+        for (control, clocks) in [(TR2, 5), (TR2 | TCLK, 3)] {
+            let timer =
+                Timer2::new(Timer2Config { clocks_per_count: 5, clocks_per_baud_count: 3, ..Timer2Config::default() });
+            let mut machine = Machine::new(Config::default(), timer);
+            machine.program_writes(T2CON, control);
+            for step in 1..=60 {
+                machine.pass_clocks(1);
+                assert_eq!(machine.bus.sfr[TL2], step / clocks, "T2CON {control:#x} after {step} clocks");
+            }
         }
     }
 

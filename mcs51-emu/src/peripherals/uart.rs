@@ -1,6 +1,6 @@
 use std::collections::VecDeque;
 
-use super::{MACHINE_CYCLE, STATE, check, divide, in_power_down};
+use super::{MACHINE_CYCLE, STATE, check, check_clocks, divide, in_power_down};
 use crate::{Bit, Bus, Device, pins, sfr};
 
 /// Bits of `SCON`.
@@ -53,14 +53,14 @@ pub struct Uart {
     sent_ninth: Vec<bool>,
     input: VecDeque<Frame>,
     lost: usize,
-    /// What the transmitter does. It counts bits, or machine cycles in mode 0.
+    /// What the transmitter does. It counts bits.
     transmission: Option<Transfer>,
-    /// What the receiver does. It counts pulses of the baud rate generator, or machine cycles in mode 0.
+    /// What the receiver does. It counts pulses of the baud rate generator, or bits in mode 0.
     reception: Option<Transfer>,
-    /// The dividers: from clocks to machine cycles and to states, by two without `SMOD`, and to the bits of the
-    /// transmitter.
-    cycle_phase: u32,
-    state_phase: u32,
+    /// The dividers: from clocks to the bits of mode 0 and to the pulses of mode 2, by two without `SMOD`, and to the bits
+    /// of the transmitter.
+    mode_0_phase: u32,
+    mode_2_phase: u32,
     half_phase: u32,
     bit_phase: u32,
 }
@@ -106,6 +106,12 @@ pub struct UartConfig {
     pub txd: Bit,
     /// The number of the interrupt.
     pub interrupt: u8,
+    /// Clocks of the oscillator for a bit in mode 0: 12 in the original.
+    /// [`Config::clocks_per_cycle`](crate::Config::clocks_per_cycle) does not change it, see [Clocks](super#clocks).
+    pub clocks_per_mode_0_bit: u32,
+    /// The same for the clock that gives the baud rate in mode 2, of which a bit has 16 with `SMOD` and 32 without: 2 in
+    /// the original.
+    pub clocks_per_mode_2_pulse: u32,
 }
 
 impl Default for UartConfig {
@@ -121,6 +127,8 @@ impl Default for UartConfig {
             rxd: pins::RXD,
             txd: pins::TXD,
             interrupt: 4,
+            clocks_per_mode_0_bit: MACHINE_CYCLE,
+            clocks_per_mode_2_pulse: STATE,
         }
     }
 }
@@ -144,12 +152,13 @@ impl Uart {
     ///
     /// # Panics
     ///
-    /// If `config` has a register below 0x80, a bit or a timer above 7 or an interrupt above 31.
+    /// If `config` has a register below 0x80, a bit or a timer above 7, an interrupt above 31 or a bit of 0 clocks.
     pub fn new(config: UartConfig) -> Self {
         let bits =
             [Some(config.double_rate), Some(config.rxd), Some(config.txd), config.timer2_receives, config.timer2_sends];
         let bits: Vec<_> = bits.into_iter().flatten().collect();
         check(&[config.control, config.data], &bits, &[config.timer, config.timer2], &[config.interrupt]);
+        check_clocks(&[config.clocks_per_mode_0_bit, config.clocks_per_mode_2_pulse]);
         Uart { config, ..Uart::default() }
     }
 
@@ -201,7 +210,7 @@ impl Uart {
             let bits = if mode == 1 { 10 } else { 11 };
             self.input.pop_front().map(|frame| Transfer { frame, left: bits * BIT })
         } else if control & RECEIVED == 0 {
-            // Nobody pulls the line low after the last byte. This cycle is the first of ten.
+            // Nobody pulls the line low after the last byte. This is the first of ten bit times.
             let frame = self.input.pop_front().unwrap_or(Frame { byte: 0xff, ninth: false });
             Some(Transfer { frame, left: 9 })
         } else {
@@ -274,12 +283,12 @@ impl Device for Uart {
 
     fn advance(&mut self, clocks: u32, bus: &mut Bus) {
         let mode = bus.sfr[self.config.control] >> 6;
-        let cycles = divide(&mut self.cycle_phase, MACHINE_CYCLE, clocks);
-        let states = divide(&mut self.state_phase, STATE, clocks);
+        let mode_0_bits = divide(&mut self.mode_0_phase, self.config.clocks_per_mode_0_bit, clocks);
+        let mode_2_pulses = divide(&mut self.mode_2_phase, self.config.clocks_per_mode_2_pulse, clocks);
         let (bits, pulses) = if mode == 0 {
-            (cycles, cycles)
+            (mode_0_bits, mode_0_bits)
         } else {
-            let source = if mode == 2 { states } else { bus.overflows[self.config.timer] };
+            let source = if mode == 2 { mode_2_pulses } else { bus.overflows[self.config.timer] };
             let by = if bus.sfr.bit(self.config.double_rate) { 1 } else { 2 };
             let divided = divide(&mut self.half_phase, by, source);
             let pulses = |chosen: Option<Bit>| match chosen {
@@ -374,6 +383,25 @@ mod tests {
         machine.program_writes(SBUF, b'x');
         assert_eq!(until(&mut machine, 12, TI), 10);
         assert_eq!(machine.device.sent(), b"x");
+    }
+
+    #[test]
+    fn a_chip_can_have_its_own_clocks_in_modes_0_and_2() {
+        let config = UartConfig { clocks_per_mode_0_bit: 5, clocks_per_mode_2_pulse: 3, ..UartConfig::default() };
+        for (scon, smod, flag, clocks) in [
+            (MODES[0], 0, TI, 10 * 5),
+            (MODES[0] | REN, 0, RI, 10 * 5),
+            (MODES[2], 0, TI, 11 * 32 * 3),
+            (MODES[2], SMOD, TI, 11 * 16 * 3),
+        ] {
+            let mut machine = Machine::new(Config::default(), Uart::new(config));
+            machine.program_writes(PCON, smod);
+            machine.program_writes(SCON, scon);
+            if flag == TI {
+                machine.program_writes(SBUF, 1);
+            }
+            assert_eq!(until(&mut machine, 1, flag), clocks, "SCON {scon:#x}, PCON {smod:#x}");
+        }
     }
 
     /// The bits keep to the divider, which does not know when the program writes.
