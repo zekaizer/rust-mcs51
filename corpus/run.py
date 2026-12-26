@@ -8,7 +8,8 @@ A case is a .ll, .c or .rs file that defines `run_tests` and says in comments wh
     REJECT: ARGS => TEXT      the build fails with a message that contains TEXT
     XFAIL: ARGS => 05 7f      a RUN that is known to fail; an error once it passes
 ARGS go to clang or rustc and may be empty. The program is called twice, with the input vectors of support/crt0.s at
-XDATA 0x7D00. It fails as well when it does not halt, runs out of stack or loses a register that a callee keeps.
+XDATA 0x7D00. It fails as well when it does not halt, runs out of stack or loses a register that a callee keeps. With
+debug information (-g, -Cdebuginfo=N) it also fails when the DWARF is not valid or the image is not the same without it.
 
 Cases reach their input and output through `#include "io.h"` (IN, OUT, put, put16, in16) or `use io::*;` (inp, in16, arr,
 put, put16; the crate has the panic handler). Both name XDATA, so the case does not depend on what a plain pointer means.
@@ -152,6 +153,17 @@ def simulate(work, timeout=20):
     return result
 
 
+def debug_problem(case, level, work):
+    """What is wrong with the debug information of work/t.elf, or ''."""
+    verify = subprocess.run([str(BIN / 'llvm-dwarfdump'), '--verify', 't.elf'], cwd=work, capture_output=True, text=True)
+    if verify.returncode or 'No errors.' not in verify.stdout:
+        return 'llvm-dwarfdump --verify: ' + ' | '.join(re.findall(r'error: .*', verify.stdout + verify.stderr)[:3])
+    plain = [a for a in case.args if not re.match(r'-g|-Cdebuginfo=', a)]
+    build(case.path, work / 'plain', level, plain)
+    same = (work / 'plain/t.ihx').read_bytes() == (work / 't.ihx').read_bytes()
+    return '' if same else 'debug information changes the image'
+
+
 def judge(case, level, work):
     """'' when the case behaves as its comment says, else what is wrong. The second value is the size of the image."""
     try:
@@ -163,6 +175,8 @@ def judge(case, level, work):
     if case.kind == 'REJECT':
         return 'builds, but must be rejected', 0
     r = simulate(work)
+    if not r.problem and any(re.match(r'-g|-Cdebuginfo=', a) for a in case.args):
+        r.problem = debug_problem(case, level, work)
     want = bytes.fromhex(case.expect)
     wrong = r.problem or (f'\n    want {want.hex(" ")}\n    got  {r.out[:len(want)].hex(" ")}'
                           if r.out[:len(want)] != want else '')

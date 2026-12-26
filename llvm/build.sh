@@ -16,5 +16,5 @@ if [ ! -e "$BUILD/build.ninja" ]; then
     -DLLVM_TARGETS_TO_BUILD="X86;MCS51" -DLLVM_ENABLE_PROJECTS="clang;lld" -DLLVM_LINK_LLVM_DYLIB=ON \
     -DLLVM_VERSION_SUFFIX=-mcs51 -DCLANG_ENABLE_STATIC_ANALYZER=OFF
 fi
-targets=("$@"); [ $# -gt 0 ] || targets=(llc lld clang opt FileCheck count not llvm-ar llvm-as llvm-dis llvm-link llvm-mc llvm-nm llvm-objcopy llvm-objdump llvm-readobj llvm-size)
+targets=("$@"); [ $# -gt 0 ] || targets=(llc lld clang opt FileCheck count not llvm-ar llvm-as llvm-dis llvm-dwarfdump llvm-link llvm-mc llvm-nm llvm-objcopy llvm-objdump llvm-readobj llvm-size llvm-symbolizer)
 ninja -C "$BUILD" "${targets[@]}"
