@@ -223,7 +223,9 @@ def build(source, work, level, args=(), ram='xdata', interrupts=False):
             ir = work / 't.ll'
             ir.write_text(retarget((work / 'm.ll').read_text()))
         tool([BIN / 'llc', *backend(ram), f'-O{level}', '-filetype=obj', ir, '-o', 't.o'], work)
-        tool([BIN / 'ld.lld', '-m', 'elf32-mcs51', *link, 'crt0.o', 't.o', runtime(), '-o', 't.elf'], work)
+        # The options are for the bitcode in the runtime library.
+        tool([BIN / 'ld.lld', '-m', 'elf32-mcs51', *(f'-mllvm={o}' for o in backend(ram)), *link, 'crt0.o', 't.o', runtime(),
+              '-o', 't.elf'], work)
     tool([BIN / 'llvm-objcopy', '-O', 'ihex', 't.elf', 't.ihx'], work)
 
 

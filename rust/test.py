@@ -1496,7 +1496,7 @@ class Sdcc(unittest.TestCase):
             seen[2] = CStr::from_ptr(text(2)).to_bytes().len() as u8;"""
         image = self.with_c(part, body, items)
         self.assertEqual(self.variable(image, '_seen', 3), bytes([4, 3, 2]))
-        self.assertLessEqual({'_strlen', 'strlen'}, symbols(image).keys())
+        self.assertLessEqual({'_strlen', 'strlen.program'}, symbols(image).keys())
         with self.assertRaisesRegex(AssertionError, 'undefined symbol: _strlen'):
             self.with_c(part, body, items, libraries=())
 
@@ -2124,6 +2124,31 @@ class InternalRam(unittest.TestCase):
             '#[unsafe(no_mangle)] static mut A: [u8; 100] = [3; 100];', profile='ram = "idata"')
         self.assertEqual(found, b'\7')
         self.assertRegex((folder / 'app.size').read_text(), 'stack: [0-9]+ bytes, 0x[bcd][0-9a-f] to 0xff')
+
+    def test_functions_of_the_c_library(self):
+        """They follow a reference of the program and one into program memory. LLVM turns the loop into `strlen`."""
+        found, _ = self.run_program('''
+            let text = core::hint::black_box(*b"abc\\0");
+            let mut to = [0u8; 8];
+            unsafe {
+                strcpy(to.as_mut_ptr(), text.as_ptr());
+                strcat(to.as_mut_ptr(), b"de\\0".as_ptr());
+                out(length(to.as_ptr()));
+            }
+            for x in to { out(x); }''', '''
+            #[allow(invalid_runtime_symbol_definitions)]
+            unsafe extern "Rust" {
+                fn strcpy(to: *mut u8, from: *const u8) -> *mut u8;
+                fn strcat(to: *mut u8, from: *const u8) -> *mut u8;
+            }
+            #[inline(never)] unsafe fn length(text: *const u8) -> u8 {
+                let mut end = text;
+                unsafe {
+                    while *end != 0 { end = end.add(1); }
+                    end.offset_from(text) as u8
+                }
+            }''')
+        self.assertEqual(found, b'\5abcde\0\0\0')
 
     def test_an_interrupt_handler(self):
         """It shares a static with `main` and calls a function with a local."""

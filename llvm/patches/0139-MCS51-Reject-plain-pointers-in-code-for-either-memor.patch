@@ -1,0 +1,246 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Luke Lee <zekaizer@gmail.com>
+Date: Sun, 27 Dec 2026 02:03:07 +0900
+Subject: [PATCH] MCS51: Reject plain pointers in code for either memory
+
+-mcs51-relocatable-registers without -mcs51-ram makes a library for
+programs with plain pointers into XDATA and into internal RAM, and e_flags
+say so. An access through a plain pointer in it is right for one of them
+only, and nothing noticed. It is an error now, so the runtime library has
+none by construction.
+
+Objects of the library itself and addresses with a memory of their own are
+the same in every program, and so are pointers that it only hands on.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ .../Target/MCS51/MCS51LibraryFunctions.cpp    | 51 +++++++++-
+ llvm/lib/Target/MCS51/MCS51TargetMachine.cpp  |  2 +
+ llvm/lib/Target/MCS51/MCS51TargetMachine.h    |  1 +
+ llvm/lib/Target/MCS51/README.md               |  4 +-
+ .../CodeGen/8051/library-plain-pointers.ll    | 98 +++++++++++++++++++
+ 5 files changed, 153 insertions(+), 3 deletions(-)
+ create mode 100644 llvm/test/CodeGen/8051/library-plain-pointers.ll
+
+diff --git a/llvm/lib/Target/MCS51/MCS51LibraryFunctions.cpp b/llvm/lib/Target/MCS51/MCS51LibraryFunctions.cpp
+index afae7aa19..f636264f3 100644
+--- a/llvm/lib/Target/MCS51/MCS51LibraryFunctions.cpp
++++ b/llvm/lib/Target/MCS51/MCS51LibraryFunctions.cpp
+@@ -6,7 +6,11 @@
+ //
+ //===----------------------------------------------------------------------===//
+ //
+-// Prepares the functions of the C library for the memory model.
++// The machine code of the runtime library serves programs of either -mcs51-ram,
++// so it cannot follow a plain pointer. MCS51LibraryCheck rejects such code.
++//
++// MCS51LibraryFunctions prepares the functions of the C library for the memory
++// model.
+ //
+ // memcpy, memmove, memset and memcmp of the runtime library take addresses in
+ // XDATA. That is right for a direct call: the memory model leaves it alone only
+@@ -51,6 +55,46 @@ static bool isPlainPointer(const Value *V) {
+ }
+ 
+ namespace {
++class MCS51LibraryCheck final : public FunctionPass {
++public:
++  static char ID;
++  MCS51LibraryCheck() : FunctionPass(ID) {}
++
++  StringRef getPassName() const override {
++    return "MCS-51 plain pointers in code for both memories";
++  }
++
++  bool runOnFunction(Function &F) override {
++    if (any_of(instructions(F), followsPointer))
++      F.getContext().emitError(
++          "in '" + F.getName() +
++          "': follows a plain pointer; code for both memories needs "
++          "-mcs51-ram for that, or stays bitcode");
++    return false;
++  }
++
++private:
++  static bool followsPointer(const Instruction &I) {
++    // An object of this code is in XDATA or on the stack in every program.
++    auto Follows = [](const Value *Pointer) {
++      if (!Pointer || !isPlainPointer(Pointer))
++        return false;
++      SmallVector<const Value *, 4> Objects;
++      getUnderlyingObjects(Pointer, Objects, /*LI=*/nullptr, /*MaxLookup=*/0);
++      return !all_of(Objects, IsaPred<AllocaInst, GlobalVariable>);
++    };
++    auto *Call = dyn_cast<CallBase>(&I);
++    if (!Call)
++      return Follows(getLoadStorePointerOperand(&I));
++    // memmove hands addresses in XDATA on to memcpy.
++    bool Accesses = isa<AnyMemIntrinsic>(I) ||
++                    (!isMemoryFunction(*I.getFunction()) &&
++                     MCS51::getMemoryFunction(*Call) !=
++                         MCS51::MemoryFunction::None);
++    return Accesses && any_of(Call->args(), Follows);
++  }
++};
++
+ class MCS51LibraryFunctions final : public ModulePass {
+ public:
+   static char ID;
+@@ -164,8 +208,13 @@ private:
+ };
+ } // namespace
+ 
++char MCS51LibraryCheck::ID = 0;
+ char MCS51LibraryFunctions::ID = 0;
+ 
++FunctionPass *llvm::createMCS51LibraryCheckPass() {
++  return new MCS51LibraryCheck();
++}
++
+ ModulePass *llvm::createMCS51LibraryFunctionsPass(bool FunctionSections) {
+   return new MCS51LibraryFunctions(FunctionSections);
+ }
+diff --git a/llvm/lib/Target/MCS51/MCS51TargetMachine.cpp b/llvm/lib/Target/MCS51/MCS51TargetMachine.cpp
+index c007bbb49..cdfbe9572 100644
+--- a/llvm/lib/Target/MCS51/MCS51TargetMachine.cpp
++++ b/llvm/lib/Target/MCS51/MCS51TargetMachine.cpp
+@@ -2480,6 +2480,8 @@ public:
+       addPass(createMCS51LibraryFunctionsPass(TM->getFunctionSections()));
+       addPass(createMCS51MemoryModelPass());
+     } else {
++      if (!MCS51::getFirstRegister())
++        addPass(createMCS51LibraryCheckPass());
+       addPass(createMCS51CodeConstantEscapePass());
+       addPass(createMCS51OverlayPass());
+       addPass(createMCS51StackAddressLoweringPass());
+diff --git a/llvm/lib/Target/MCS51/MCS51TargetMachine.h b/llvm/lib/Target/MCS51/MCS51TargetMachine.h
+index 9a257c078..abe94744b 100644
+--- a/llvm/lib/Target/MCS51/MCS51TargetMachine.h
++++ b/llvm/lib/Target/MCS51/MCS51TargetMachine.h
+@@ -83,6 +83,7 @@ ModulePass *createMCS51OverlayPass();
+ ModulePass *createMCS51CodeConstantEscapePass();
+ ModulePass *createMCS51ContextsPass();
+ FunctionPass *createMCS51InterruptSavesPass();
++FunctionPass *createMCS51LibraryCheckPass();
+ ModulePass *createMCS51LibraryFunctionsPass(bool FunctionSections);
+ ModulePass *createMCS51MemoryModelPass();
+ ModulePass *createMCS51SdccCallsPass();
+diff --git a/llvm/lib/Target/MCS51/README.md b/llvm/lib/Target/MCS51/README.md
+index 8bfb21d10..decc210a1 100644
+--- a/llvm/lib/Target/MCS51/README.md
++++ b/llvm/lib/Target/MCS51/README.md
+@@ -163,8 +163,8 @@ the settings of all.
+   such code would count as independent of the settings.
+ * `-mcs51-relocatable-registers` leaves the address at 0, because the linker
+   fills it in from the symbol `__mcs51_registers`. Without `-mcs51-ram` the
+-  memory is 0 as well: such a library is for programs of either memory. Nothing
+-  checks that it follows no plain pointer.
++  memory is 0 as well: such a library is for programs of either memory. The
++  compiler rejects a function in it that follows a plain pointer.
+ * Without `-mcs51-ram`, other code uses MOVX for a plain pointer, so the memory
+   is XDATA.
+ * A file with nothing but variables has 0. LLD finds an access to a variable in
+diff --git a/llvm/test/CodeGen/8051/library-plain-pointers.ll b/llvm/test/CodeGen/8051/library-plain-pointers.ll
+new file mode 100644
+index 000000000..c081b35f8
+--- /dev/null
++++ b/llvm/test/CodeGen/8051/library-plain-pointers.ll
+@@ -0,0 +1,98 @@
++; RUN: not llc -mtriple=mcs51 -mcs51-relocatable-registers < %s 2>&1 >/dev/null | FileCheck %s --implicit-check-not=error:
++; RUN: llc -mtriple=mcs51 -mcs51-relocatable-registers -mcs51-ram=xdata -o /dev/null %s
++; RUN: llc -mtriple=mcs51 -mcs51-relocatable-registers -mcs51-ram=idata -o /dev/null %s
++; RUN: llc -mtriple=mcs51 -o /dev/null %s
++
++; Without -mcs51-ram, code that leaves the place of its registers to the linker
++; is a library for programs of either memory. It cannot follow a plain pointer,
++; because the memory of that is different in each program.
++
++module asm ".globl __mcs51_registers"
++
++@counter = internal global i8 0
++
++; CHECK: error: in 'read': follows a plain pointer; code for both memories needs -mcs51-ram for that, or stays bitcode
++define i8 @read(ptr %p) {
++  %v = load i8, ptr %p
++  ret i8 %v
++}
++
++; CHECK: error: in 'write':
++define void @write(ptr %p, i16 %n) {
++  br label %loop
++loop:
++  %q = phi ptr [ %p, %0 ], [ %r, %loop ]
++  store i8 0, ptr %q
++  %r = getelementptr i8, ptr %q, i16 1
++  %k = ptrtoint ptr %r to i16
++  %c = icmp eq i16 %k, %n
++  br i1 %c, label %end, label %loop
++end:
++  ret void
++}
++
++; CHECK: error: in 'fixed':
++define i8 @fixed() {
++  %v = load i8, ptr inttoptr (i16 64 to ptr)
++  ret i8 %v
++}
++
++; CHECK: error: in 'exchange':
++define i8 @exchange(ptr %p) {
++  %v = atomicrmw xchg ptr %p, i8 1 monotonic
++  ret i8 %v
++}
++
++; CHECK: error: in 'fill':
++define void @fill(ptr %p, i16 %n) {
++  call void @llvm.memset.p0.i16(ptr %p, i8 0, i16 %n, i1 false)
++  ret void
++}
++
++; CHECK: error: in 'copy_named':
++define void @copy_named(ptr %p, ptr %q, i16 %n) {
++  call ptr @memcpy(ptr %p, ptr %q, i16 %n)
++  ret void
++}
++
++; CHECK: error: in 'memset':
++define ptr @memset(ptr %p, i16 %v, i16 %n) {
++  %b = trunc i16 %v to i8
++  store i8 %b, ptr %p
++  ret ptr %p
++}
++
++; Its own objects, addresses that say where they are and pointers that it only
++; hands on are right in every program.
++
++define i8 @local(i8 %v) {
++  %p = alloca i8
++  store volatile i8 %v, ptr %p
++  %r = load volatile i8, ptr %p
++  ret i8 %r
++}
++
++define void @static() {
++  store i8 1, ptr @counter
++  ret void
++}
++
++define i8 @explicit(ptr addrspace(4) %p) {
++  %v = load i8, ptr addrspace(4) %p
++  ret i8 %v
++}
++
++define i8 @pass(ptr %p) {
++  %v = call i8 @outside(ptr %p)
++  ret i8 %v
++}
++
++; memcpy and the like are for XDATA in every program. They have to say so.
++define ptr @memmove(ptr %p, ptr %q, i16 %n) {
++  %r = call ptr @memcpy(ptr %p, ptr %q, i16 %n)
++  ret ptr %r
++}
++
++declare ptr @memcpy(ptr, ptr, i16)
++declare i8 @outside(ptr)
++declare void @llvm.memset.p0.i16(ptr, i8, i16, i1)
