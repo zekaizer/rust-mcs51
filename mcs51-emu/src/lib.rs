@@ -15,7 +15,7 @@
 
 mod cpu;
 mod device;
-mod image;
+pub mod image;
 mod machine;
 pub mod peripherals;
 pub mod pins;
