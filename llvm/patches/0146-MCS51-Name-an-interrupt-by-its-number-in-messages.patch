@@ -1,0 +1,58 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Luke Lee <zekaizer@gmail.com>
+Date: Sun, 27 Dec 2026 09:21:46 +0900
+Subject: [PATCH] MCS51: Name an interrupt by its number in messages
+
+The macro of the crate mcs51 makes a handler with the same name for every
+interrupt, so "interrupt 'app::_::handler' and main both reach it" did not tell
+which one. mcs51-ld says "interrupt 1" too.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ llvm/lib/Target/MCS51/MCS51MemoryModel.cpp    | 4 +++-
+ llvm/test/CodeGen/8051/memory-model-errors.ll | 2 +-
+ llvm/test/CodeGen/8051/memory-model-tasks.ll  | 2 +-
+ 3 files changed, 5 insertions(+), 3 deletions(-)
+
+diff --git a/llvm/lib/Target/MCS51/MCS51MemoryModel.cpp b/llvm/lib/Target/MCS51/MCS51MemoryModel.cpp
+index 1eb9f12d4..c800da6be 100644
+--- a/llvm/lib/Target/MCS51/MCS51MemoryModel.cpp
++++ b/llvm/lib/Target/MCS51/MCS51MemoryModel.cpp
+@@ -541,8 +541,10 @@ void MemoryModel::findContexts() {
+       Contexts.push_back({Name.str(), IsInterrupt, BitVector(Numbers.size())});
+       Add(Contexts.back().Reached);
+     };
++    // The name of a handler from a macro says nothing. mcs51-ld uses the number.
+     if (F->hasFnAttribute("interrupt"))
+-      Begin("interrupt '" + nameOf(F) + "'", true);
++      Begin("interrupt " + F->getFnAttribute("interrupt").getValueAsString(),
++            true);
+     for (StringRef Name : getContextNames(*F, InterruptCalleeAttr))
+       Begin("interrupt '" + Name + "'", true);
+     for (StringRef Name : getContextNames(*F, TaskAttr))
+diff --git a/llvm/test/CodeGen/8051/memory-model-errors.ll b/llvm/test/CodeGen/8051/memory-model-errors.ll
+index 6c7ecbb50..55dee53df 100644
+--- a/llvm/test/CodeGen/8051/memory-model-errors.ll
++++ b/llvm/test/CodeGen/8051/memory-model-errors.ll
+@@ -76,7 +76,7 @@ out:
+ }
+ 
+ ;--- interrupt.ll
+-; CHECK: error: in 'shared': {{.*}}'shared' can be active more than once (interrupt 'tick' and main both reach it)
++; CHECK: error: in 'shared': {{.*}}'shared' can be active more than once (interrupt 1 and main both reach it)
+ @slot = internal global ptr null
+ @byte = internal global i8 0
+ define internal i8 @shared(i8 %n) noinline {
+diff --git a/llvm/test/CodeGen/8051/memory-model-tasks.ll b/llvm/test/CodeGen/8051/memory-model-tasks.ll
+index ea6eb0aa0..5b757494f 100644
+--- a/llvm/test/CodeGen/8051/memory-model-tasks.ll
++++ b/llvm/test/CodeGen/8051/memory-model-tasks.ll
+@@ -290,7 +290,7 @@ out:
+ ; CHECK: .short handled
+ ; CHECK-NEXT: .asciz "function void(i8)"
+ ; CHECK-NEXT: .short handled
+-; CHECK-NEXT: .asciz "locals 6 interrupt 'tick' and main both reach it"
++; CHECK-NEXT: .asciz "locals 6 interrupt 1 and main both reach it"
+ ; CHECK-NEXT: .text
+ define internal void @handled(i8 %i) noinline {
+   %l = alloca [4 x i8]

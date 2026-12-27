@@ -163,11 +163,11 @@ mod tests {
     fn locals_on_the_stack() {
         let calls = [
             record(0x200, "locals 12 it can call itself"),
-            record(0x100, "locals 300 interrupt 'tick' and main both reach it"),
+            record(0x100, "locals 300 interrupt 1 and main both reach it"),
             record(0x200, "locals 12 it can call itself"),
         ];
         let expected =
-            [(0x100, 300, "interrupt 'tick' and main both reach it".into()), (0x200, 12, "it can call itself".into())];
+            [(0x100, 300, "interrupt 1 and main both reach it".into()), (0x200, 12, "it can call itself".into())];
         let records = read(&Elf { calls: calls.concat(), ..Elf::default() }, &BTreeSet::new());
         assert_eq!(records.map(|records| records.locals), Ok(BTreeSet::from(expected)));
     }

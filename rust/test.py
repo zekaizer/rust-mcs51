@@ -655,7 +655,7 @@ class Tasks(unittest.TestCase):
                 self.assertEqual(set(needs), {'program', 'task a', 'task b', 'task c'})
                 self.assertEqual(Linking.used(folder), needs)
                 # With RAM in internal RAM all locals are on the stack, and there is nothing to tell.
-                expected = {'mix': ('4', "interrupt 'app::_::handler' and main both reach it"),
+                expected = {'mix': ('4', "interrupt 1 and main both reach it"),
                             'pause': ('2', "task 'a' and main can both wait in it"),
                             'turn': ('2', "task 'a' and main can both wait in it")} if ram == 'xdata' else {}
                 self.assertEqual(self.locals_on_the_stack(folder), expected)

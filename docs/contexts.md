@@ -37,7 +37,7 @@ Locals have fixed places in XDATA if `ram = "xdata"`, and only those of function
 RAM. `prog.size` lists them, the largest first:
 
 ```
-locals on the stack:   4  app::mix, as interrupt 'tick' and main both reach it
+locals on the stack:   4  app::mix, as interrupt 1 and main both reach it
 ```
 
 ## Giving up the processor
