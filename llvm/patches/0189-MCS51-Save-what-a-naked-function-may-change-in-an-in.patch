@@ -1,0 +1,62 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Luke Lee <zekaizer@gmail.com>
+Date: Sun, 27 Dec 2026 17:18:17 +0900
+Subject: [PATCH] MCS51: Save what a naked function may change in an interrupt
+ handler
+
+A handler saves the registers that its callees change. The assembly of a
+naked function names none, and nothing says that it has to, so the handler
+saved nothing at all. It now saves what the calling convention lets a
+function change, as for one that is not in the module.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ llvm/lib/Target/MCS51/MCS51Interrupt.cpp  |  4 +++-
+ llvm/test/CodeGen/8051/interrupt-saves.ll | 22 ++++++++++++++++++++++
+ 2 files changed, 25 insertions(+), 1 deletion(-)
+
+diff --git a/llvm/lib/Target/MCS51/MCS51Interrupt.cpp b/llvm/lib/Target/MCS51/MCS51Interrupt.cpp
+index 6ba2dcb0c..07c13274c 100644
+--- a/llvm/lib/Target/MCS51/MCS51Interrupt.cpp
++++ b/llvm/lib/Target/MCS51/MCS51Interrupt.cpp
+@@ -320,7 +320,9 @@ public:
+     const Function &F = MF.getFunction();
+     RegisterBytes Changed = getChanged(MF);
+     if (!F.hasFnAttribute("interrupt")) {
+-      if (F.isDefinitionExact())
++      // The assembly of a naked function need not say what it changes: it can
++      // change what the convention allows, as an unknown function can.
++      if (F.isDefinitionExact() && !F.hasFnAttribute(Attribute::Naked))
+         Known[&F] = Changed;
+       return false;
+     }
+diff --git a/llvm/test/CodeGen/8051/interrupt-saves.ll b/llvm/test/CodeGen/8051/interrupt-saves.ll
+index 90357cf01..fc8d2fea1 100644
+--- a/llvm/test/CodeGen/8051/interrupt-saves.ll
++++ b/llvm/test/CodeGen/8051/interrupt-saves.ll
+@@ -118,3 +118,25 @@ head:
+ done:
+   ret void
+ }
++
++; The assembly of a naked function does not say what it changes.
++; CHECK-LABEL: calls_naked:
++; CHECK-NEXT: ; %bb.0:
++; CHECK-NEXT: push 208
++; CHECK-NEXT: push 224
++; CHECK-NEXT: push 240
++; CHECK-NEXT: push 130
++; CHECK-NEXT: push 131
++; CHECK-NEXT: push 48
++; CHECK: push 55
++; CHECK-NEXT: push 0
++; CHECK-NEXT: push 1
++; CHECK-NEXT: lcall naked
++define internal void @naked() naked noinline {
++  call void asm sideeffect "mov dptr, #0\0A\09ret", ""()
++  unreachable
++}
++define void @calls_naked() "interrupt"="6" {
++  call void @naked()
++  ret void
++}
