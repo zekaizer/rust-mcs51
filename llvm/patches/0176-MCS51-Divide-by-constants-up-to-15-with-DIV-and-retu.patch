@@ -1,0 +1,382 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Luke Lee <zekaizer@gmail.com>
+Date: Sun, 27 Dec 2026 16:44:51 +0900
+Subject: [PATCH] MCS51: Divide by constants up to 15 with DIV, and return the
+ remainder too
+
+n / 10 and n % 10 of a long, the two steps of every decimal output, took 32 rounds of
+the general division (1366 cycles) and a multiplication for the remainder. With a
+divisor of four bits, the remainder so far and the next four bits of the dividend are
+one byte for DIV: the new routine of 35 bytes returns quotient and remainder in 120
+cycles for a long and 64 for a word.
+
+For other divisors, __mcs51_udivmodsi4 and __mcs51_udivmodhi4 return what
+__udivsi3 and __udivhi3 have anyway. hasDivRemOp keeps the optimizer from replacing
+the remainder next to a division with a multiplication. The type legalizer makes the
+pair node from a single division of a long as well, which still calls __udivsi3 or
+__umodsi3.
+
+Decimal output of u32 from Rust at opt-level z: 592 -> 434 bytes, 139745 -> 18487
+cycles, stack 21 -> 18 (with __mulsi3 and the optimizer of rustc changed, too).
+
+The test of late runtime functions divides by 1000 now, which still calls __udivsi3.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ lld/test/ELF/lto/mcs51-late-runtime.ll        |  2 +-
+ llvm/lib/Target/MCS51/MCS51ISelLowering.cpp   | 74 +++++++++++++-
+ .../Target/MCS51/MCS51TargetTransformInfo.h   |  6 ++
+ llvm/lib/Target/MCS51/mcs51-runtime.c         | 67 +++++++++++++
+ llvm/test/CodeGen/8051/divide-remainder.ll    | 96 +++++++++++++++++++
+ llvm/test/CodeGen/8051/divide-signed-byte.ll  |  6 +-
+ 6 files changed, 246 insertions(+), 5 deletions(-)
+ create mode 100644 llvm/test/CodeGen/8051/divide-remainder.ll
+
+diff --git a/lld/test/ELF/lto/mcs51-late-runtime.ll b/lld/test/ELF/lto/mcs51-late-runtime.ll
+index 0c0732fcf..974ab170d 100644
+--- a/lld/test/ELF/lto/mcs51-late-runtime.ll
++++ b/lld/test/ELF/lto/mcs51-late-runtime.ll
+@@ -42,7 +42,7 @@
+ target datalayout = "e-p:16:8-p1:8:8-p2:8:8-p3:8:8-p4:16:8-p5:16:8-p6:8:8-p7:8:8-p8:32:8-A2-i1:8-i8:8-i16:8-i32:8-i64:8-f32:8-f64:8-n8:16"
+ target triple = "mcs51"
+ define i32 @_start(i32 %x) {
+-  %r = udiv i32 %x, 10
++  %r = udiv i32 %x, 1000
+   ret i32 %r
+ }
+ ;--- main64.ll
+diff --git a/llvm/lib/Target/MCS51/MCS51ISelLowering.cpp b/llvm/lib/Target/MCS51/MCS51ISelLowering.cpp
+index 955b68d64..825aecfa1 100644
+--- a/llvm/lib/Target/MCS51/MCS51ISelLowering.cpp
++++ b/llvm/lib/Target/MCS51/MCS51ISelLowering.cpp
+@@ -341,7 +341,10 @@ MCS51TargetLowering::MCS51TargetLowering(const TargetMachine &TM,
+   setOperationAction(ISD::UDIV, MVT::i8, Legal);
+   setOperationAction(ISD::UREM, MVT::i8, Legal);
+   setOperationAction({ISD::SDIV, ISD::SREM}, MVT::i8, LibCall);
+-  setOperationAction({ISD::SDIVREM, ISD::UDIVREM}, {MVT::i8, MVT::i16}, Expand);
++  setOperationAction(ISD::SDIVREM, {MVT::i8, MVT::i16}, Expand);
++  setOperationAction(ISD::UDIVREM, MVT::i8, Expand);
++  setOperationAction(ISD::UDIVREM, {MVT::i16, MVT::i32}, Custom);
++  setTargetDAGCombine({ISD::UDIV, ISD::UREM});
+   setOperationAction(ISD::UDIV, MVT::i16, LibCall);
+   setOperationAction(ISD::UREM, MVT::i16, LibCall);
+   setOperationAction(ISD::SDIV, MVT::i16, LibCall);
+@@ -720,6 +723,65 @@ static SDValue lowerMul32(SDNode *N, const TargetLowering &TLI,
+   return TLI.LowerCallTo(CLI).first;
+ }
+ 
++// Whether the runtime divides by N with DIV, four bits at a time.
++static bool isSmallDivisor(SDValue N) {
++  auto *C = dyn_cast<ConstantSDNode>(N);
++  return C && C->getAPIntValue().ult(16) && !C->isZero();
++}
++
++// One node for quotient and remainder if both are of use, or if the divisor has the
++// routine that returns both anyway.
++static SDValue pairDivRem(SDNode *N, SelectionDAG &DAG) {
++  EVT VT = N->getValueType(0);
++  if (VT != MVT::i16 && VT != MVT::i32)
++    return SDValue();
++  bool IsRem = N->getOpcode() == ISD::UREM;
++  SDVTList Pair = DAG.getVTList(VT, VT);
++  SDValue Ops[] = {N->getOperand(0), N->getOperand(1)};
++  if (!isSmallDivisor(Ops[1]) && !DAG.doesNodeExist(ISD::UDIVREM, Pair, Ops) &&
++      !DAG.doesNodeExist(IsRem ? ISD::UDIV : ISD::UREM, DAG.getVTList(VT), Ops))
++    return SDValue();
++  return DAG.getNode(ISD::UDIVREM, SDLoc(N), Pair, Ops).getValue(IsRem);
++}
++
++// Quotient and remainder of a word or a long with one call.
++static SDValue lowerDivRem(SDNode *N, const TargetLowering &TLI,
++                           SelectionDAG &DAG) {
++  SDLoc DL(N);
++  EVT VT = N->getValueType(0);
++  bool IsLong = VT == MVT::i32;
++  SDValue Divisor = N->getOperand(1);
++  const char *Name = IsLong ? "__mcs51_udivmodsi4" : "__mcs51_udivmodhi4";
++  EVT DivisorVT = VT;
++  if (isSmallDivisor(Divisor)) {
++    Name = IsLong ? "__mcs51_udivmodsi4_small" : "__mcs51_udivmodhi4_small";
++    DivisorVT = MVT::i8;
++  } else if (!N->hasAnyUseOfValue(0) || !N->hasAnyUseOfValue(1)) {
++    // Type legalization makes this node from a single division of a long, too,
++    // and may add a use of the other result later. A call without a use goes away.
++    auto Call = [&](RTLIB::Libcall LC) {
++      return TLI
++          .makeLibCall(DAG, LC, VT, {N->getOperand(0), Divisor}, {}, DL)
++          .first;
++    };
++    return DAG.getMergeValues(
++        {Call(RTLIB::getUDIV(VT)), Call(RTLIB::getUREM(VT))}, DL);
++  }
++  LLVMContext &Ctx = *DAG.getContext();
++  Type *Ty = VT.getTypeForEVT(Ctx), *DivisorTy = DivisorVT.getTypeForEVT(Ctx);
++  TargetLowering::ArgListTy Args;
++  Args.emplace_back(N->getOperand(0), Ty);
++  Args.emplace_back(DAG.getZExtOrTrunc(Divisor, DL, DivisorVT), DivisorTy);
++  TargetLowering::CallLoweringInfo CLI(DAG);
++  CLI.setDebugLoc(DL).setChain(DAG.getEntryNode()).setLibCallee(
++      CallingConv::C, StructType::get(Ty, DivisorTy),
++      DAG.getExternalSymbol(Name, MVT::i16), std::move(Args));
++  SDValue Results = TLI.LowerCallTo(CLI).first;
++  return DAG.getMergeValues(
++      {Results.getValue(0), DAG.getZExtOrTrunc(Results.getValue(1), DL, VT)},
++      DL);
++}
++
+ // Conversions of f32 to integers with a runtime function that only this backend
+ // knows; nothing for all others. The type legalizer does not ask the target about
+ // operations on f32, so this has to happen before.
+@@ -805,6 +867,11 @@ void MCS51TargetLowering::ReplaceNodeResults(
+     }
+     return;
+   }
++  if (N->getOpcode() == ISD::UDIVREM) {
++    SDValue Pair = lowerDivRem(N, *this, DAG);
++    Results.append({Pair.getValue(0), Pair.getValue(1)});
++    return;
++  }
+   if (N->getOpcode() == ISD::MUL && N->getValueType(0) == MVT::i32) {
+     if (SDValue Product = lowerMul32(N, *this, DAG))
+       Results.push_back(Product);
+@@ -941,6 +1008,8 @@ static SDValue getZeroExtendedByte(SDValue V, SelectionDAG &DAG) {
+ SDValue MCS51TargetLowering::LowerOperation(SDValue Op,
+                                             SelectionDAG &DAG) const {
+   SDLoc DL(Op);
++  if (Op.getOpcode() == ISD::UDIVREM)
++    return lowerDivRem(Op.getNode(), *this, DAG);
+   if (Op.getOpcode() == ISD::ATOMIC_FENCE)
+     // One processor, one bus: only the compiler can reorder accesses.
+     return DAG.getNode(ISD::MEMBARRIER, DL, MVT::Other, Op.getOperand(0));
+@@ -2064,6 +2133,9 @@ SDValue MCS51TargetLowering::PerformDAGCombine(SDNode *N,
+   case ISD::FP_TO_SINT_SAT:
+   case ISD::FP_TO_UINT_SAT:
+     return lowerFloatToInt(N, *this, DCI.DAG);
++  case ISD::UDIV:
++  case ISD::UREM:
++    return pairDivRem(N, DCI.DAG);
+   }
+   // A one-bit field extracted from a shifted word can be read from the
+   // original byte directly. In particular, (word >> 7) & 4 only needs bit 9
+diff --git a/llvm/lib/Target/MCS51/MCS51TargetTransformInfo.h b/llvm/lib/Target/MCS51/MCS51TargetTransformInfo.h
+index d549c3fe9..30cd033a6 100644
+--- a/llvm/lib/Target/MCS51/MCS51TargetTransformInfo.h
++++ b/llvm/lib/Target/MCS51/MCS51TargetTransformInfo.h
+@@ -79,6 +79,12 @@ public:
+                         Pointer->getAddressSpace() != MCS51::SFR);
+   }
+ 
++  // The runtime library returns both for a word and for a long.
++  bool hasDivRemOp(Type *DataType, bool IsSigned) const override {
++    return !IsSigned &&
++           (DataType->isIntegerTy(16) || DataType->isIntegerTy(32));
++  }
++
+   // The generic cost model charges one unit for an i32 or i64 operation, but
+   // the 8-bit MCS-51 expands it into a sequence per byte, and shifts,
+   // multiplies and divisions into loops or runtime calls. Scale the costs so
+diff --git a/llvm/lib/Target/MCS51/mcs51-runtime.c b/llvm/lib/Target/MCS51/mcs51-runtime.c
+index d2a0dc4e2..9427052e8 100644
+--- a/llvm/lib/Target/MCS51/mcs51-runtime.c
++++ b/llvm/lib/Target/MCS51/mcs51-runtime.c
+@@ -1181,6 +1181,59 @@ __umodhi3:
+   ret
+ .size __umodhi3, .-__umodhi3
+ 
++; {uint16_t, uint16_t} __mcs51_udivmodhi4(uint16_t, uint16_t): quotient and
++; remainder.
++.section .text.__mcs51_udivmodhi4,"ax",@progbits
++.globl __mcs51_udivmodhi4
++.type __mcs51_udivmodhi4,@function
++__mcs51_udivmodhi4:
++  lcall __udivhi3
++  mov 50, r1
++  mov 51, 240
++  ret
++.size __mcs51_udivmodhi4, .-__mcs51_udivmodhi4
++
++; {uint32_t, uint8_t} __mcs51_udivmodsi4_small(uint32_t, uint8_t) and
++; {uint16_t, uint8_t} __mcs51_udivmodhi4_small(uint16_t, uint8_t): quotient and
++; remainder for a divisor from 1 to 15. The remainder and the next four bits of the
++; dividend are one byte for DIV then.
++.section .text.__mcs51_udivmod_small,"ax",@progbits
++.globl __mcs51_udivmodhi4_small
++.type __mcs51_udivmodhi4_small,@function
++__mcs51_udivmodhi4_small:
++  mov r0, #__mcs51_registers+1
++  sjmp .Ludivmod_small
++.globl __mcs51_udivmodsi4_small
++.type __mcs51_udivmodsi4_small,@function
++__mcs51_udivmodsi4_small:
++  mov r0, #__mcs51_registers+3
++.Ludivmod_small:
++  clr a
++; A = the remainder of the bytes above that at R0.
++.Ludivmod_small_byte:
++  swap a
++  xch a, @r0
++  swap a
++  xchd a, @r0
++  xch a, @r0
++  mov 240, r7
++  div ab
++  swap a
++  xch a, @r0
++  swap a
++  xch a, 240
++  swap a
++  orl a, 240
++  mov 240, r7
++  div ab
++  orl a, @r0
++  mov @r0, a
++  mov a, 240
++  dec r0
++  cjne r0, #__mcs51_registers-1, .Ludivmod_small_byte
++  ret
++.size __mcs51_udivmodsi4_small, .-__mcs51_udivmodsi4_small
++
+ .section .text.__divhi3,"ax",@progbits
+ .globl __divhi3
+ .type __divhi3,@function
+@@ -1523,6 +1576,20 @@ __umodsi3:
+   ret
+ .size __umodsi3, .-__umodsi3
+ 
++; {uint32_t, uint32_t} __mcs51_udivmodsi4(uint32_t, uint32_t): quotient and
++; remainder.
++.section .text.__mcs51_udivmodsi4,"ax",@progbits
++.globl __mcs51_udivmodsi4
++.type __mcs51_udivmodsi4,@function
++__mcs51_udivmodsi4:
++  lcall __udivsi3
++  mov 52, r1
++  mov 53, 240
++  mov 54, 130
++  mov 55, 131
++  ret
++.size __mcs51_udivmodsi4, .-__mcs51_udivmodsi4
++
+ .section .text.__divsi3,"ax",@progbits
+ .globl __divsi3
+ .type __divsi3,@function
+diff --git a/llvm/test/CodeGen/8051/divide-remainder.ll b/llvm/test/CodeGen/8051/divide-remainder.ll
+new file mode 100644
+index 000000000..3408b8da2
+--- /dev/null
++++ b/llvm/test/CodeGen/8051/divide-remainder.ll
+@@ -0,0 +1,96 @@
++; RUN: opt -mtriple=mcs51 -passes=div-rem-pairs -S < %s \
++; RUN:   | llc -mtriple=mcs51 -verify-machineinstrs | FileCheck %s
++
++; One call of the runtime returns the quotient and the remainder of a word or a
++; long. Constants up to 15 have a routine of their own, which divides nibbles with
++; DIV and returns the remainder in A, also if only one of the two is of use.
++
++define i32 @digit(i32 %n, ptr addrspace(4) %p) {
++; CHECK-LABEL: digit:
++; CHECK-NOT: __mulsi3
++; CHECK: mov r7, #10
++; CHECK-NEXT: lcall __mcs51_udivmodsi4_small
++; CHECK-NOT: lcall
++; CHECK: ret
++  %q = udiv i32 %n, 10
++  %r = urem i32 %n, 10
++  %d = trunc i32 %r to i8
++  store i8 %d, ptr addrspace(4) %p
++  ret i32 %q
++}
++
++define i16 @digit_of_word(i16 %n, ptr addrspace(4) %p) {
++; CHECK-LABEL: digit_of_word:
++; CHECK: mov r7, #10
++; CHECK-NEXT: lcall __mcs51_udivmodhi4_small
++; CHECK-NOT: {{lcall|mul}}
++; CHECK: ret
++  %q = udiv i16 %n, 10
++  %r = urem i16 %n, 10
++  %d = trunc i16 %r to i8
++  store i8 %d, ptr addrspace(4) %p
++  ret i16 %q
++}
++
++define i32 @quotient(i32 %n) {
++; CHECK-LABEL: quotient:
++; CHECK: mov r7, #15
++; CHECK-NEXT: lcall __mcs51_udivmodsi4_small
++  %q = udiv i32 %n, 15
++  ret i32 %q
++}
++
++define i16 @remainder(i16 %n) {
++; CHECK-LABEL: remainder:
++; CHECK: mov r7, #3
++; CHECK-NEXT: lcall __mcs51_udivmodhi4_small
++; CHECK: mov 49, #0
++  %r = urem i16 %n, 3
++  ret i16 %r
++}
++
++; 17 has five bits, and 16 is a shift.
++define i32 @beyond(i32 %n) {
++; CHECK-LABEL: beyond:
++; CHECK: lcall __udivsi3
++  %q = udiv i32 %n, 17
++  ret i32 %q
++}
++
++define i32 @shift(i32 %n) {
++; CHECK-LABEL: shift:
++; CHECK-NOT: _small
++; CHECK: ret
++  %q = udiv i32 %n, 16
++  ret i32 %q
++}
++
++define i32 @variable(i32 %n, i32 %d) {
++; CHECK-LABEL: variable:
++; CHECK: lcall __mcs51_udivmodsi4{{$}}
++; CHECK-NOT: lcall
++; CHECK: ret
++  %q = udiv i32 %n, %d
++  %r = urem i32 %n, %d
++  %x = xor i32 %q, %r
++  ret i32 %x
++}
++
++define i16 @variable_word(i16 %n, i16 %d) {
++; CHECK-LABEL: variable_word:
++; CHECK: lcall __mcs51_udivmodhi4{{$}}
++; CHECK-NOT: lcall
++; CHECK: ret
++  %q = udiv i16 %n, %d
++  %r = urem i16 %n, %d
++  %x = xor i16 %q, %r
++  ret i16 %x
++}
++
++; The runtime has no such routine for signed numbers.
++define i32 @signed(i32 %n) {
++; CHECK-LABEL: signed:
++; CHECK: lcall __divsi3
++  %q = sdiv i32 %n, 10
++  ret i32 %q
++}
+diff --git a/llvm/test/CodeGen/8051/divide-signed-byte.ll b/llvm/test/CodeGen/8051/divide-signed-byte.ll
+index 2dce40667..684a0eb6c 100644
+--- a/llvm/test/CodeGen/8051/divide-signed-byte.ll
++++ b/llvm/test/CodeGen/8051/divide-signed-byte.ll
+@@ -15,10 +15,10 @@ define i8 @srem8(i8 %a, i8 %b) {
+   ret i8 %r
+ }
+ 
+-; Quotient and remainder of the same operands are two calls, not one node.
++; Quotient and remainder of the same operands are one call.
+ ; CHECK-LABEL: udivrem16:
+-; CHECK-DAG: lcall __udivhi3
+-; CHECK-DAG: lcall __umodhi3
++; CHECK: lcall __mcs51_udivmodhi4
++; CHECK-NOT: lcall
+ define i16 @udivrem16(i16 %a, i16 %b) {
+   %q = udiv i16 %a, %b
+   %r = urem i16 %a, %b

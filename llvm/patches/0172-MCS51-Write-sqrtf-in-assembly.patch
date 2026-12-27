@@ -1,0 +1,219 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Luke Lee <zekaizer@gmail.com>
+Date: Sun, 27 Dec 2026 16:23:11 +0900
+Subject: [PATCH] MCS51: Write sqrtf in assembly
+
+It was C with 32-bit arithmetic: 776 bytes, 3077 cycles for a typical call and 23
+bytes of stack. A digit-by-digit root over the shared parts that unpack, align and
+pack takes 177 bytes, 1330 cycles and 4 bytes of stack.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ llvm/lib/Target/MCS51/mcs51-runtime.c         | 157 +++++++++++++-----
+ .../CodeGen/8051/float-runtime-sections.c     |  11 ++
+ 2 files changed, 128 insertions(+), 40 deletions(-)
+
+diff --git a/llvm/lib/Target/MCS51/mcs51-runtime.c b/llvm/lib/Target/MCS51/mcs51-runtime.c
+index b3beba5f0..55532e5e8 100644
+--- a/llvm/lib/Target/MCS51/mcs51-runtime.c
++++ b/llvm/lib/Target/MCS51/mcs51-runtime.c
+@@ -2787,6 +2787,123 @@ roundevenf:
+ .Lround_done:
+   ret
+ .size floorf, .-floorf
++
++.section .text.sqrtf,"ax",@progbits
++.globl sqrtf
++.type sqrtf,@function
++sqrtf:
++  mov 240, #0
++  mov dptr, #129
++  mov r0, #__mcs51_registers+3
++  lcall .Lunpack_normal
++  mov a, 51
++  rlc a
++  mov 213, c
++  mov a, 240
++  jb 224, .Lsqrt_special
++  jnc .Lsqrt_positive
++  mov a, #4
++.Lsqrt_special:
++  ljmp .Lspecial
++.Lsqrt_positive:
++  jnz .Lsqrt_special
++; e = (e1 + 129) / 2, and the significand goes to bit 30 if that leaves a remainder,
++; else to bit 29.
++  mov a, 131
++  rrc a
++  mov a, 130
++  rrc a
++  mov 130, a
++  mov 131, #0
++  mov a, #2
++  subb a, #0
++  lcall .Lalign
++; One bit of the root after the other, from bit 29 to bit 5. 52 to 55 is twice the
++; root, 48 to 51 the difference between the operand and the square of the root, both
++; scaled by the place of the bit. R0 is the address of the byte that has it, R1 the
++; bit in this byte.
++  clr a
++  mov 52, a
++  mov 53, a
++  mov 54, a
++  mov 55, a
++  mov r0, #__mcs51_registers+7
++  mov r1, #32
++  mov 240, #25
++.Lsqrt_bit:
++  mov a, @r0
++  orl a, r1
++  mov @r0, a
++  clr c
++  mov a, 48
++  subb a, 52
++  mov a, 49
++  subb a, 53
++  mov a, 50
++  subb a, 54
++  mov a, 51
++  subb a, 55
++  jc .Lsqrt_zero
++  mov a, 48
++  subb a, 52
++  mov 48, a
++  mov a, 49
++  subb a, 53
++  mov 49, a
++  mov a, 50
++  subb a, 54
++  mov 50, a
++  mov a, 51
++  subb a, 55
++  mov 51, a
++  mov a, @r0
++  add a, r1
++  mov @r0, a
++  jnc .Lsqrt_next
++  inc r0
++  inc @r0
++  dec r0
++  sjmp .Lsqrt_next
++.Lsqrt_zero:
++  mov a, @r0
++  xrl a, r1
++  mov @r0, a
++.Lsqrt_next:
++  clr c
++  mov a, 48
++  rlc a
++  mov 48, a
++  mov a, 49
++  rlc a
++  mov 49, a
++  mov a, 50
++  rlc a
++  mov 50, a
++  mov a, 51
++  rlc a
++  mov 51, a
++  mov a, r1
++  rr a
++  mov r1, a
++  jnb 231, .Lsqrt_same
++  dec r0
++.Lsqrt_same:
++  djnz 240, .Lsqrt_bit
++  mov r0, #__mcs51_registers
++  mov r1, #__mcs51_registers+4
++.Lsqrt_move:
++  mov a, @r1
++  xch a, @r0
++  orl 240, a
++  inc r0
++  inc r1
++  cjne r0, #__mcs51_registers+4, .Lsqrt_move
++  mov a, 240
++  jz .Lsqrt_exact
++  orl 48, #1
++.Lsqrt_exact:
++  ljmp .Lpack
++.size sqrtf, .-sqrtf
+ )");
+ #endif
+ 
+@@ -2795,46 +2912,6 @@ typedef union {
+   uint32_t Bits;
+ } MCS51Float32;
+ 
+-float sqrtf(float Value) {
+-  MCS51Float32 X = {Value};
+-  if (Value == 0.0f || X.Bits == UINT32_C(0x7f800000) || Value != Value)
+-    return Value;
+-  if (X.Bits >> 31) {
+-    X.Bits = UINT32_C(0x7fc00000);
+-    return X.Float;
+-  }
+-  int16_t Exponent = (int16_t)(X.Bits >> 23);
+-  uint32_t Rest = X.Bits & UINT32_C(0x007fffff);
+-  if (Exponent)
+-    Rest |= UINT32_C(0x00800000);
+-  else
+-    ++Exponent;
+-  while (!(Rest & UINT32_C(0x00800000))) {
+-    Rest <<= 1;
+-    --Exponent;
+-  }
+-  Exponent -= 127;
+-  if (Exponent & 1)
+-    Rest <<= 1;
+-  Rest <<= 1;
+-  /* One bit of the root after the other: Twice is twice the root so far, Rest
+-     the scaled difference between the operand and the square of the root. */
+-  uint32_t Root = 0, Twice = 0;
+-  for (uint32_t Bit = UINT32_C(0x01000000); Bit; Bit >>= 1) {
+-    uint32_t Next = Twice + Bit;
+-    if (Next <= Rest) {
+-      Twice = Next + Bit;
+-      Rest -= Next;
+-      Root += Bit;
+-    }
+-    Rest <<= 1;
+-  }
+-  if (Rest)
+-    ++Root;
+-  X.Bits = (Root >> 1) + ((uint32_t)(uint16_t)((Exponent >> 1) + 126) << 23);
+-  return X.Float;
+-}
+-
+ static uint64_t shift_right_sticky64(uint64_t Value, uint16_t Count) {
+   while (Count--) {
+     Value = (Value >> 1) | (Value & 1);
+diff --git a/llvm/test/CodeGen/8051/float-runtime-sections.c b/llvm/test/CodeGen/8051/float-runtime-sections.c
+index 25045e25c..91d74fd10 100644
+--- a/llvm/test/CodeGen/8051/float-runtime-sections.c
++++ b/llvm/test/CodeGen/8051/float-runtime-sections.c
+@@ -2,6 +2,11 @@
+ // that it shares with others, and nothing that is written in C.
+ // RUN: clang -target mcs51 -Oz -ffreestanding -fno-builtin -ffunction-sections \
+ // RUN:   -c %S/../../../lib/Target/MCS51/mcs51-runtime.c -o %t.runtime.o
++// RUN: clang -target mcs51 -Oz -DRUN='float run(float x) { return __builtin_sqrtf(x); }' \
++// RUN:   -c %s -o %t.o
++// RUN: ld.lld -m elf32-mcs51 -e run --gc-sections -Map=- %t.o %t.runtime.o \
++// RUN:   -o /dev/null | FileCheck %s --check-prefix=SQRT \
++// RUN:   --implicit-check-not='runtime.o:('
+ // RUN: clang -target mcs51 -Oz -DRUN='float run(float x) { return x * x; }' \
+ // RUN:   -c %s -o %t.o
+ // RUN: ld.lld -m elf32-mcs51 -e run --gc-sections -Map=- %t.o %t.runtime.o \
+@@ -15,6 +20,12 @@
+ 
+ RUN
+ 
++// SQRT-DAG: runtime.o:(.text.sqrtf)
++// SQRT-DAG: runtime.o:(.text.__mcs51_unpack)
++// SQRT-DAG: runtime.o:(.text.__mcs51_unpack_normal)
++// SQRT-DAG: runtime.o:(.text.__mcs51_shift_right)
++// SQRT-DAG: runtime.o:(.text.__mcs51_pack)
++
+ // MUL-DAG: runtime.o:(.text.__mulsf3)
+ // MUL-DAG: runtime.o:(.text.__mcs51_unpack)
+ // MUL-DAG: runtime.o:(.text.__mcs51_unpack_normal)
