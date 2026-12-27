@@ -1,0 +1,239 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Luke Lee <zekaizer@gmail.com>
+Date: Sun, 27 Dec 2026 01:53:21 +0900
+Subject: [PATCH] MCS51: Call memcpy through a pointer for the memories it gets
+
+memcpy, memmove, memset and memcmp of the runtime library use MOVX. The
+memory model knows that and calls another function where a pointer means
+internal RAM, but a program that took the address of memcpy passed such
+pointers to the one for XDATA, and copied the wrong bytes without a word.
+
+The address is now that of a function which calls memcpy directly, so the
+memory model gives it its memories, constants in CODE included. It costs 4
+bytes where a plain pointer means XDATA, for each of the four whose address a
+program takes.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ llvm/lib/Target/MCS51/CMakeLists.txt          |  1 +
+ .../Target/MCS51/MCS51LibraryFunctions.cpp    | 95 +++++++++++++++++++
+ llvm/lib/Target/MCS51/MCS51TargetMachine.cpp  |  1 +
+ llvm/lib/Target/MCS51/MCS51TargetMachine.h    |  1 +
+ .../8051/memory-model-library-pointers.ll     | 70 ++++++++++++++
+ 5 files changed, 168 insertions(+)
+ create mode 100644 llvm/lib/Target/MCS51/MCS51LibraryFunctions.cpp
+ create mode 100644 llvm/test/CodeGen/8051/memory-model-library-pointers.ll
+
+diff --git a/llvm/lib/Target/MCS51/CMakeLists.txt b/llvm/lib/Target/MCS51/CMakeLists.txt
+index 94954def5..ddfb2b2f2 100644
+--- a/llvm/lib/Target/MCS51/CMakeLists.txt
++++ b/llvm/lib/Target/MCS51/CMakeLists.txt
+@@ -42,6 +42,7 @@ add_llvm_target(MCS51CodeGen
+   MCS51Interrupt.cpp
+   MCS51ISelDAGToDAG.cpp
+   MCS51ISelLowering.cpp
++  MCS51LibraryFunctions.cpp
+   MCS51MemoryModel.cpp
+   MCS51PointsTo.cpp
+   MCS51RegisterInfo.cpp
+diff --git a/llvm/lib/Target/MCS51/MCS51LibraryFunctions.cpp b/llvm/lib/Target/MCS51/MCS51LibraryFunctions.cpp
+new file mode 100644
+index 000000000..9620673f0
+--- /dev/null
++++ b/llvm/lib/Target/MCS51/MCS51LibraryFunctions.cpp
+@@ -0,0 +1,95 @@
++//===-- MCS51LibraryFunctions.cpp - plain pointers and libraries ----------===//
++//
++// Part of the LLVM Project, under the Apache License v2.0 with LLVM Exceptions.
++// See https://llvm.org/LICENSE.txt for license information.
++// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
++//
++//===----------------------------------------------------------------------===//
++//
++// Prepares the functions of the C library for the memory model.
++//
++// memcpy, memmove, memset and memcmp of the runtime library take addresses in
++// XDATA. That is right for a direct call: the memory model leaves it alone only
++// if both addresses are in XDATA. A call through a pointer passes plain
++// pointers, so the address of such a function becomes that of a function which
++// makes the direct call. The memory model gives this function its memories, as
++// it does for all others.
++//
++//===----------------------------------------------------------------------===//
++
++#include "MCS51.h"
++#include "MCS51PointsTo.h"
++#include "MCS51TargetMachine.h"
++#include "llvm/ADT/STLExtras.h"
++#include "llvm/ADT/SmallVector.h"
++#include "llvm/IR/IRBuilder.h"
++#include "llvm/IR/InstrTypes.h"
++#include "llvm/IR/Module.h"
++#include "llvm/Pass.h"
++#include "llvm/Target/TargetMachine.h"
++
++using namespace llvm;
++
++static bool isMemoryFunction(const Function &F) {
++  return is_contained({"memcpy", "memmove", "memset", "memcmp", "bcmp"},
++                      F.getName());
++}
++
++namespace {
++class MCS51LibraryFunctions final : public ModulePass {
++public:
++  static char ID;
++  MCS51LibraryFunctions() : ModulePass(ID) {}
++
++  StringRef getPassName() const override {
++    return "MCS-51 functions of the C library";
++  }
++
++  bool runOnModule(Module &M) override {
++    bool Changed = false;
++    for (Function &F : M)
++      if (isMemoryFunction(F))
++        Changed |= F.isDeclaration() && replaceAddress(F);
++    return Changed;
++  }
++
++private:
++  static bool replaceAddress(Function &F) {
++    auto IsAddress = [&](const Use &U) {
++      auto *Call = dyn_cast<CallBase>(U.getUser());
++      return !Call || !Call->isCallee(&U);
++    };
++    if (none_of(F.uses(), IsAddress))
++      return false;
++    LLVMContext &C = F.getContext();
++    auto *Plain = Function::Create(F.getFunctionType(),
++                                   GlobalValue::InternalLinkage,
++                                   "__mcs51_plain_" + F.getName(),
++                                   *F.getParent());
++    Plain->addFnAttrs(AttrBuilder(C)
++                          .addAttribute(Attribute::NoUnwind)
++                          .addAttribute(Attribute::MinSize)
++                          .addAttribute(Attribute::OptimizeForSize));
++    IRBuilder<> B(BasicBlock::Create(C, "", Plain));
++    SmallVector<Value *, 3> Args(make_pointer_range(Plain->args()));
++    CallInst *Call = B.CreateCall(&F, Args);
++    if (F.getReturnType()->isVoidTy())
++      B.CreateRetVoid();
++    else
++      B.CreateRet(Call);
++    // Another shape than in the C library: the program means something else.
++    if (MCS51::getMemoryFunction(*Call) == MCS51::MemoryFunction::None) {
++      Plain->eraseFromParent();
++      return false;
++    }
++    F.replaceUsesWithIf(Plain, IsAddress);
++    return true;
++  }
++};
++} // namespace
++
++char MCS51LibraryFunctions::ID = 0;
++
++ModulePass *llvm::createMCS51LibraryFunctionsPass() {
++  return new MCS51LibraryFunctions();
++}
+diff --git a/llvm/lib/Target/MCS51/MCS51TargetMachine.cpp b/llvm/lib/Target/MCS51/MCS51TargetMachine.cpp
+index 8e531dcbe..c2a681fea 100644
+--- a/llvm/lib/Target/MCS51/MCS51TargetMachine.cpp
++++ b/llvm/lib/Target/MCS51/MCS51TargetMachine.cpp
+@@ -2477,6 +2477,7 @@ public:
+       // Its loads and stores get their memory like all others.
+       addPass(createScalarizeMaskedMemIntrinLegacyPass());
+       addPass(createSROAPass());
++      addPass(createMCS51LibraryFunctionsPass());
+       addPass(createMCS51MemoryModelPass());
+     } else {
+       addPass(createMCS51CodeConstantEscapePass());
+diff --git a/llvm/lib/Target/MCS51/MCS51TargetMachine.h b/llvm/lib/Target/MCS51/MCS51TargetMachine.h
+index 67a33afd8..4e9865879 100644
+--- a/llvm/lib/Target/MCS51/MCS51TargetMachine.h
++++ b/llvm/lib/Target/MCS51/MCS51TargetMachine.h
+@@ -83,6 +83,7 @@ ModulePass *createMCS51OverlayPass();
+ ModulePass *createMCS51CodeConstantEscapePass();
+ ModulePass *createMCS51ContextsPass();
+ FunctionPass *createMCS51InterruptSavesPass();
++ModulePass *createMCS51LibraryFunctionsPass();
+ ModulePass *createMCS51MemoryModelPass();
+ ModulePass *createMCS51SdccCallsPass();
+ void initializeMCS51AsmPrinterPass(PassRegistry &PR);
+diff --git a/llvm/test/CodeGen/8051/memory-model-library-pointers.ll b/llvm/test/CodeGen/8051/memory-model-library-pointers.ll
+new file mode 100644
+index 000000000..673041171
+--- /dev/null
++++ b/llvm/test/CodeGen/8051/memory-model-library-pointers.ll
+@@ -0,0 +1,70 @@
++; RUN: llc -mtriple=mcs51 -mcs51-ram=xdata < %s | FileCheck %s --check-prefixes=CHECK,XDATA
++; RUN: llc -mtriple=mcs51 -mcs51-ram=idata < %s | FileCheck %s --check-prefixes=CHECK,IDATA
++; RUN: llc -mtriple=mcs51 -mcs51-ram=xdata -O0 < %s | FileCheck %s --check-prefixes=CHECK,XDATA
++; RUN: llc -mtriple=mcs51 -mcs51-ram=idata -O0 < %s | FileCheck %s --check-prefixes=CHECK,IDATA
++
++; memcpy and the like of the runtime library take addresses in XDATA. The memory
++; model picks the function for a direct call. Who gets the address of one of them
++; passes plain pointers, so it is the address of a function that follows them.
++
++@table = internal constant [2 x ptr] [ptr @memcpy, ptr @memset]
++
++declare ptr @memcpy(ptr, ptr, i16)
++declare ptr @memmove(ptr, ptr, i16)
++declare ptr @memset(ptr, i16, i16)
++declare i16 @memcmp(ptr, ptr, i16)
++
++; CHECK-LABEL: address:
++; CHECK-NOT: (memmove)
++; CHECK: #lo8(__mcs51_plain_memmove)
++; CHECK: ret
++define ptr @address() {
++  ret ptr @memmove
++}
++
++; CHECK-LABEL: argument:
++; CHECK-NOT: (memcmp)
++; CHECK: #lo8(__mcs51_plain_memcmp)
++; CHECK: ret
++define void @argument() {
++  call void @argument_of(ptr @memcmp)
++  ret void
++}
++declare void @argument_of(ptr)
++
++define ptr @entry(i16 %n) {
++  %at = getelementptr ptr, ptr @table, i16 %n
++  %f = load ptr, ptr %at
++  ret ptr %f
++}
++
++; A direct call stays one.
++; CHECK-LABEL: direct:
++; XDATA: lcall memset
++; IDATA: lcall __mcs51_set_2_0_8
++; CHECK: ret
++define void @direct(ptr %to, i16 %n) {
++  call ptr @memset(ptr %to, i16 0, i16 %n)
++  ret void
++}
++
++; CHECK-LABEL: __mcs51_plain_memcpy:
++; XDATA: lcall memcpy
++; IDATA: lcall __mcs51_copy_2_2_8
++; CHECK: ret
++; CHECK-LABEL: __mcs51_plain_memmove:
++; XDATA: lcall memmove
++; IDATA: lcall __mcs51_move_2_2_8
++; CHECK: ret
++; CHECK-LABEL: __mcs51_plain_memset:
++; XDATA: lcall memset
++; IDATA: lcall __mcs51_set_2_0_8
++; CHECK: ret
++; CHECK-LABEL: __mcs51_plain_memcmp:
++; XDATA: lcall memcmp
++; IDATA: lcall __mcs51_compare_2_2_8
++; CHECK: ret
++
++; CHECK-LABEL: table:
++; CHECK-NEXT: .{{short|2byte}} __mcs51_plain_memcpy
++; CHECK-NEXT: .{{short|2byte}} __mcs51_plain_memset

@@ -1,0 +1,348 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Luke Lee <zekaizer@gmail.com>
+Date: Sun, 27 Dec 2026 03:41:38 +0900
+Subject: [PATCH] MCS51: Read the bytes of a word where they came from
+
+Two bytes that arrive one after the other, from memory or from the stack, are
+put into a pair of direct bytes, and the instructions read the halves of the
+pair. Read the bytes themselves, which leaves the pair to the coalescer or
+removes it. A byte in R0 to R7 stays behind a word that is read several times
+or goes to direct bytes, since it would keep one of the few registers for
+longer.
+
+An instruction that has a form for direct bytes reads them without a copy to
+a register, a byte less.
+
+Reference firmware, before and after: 15410 -> 15260, 12150 -> 12030 and
+15014 -> 14849 bytes. Objects of the corpus: 1169662 -> 1137227 bytes; 4 of
+599 grow, by 154 bytes together, three quarters of it in 128-bit
+multiplications that spill more.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ llvm/lib/Target/MCS51/MCS51AddressFolding.cpp | 132 +++++++++++++++++-
+ llvm/test/CodeGen/8051/bytes-of-words.ll      |  35 +++++
+ llvm/test/CodeGen/8051/imaginary-registers.ll |   2 +-
+ llvm/test/CodeGen/8051/sdcc-calls.ll          |   6 +-
+ llvm/test/CodeGen/8051/sdcc-definitions.ll    |   6 +-
+ .../test/CodeGen/8051/sign-extend-inreg-i1.ll |   3 +-
+ llvm/test/CodeGen/8051/stack-arg-i16.c        |   7 +-
+ llvm/test/CodeGen/8051/wide-int64.c           |   6 +-
+ .../test/CodeGen/8051/word-mask-bit-extract.c |   3 +-
+ 9 files changed, 180 insertions(+), 20 deletions(-)
+ create mode 100644 llvm/test/CodeGen/8051/bytes-of-words.ll
+
+diff --git a/llvm/lib/Target/MCS51/MCS51AddressFolding.cpp b/llvm/lib/Target/MCS51/MCS51AddressFolding.cpp
+index ad190e6a4..aecb87f10 100644
+--- a/llvm/lib/Target/MCS51/MCS51AddressFolding.cpp
++++ b/llvm/lib/Target/MCS51/MCS51AddressFolding.cpp
+@@ -10,7 +10,8 @@
+ // keeps the bytes in a pair of direct bytes. This pass takes the bytes past the
+ // pair where that is shorter:
+ //
+-//  - A byte that is still in the accumulator or in B is not loaded again.
++//  - A byte that was put into a word is read from where it came from, and one
++//    that is still in the accumulator or in B is not loaded again.
+ //  - The bytes of a constant word, such as the address of a variable, become
+ //    immediates of the accumulator instructions, which are no larger with an
+ //    immediate than with a direct byte.
+@@ -49,6 +50,10 @@ public:
+     MRI = &MF.getRegInfo();
+     bool Changed = false;
+     for (MachineBasicBlock &MBB : MF) {
++      for (MachineInstr &MI : make_early_inc_range(MBB)) {
++        Changed |= readBytesOfWords(MI);
++        Changed |= readDirectly(MI);
++      }
+       for (MachineInstr &MI : make_early_inc_range(MBB))
+         Changed |= foldConstant(MI);
+       while (keepInAccumulator(MBB))
+@@ -68,6 +73,129 @@ public:
+   }
+ 
+ private:
++  bool isDirectByte(Register Reg) const {
++    return Reg.isVirtual() &&
++           MRI->getRegClass(Reg) == &MCS51::MCS51Imag8RegClass;
++  }
++
++  /// Reads the direct bytes that make a word instead of the halves of the word,
++  /// so that no byte lives longer than its own uses. A byte in R0 to R7 stays
++  /// behind a word that is used several times or as direct bytes: those
++  /// registers are few.
++  bool readBytesOfWords(MachineInstr &MI) {
++    bool Changed = false;
++    for (MachineOperand &Use : MI.all_uses()) {
++      if (!Use.getReg().isVirtual() || !Use.getSubReg())
++        continue;
++      const MachineInstr *Join = MRI->getVRegDef(Use.getReg());
++      if (!Join || !Join->isRegSequence())
++        continue;
++      for (unsigned I = 1; I != 5; I += 2) {
++        const MachineOperand &Byte = Join->getOperand(I);
++        if (Join->getOperand(I + 1).getImm() != Use.getSubReg() ||
++            Byte.getSubReg())
++          continue;
++        if (!isDirectByte(Byte.getReg()) &&
++            (!MI.isCopy() || isDirectByte(MI.getOperand(0).getReg()) ||
++             !hasOneUseOfHalves(Use.getReg())))
++          continue;
++        MRI->clearKillFlags(Byte.getReg());
++        Use.setReg(Byte.getReg());
++        Use.setSubReg(0);
++        Changed = true;
++        break;
++      }
++    }
++    return Changed;
++  }
++
++  /// Whether \p Word is read only by halves and each of them once.
++  bool hasOneUseOfHalves(Register Word) const {
++    unsigned Seen = 0;
++    for (const MachineOperand &Use : MRI->use_nodbg_operands(Word)) {
++      unsigned Half = Use.getSubReg() == MCS51::sub_lo   ? 1
++                      : Use.getSubReg() == MCS51::sub_hi ? 2
++                                                         : 3;
++      if (Seen & Half)
++        return false;
++      Seen |= Half;
++    }
++    return Seen != 3 || !MRI->hasOneNonDBGUse(Word);
++  }
++
++  /// The register with the byte that \p Use reads, seen through the word that
++  /// is made of it, or none.
++  Register getByte(const MachineOperand &Use) const {
++    if (!Use.getSubReg() || !Use.getReg().isVirtual())
++      return Use.getReg();
++    const MachineInstr *Join = MRI->getVRegDef(Use.getReg());
++    if (Join && Join->isRegSequence())
++      for (unsigned I = 1; I != 5; I += 2)
++        if (Join->getOperand(I + 1).getImm() == Use.getSubReg() &&
++            !Join->getOperand(I).getSubReg())
++          return Join->getOperand(I).getReg();
++    return Register();
++  }
++
++  /// The form of an accumulator instruction with a register that takes a direct
++  /// byte, or zero.
++  static unsigned getDirectForm(unsigned Opcode) {
++    switch (Opcode) {
++    case MCS51::MOV_A_RN:
++      return MCS51::MOV_A_IM;
++    case MCS51::ADD_A_RN:
++      return MCS51::ADD_A_IM;
++    case MCS51::ADDC_A_RN:
++      return MCS51::ADDC_A_IM;
++    case MCS51::SUBB_A_RN:
++      return MCS51::SUBB_A_IM;
++    case MCS51::ANL_A_RN:
++      return MCS51::ANL_A_IM;
++    case MCS51::ORL_A_RN:
++      return MCS51::ORL_A_IM;
++    case MCS51::XRL_A_RN:
++      return MCS51::XRL_A_IM;
++    default:
++      return 0;
++    }
++  }
++
++  /// Reads a direct byte that is copied to a register only for \p MI, which is
++  /// a byte longer then, from where it is: the copy takes two bytes.
++  bool readDirectly(MachineInstr &MI) {
++    unsigned Opcode = getDirectForm(MI.getOpcode());
++    if (!Opcode)
++      return false;
++    Register Reg = MI.getOperand(0).getReg();
++    if (!Reg.isVirtual() || !MRI->hasOneNonDBGUse(Reg))
++      return false;
++    MachineBasicBlock &MBB = *MI.getParent();
++    MachineInstr *Def = MRI->getVRegDef(Reg);
++    if (!Def || !Def->isCopy() || Def->getParent() != &MBB)
++      return false;
++    // A register that is saved for the caller once can hold a byte over a call.
++    if (any_of(make_range(std::next(Def->getIterator()), MI.getIterator()),
++               [](const MachineInstr &Between) { return Between.isCall(); }))
++      return false;
++    const MachineOperand &Source = Def->getOperand(1);
++    if (!isDirectByte(Source.getReg()) &&
++        !(Source.getReg().isVirtual() && Source.getSubReg() &&
++          MRI->getRegClass(Source.getReg()) == &MCS51::MCS51GPR16RegClass))
++      return false;
++    MRI->clearKillFlags(Source.getReg());
++    if (Opcode == MCS51::MOV_A_IM)
++      BuildMI(MBB, MI, MI.getDebugLoc(), TII->get(TargetOpcode::COPY),
++              MCS51::A)
++          .addReg(Source.getReg(), RegState{}, Source.getSubReg());
++    else
++      BuildMI(MBB, MI, MI.getDebugLoc(), TII->get(Opcode))
++          .addReg(Source.getReg(), RegState{}, Source.getSubReg());
++    MRI->markUsesInDebugValueAsUndef(Reg);
++    MI.eraseFromParent();
++    Def->eraseFromParent();
++    return true;
++  }
++
+   /// The form of an accumulator instruction with a direct byte that takes an
+   /// immediate, or zero.
+   static unsigned getImmediateForm(const MachineInstr &MI) {
+@@ -185,7 +313,7 @@ private:
+       else if (MI.getOpcode() == MCS51::MOV_A_RN)
+         Loaded = &MI.getOperand(0);
+       if (Loaded) {
+-        Register Byte = Loaded->getSubReg() ? Register() : Loaded->getReg();
++        Register Byte = getByte(*Loaded);
+         if (is_contained(InA, Byte)) {
+           MI.eraseFromParent();
+           Changed = true;
+diff --git a/llvm/test/CodeGen/8051/bytes-of-words.ll b/llvm/test/CodeGen/8051/bytes-of-words.ll
+new file mode 100644
+index 000000000..8beb5266e
+--- /dev/null
++++ b/llvm/test/CodeGen/8051/bytes-of-words.ll
+@@ -0,0 +1,35 @@
++; RUN: llc -mtriple=mcs51 -O2 -mcs51-ram=idata -verify-machineinstrs -o - %s | FileCheck %s
++
++; A byte of a word is read from where it came from.
++
++; A byte of an argument is a direct byte. It goes to the accumulator without a
++; register between.
++define i8 @element(ptr %p, i8 %i) {
++; CHECK-LABEL: element:
++; CHECK: mov a, 48
++; CHECK-NEXT: add a, r7
++; CHECK-NEXT: mov r0, a
++; CHECK-NEXT: mov a, @r0
++; CHECK-NEXT: ret
++  %x = zext i8 %i to i16
++  %q = getelementptr i8, ptr %p, i16 %x
++  %v = load i8, ptr %q
++  ret i8 %v
++}
++
++; The last argument is on the stack. Its bytes do not go through a pair of
++; direct bytes.
++define i16 @last_argument(i16 %a, i16 %b, i16 %c, i16 %d, i16 %e) {
++; CHECK-LABEL: last_argument:
++; CHECK: mov a, @r1
++; CHECK-NEXT: mov [[HIGH:r[0-7]]], a
++; CHECK-NEXT: inc r1
++; CHECK-NEXT: mov a, @r1
++; CHECK-NEXT: xrl a, 52
++; CHECK-NEXT: mov 48, a
++; CHECK-NEXT: mov a, [[HIGH]]
++; CHECK-NEXT: xrl a, 53
++; CHECK-NEXT: mov 49, a
++  %r = xor i16 %e, %c
++  ret i16 %r
++}
+diff --git a/llvm/test/CodeGen/8051/imaginary-registers.ll b/llvm/test/CodeGen/8051/imaginary-registers.ll
+index 6f2d8b375..214a1c54e 100644
+--- a/llvm/test/CodeGen/8051/imaginary-registers.ll
++++ b/llvm/test/CodeGen/8051/imaginary-registers.ll
+@@ -15,7 +15,7 @@ declare void @g()
+ ; ALL24: lcall __mcs51_save_im6
+ ; ONLY16: lcall __mcs51_save_im6
+ ; ONLY8-NOT: __mcs51_save_im
+-; ONLY8: mov @r1, 48
++; ONLY8: mov @r1, {{4[89]|5[0-5]}}
+ ; ONLY8: lcall g
+ define i16 @keep(i16 %a, i16 %b, i16 %c, i16 %d) {
+   call void @g()
+diff --git a/llvm/test/CodeGen/8051/sdcc-calls.ll b/llvm/test/CodeGen/8051/sdcc-calls.ll
+index d80e4d658..4bdb1bc30 100644
+--- a/llvm/test/CodeGen/8051/sdcc-calls.ll
++++ b/llvm/test/CodeGen/8051/sdcc-calls.ll
+@@ -133,11 +133,9 @@ declare x86_stdcallcc void @_three_reentrant(i8, i16, i32) "mcs51-sdcc-parameter
+ ; CHECK-NEXT: push 224
+ ; CHECK-NEXT: mov a, #18
+ ; CHECK-NEXT: push 224
+-; CHECK-NEXT: mov [[LOW:r[0-7]]], 48
+-; CHECK-NEXT: mov a, [[LOW]]
++; CHECK-NEXT: mov a, 48
+ ; CHECK-NEXT: push 224
+-; CHECK-NEXT: mov [[HIGH:r[0-7]]], 49
+-; CHECK-NEXT: mov a, [[HIGH]]
++; CHECK-NEXT: mov a, 49
+ ; CHECK-NEXT: push 224
+ ; CHECK-NEXT: mov 130, #7
+ ; CHECK-NEXT: lcall _three_reentrant
+diff --git a/llvm/test/CodeGen/8051/sdcc-definitions.ll b/llvm/test/CodeGen/8051/sdcc-definitions.ll
+index c2ec6045c..bdd6dae84 100644
+--- a/llvm/test/CodeGen/8051/sdcc-definitions.ll
++++ b/llvm/test/CodeGen/8051/sdcc-definitions.ll
+@@ -14,10 +14,8 @@ define x86_stdcallcc i8 @_byte(i8 %a) {
+ }
+ 
+ ; CHECK-LABEL: _high_word:
+-; CHECK-DAG: mov {{.*}}, a
+-; CHECK-DAG: mov {{.*}}, 240
+-; CHECK: mov 130,
+-; CHECK-NEXT: mov 131,
++; CHECK: mov 131, a
++; CHECK-NEXT: mov 130, 240
+ ; CHECK-NEXT: ret
+ define x86_stdcallcc i16 @_high_word(i32 %a) {
+   %h = lshr i32 %a, 16
+diff --git a/llvm/test/CodeGen/8051/sign-extend-inreg-i1.ll b/llvm/test/CodeGen/8051/sign-extend-inreg-i1.ll
+index 338182046..8d243c12a 100644
+--- a/llvm/test/CodeGen/8051/sign-extend-inreg-i1.ll
++++ b/llvm/test/CodeGen/8051/sign-extend-inreg-i1.ll
+@@ -11,5 +11,6 @@ entry:
+ 
+ ; CHECK-LABEL: sign_extend_boolean_bit:
+ ; CHECK: subb a, 48
+-; CHECK: subb a, 49
++; CHECK: clr a
++; CHECK-NEXT: subb a, #0
+ ; CHECK: ret
+diff --git a/llvm/test/CodeGen/8051/stack-arg-i16.c b/llvm/test/CodeGen/8051/stack-arg-i16.c
+index 6a4ef175c..45a04b00d 100644
+--- a/llvm/test/CodeGen/8051/stack-arg-i16.c
++++ b/llvm/test/CodeGen/8051/stack-arg-i16.c
+@@ -25,7 +25,8 @@ void call_sum4(unsigned short a, unsigned short b,
+ // CHECK-NOT: add a, #
+ // CHECK: mov a, @r1
+ // CHECK-LABEL: call_sum4:
+-// CHECK: mov 57, r0
+-// CHECK: push 57
+-// CHECK-NEXT: push 56
++// CHECK-DAG: mov [[FIRST:5[67]]], r0
++// CHECK-DAG: mov [[SECOND:5[67]]], r2
++// CHECK: push [[FIRST]]
++// CHECK-NEXT: push [[SECOND]]
+ // CHECK-NEXT: lcall sum4
+diff --git a/llvm/test/CodeGen/8051/wide-int64.c b/llvm/test/CodeGen/8051/wide-int64.c
+index 4971ffd11..50cf17a24 100644
+--- a/llvm/test/CodeGen/8051/wide-int64.c
++++ b/llvm/test/CodeGen/8051/wide-int64.c
+@@ -28,11 +28,11 @@ unsigned char equal64(unsigned long long lhs, unsigned long long rhs) {
+ // CHECK-LABEL: multiply64:
+ // CHECK: lcall __mcs51_mul8
+ // CHECK-LABEL: less_than_unsigned64:
+-// CHECK-NOT: lcall
++// CHECK-NOT: lcall {{(__mcs51_[^sr]|__[^m]|[^_])}}
+ // CHECK: ret
+ // CHECK-LABEL: less_than_signed64:
+-// CHECK-NOT: lcall
++// CHECK-NOT: lcall {{(__mcs51_[^sr]|__[^m]|[^_])}}
+ // CHECK: ret
+ // CHECK-LABEL: equal64:
+-// CHECK-NOT: lcall
++// CHECK-NOT: lcall {{(__mcs51_[^sr]|__[^m]|[^_])}}
+ // CHECK: ret
+diff --git a/llvm/test/CodeGen/8051/word-mask-bit-extract.c b/llvm/test/CodeGen/8051/word-mask-bit-extract.c
+index ebdeee3fd..947c1fac3 100644
+--- a/llvm/test/CodeGen/8051/word-mask-bit-extract.c
++++ b/llvm/test/CodeGen/8051/word-mask-bit-extract.c
+@@ -5,8 +5,7 @@ unsigned char extract_bit9(unsigned short value) {
+ }
+ 
+ // CHECK-LABEL: extract_bit9:
+-// CHECK: mov r0, 49
+-// CHECK-NEXT: mov a, r0
++// CHECK: mov a, 49
+ // CHECK-NEXT: anl a, #2
+ // CHECK-NEXT: clr c
+ // CHECK-NEXT: rlc a

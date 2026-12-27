@@ -1,0 +1,165 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Luke Lee <zekaizer@gmail.com>
+Date: Sat, 26 Dec 2026 23:20:01 +0900
+Subject: [PATCH] MCS51: Take operands of assembly that may be in memory
+
+A "g" or "rm" operand ran into an assertion. LLVM prefers memory, puts the
+value on the stack, and wants its address to be as wide as a plain pointer,
+but the stack is internal RAM with addresses of a byte.
+
+A byte or a word goes into a register now, because no instruction reads
+every memory. Larger values stay on the stack, as @r0 or @r1, and so does an
+"m" operand in internal RAM.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ .../SelectionDAG/SelectionDAGBuilder.cpp      |  4 +-
+ llvm/lib/Target/MCS51/MCS51ISelDAGToDAG.cpp   | 16 ++++-
+ llvm/lib/Target/MCS51/MCS51ISelLowering.cpp   | 11 ++++
+ llvm/lib/Target/MCS51/MCS51ISelLowering.h     |  2 +
+ .../CodeGen/8051/inline-asm-any-operand.ll    | 58 +++++++++++++++++++
+ 5 files changed, 86 insertions(+), 5 deletions(-)
+ create mode 100644 llvm/test/CodeGen/8051/inline-asm-any-operand.ll
+
+diff --git a/llvm/lib/CodeGen/SelectionDAG/SelectionDAGBuilder.cpp b/llvm/lib/CodeGen/SelectionDAG/SelectionDAGBuilder.cpp
+index 0f6bd53ca..feba2b597 100644
+--- a/llvm/lib/CodeGen/SelectionDAG/SelectionDAGBuilder.cpp
++++ b/llvm/lib/CodeGen/SelectionDAG/SelectionDAGBuilder.cpp
+@@ -10658,8 +10658,8 @@ static bool prepareDAGLevelOperands(ConstraintDecisionInfo &Info,
+         assert((OpInfo.isIndirect ||
+                 OpInfo.ConstraintType != TargetLowering::C_Memory) &&
+                "Operand must be indirect to be a mem!");
+-        assert(InOperandVal.getValueType() ==
+-                   TLI.getPointerTy(DAG.getDataLayout()) &&
++        // The address space decides the width, also that of the stack.
++        assert(InOperandVal.getValueType().isInteger() &&
+                "Memory operands expect pointer values");
+ 
+         const InlineAsm::ConstraintCode ConstraintID =
+diff --git a/llvm/lib/Target/MCS51/MCS51ISelDAGToDAG.cpp b/llvm/lib/Target/MCS51/MCS51ISelDAGToDAG.cpp
+index eeada2b14..d24ccef98 100644
+--- a/llvm/lib/Target/MCS51/MCS51ISelDAGToDAG.cpp
++++ b/llvm/lib/Target/MCS51/MCS51ISelDAGToDAG.cpp
+@@ -1040,10 +1040,20 @@ bool MCS51DAGToDAGISel::selectXDataMemory(SDNode *N) {
+ bool MCS51DAGToDAGISel::SelectInlineAsmMemoryOperand(
+     const SDValue &Op, InlineAsm::ConstraintCode ConstraintCode,
+     std::vector<SDValue> &OutOps) {
+-  if (ConstraintCode != InlineAsm::ConstraintCode::m ||
+-      Op.getValueType() != MVT::i16)
++  if (ConstraintCode != InlineAsm::ConstraintCode::m)
+     return true;
+-  OutOps.push_back(Op);
++  if (Op.getValueType() == MVT::i16) {
++    OutOps.push_back(Op);
++    return false;
++  }
++  // Internal RAM: @r0 or @r1.
++  SDLoc DL(Op);
++  OutOps.push_back(SDValue(
++      CurDAG->getMachineNode(
++          TargetOpcode::COPY_TO_REGCLASS, DL, MVT::i8, Op,
++          CurDAG->getTargetConstant(MCS51::MCS51Indirect8RegClassID, DL,
++                                    MVT::i32)),
++      0));
+   return false;
+ }
+ 
+diff --git a/llvm/lib/Target/MCS51/MCS51ISelLowering.cpp b/llvm/lib/Target/MCS51/MCS51ISelLowering.cpp
+index 971a1f278..bbf62ca59 100644
+--- a/llvm/lib/Target/MCS51/MCS51ISelLowering.cpp
++++ b/llvm/lib/Target/MCS51/MCS51ISelLowering.cpp
+@@ -513,6 +513,17 @@ MCS51TargetLowering::getConstraintType(StringRef Constraint) const {
+   return TargetLowering::getConstraintType(Constraint);
+ }
+ 
++void MCS51TargetLowering::ComputeConstraintToUse(AsmOperandInfo &OpInfo,
++                                                 SDValue Op,
++                                                 SelectionDAG *DAG) const {
++  // LLVM prefers memory, but no instruction reads every memory.
++  MVT VT = OpInfo.ConstraintVT;
++  if (!OpInfo.isIndirect && (VT == MVT::i8 || VT == MVT::i16) &&
++      is_contained(OpInfo.Codes, "r"))
++    erase(OpInfo.Codes, "m");
++  TargetLowering::ComputeConstraintToUse(OpInfo, Op, DAG);
++}
++
+ TargetLowering::ShiftLegalizationStrategy
+ MCS51TargetLowering::preferredShiftLegalizationStrategy(
+     SelectionDAG &DAG, SDNode *N, unsigned ExpansionFactor) const {
+diff --git a/llvm/lib/Target/MCS51/MCS51ISelLowering.h b/llvm/lib/Target/MCS51/MCS51ISelLowering.h
+index 750b6f57b..f896a66b3 100644
+--- a/llvm/lib/Target/MCS51/MCS51ISelLowering.h
++++ b/llvm/lib/Target/MCS51/MCS51ISelLowering.h
+@@ -25,6 +25,8 @@ public:
+   getRegForInlineAsmConstraint(const TargetRegisterInfo *TRI,
+                                StringRef Constraint, MVT VT) const override;
+   ConstraintType getConstraintType(StringRef Constraint) const override;
++  void ComputeConstraintToUse(AsmOperandInfo &OpInfo, SDValue Op,
++                              SelectionDAG *DAG) const override;
+ 
+   ShiftLegalizationStrategy
+   preferredShiftLegalizationStrategy(SelectionDAG &DAG, SDNode *N,
+diff --git a/llvm/test/CodeGen/8051/inline-asm-any-operand.ll b/llvm/test/CodeGen/8051/inline-asm-any-operand.ll
+new file mode 100644
+index 000000000..cd5b13196
+--- /dev/null
++++ b/llvm/test/CodeGen/8051/inline-asm-any-operand.ll
+@@ -0,0 +1,58 @@
++; RUN: split-file %s %t
++; RUN: llc -mtriple=mcs51 -O2 -mcs51-ram=xdata -verify-machineinstrs -o - %t/any.ll | FileCheck %s
++; RUN: llc -mtriple=mcs51 -O2 -mcs51-ram=idata -verify-machineinstrs -o - %t/any.ll | FileCheck %s
++; RUN: llc -mtriple=mcs51 -O0 -mcs51-ram=idata -verify-machineinstrs -o - %t/any.ll | FileCheck %s
++; RUN: llc -mtriple=mcs51 -O2 -verify-machineinstrs -o - %t/any.ll | FileCheck %s
++; RUN: llc -mtriple=mcs51 -O2 -verify-machineinstrs -o - %t/internal.ll | FileCheck %s --check-prefix=INTERNAL
++; RUN: llc -mtriple=mcs51 -O0 -verify-machineinstrs -o - %t/internal.ll | FileCheck %s --check-prefix=INTERNAL
++
++;--- any.ll
++target datalayout = "e-p:16:8-p1:8:8-p2:8:8-p3:8:8-p4:16:8-p5:16:8-p6:8:8-p7:8:8-p8:32:8-A2-i1:8-i8:8-i16:8-i32:8-i64:8-f32:8-f64:8-n8:16"
++target triple = "mcs51"
++
++@byte.ptr = global ptr @byte
++@word.ptr = global ptr @word
++@long.ptr = global ptr @long
++@constant.ptr = global ptr @constant
++
++; What may be in a register or in memory ("g", "rm") is in a register: no
++; instruction reads every memory.
++; CHECK-LABEL: byte:
++; CHECK: ; use r{{[0-7]$}}
++define void @byte(i8 %v) {
++  call void asm sideeffect "; use $0", "imr"(i8 %v)
++  ret void
++}
++
++; CHECK-LABEL: word:
++; CHECK: ; use imag
++define void @word(i16 %v) {
++  call void asm sideeffect "; use $0", "rm"(i16 %v)
++  ret void
++}
++
++; What no register can hold is on the stack.
++; CHECK-LABEL: long:
++; CHECK: add a, #
++; CHECK: ; use @r{{[01]$}}
++define void @long(i32 %v) {
++  call void asm sideeffect "; use $0", "imr"(i32 %v)
++  ret void
++}
++
++; CHECK-LABEL: constant:
++; CHECK: ; use #5
++define void @constant() {
++  call void asm sideeffect "; use #$0", "imr"(i8 5)
++  ret void
++}
++
++;--- internal.ll
++; INTERNAL-LABEL: internal:
++; INTERNAL: ; use @r{{[01]$}}
++define i8 @internal() {
++  %p = alloca i8, align 1, addrspace(2)
++  call void asm sideeffect "; use $0", "=*m"(ptr addrspace(2) elementtype(i8) %p)
++  %v = load i8, ptr addrspace(2) %p
++  ret i8 %v
++}

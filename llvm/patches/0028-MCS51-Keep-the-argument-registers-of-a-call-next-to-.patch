@@ -1,0 +1,86 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Luke Lee <zekaizer@gmail.com>
+Date: Sat, 26 Dec 2026 16:16:07 +0900
+Subject: [PATCH] MCS51: Keep the argument registers of a call next to it
+
+With arguments on the stack, the copies to the argument registers were not tied
+to the call. The scheduler put a select in between, which becomes a branch, and
+the registers were not live in the block of the call: "Invalid global physical
+register", or a verifier error.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ llvm/lib/Target/MCS51/MCS51ISelLowering.cpp    |  2 --
+ llvm/test/CodeGen/8051/call-arguments-tied.ll  | 18 ++++++++++++++++++
+ .../CodeGen/8051/peephole-sp-cache-arg-push.ll | 18 ++++++++++--------
+ 3 files changed, 28 insertions(+), 10 deletions(-)
+ create mode 100644 llvm/test/CodeGen/8051/call-arguments-tied.ll
+
+diff --git a/llvm/lib/Target/MCS51/MCS51ISelLowering.cpp b/llvm/lib/Target/MCS51/MCS51ISelLowering.cpp
+index 4e28bf499..ad66fd602 100644
+--- a/llvm/lib/Target/MCS51/MCS51ISelLowering.cpp
++++ b/llvm/lib/Target/MCS51/MCS51ISelLowering.cpp
+@@ -1603,8 +1603,6 @@ SDValue MCS51TargetLowering::LowerCall(
+     Chain = DAG.getCopyToReg(Chain, DL, Reg, Value, InGlue);
+     InGlue = Chain.getValue(1);
+   }
+-  if (!StackArgs.empty())
+-    InGlue = SDValue();
+ 
+   SDValue Callee = CLI.Callee;
+   unsigned CallOpcode = MCS51ISD::CALL;
+diff --git a/llvm/test/CodeGen/8051/call-arguments-tied.ll b/llvm/test/CodeGen/8051/call-arguments-tied.ll
+new file mode 100644
+index 000000000..6d05fad3a
+--- /dev/null
++++ b/llvm/test/CodeGen/8051/call-arguments-tied.ll
+@@ -0,0 +1,18 @@
++; RUN: llc -mtriple=mcs51 -O2 -verify-machineinstrs < %s | FileCheck %s
++; RUN: llc -mtriple=mcs51 -O0 -verify-machineinstrs < %s | FileCheck %s
++
++; The registers with the arguments belong to the call. The select becomes a
++; branch, and must not come between them.
++
++declare i8 @fold(i128)
++
++; CHECK-LABEL: select_after_stack_arguments:
++; CHECK-COUNT-8: {{push|lcall __mcs51_push}}
++; CHECK-NOT: .LBB
++; CHECK: lcall fold
++; CHECK: ret
++define i8 @select_after_stack_arguments(i1 %which, i128 %value) {
++  %sum = call i8 @fold(i128 %value)
++  %result = select i1 %which, i8 120, i8 0
++  ret i8 %result
++}
+diff --git a/llvm/test/CodeGen/8051/peephole-sp-cache-arg-push.ll b/llvm/test/CodeGen/8051/peephole-sp-cache-arg-push.ll
+index 9a32506dd..c9b18fe09 100644
+--- a/llvm/test/CodeGen/8051/peephole-sp-cache-arg-push.ll
++++ b/llvm/test/CodeGen/8051/peephole-sp-cache-arg-push.ll
+@@ -10,16 +10,18 @@ declare i32 @callee32(i32, i32, i32, i32, ptr)
+ 
+ define i32 @caller32(i32 %a, i32 %b, i32 %c, i32 %d) {
+ ; CHECK-LABEL: caller32:
+-; CHECK:       mov 56, r2
++; CHECK:       mov 57, r4
++; CHECK-NEXT:  push 57
++; CHECK-NEXT:  push 56
++; CHECK-NEXT:  mov 56, r2
+ ; CHECK-NEXT:  mov a, 129
+-; CHECK-NEXT:  add a, #{{[0-9]+}}
++; CHECK-NEXT:  add a, #248
+ ; CHECK-NEXT:  mov r1, a
+-; CHECK:       push 56
+-; CHECK-NEXT:  mov a, 129
+-; CHECK-NEXT:  add a, #245
+-; CHECK-NEXT:  mov r1, a
+-; CHECK-NOT:   push
+-; CHECK:       lcall __mcs51_bankcall_callee32
++; CHECK-NEXT:  mov r0, @r1
++; CHECK-NEXT:  mov 57, r0
++; CHECK-NEXT:  push 57
++; CHECK-NEXT:  push 56
++; CHECK-NEXT:  lcall __mcs51_bankcall_callee32
+ entry:
+   %r = alloca i32, align 1, addrspace(2)
+   %r.ascast = addrspacecast ptr addrspace(2) %r to ptr

@@ -1,0 +1,252 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Luke Lee <zekaizer@gmail.com>
+Date: Sat, 26 Dec 2026 16:28:25 +0900
+Subject: [PATCH] MCS51: Accept a byte of an address in every instruction
+
+The assembler parsed lo8(), hi8(), xlo8(), xhi8(), clo8() and chi8() after every
+#, but only MOV into the direct addresses 48 to 71 used them. Everywhere else it
+dropped the modifier: `mov r2, #xhi8(sym)` became the low byte of sym, without a
+message.
+
+The modifier is now part of the expression, as in other targets, and the
+encoder of immediate bytes turns it into the relocation. The special case for
+MOV is gone. Constants are cut at once. DPTR with a byte, and a byte with
+xdata16() or code16(), are errors.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ .../Target/MCS51/AsmParser/MCS51AsmParser.cpp | 56 +++++++++----------
+ .../MCS51/MCTargetDesc/MCS51MCAsmInfo.cpp     | 30 ++++++++++
+ .../MCS51/MCTargetDesc/MCS51MCAsmInfo.h       |  2 +
+ .../MCS51/MCTargetDesc/MCS51MCCodeEmitter.cpp | 13 +++--
+ llvm/test/MC/MCS51/symbol-bytes.s             | 35 +++++++++++-
+ 5 files changed, 102 insertions(+), 34 deletions(-)
+
+diff --git a/llvm/lib/Target/MCS51/AsmParser/MCS51AsmParser.cpp b/llvm/lib/Target/MCS51/AsmParser/MCS51AsmParser.cpp
+index a96258033..0c46bd139 100644
+--- a/llvm/lib/Target/MCS51/AsmParser/MCS51AsmParser.cpp
++++ b/llvm/lib/Target/MCS51/AsmParser/MCS51AsmParser.cpp
+@@ -1,3 +1,4 @@
++#include "MCTargetDesc/MCS51FixupKinds.h"
+ #include "MCTargetDesc/MCS51MCTargetDesc.h"
+ #include "TargetInfo/MCS51TargetInfo.h"
+ #include "llvm/MC/MCAsmInfo.h"
+@@ -80,6 +81,21 @@ class MCS51AsmParser final : public MCTargetAsmParser {
+         .Default(MCRegister());
+   }
+ 
++  // The specifier of the expression is the kind of its fixup.
++  const MCExpr *getAddressByte(const MCExpr *Address, bool High,
++                               unsigned AddressSpaceTag) {
++    int64_t Value;
++    if (Address->evaluateAsAbsolute(Value))
++      return MCConstantExpr::create(uint8_t(High ? Value >> 8 : Value),
++                                    getContext());
++    static const MCS51::Fixups Kinds[3][2] = {
++        {MCS51::fixup_lo8, MCS51::fixup_hi8},
++        {MCS51::fixup_lo8_xdata, MCS51::fixup_hi8_xdata},
++        {MCS51::fixup_lo8_code, MCS51::fixup_hi8_code}};
++    return MCSpecifierExpr::create(Address, Kinds[AddressSpaceTag][High],
++                                   getContext());
++  }
++
+ #define GET_ASSEMBLER_HEADER
+ #include "MCS51GenAsmMatcher.inc"
+ 
+@@ -176,6 +192,8 @@ class MCS51AsmParser final : public MCTargetAsmParser {
+         }
+         if (!Expr && Parser.parseExpression(Expr))
+           return true;
++        if (SymByte)
++          Expr = getAddressByte(Expr, SymByte == 2, AddressSpaceTag);
+         auto Operand = std::make_unique<MCS51Operand>(ImmLoc, Expr);
+         Operand->SymByte = SymByte;
+         Operand->AddressSpaceTag = AddressSpaceTag;
+@@ -233,38 +251,20 @@ class MCS51AsmParser final : public MCTargetAsmParser {
+                                MCStreamer &Out, uint64_t &ErrorInfo,
+                                bool MatchingInlineAsm) override {
+     MCInst Inst;
+-    // mov direct, #lo8(sym) / #hi8(sym): the byte of an address, loaded into
+-    // one of the imaginary registers.
+-    if (Operands.size() == 4 &&
+-        static_cast<MCS51Operand &>(*Operands[3]).SymByte &&
+-        static_cast<MCS51Operand &>(*Operands[0]).getToken().equals_insensitive(
+-            "mov") &&
+-        Operands[1]->isImm()) {
+-      auto &Direct = static_cast<MCS51Operand &>(*Operands[1]);
+-      int64_t Address = 0;
+-      if (!Direct.getImm()->evaluateAsAbsolute(Address) || Address < 48 ||
+-          Address > 71)
+-        return Parser.Error(IDLoc, "lo8/hi8 needs a direct address 48-71");
+-      auto &Byte = static_cast<MCS51Operand &>(*Operands[3]);
+-      if (Byte.AddressSpaceTag == 1)
+-        Inst.setOpcode(Byte.SymByte == 1 ? MCS51::MOV_IM_SYMLO_XDATA
+-                                         : MCS51::MOV_IM_SYMHI_XDATA);
+-      else if (Byte.AddressSpaceTag == 2)
+-        Inst.setOpcode(Byte.SymByte == 1 ? MCS51::MOV_IM_SYMLO_CODE
+-                                         : MCS51::MOV_IM_SYMHI_CODE);
+-      else
+-        Inst.setOpcode(Byte.SymByte == 1 ? MCS51::MOV_IM_SYMLO
+-                                         : MCS51::MOV_IM_SYMHI);
+-      Inst.addOperand(MCOperand::createReg(MCS51::IM0 + (Address - 48)));
+-      Inst.addOperand(MCOperand::createExpr(Byte.getImm()));
+-      Out.emitInstruction(Inst, getSTI());
+-      return false;
+-    }
+     auto Result = MatchInstructionImpl(Operands, Inst, ErrorInfo,
+                                        MatchingInlineAsm);
+     if (Result != Match_Success)
+       return Parser.Error(IDLoc, "invalid 8051 instruction");
+-    if (Inst.getOpcode() == MCS51::MOV_DPTR_IMM && Operands.size() == 4) {
++    bool LoadsDPTR = Inst.getOpcode() == MCS51::MOV_DPTR_IMM;
++    for (auto &Parsed : Operands) {
++      auto &Operand = static_cast<MCS51Operand &>(*Parsed);
++      if (LoadsDPTR ? Operand.SymByte != 0
++                    : Operand.AddressSpaceTag && !Operand.SymByte)
++        return Parser.Error(Operand.getStartLoc(),
++                            LoadsDPTR ? "dptr takes two bytes of an address"
++                                      : "only dptr takes two bytes");
++    }
++    if (LoadsDPTR && Operands.size() == 4) {
+       auto &Address = static_cast<MCS51Operand &>(*Operands[3]);
+       if (Address.AddressSpaceTag == 1)
+         Inst.setOpcode(MCS51::MOV_DPTR_XDATA_IMM);
+diff --git a/llvm/lib/Target/MCS51/MCTargetDesc/MCS51MCAsmInfo.cpp b/llvm/lib/Target/MCS51/MCTargetDesc/MCS51MCAsmInfo.cpp
+index 1d289bfff..24c46522e 100644
+--- a/llvm/lib/Target/MCS51/MCTargetDesc/MCS51MCAsmInfo.cpp
++++ b/llvm/lib/Target/MCS51/MCTargetDesc/MCS51MCAsmInfo.cpp
+@@ -1,5 +1,7 @@
+ #include "MCS51MCAsmInfo.h"
++#include "MCS51FixupKinds.h"
+ #include "llvm/MC/MCContext.h"
++#include "llvm/MC/MCExpr.h"
+ #include "llvm/TargetParser/Triple.h"
+ 
+ using namespace llvm;
+@@ -16,3 +18,31 @@ MCS51MCAsmInfo::MCS51MCAsmInfo(const Triple &, const MCTargetOptions &Options)
+   SupportsDebugInformation = true;
+   ExceptionsType = ExceptionHandling::None;
+ }
++
++void MCS51MCAsmInfo::printSpecifierExpr(raw_ostream &OS,
++                                        const MCSpecifierExpr &Expr) const {
++  switch (Expr.getSpecifier()) {
++  case MCS51::fixup_lo8:
++    OS << "lo8(";
++    break;
++  case MCS51::fixup_hi8:
++    OS << "hi8(";
++    break;
++  case MCS51::fixup_lo8_xdata:
++    OS << "xlo8(";
++    break;
++  case MCS51::fixup_hi8_xdata:
++    OS << "xhi8(";
++    break;
++  case MCS51::fixup_lo8_code:
++    OS << "clo8(";
++    break;
++  case MCS51::fixup_hi8_code:
++    OS << "chi8(";
++    break;
++  default:
++    llvm_unreachable("not the byte of an address");
++  }
++  printExpr(OS, *Expr.getSubExpr());
++  OS << ')';
++}
+diff --git a/llvm/lib/Target/MCS51/MCTargetDesc/MCS51MCAsmInfo.h b/llvm/lib/Target/MCS51/MCTargetDesc/MCS51MCAsmInfo.h
+index a65275772..8c9880d8a 100644
+--- a/llvm/lib/Target/MCS51/MCTargetDesc/MCS51MCAsmInfo.h
++++ b/llvm/lib/Target/MCS51/MCTargetDesc/MCS51MCAsmInfo.h
+@@ -7,6 +7,8 @@ namespace llvm {
+ class MCS51MCAsmInfo : public MCAsmInfoELF {
+ public:
+   explicit MCS51MCAsmInfo(const Triple &TT, const MCTargetOptions &Options);
++  void printSpecifierExpr(raw_ostream &OS,
++                          const MCSpecifierExpr &Expr) const override;
+ 
+ private:
+   void anchor() override;
+diff --git a/llvm/lib/Target/MCS51/MCTargetDesc/MCS51MCCodeEmitter.cpp b/llvm/lib/Target/MCS51/MCTargetDesc/MCS51MCCodeEmitter.cpp
+index 6e2112242..4b580d980 100644
+--- a/llvm/lib/Target/MCS51/MCTargetDesc/MCS51MCCodeEmitter.cpp
++++ b/llvm/lib/Target/MCS51/MCTargetDesc/MCS51MCCodeEmitter.cpp
+@@ -53,14 +53,19 @@ class MCS51MCCodeEmitter final : public MCCodeEmitter {
+     if (Op.isImm())
+       return static_cast<uint8_t>(Op.getImm());
+     int64_t Value = 0;
+-    if (Op.isExpr() && Op.getExpr()->evaluateAsAbsolute(Value))
+-      return static_cast<uint8_t>(Value);
+     if (Op.isExpr()) {
++      const MCExpr *Expr = Op.getExpr();
++      MCFixupKind Kind = MCS51::fixup_8;
++      if (auto *Byte = dyn_cast<MCSpecifierExpr>(Expr)) {
++        Expr = Byte->getSubExpr();
++        Kind = Byte->getSpecifier();
++      } else if (Expr->evaluateAsAbsolute(Value)) {
++        return static_cast<uint8_t>(Value);
++      }
+       // Shared by byte fields at different positions, e.g. the destination
+       // of MOV direct,direct is byte 2 while its source is byte 1.
+       unsigned Offset = getOperandByteOffset(MI, OpNo, STI);
+-      Fixups.push_back(
+-          MCFixup::create(Offset, Op.getExpr(), MCS51::fixup_8));
++      Fixups.push_back(MCFixup::create(Offset, Expr, Kind));
+       return 0;
+     }
+     report_fatal_error("unsupported MCS-51 immediate operand");
+diff --git a/llvm/test/MC/MCS51/symbol-bytes.s b/llvm/test/MC/MCS51/symbol-bytes.s
+index 87f5ce44f..bf0af5055 100644
+--- a/llvm/test/MC/MCS51/symbol-bytes.s
++++ b/llvm/test/MC/MCS51/symbol-bytes.s
+@@ -2,16 +2,47 @@
+ # RUN: llvm-readobj --relocations %t.o | FileCheck %s --check-prefix=RELOC
+ # RUN: llvm-objdump -d %t.o | FileCheck %s --check-prefix=DIS
+ 
+-# Bytes of a symbol's address are loaded into the imaginary registers
+-# (direct addresses 48-71) with lo8/hi8 and resolved by the linker.
++# RUN: llvm-mc -triple=mcs51 %s | FileCheck %s --check-prefix=ASM
++# RUN: llvm-mc -triple=mcs51 %s | llvm-mc -triple=mcs51 -filetype=obj -o - \
++# RUN:   | llvm-readobj --relocations - | FileCheck %s --check-prefix=RELOC
++# RUN: not llvm-mc -triple=mcs51 -filetype=null --defsym=ERR=1 %s 2>&1 \
++# RUN:   | FileCheck %s --check-prefix=ERR
++
++# lo8 and hi8 take a byte of a symbol's address, which the linker fills in; xlo8
++# and xhi8 of one in XDATA, clo8 and chi8 of one in CODE. They stand wherever an
++# instruction has an immediate byte.
+         .text
+         mov     48, #lo8(sym+14)
+         mov     49, #hi8(sym+14)
+         mov     71, #lo8(other)
++        mov     r2, #xhi8(sym)
++        mov     r3, #xlo8(sym)
++        mov     a, #chi8(sym)
++        add     a, #clo8(sym)
++        mov     130, #lo8(sym)
++        cjne    r4, #hi8(sym), 0
++        mov     r5, #hi8(0x1234)
++.set value, 0x5678
++        mov     r5, #lo8(value)
++.ifdef ERR
++# ERR: :[[#@LINE+1]]:23: error: dptr takes two bytes of an address
++        mov     dptr, #hi8(sym)
++# ERR: :[[#@LINE+1]]:21: error: only dptr takes two bytes
++        mov     r2, #xdata16(sym)
++.endif
+ 
+ # RELOC:      R_8051_LO8 sym 0xE
+ # RELOC-NEXT: R_8051_HI8 sym 0xE
+ # RELOC-NEXT: R_8051_LO8 other 0x0
++# RELOC-NEXT: R_8051_HI8_XDATA sym 0x0
++# RELOC-NEXT: R_8051_LO8_XDATA sym 0x0
++# RELOC-NEXT: R_8051_HI8_CODE sym 0x0
++# RELOC-NEXT: R_8051_LO8_CODE sym 0x0
++# RELOC-NEXT: R_8051_LO8 sym 0x0
++# RELOC-NEXT: R_8051_HI8 sym 0x0
++# ASM: mov r2, #xhi8(sym)
+ # DIS: 75 30 00 mov 48, #0
+ # DIS: 75 31 00 mov 49, #0
+ # DIS: 75 47 00 mov 71, #0
++# DIS: 7d 12 mov r5, #18
++# DIS: 7d 78 mov r5, #120

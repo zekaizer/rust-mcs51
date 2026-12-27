@@ -1,0 +1,165 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Luke Lee <zekaizer@gmail.com>
+Date: Sun, 27 Dec 2026 03:10:56 +0900
+Subject: [PATCH] MCS51: Share a branch island between branches with other live
+ registers
+
+Branches to one far target share an LJMP. A branch got one of its own if
+other registers were live there, as branch relaxation records them for the
+island, although the island needs only those of its target.
+
+Reference firmware, before and after: 16063 -> 16045, 12667 -> 12652 and
+15682 -> 15661 bytes. Objects of the corpus: 1188027 -> 1187976 bytes, none
+grows.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ llvm/lib/Target/MCS51/MCS51TargetMachine.cpp  | 28 ++-----
+ .../CodeGen/8051/branch-island-sharing.ll     | 84 +++++++++++++++++++
+ 2 files changed, 91 insertions(+), 21 deletions(-)
+
+diff --git a/llvm/lib/Target/MCS51/MCS51TargetMachine.cpp b/llvm/lib/Target/MCS51/MCS51TargetMachine.cpp
+index d3dddd38c..e82e3bd8a 100644
+--- a/llvm/lib/Target/MCS51/MCS51TargetMachine.cpp
++++ b/llvm/lib/Target/MCS51/MCS51TargetMachine.cpp
+@@ -2317,8 +2317,7 @@ public:
+ 
+       MachineBasicBlock *SharedIsland = nullptr;
+       for (MachineBasicBlock *Candidate : IslandsByTarget[Target]) {
+-        if (!Candidate->sameSection(Source) ||
+-            !haveSameLiveIns(*Island, *Candidate))
++        if (!Candidate->sameSection(Source))
+           continue;
+         int64_t BranchOffsetToIsland =
+             static_cast<int64_t>(BlockOffsets.lookup(Candidate)) -
+@@ -2331,6 +2330,12 @@ public:
+       }
+ 
+       if (!SharedIsland) {
++        // Branch relaxation records all registers that are live at the branch.
++        // The island needs those of its target, whichever branch reaches it.
++        Island->clearLiveIns();
++        for (const MachineBasicBlock::RegisterMaskPair &LiveIn :
++             Target->liveins())
++          Island->addLiveIn(LiveIn);
+         IslandsByTarget[Target].push_back(Island);
+         continue;
+       }
+@@ -2354,25 +2359,6 @@ public:
+   }
+ 
+ private:
+-  static bool haveSameLiveIns(const MachineBasicBlock &A,
+-                              const MachineBasicBlock &B) {
+-    if (std::distance(A.liveins().begin(), A.liveins().end()) !=
+-        std::distance(B.liveins().begin(), B.liveins().end()))
+-      return false;
+-    for (const MachineBasicBlock::RegisterMaskPair &LiveInA : A.liveins()) {
+-      bool Found = false;
+-      for (const MachineBasicBlock::RegisterMaskPair &LiveInB : B.liveins())
+-        if (LiveInA.PhysReg == LiveInB.PhysReg &&
+-            LiveInA.LaneMask == LiveInB.LaneMask) {
+-          Found = true;
+-          break;
+-        }
+-      if (!Found)
+-        return false;
+-    }
+-    return true;
+-  }
+-
+   static bool isBranchIsland(MachineBasicBlock &Island,
+                              const MCS51InstrInfo &TII,
+                              MachineBasicBlock *&Source,
+diff --git a/llvm/test/CodeGen/8051/branch-island-sharing.ll b/llvm/test/CodeGen/8051/branch-island-sharing.ll
+index 513afbfac..5bbd81715 100644
+--- a/llvm/test/CodeGen/8051/branch-island-sharing.ll
++++ b/llvm/test/CodeGen/8051/branch-island-sharing.ll
+@@ -109,3 +109,87 @@ failure:
+ ; CHECK-COUNT-1: ljmp
+ ; CHECK-NOT: ljmp
+ ; CHECK: ret
++
++; A register that is live at only one of the branches does not matter to their
++; common target.
++; CHECK-LABEL: one_live_register:
++; CHECK-COUNT-1: ljmp
++; CHECK-NOT: ljmp
++; CHECK: ret
++define i8 @one_live_register(i8 %a) {
++entry:
++  %f0 = load volatile i8, ptr addrspace(4) @flags, align 1
++  %c0 = icmp ne i8 %f0, 0
++  br i1 %c0, label %failure, label %check1
++
++check1:
++  %f1 = load volatile i8, ptr addrspace(4) @flags, align 1
++  %c1 = icmp ne i8 %f1, %a
++  br i1 %c1, label %failure, label %padding
++
++padding:
++  %p0 = load volatile i8, ptr addrspace(4) @padding, align 1
++  %p1 = load volatile i8, ptr addrspace(4) @padding, align 1
++  %p2 = load volatile i8, ptr addrspace(4) @padding, align 1
++  %p3 = load volatile i8, ptr addrspace(4) @padding, align 1
++  %p4 = load volatile i8, ptr addrspace(4) @padding, align 1
++  %p5 = load volatile i8, ptr addrspace(4) @padding, align 1
++  %p6 = load volatile i8, ptr addrspace(4) @padding, align 1
++  %p7 = load volatile i8, ptr addrspace(4) @padding, align 1
++  %p8 = load volatile i8, ptr addrspace(4) @padding, align 1
++  %p9 = load volatile i8, ptr addrspace(4) @padding, align 1
++  %p10 = load volatile i8, ptr addrspace(4) @padding, align 1
++  %p11 = load volatile i8, ptr addrspace(4) @padding, align 1
++  %p12 = load volatile i8, ptr addrspace(4) @padding, align 1
++  %p13 = load volatile i8, ptr addrspace(4) @padding, align 1
++  %p14 = load volatile i8, ptr addrspace(4) @padding, align 1
++  %p15 = load volatile i8, ptr addrspace(4) @padding, align 1
++  %p16 = load volatile i8, ptr addrspace(4) @padding, align 1
++  %p17 = load volatile i8, ptr addrspace(4) @padding, align 1
++  %p18 = load volatile i8, ptr addrspace(4) @padding, align 1
++  %p19 = load volatile i8, ptr addrspace(4) @padding, align 1
++  %p20 = load volatile i8, ptr addrspace(4) @padding, align 1
++  %p21 = load volatile i8, ptr addrspace(4) @padding, align 1
++  %p22 = load volatile i8, ptr addrspace(4) @padding, align 1
++  %p23 = load volatile i8, ptr addrspace(4) @padding, align 1
++  %p24 = load volatile i8, ptr addrspace(4) @padding, align 1
++  %p25 = load volatile i8, ptr addrspace(4) @padding, align 1
++  %p26 = load volatile i8, ptr addrspace(4) @padding, align 1
++  %p27 = load volatile i8, ptr addrspace(4) @padding, align 1
++  %p28 = load volatile i8, ptr addrspace(4) @padding, align 1
++  %p29 = load volatile i8, ptr addrspace(4) @padding, align 1
++  %p30 = load volatile i8, ptr addrspace(4) @padding, align 1
++  %p31 = load volatile i8, ptr addrspace(4) @padding, align 1
++  %p32 = load volatile i8, ptr addrspace(4) @padding, align 1
++  %p33 = load volatile i8, ptr addrspace(4) @padding, align 1
++  %p34 = load volatile i8, ptr addrspace(4) @padding, align 1
++  %p35 = load volatile i8, ptr addrspace(4) @padding, align 1
++  %p36 = load volatile i8, ptr addrspace(4) @padding, align 1
++  %p37 = load volatile i8, ptr addrspace(4) @padding, align 1
++  %p38 = load volatile i8, ptr addrspace(4) @padding, align 1
++  %p39 = load volatile i8, ptr addrspace(4) @padding, align 1
++  %p40 = load volatile i8, ptr addrspace(4) @padding, align 1
++  %p41 = load volatile i8, ptr addrspace(4) @padding, align 1
++  %p42 = load volatile i8, ptr addrspace(4) @padding, align 1
++  %p43 = load volatile i8, ptr addrspace(4) @padding, align 1
++  %p44 = load volatile i8, ptr addrspace(4) @padding, align 1
++  %p45 = load volatile i8, ptr addrspace(4) @padding, align 1
++  %p46 = load volatile i8, ptr addrspace(4) @padding, align 1
++  %p47 = load volatile i8, ptr addrspace(4) @padding, align 1
++  %p48 = load volatile i8, ptr addrspace(4) @padding, align 1
++  %p49 = load volatile i8, ptr addrspace(4) @padding, align 1
++  %p50 = load volatile i8, ptr addrspace(4) @padding, align 1
++  %p51 = load volatile i8, ptr addrspace(4) @padding, align 1
++  %p52 = load volatile i8, ptr addrspace(4) @padding, align 1
++  %p53 = load volatile i8, ptr addrspace(4) @padding, align 1
++  %p54 = load volatile i8, ptr addrspace(4) @padding, align 1
++  %p55 = load volatile i8, ptr addrspace(4) @padding, align 1
++  %p56 = load volatile i8, ptr addrspace(4) @padding, align 1
++  br label %success
++
++success:
++  ret i8 0
++
++failure:
++  ret i8 1
++}

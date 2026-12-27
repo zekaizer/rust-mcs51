@@ -1,0 +1,91 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Luke Lee <zekaizer@gmail.com>
+Date: Sat, 26 Dec 2026 18:17:33 +0900
+Subject: [PATCH] MCS51: Keep used constants through the memory model
+
+What llvm.used names gets a flag that keeps its section in the link. The code
+generator reads that list before the first pass runs, but the memory model
+replaces every global. So a constant with #[used] and a section of its own
+was dropped by --gc-sections, and an object that got the address of a deleted
+one was kept for no reason. The list is read again after the pass, and
+starts empty each time.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ llvm/lib/CodeGen/TargetLoweringObjectFileImpl.cpp |  2 ++
+ llvm/lib/Target/MCS51/MCS51MemoryModel.cpp        | 12 ++++++++++++
+ llvm/test/CodeGen/8051/memory-model-used.ll       | 13 +++++++++++++
+ 3 files changed, 27 insertions(+)
+ create mode 100644 llvm/test/CodeGen/8051/memory-model-used.ll
+
+diff --git a/llvm/lib/CodeGen/TargetLoweringObjectFileImpl.cpp b/llvm/lib/CodeGen/TargetLoweringObjectFileImpl.cpp
+index c7d07c1e4..9c35116ad 100644
+--- a/llvm/lib/CodeGen/TargetLoweringObjectFileImpl.cpp
++++ b/llvm/lib/CodeGen/TargetLoweringObjectFileImpl.cpp
+@@ -299,6 +299,8 @@ void TargetLoweringObjectFileELF::Initialize(MCContext &Ctx,
+ }
+ 
+ void TargetLoweringObjectFileELF::getModuleMetadata(Module &M) {
++  // A target can call this again after a pass replaced globals.
++  Used.clear();
+   SmallVector<GlobalValue *, 4> Vec;
+   collectUsedGlobalVariables(M, Vec, false);
+   for (GlobalValue *GV : Vec)
+diff --git a/llvm/lib/Target/MCS51/MCS51MemoryModel.cpp b/llvm/lib/Target/MCS51/MCS51MemoryModel.cpp
+index 1cfc6e1b7..4b43f040a 100644
+--- a/llvm/lib/Target/MCS51/MCS51MemoryModel.cpp
++++ b/llvm/lib/Target/MCS51/MCS51MemoryModel.cpp
+@@ -37,6 +37,7 @@
+ #include "llvm/ADT/StringExtras.h"
+ #include "llvm/ADT/StringSwitch.h"
+ #include "llvm/Analysis/ConstantFolding.h"
++#include "llvm/CodeGen/TargetPassConfig.h"
+ #include "llvm/Demangle/Demangle.h"
+ #include "llvm/IR/DebugInfoMetadata.h"
+ #include "llvm/IR/IRBuilder.h"
+@@ -46,6 +47,8 @@
+ #include "llvm/IR/Operator.h"
+ #include "llvm/Pass.h"
+ #include "llvm/Support/CommandLine.h"
++#include "llvm/Target/TargetLoweringObjectFile.h"
++#include "llvm/Target/TargetMachine.h"
+ #include "llvm/Transforms/Utils/BasicBlockUtils.h"
+ #include "llvm/Transforms/Utils/Cloning.h"
+ #include "llvm/Transforms/Utils/Local.h"
+@@ -1380,8 +1383,17 @@ public:
+     return "MCS-51 memory of plain pointers";
+   }
+ 
++  void getAnalysisUsage(AnalysisUsage &AU) const override {
++    AU.addRequired<TargetPassConfig>();
++  }
++
+   bool runOnModule(Module &M) override {
+     MemoryModel(M).run();
++    // What llvm.used names was read before the globals moved.
++    getAnalysis<TargetPassConfig>()
++        .getTM<TargetMachine>()
++        .getObjFileLowering()
++        ->getModuleMetadata(M);
+     return true;
+   }
+ };
+diff --git a/llvm/test/CodeGen/8051/memory-model-used.ll b/llvm/test/CodeGen/8051/memory-model-used.ll
+new file mode 100644
+index 000000000..60fc3169c
+--- /dev/null
++++ b/llvm/test/CodeGen/8051/memory-model-used.ll
+@@ -0,0 +1,13 @@
++; RUN: llc -mtriple=mcs51 -mcs51-ram=xdata < %s | FileCheck %s
++; RUN: llc -mtriple=mcs51 -mcs51-ram=idata < %s | FileCheck %s
++
++; The linker keeps what the program marks as used (R), though nothing refers to
++; it.
++
++; CHECK-DAG: .section .number,"aR",@progbits
++; CHECK-DAG: .section .variable,"awR",@progbits
++; CHECK-DAG: .section .other,"a",@progbits
++@number = internal constant i8 1, section ".number"
++@variable = internal global i8 2, section ".variable"
++@other = constant i8 3, section ".other"
++@llvm.used = appending global [2 x ptr] [ptr @number, ptr @variable], section "llvm.metadata"

@@ -1,0 +1,59 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Luke Lee <zekaizer@gmail.com>
+Date: Sun, 27 Dec 2026 09:47:51 +0900
+Subject: [PATCH] MCS51: Address a variable in its own memory
+
+The memory model turned an access through a plain pointer to a field of a
+variable into a cast of an address that was computed as a plain pointer. The
+code computed 16 bits at run time, although the address is a constant of 8 or
+16 bits. InferAddressSpaces moves the arithmetic into the memory of the
+variable.
+
+Corpus: 1577419 to 1574214 bytes, most of it at -O0. The reference firmware
+stays the same.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ llvm/lib/Target/MCS51/MCS51TargetMachine.cpp   |  3 +++
+ .../8051/memory-model-variable-address.ll      | 18 ++++++++++++++++++
+ 2 files changed, 21 insertions(+)
+ create mode 100644 llvm/test/CodeGen/8051/memory-model-variable-address.ll
+
+diff --git a/llvm/lib/Target/MCS51/MCS51TargetMachine.cpp b/llvm/lib/Target/MCS51/MCS51TargetMachine.cpp
+index 152f4d555..e5897fc48 100644
+--- a/llvm/lib/Target/MCS51/MCS51TargetMachine.cpp
++++ b/llvm/lib/Target/MCS51/MCS51TargetMachine.cpp
+@@ -2373,6 +2373,9 @@ public:
+       addPass(createSROAPass());
+       addPass(createMCS51LibraryFunctionsPass(TM->getFunctionSections()));
+       addPass(createMCS51MemoryModelPass());
++      // An access through a plain pointer to a variable names its memory now.
++      // Without the plain pointer in between, the address is a constant.
++      addPass(createInferAddressSpacesPass(MCS51::Default));
+     } else {
+       if (!MCS51::getFirstRegister())
+         addPass(createMCS51LibraryCheckPass());
+diff --git a/llvm/test/CodeGen/8051/memory-model-variable-address.ll b/llvm/test/CodeGen/8051/memory-model-variable-address.ll
+new file mode 100644
+index 000000000..4d03682c0
+--- /dev/null
++++ b/llvm/test/CodeGen/8051/memory-model-variable-address.ll
+@@ -0,0 +1,18 @@
++; RUN: llc -mtriple=mcs51 -mcs51-ram=idata < %s | FileCheck %s --check-prefix=IDATA
++; RUN: llc -mtriple=mcs51 -mcs51-ram=xdata < %s | FileCheck %s --check-prefix=XDATA
++
++; The address of a field of a variable is a constant, although the program only
++; has a plain pointer to the variable.
++
++@ring = global [6 x i8] zeroinitializer
++
++define i8 @field() {
++; IDATA-LABEL: field:
++; IDATA:      mov r0, #ring+4
++; IDATA-NEXT: mov a, @r0
++; XDATA-LABEL: field:
++; XDATA:      mov dptr, #xdata16(ring+4)
++; XDATA-NEXT: movx a, @dptr
++  %value = load i8, ptr getelementptr inbounds nuw (i8, ptr @ring, i16 4)
++  ret i8 %value
++}

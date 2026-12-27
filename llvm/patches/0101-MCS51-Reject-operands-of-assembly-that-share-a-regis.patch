@@ -1,0 +1,367 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Luke Lee <zekaizer@gmail.com>
+Date: Sun, 27 Dec 2026 02:57:48 +0900
+Subject: [PATCH] MCS51: Reject operands of assembly that share a register
+
+@dptr is the only pointer to XDATA. With two memory operands, or one and a
+"d" operand, DPTR held the last of them and the statement read or wrote the
+wrong place. The same holds for a memory operand of a statement that
+clobbers DPTR. The message says which operands collide. The same address
+twice, as from "+m", is no collision.
+
+Two operands in internal RAM were an error already, as R1 is reserved, but
+one that named neither of them.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ llvm/lib/Target/MCS51/MCS51AsmOperands.cpp    | 132 ++++++++++++++-
+ .../8051/inline-asm-pointer-registers.ll      | 160 ++++++++++++++++++
+ 2 files changed, 286 insertions(+), 6 deletions(-)
+ create mode 100644 llvm/test/CodeGen/8051/inline-asm-pointer-registers.ll
+
+diff --git a/llvm/lib/Target/MCS51/MCS51AsmOperands.cpp b/llvm/lib/Target/MCS51/MCS51AsmOperands.cpp
+index f450d3667..2be8b9c5d 100644
+--- a/llvm/lib/Target/MCS51/MCS51AsmOperands.cpp
++++ b/llvm/lib/Target/MCS51/MCS51AsmOperands.cpp
+@@ -6,18 +6,25 @@
+ //
+ //===----------------------------------------------------------------------===//
+ //
+-// A memory operand that the text of a statement does not name only says which
+-// memory the statement accesses. It loses its address, and with that its
+-// register.
++// Instruction selection moves each operand of inline assembly into its register
++// and does not notice when two of them share one: the last one wins. That is
++// common here. A memory operand in XDATA is @dptr and one in internal RAM is
++// @r0, as R1 is reserved, and "d" is DPTR as well. This pass rejects such
++// statements.
++//
++// A memory operand that the text does not name only says which memory the
++// statement accesses. It loses its address, and with that its register.
+ //
+ //===----------------------------------------------------------------------===//
+ 
+ #include "MCS51.h"
+ #include "MCS51TargetMachine.h"
++#include "MCTargetDesc/MCS51MCTargetDesc.h"
+ #include "llvm/ADT/SmallSet.h"
+ #include "llvm/CodeGen/TargetLowering.h"
+ #include "llvm/CodeGen/TargetPassConfig.h"
+ #include "llvm/CodeGen/TargetSubtargetInfo.h"
++#include "llvm/IR/DiagnosticInfo.h"
+ #include "llvm/IR/InlineAsm.h"
+ #include "llvm/IR/InstIterator.h"
+ #include "llvm/Pass.h"
+@@ -25,6 +32,19 @@
+ using namespace llvm;
+ 
+ namespace {
++// What occupies a register during a statement.
++struct Holder {
++  unsigned Operand;
++  MCRegister Reg;
++  bool Before = false; // from the start, before anything is written
++  bool After = false;  // at the end
++  bool Clobber = false;
++  bool Memory = false;
++  // For a memory operand, the address that the register holds.
++  const Value *Base = nullptr;
++  APInt Offset;
++};
++
+ class MCS51AsmOperands final : public FunctionPass {
+ public:
+   static char ID;
+@@ -44,9 +64,22 @@ public:
+                                           .getTM<TargetMachine>()
+                                           .getSubtargetImpl(F);
+     bool Changed = false;
+-    for (Instruction &I : instructions(F))
+-      if (auto *Call = dyn_cast<CallBase>(&I); Call && Call->isInlineAsm())
+-        Changed |= dropUnnamedAddresses(*Call, STI);
++    for (Instruction &I : make_early_inc_range(instructions(F))) {
++      auto *Call = dyn_cast<CallBase>(&I);
++      if (!Call || !Call->isInlineAsm())
++        continue;
++      Changed |= dropUnnamedAddresses(*Call, STI);
++      std::string Problem = findProblem(*Call, STI);
++      if (Problem.empty())
++        continue;
++      F.getContext().diagnose(DiagnosticInfoInlineAsm(*Call, Problem));
++      // Selecting instructions for it would add an error that says less.
++      if (isa<CallInst>(Call)) {
++        Call->replaceAllUsesWith(PoisonValue::get(Call->getType()));
++        Call->eraseFromParent();
++        Changed = true;
++      }
++    }
+     return Changed;
+   }
+ 
+@@ -80,6 +113,67 @@ private:
+     return Changed;
+   }
+ 
++  static std::string findProblem(const CallBase &Call,
++                                 const TargetSubtargetInfo &STI) {
++    const TargetLowering &TLI = *STI.getTargetLowering();
++    const TargetRegisterInfo &TRI = *STI.getRegisterInfo();
++    const DataLayout &DL = Call.getDataLayout();
++    auto Constraints = TLI.ParseConstraints(DL, &TRI, Call);
++    auto FixedRegister = [&](StringRef Code, MVT VT) {
++      return MCRegister(
++          TLI.getRegForInlineAsmConstraint(&TRI, Code, VT).first);
++    };
++
++    SmallVector<Holder, 8> Holders;
++    for (auto [N, Info] : llvm::enumerate(Constraints)) {
++      if (Info.Type == InlineAsm::isLabel)
++        continue;
++      Holder New;
++      New.Operand = N;
++      New.Before = Info.Type != InlineAsm::isOutput;
++      New.After = Info.Type != InlineAsm::isInput;
++      if (Info.Type == InlineAsm::isClobber) {
++        New.Reg = FixedRegister(Info.Codes[0], MVT::Other);
++        New.Clobber = true;
++      } else {
++        TLI.ComputeConstraintToUse(Info, SDValue());
++        New.Before |= Info.isEarlyClobber;
++        if (Info.isMatchingInputConstraint()) {
++          // The same operand to whoever wrote the statement.
++          for (const Holder &Other : Holders)
++            if (Other.Operand == Info.getMatchedOperand())
++              New = Other;
++          New.Before = true;
++          New.After = false;
++        } else if (Info.ConstraintType == TargetLowering::C_Memory) {
++          New.Before = true;
++          New.After = false;
++          New.Memory = true;
++          New.Reg = MCS51::R0;
++          if (Info.isIndirect) {
++            const Value *Pointer = Info.CallOperandVal;
++            if (isa<UndefValue>(Pointer))
++              continue;
++            unsigned Width = DL.getIndexTypeSizeInBits(Pointer->getType());
++            New.Reg = Width == 8 ? MCS51::R0 : MCS51::DPTR;
++            New.Offset = APInt(Width, 0);
++            New.Base = Pointer->stripAndAccumulateConstantOffsets(
++                DL, New.Offset, /*AllowNonInbounds=*/true);
++          }
++        } else {
++          New.Reg = FixedRegister(Info.ConstraintCode, Info.ConstraintVT);
++        }
++      }
++      if (!New.Reg)
++        continue;
++      for (const Holder &Other : Holders)
++        if (Other.Operand != New.Operand && collide(Other, New, TRI))
++          return describe(Other, New, TRI);
++      Holders.push_back(New);
++    }
++    return "";
++  }
++
+   // $0 and ${0:c} name operand 0, $$ is a dollar sign.
+   static SmallSet<unsigned, 8> getNamedOperands(StringRef Text) {
+     SmallSet<unsigned, 8> Named;
+@@ -94,6 +188,32 @@ private:
+     }
+     return Named;
+   }
++
++  // Clobbers come last.
++  static bool collide(const Holder &A, const Holder &B,
++                      const TargetRegisterInfo &TRI) {
++    if (!TRI.regsOverlap(A.Reg, B.Reg) ||
++        !((A.Before && B.Before) || (A.After && B.After)))
++      return false;
++    // Whoever names a register both ways knows that the statement changes it.
++    if (B.Clobber)
++      return A.Memory;
++    return !A.Base || A.Base != B.Base || A.Offset != B.Offset;
++  }
++
++  static std::string describe(const Holder &A, const Holder &B,
++                              const TargetRegisterInfo &TRI) {
++    if (B.Clobber)
++      return (Twine("operand ") + Twine(A.Operand) +
++              " of inline assembly needs " + TRI.getName(A.Reg) +
++              ", which is clobbered")
++          .str();
++    auto [First, Second] = std::minmax(A.Operand, B.Operand);
++    return (Twine("operands ") + Twine(First) + " and " + Twine(Second) +
++            " of inline assembly both need " +
++            TRI.getName(TRI.isSubRegister(B.Reg, A.Reg) ? B.Reg : A.Reg))
++        .str();
++  }
+ };
+ } // namespace
+ 
+diff --git a/llvm/test/CodeGen/8051/inline-asm-pointer-registers.ll b/llvm/test/CodeGen/8051/inline-asm-pointer-registers.ll
+new file mode 100644
+index 000000000..4c43e3a9c
+--- /dev/null
++++ b/llvm/test/CodeGen/8051/inline-asm-pointer-registers.ll
+@@ -0,0 +1,160 @@
++; RUN: split-file %s %t
++; RUN: llc -mtriple=mcs51 -O2 -verify-machineinstrs -o - %t/one.ll | FileCheck %s
++; RUN: llc -mtriple=mcs51 -O2 -mcs51-ram=xdata -verify-machineinstrs -o - %t/one.ll | FileCheck %s
++; RUN: not llc -mtriple=mcs51 -O2 -o /dev/null %t/two.ll 2>&1 | FileCheck %s --check-prefix=TWO --implicit-check-not=error:
++; RUN: not llc -mtriple=mcs51 -O2 -mcs51-ram=xdata -o /dev/null %t/two.ll 2>&1 | FileCheck %s --check-prefix=TWO --implicit-check-not=error:
++; RUN: not llc -mtriple=mcs51 -O0 -o /dev/null %t/registers.ll 2>&1 | FileCheck %s --check-prefix=REGISTERS --implicit-check-not=error:
++; RUN: not llc -mtriple=mcs51 -O2 -o /dev/null %t/registers.ll 2>&1 | FileCheck %s --check-prefix=REGISTERS --implicit-check-not=error:
++
++; @dptr is the only pointer to XDATA and @r0 the only one to internal RAM, so a
++; statement can have one address in each.
++
++;--- one.ll
++target datalayout = "e-p:16:8-p1:8:8-p2:8:8-p3:8:8-p4:16:8-p5:16:8-p6:8:8-p7:8:8-p8:32:8-A2-i1:8-i8:8-i16:8-i32:8-i64:8-f32:8-f64:8-n8:16"
++target triple = "mcs51"
++
++; CHECK-LABEL: same:
++; CHECK: ; use @dptr @dptr
++define void @same(ptr addrspace(4) %p) {
++  %q = getelementptr i8, ptr addrspace(4) %p, i16 3
++  %r = getelementptr i8, ptr addrspace(4) %p, i16 3
++  call void asm sideeffect "; use $0 $1", "=*m,*m"(ptr addrspace(4) elementtype(i8) %q, ptr addrspace(4) elementtype(i8) %r)
++  ret void
++}
++
++; CHECK-LABEL: same_internal:
++; CHECK: ; use @r0 @r0
++define void @same_internal(ptr addrspace(2) %p) {
++  call void asm sideeffect "; use $0 $1", "=*m,*m"(ptr addrspace(2) elementtype(i8) %p, ptr addrspace(2) elementtype(i8) %p)
++  ret void
++}
++
++; CHECK-LABEL: both:
++; CHECK: ; use @dptr @r0
++define void @both(ptr addrspace(4) %p, ptr addrspace(2) %q) {
++  call void asm sideeffect "; use $0 $1", "*m,*m"(ptr addrspace(4) elementtype(i8) %p, ptr addrspace(2) elementtype(i8) %q)
++  ret void
++}
++
++; The address is not needed any more when the output is written.
++; CHECK-LABEL: output:
++; CHECK: ; use dptr @dptr
++define i16 @output(ptr addrspace(4) %p) {
++  %v = call i16 asm sideeffect "; use $0 $1", "=d,*m"(ptr addrspace(4) elementtype(i8) %p)
++  ret i16 %v
++}
++
++; CHECK-LABEL: in_and_out:
++; CHECK: ; use dptr
++define i16 @in_and_out(i16 %a) {
++  %v = call i16 asm sideeffect "; use $0", "=&d,0"(i16 %a)
++  ret i16 %v
++}
++
++; CHECK-LABEL: changed:
++; CHECK: ; use dptr
++define void @changed(i16 %a) {
++  call void asm sideeffect "; use $0", "d,~{dptr}"(i16 %a)
++  ret void
++}
++
++; CHECK-LABEL: halves:
++; CHECK: ; use dpl dph
++define void @halves(i8 %a, i8 %b) {
++  call void asm sideeffect "; use $0 $1", "{dpl},{dph}"(i8 %a, i8 %b)
++  ret void
++}
++
++;--- two.ll
++target datalayout = "e-p:16:8-p1:8:8-p2:8:8-p3:8:8-p4:16:8-p5:16:8-p6:8:8-p7:8:8-p8:32:8-A2-i1:8-i8:8-i16:8-i32:8-i64:8-f32:8-f64:8-n8:16"
++target triple = "mcs51"
++
++; TWO: error: operands 0 and 1 of inline assembly both need DPTR
++define void @two(ptr addrspace(4) %p, ptr addrspace(4) %q) {
++  call void asm sideeffect "; use $0 $1", "*m,*m"(ptr addrspace(4) elementtype(i8) %p, ptr addrspace(4) elementtype(i8) %q)
++  ret void
++}
++
++; TWO: error: operands 1 and 2 of inline assembly both need DPTR
++define void @offsets(ptr addrspace(4) %p, i8 %a) {
++  %q = getelementptr i8, ptr addrspace(4) %p, i16 1
++  call void asm sideeffect "; use $0 $1 $2", "a,*m,*m"(i8 %a, ptr addrspace(4) elementtype(i8) %p, ptr addrspace(4) elementtype(i8) %q)
++  ret void
++}
++
++; TWO: error: operands 0 and 1 of inline assembly both need DPTR
++define void @input(i16 %v, ptr addrspace(4) %p) {
++  call void asm sideeffect "; use $0 $1", "d,*m"(i16 %v, ptr addrspace(4) elementtype(i8) %p)
++  ret void
++}
++
++; TWO: error: operands 0 and 1 of inline assembly both need DPTR
++define void @half(i8 %v, ptr addrspace(4) %p) {
++  call void asm sideeffect "; use $0 $1", "{dph},*m"(i8 %v, ptr addrspace(4) elementtype(i8) %p)
++  ret void
++}
++
++; TWO: error: operands 0 and 1 of inline assembly both need DPTR
++define i16 @early(ptr addrspace(4) %p) {
++  %v = call i16 asm sideeffect "; use $0 $1", "=&d,*m"(ptr addrspace(4) elementtype(i8) %p)
++  ret i16 %v
++}
++
++; TWO: error: operand 0 of inline assembly needs DPTR, which is clobbered
++define void @clobber(ptr addrspace(4) %p) {
++  call void asm sideeffect "; use $0", "*m,~{dptr}"(ptr addrspace(4) elementtype(i8) %p)
++  ret void
++}
++
++; TWO: error: operands 0 and 1 of inline assembly both need R0
++define void @internal(ptr addrspace(2) %p, ptr addrspace(2) %q) {
++  call void asm sideeffect "; use $0 $1", "*m,*m"(ptr addrspace(2) elementtype(i8) %p, ptr addrspace(2) elementtype(i8) %q)
++  ret void
++}
++
++; TWO: error: operands 0 and 1 of inline assembly both need R0
++define void @internal_input(ptr addrspace(2) %p, i8 %v) {
++  call void asm sideeffect "; use $0 $1", "=*m,{r0}"(ptr addrspace(2) elementtype(i8) %p, i8 %v)
++  ret void
++}
++
++; TWO: error: operand 0 of inline assembly needs R0, which is clobbered
++define void @internal_clobber(ptr addrspace(2) %p) {
++  call void asm sideeffect "; use $0", "*m,~{r0}"(ptr addrspace(2) elementtype(i8) %p)
++  ret void
++}
++
++; TWO: error: operand 0 of inline assembly needs R0, which is clobbered
++define void @value_on_stack(i32 %v) {
++  call void asm sideeffect "; use $0", "m,~{r0}"(i32 %v)
++  ret void
++}
++
++;--- registers.ll
++target datalayout = "e-p:16:8-p1:8:8-p2:8:8-p3:8:8-p4:16:8-p5:16:8-p6:8:8-p7:8:8-p8:32:8-A2-i1:8-i8:8-i16:8-i32:8-i64:8-f32:8-f64:8-n8:16"
++target triple = "mcs51"
++
++; REGISTERS: error: operands 0 and 1 of inline assembly both need DPTR
++define void @inputs(i16 %a, i16 %b) {
++  call void asm sideeffect "; use $0 $1", "d,d"(i16 %a, i16 %b)
++  ret void
++}
++
++; REGISTERS: error: operands 0 and 1 of inline assembly both need DPTR
++define void @part(i16 %a, i8 %b) {
++  call void asm sideeffect "; use $0 $1", "d,{dpl}"(i16 %a, i8 %b)
++  ret void
++}
++
++; REGISTERS: error: operands 0 and 1 of inline assembly both need DPTR
++define i16 @outputs() {
++  %r = call { i16, i16 } asm sideeffect "; use $0 $1", "=d,=d"()
++  %a = extractvalue { i16, i16 } %r, 0
++  ret i16 %a
++}
++
++; REGISTERS: error: operands 0 and 1 of inline assembly both need DPTR
++define i16 @tied(i16 %a, i16 %b) {
++  %r = call i16 asm sideeffect "; use $0 $1", "=d,d,0"(i16 %a, i16 %b)
++  ret i16 %r
++}

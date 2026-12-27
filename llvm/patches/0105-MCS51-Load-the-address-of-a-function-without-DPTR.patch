@@ -1,0 +1,201 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Luke Lee <zekaizer@gmail.com>
+Date: Sun, 27 Dec 2026 01:11:55 +0900
+Subject: [PATCH] MCS51: Load the address of a function without DPTR
+
+LDI16 of a function or of a label went through DPTR after register allocation and
+did not say so. Where the allocator loaded the address again, it could overwrite
+the DPTR of a store, which then wrote to the address of the function. The bytes
+go straight into the register pair now, as for a variable. That takes 6 bytes
+instead of 9.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ llvm/lib/Target/MCS51/MCS51InstrInfo.cpp      | 72 +++++++++----------
+ .../8051/cc2530-banked-indirect-call.c        | 10 +--
+ llvm/test/CodeGen/8051/function-address.ll    | 24 +++++++
+ .../CodeGen/8051/imaginary-registers-icall.ll |  3 +-
+ llvm/test/CodeGen/8051/label-address.ll       |  3 +-
+ 5 files changed, 69 insertions(+), 43 deletions(-)
+ create mode 100644 llvm/test/CodeGen/8051/function-address.ll
+
+diff --git a/llvm/lib/Target/MCS51/MCS51InstrInfo.cpp b/llvm/lib/Target/MCS51/MCS51InstrInfo.cpp
+index 4f392cb43..c7fa597e6 100644
+--- a/llvm/lib/Target/MCS51/MCS51InstrInfo.cpp
++++ b/llvm/lib/Target/MCS51/MCS51InstrInfo.cpp
+@@ -329,6 +329,22 @@ int MCS51InstrInfo::getSPAdjust(const MachineInstr &MI) const {
+   }
+ }
+ 
++// The MOV DPTR,#imm for Value. A symbol address needs the 16-bit relocation that
++// only this instruction has.
++static unsigned getDptrLoadOpcode(const MachineOperand &Value) {
++  if (!Value.isGlobal() || isa<Function>(Value.getGlobal()))
++    return MCS51::MOV_DPTR_IMM;
++  switch (Value.getGlobal()->getAddressSpace()) {
++  case MCS51::Code:
++    return MCS51::MOV_DPTR_CODE_IMM;
++  case MCS51::Default:
++  case MCS51::XData:
++    return MCS51::MOV_DPTR_XDATA_IMM;
++  default:
++    return MCS51::MOV_DPTR_IMM;
++  }
++}
++
+ bool MCS51InstrInfo::expandPostRAPseudo(MachineInstr &MI) const {
+   unsigned Opcode = MI.getOpcode();
+   if (Opcode == MCS51::WIDE_CALL8 || Opcode == MCS51::WIDE_CALL16) {
+@@ -341,45 +357,27 @@ bool MCS51InstrInfo::expandPostRAPseudo(MachineInstr &MI) const {
+     const DebugLoc &DL = MI.getDebugLoc();
+     Register Dst = MI.getOperand(0).getReg();
+     const MachineOperand &Src = MI.getOperand(1);
+-    if (Src.isGlobal() && !isa<Function>(Src.getGlobal()) &&
+-        Dst != MCS51::DPTR) {
+-      // The bytes of a variable's address are loaded directly into the pair.
+-      unsigned AddressSpace = Src.getGlobal()->getAddressSpace();
+-      unsigned LoOpcode = MCS51::MOV_IM_SYMLO;
+-      unsigned HiOpcode = MCS51::MOV_IM_SYMHI;
+-      if (AddressSpace == MCS51::Code) {
+-        LoOpcode = MCS51::MOV_IM_SYMLO_CODE;
+-        HiOpcode = MCS51::MOV_IM_SYMHI_CODE;
+-      } else if (AddressSpace == MCS51::Default ||
+-                 AddressSpace == MCS51::XData) {
+-        LoOpcode = MCS51::MOV_IM_SYMLO_XDATA;
+-        HiOpcode = MCS51::MOV_IM_SYMHI_XDATA;
+-      }
+-      BuildMI(MBB, MI, DL, get(LoOpcode),
+-              RI.getSubReg(Dst, MCS51::sub_lo))
+-          .addGlobalAddress(Src.getGlobal(), Src.getOffset());
+-      BuildMI(MBB, MI, DL, get(HiOpcode),
+-              RI.getSubReg(Dst, MCS51::sub_hi))
+-          .addGlobalAddress(Src.getGlobal(), Src.getOffset());
+-      MI.eraseFromParent();
+-      return true;
+-    }
+     if (!Src.isImm()) {
+-      // A symbol address needs the 16-bit relocation that only MOV DPTR has.
+-      unsigned Opcode = MCS51::MOV_DPTR_IMM;
+-      if (Src.isGlobal() && !isa<Function>(Src.getGlobal())) {
+-        unsigned AddressSpace = Src.getGlobal()->getAddressSpace();
+-        if (AddressSpace == MCS51::Code)
+-          Opcode = MCS51::MOV_DPTR_CODE_IMM;
+-        else if (AddressSpace == MCS51::Default ||
+-                 AddressSpace == MCS51::XData)
+-          Opcode = MCS51::MOV_DPTR_XDATA_IMM;
++      unsigned Opcode = getDptrLoadOpcode(Src);
++      if (Dst == MCS51::DPTR) {
++        BuildMI(MBB, MI, DL, get(Opcode), MCS51::DPTR).add(Src);
++      } else {
++        // The bytes of the address are loaded directly into the pair. DPTR can
++        // be in use here.
++        unsigned LoOpcode = MCS51::MOV_IM_SYMLO;
++        unsigned HiOpcode = MCS51::MOV_IM_SYMHI;
++        if (Opcode == MCS51::MOV_DPTR_CODE_IMM) {
++          LoOpcode = MCS51::MOV_IM_SYMLO_CODE;
++          HiOpcode = MCS51::MOV_IM_SYMHI_CODE;
++        } else if (Opcode == MCS51::MOV_DPTR_XDATA_IMM) {
++          LoOpcode = MCS51::MOV_IM_SYMLO_XDATA;
++          HiOpcode = MCS51::MOV_IM_SYMHI_XDATA;
++        }
++        BuildMI(MBB, MI, DL, get(LoOpcode), RI.getSubReg(Dst, MCS51::sub_lo))
++            .add(Src);
++        BuildMI(MBB, MI, DL, get(HiOpcode), RI.getSubReg(Dst, MCS51::sub_hi))
++            .add(Src);
+       }
+-      MachineInstrBuilder Load =
+-          BuildMI(MBB, MI, DL, get(Opcode), MCS51::DPTR);
+-      Load.add(Src);
+-      if (Dst != MCS51::DPTR)
+-        copyPhysReg(MBB, MI, DL, Dst, MCS51::DPTR, false, false, false);
+       MI.eraseFromParent();
+       return true;
+     }
+diff --git a/llvm/test/CodeGen/8051/cc2530-banked-indirect-call.c b/llvm/test/CodeGen/8051/cc2530-banked-indirect-call.c
+index 230d376fe..8fdb4fe1a 100644
+--- a/llvm/test/CodeGen/8051/cc2530-banked-indirect-call.c
++++ b/llvm/test/CodeGen/8051/cc2530-banked-indirect-call.c
+@@ -41,7 +41,8 @@ int main(void) { return banked_global_pointer_caller(0); }
+ // CHECK: lcall .Linvoke_function_pointer.mcs51.icall
+ // CHECK: jmp @a+dptr
+ // CHECK-LABEL: banked_pointer_caller:
+-// CHECK: mov dptr, #__mcs51_bankcall_banked_add
++// CHECK: mov 48, #lo8(__mcs51_bankcall_banked_add)
++// CHECK-NEXT: mov 49, #hi8(__mcs51_bankcall_banked_add)
+ // CHECK: lcall __mcs51_bankcall_invoke_function_pointer
+ // CHECK-LABEL: banked_global_pointer_caller:
+ // CHECK: lcall .Lbanked_global_pointer_caller.mcs51.icall
+@@ -51,11 +52,12 @@ int main(void) { return banked_global_pointer_caller(0); }
+ // LINK-LABEL: <__mcs51_bankcall_banked_add>:
+ // LINK: mov 159, #2
+ // LINK: lcall 32768
+-// LINK-LABEL: <banked_pointer_caller>:
+-// LINK: mov dptr, #
+-// LINK: lcall
+ // LINK-LABEL: <invoke_function_pointer>:
+ // LINK: lcall
+ // LINK: jmp @a+dptr
++// LINK-LABEL: <banked_pointer_caller>:
++// LINK: mov 48, #
++// LINK-NEXT: mov 49, #
++// LINK: lcall
+ 
+ // HEX: :00000001FF
+diff --git a/llvm/test/CodeGen/8051/function-address.ll b/llvm/test/CodeGen/8051/function-address.ll
+new file mode 100644
+index 000000000..22cbe3af2
+--- /dev/null
++++ b/llvm/test/CodeGen/8051/function-address.ll
+@@ -0,0 +1,24 @@
++; The address of a function is loaded without DPTR. The register allocator loads
++; it again where it needs it, and DPTR can hold something else there.
++; RUN: llc -mtriple=mcs51 -verify-machineinstrs -mcs51-first-register=8 -mcs51-registers=8 < %s | FileCheck %s
++
++@p = external addrspace(4) global i16, align 1
++@q = external addrspace(4) global i16, align 1
++declare i8 @f(i8)
++declare i16 @use(i16, i16, i16)
++
++; CHECK-LABEL: g:
++; CHECK: mov dptr, #xdata16(q)
++; CHECK-NOT: dptr, #
++; CHECK: mov {{[0-9]+}}, #lo8(f)
++; CHECK-NEXT: mov {{[0-9]+}}, #hi8(f)
++; CHECK-NOT: dptr, #
++; CHECK: movx @dptr, a
++define void @g(i16 %a, i16 %b, i16 %c, i16 %d) {
++  store i16 ptrtoint (ptr @f to i16), ptr addrspace(4) @p, align 1
++  %r = call i16 @use(i16 %a, i16 %b, i16 %c)
++  store i16 ptrtoint (ptr @f to i16), ptr addrspace(4) @q, align 1
++  %s = call i16 @use(i16 %r, i16 %d, i16 %a)
++  %t = call i16 @use(i16 %s, i16 %b, i16 %c)
++  ret void
++}
+diff --git a/llvm/test/CodeGen/8051/imaginary-registers-icall.ll b/llvm/test/CodeGen/8051/imaginary-registers-icall.ll
+index 7851bff88..8c315b9b1 100644
+--- a/llvm/test/CodeGen/8051/imaginary-registers-icall.ll
++++ b/llvm/test/CodeGen/8051/imaginary-registers-icall.ll
+@@ -11,7 +11,8 @@ declare i16 @seven()
+ ; CHECK-LABEL: words:
+ ; CHECK: push [[HI:[0-9]+]]
+ ; CHECK-NEXT: push [[LO:[0-9]+]]
+-; CHECK: mov dptr, #seven
++; CHECK: mov 48, #lo8(seven)
++; CHECK-NEXT: mov 49, #hi8(seven)
+ ; CHECK: pop 130
+ ; CHECK-NEXT: pop 131
+ ; CHECK-NEXT: lcall .Lwords.mcs51.icall
+diff --git a/llvm/test/CodeGen/8051/label-address.ll b/llvm/test/CodeGen/8051/label-address.ll
+index 29dd31fb8..5815f7086 100644
+--- a/llvm/test/CodeGen/8051/label-address.ll
++++ b/llvm/test/CodeGen/8051/label-address.ll
+@@ -30,7 +30,8 @@ c:
+ 
+ ; The address of a label that nothing jumps to by its address stays an address.
+ ; CHECK-LABEL: compared:
+-; CHECK: mov dptr, #[[LABEL:\.Ltmp[0-9]+]]
++; CHECK: mov {{[0-9]+}}, #lo8([[LABEL:\.Ltmp[0-9]+]])
++; CHECK-NEXT: mov {{[0-9]+}}, #hi8([[LABEL]])
+ ; CHECK: [[LABEL]]:
+ define void @compared(ptr %p) {
+   %same = icmp eq ptr %p, blockaddress(@compared, %here)

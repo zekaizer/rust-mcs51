@@ -1,0 +1,193 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Luke Lee <zekaizer@gmail.com>
+Date: Sun, 27 Dec 2026 05:48:02 +0900
+Subject: [PATCH] MCS51: Ask one function whether a round trip can go
+
+Three rules remove a copy that goes from A to a register and back, or the
+other way around. Two of them trusted kill flags, which the rules before them
+leave stale, and one looked at the live-outs without the registers that a
+return restores. A successor could then read a register that was never written.
+
+They use isLiveAfter now. At a return it takes the registers that the function
+saves instead of all that the convention keeps: the caller reads the others
+from where they never changed.
+
+98 of the functions in 2425 modules lose a dead MOV R0,A before the stack is
+released, 98 bytes. The reference firmware does not change.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ llvm/lib/Target/MCS51/MCS51TargetMachine.cpp  | 46 +++------------
+ .../8051/peephole-register-liveness.mir       | 58 +++++++++++++++++++
+ 2 files changed, 66 insertions(+), 38 deletions(-)
+
+diff --git a/llvm/lib/Target/MCS51/MCS51TargetMachine.cpp b/llvm/lib/Target/MCS51/MCS51TargetMachine.cpp
+index f52492bf1..6628f1766 100644
+--- a/llvm/lib/Target/MCS51/MCS51TargetMachine.cpp
++++ b/llvm/lib/Target/MCS51/MCS51TargetMachine.cpp
+@@ -14,6 +14,7 @@
+ #include "llvm/BinaryFormat/ELF.h"
+ #include "llvm/CodeGen/LivePhysRegs.h"
+ #include "llvm/CodeGen/MachineFunction.h"
++#include "llvm/CodeGen/MachineFrameInfo.h"
+ #include "llvm/CodeGen/MachineFunctionPass.h"
+ #include "llvm/CodeGen/MachineInstrBuilder.h"
+ #include "llvm/CodeGen/MachineRegisterInfo.h"
+@@ -165,10 +166,11 @@ static bool isLiveAfter(const MachineInstr &MI, MCRegister Reg) {
+       }
+       if (I != Block->end())
+         continue;
+-      // A function that changes such a register restores it before it returns.
++      // The caller reads the registers that the function restores.
+       if (Block->isReturnBlock())
+-        for (const MCPhysReg *Saved = MRI.getCalleeSavedRegs(); *Saved; ++Saved)
+-          if (*Saved == Part)
++        for (const CalleeSavedInfo &Saved :
++             MBB.getParent()->getFrameInfo().getCalleeSavedInfo())
++          if (TRI.regsOverlap(Saved.getReg(), Part))
+             return true;
+       for (const MachineBasicBlock *Succ : Block->successors()) {
+         if (!MRI.isReserved(Part)) {
+@@ -1646,7 +1648,7 @@ public:
+         if (First->getOpcode() == MCS51::MOV_RN_A &&
+             Second->getOpcode() == MCS51::MOV_A_RN &&
+             First->getOperand(0).getReg() == Second->getOperand(0).getReg() &&
+-            Second->getOperand(0).isKill()) {
++            !isLiveAfter(*Second, Second->getOperand(0).getReg())) {
+           First->eraseFromParent();
+           Second->eraseFromParent();
+           ++NumRoundTrips;
+@@ -1669,34 +1671,13 @@ public:
+         // the stack pointer is adjusted. INC/DEC Rn preserves A, so when the
+         // reload is the last use the save and reload are redundant.
+         Register RoundTripReg = First->getOperand(0).getReg();
+-        bool RoundTripValueDead = true;
+-        bool RoundTripRedefined = false;
+-        for (auto J = std::next(Third); RoundTripValueDead && J != MBB.end();
+-             ++J) {
+-          if (J->readsRegister(RoundTripReg, TRI)) {
+-            RoundTripValueDead = false;
+-            break;
+-          }
+-          if (J->modifiesRegister(RoundTripReg, TRI)) {
+-            RoundTripRedefined = true;
+-            break;
+-          }
+-        }
+-        if (!RoundTripRedefined)
+-          for (const MachineBasicBlock::RegisterMaskPair &LiveOut :
+-               MBB.liveouts())
+-            if (TRI->regsOverlap(RoundTripReg, LiveOut.PhysReg)) {
+-              RoundTripValueDead = false;
+-              break;
+-            }
+         if (First->getOpcode() == MCS51::MOV_RN_A &&
+             (Second->getOpcode() == MCS51::INC_RN ||
+              Second->getOpcode() == MCS51::DEC_RN) &&
+             Third->getOpcode() == MCS51::MOV_A_RN &&
+             RoundTripReg == Third->getOperand(0).getReg() &&
+-            RoundTripValueDead &&
+             Second->getOperand(0).getReg() != RoundTripReg &&
+-            !Second->modifiesRegister(MCS51::A, TRI)) {
++            !isLiveAfter(*Third, RoundTripReg)) {
+           First->eraseFromParent();
+           Third->eraseFromParent();
+           ++NumRoundTripsOverStep;
+@@ -1705,23 +1686,12 @@ public:
+           continue;
+         }
+ 
+-        auto IsDeadAfter = [&](MachineInstr &MI, Register Reg) {
+-          if (MI.getOperand(0).isKill())
+-            return true;
+-          if (!MBB.succ_empty())
+-            return false;
+-          for (auto J = std::next(MI.getIterator()); J != MBB.end(); ++J)
+-            if (J->readsRegister(Reg, TRI))
+-              return false;
+-          return true;
+-        };
+-
+         if ((Second->getOpcode() == MCS51::INC_RN ||
+              Second->getOpcode() == MCS51::DEC_RN) &&
+             Third->getOpcode() == MCS51::MOV_A_RN &&
+             First->getOperand(0).getReg() == Second->getOperand(1).getReg() &&
+             Second->getOperand(0).getReg() == Third->getOperand(0).getReg() &&
+-            IsDeadAfter(*Third, Third->getOperand(0).getReg())) {
++            !isLiveAfter(*Third, Third->getOperand(0).getReg())) {
+           auto Next = std::next(Third);
+           unsigned AccumulatorOpcode = Second->getOpcode() == MCS51::INC_RN
+                                            ? MCS51::INC_A
+diff --git a/llvm/test/CodeGen/8051/peephole-register-liveness.mir b/llvm/test/CodeGen/8051/peephole-register-liveness.mir
+index 8bf70ff1e..23fcd9cb2 100644
+--- a/llvm/test/CodeGen/8051/peephole-register-liveness.mir
++++ b/llvm/test/CodeGen/8051/peephole-register-liveness.mir
+@@ -13,6 +13,9 @@
+   define void @sign_fill() { ret void }
+   define void @sign_fill_carry() { ret void }
+   define void @sign_fill_carry_in_successor() { ret void }
++  define void @round_trip() { ret void }
++  define void @round_trip_over_step() { ret void }
++  define void @round_trip_over_step_r1() { ret void }
+ ...
+ 
+ # An address in R1 is reached from the one before it, if nothing reads the sum in A
+@@ -200,3 +203,58 @@ body:             |
+     liveins: $a, $c
+     RET_NOA implicit $a, implicit $c
+ ...
++
++# The copy in the register is not read later, though no flag says so.
++# CHECK-LABEL: name: round_trip
++# CHECK-NOT:   MOV_RN_A
++# CHECK-NOT:   MOV_A_RN
++# CHECK:       RET_NOA
++---
++name:            round_trip
++tracksRegLiveness: true
++body:             |
++  bb.0:
++    liveins: $a
++    $r5 = MOV_RN_A implicit $a
++    MOV_A_RN $r5, implicit-def $a
++    RET_NOA implicit $a
++...
++
++# CHECK-LABEL: name: round_trip_over_step
++# CHECK-NOT:   MOV_RN_A
++# CHECK:       INC_RN
++# CHECK-NOT:   MOV_A_RN
++# CHECK:       RET_NOA
++---
++name:            round_trip_over_step
++tracksRegLiveness: true
++body:             |
++  bb.0:
++    liveins: $a, $r5
++    $r4 = MOV_RN_A implicit $a
++    $r5 = INC_RN $r5
++    MOV_A_RN $r4, implicit-def $a
++    RET_NOA implicit $a, implicit $r5
++...
++
++# R1 is reserved, so that no block has it among its live-ins.
++# CHECK-LABEL: name: round_trip_over_step_r1
++# CHECK:       $r1 = MOV_RN_A
++# CHECK-NEXT:  INC_RN
++# CHECK:       MOV_R1_IND_IMM
++---
++name:            round_trip_over_step_r1
++tracksRegLiveness: true
++body:             |
++  bb.0:
++    successors: %bb.1
++    liveins: $a, $r5
++    $r1 = MOV_RN_A implicit $a
++    $r5 = INC_RN $r5
++    MOV_A_RN $r1, implicit-def $a
++
++  bb.1:
++    liveins: $a, $r5
++    MOV_R1_IND_IMM 7, implicit $r1
++    RET_NOA implicit $a, implicit $r5
++...

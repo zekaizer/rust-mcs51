@@ -1,0 +1,152 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Luke Lee <zekaizer@gmail.com>
+Date: Sat, 26 Dec 2026 15:34:52 +0900
+Subject: [PATCH] MCS51: Divide signed bytes
+
+SDIV and SREM of i8 were left Legal without a pattern, so instruction selection
+stopped with "Cannot select". C never gets there because it promotes to int;
+Rust does. They call __divqi3 and __modqi3, 27 and 24 bytes around DIV AB.
+
+SDIVREM and UDIVREM had the same gap for i8 and i16 as soon as one function used
+quotient and remainder of the same operands.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ llvm/include/llvm/IR/RuntimeLibcalls.td      |  1 +
+ llvm/lib/Target/MCS51/MCS51ISelLowering.cpp  |  2 +
+ llvm/lib/Target/MCS51/mcs51-runtime.c        | 62 ++++++++++++++++++++
+ llvm/test/CodeGen/8051/divide-signed-byte.ll | 27 +++++++++
+ 4 files changed, 92 insertions(+)
+ create mode 100644 llvm/test/CodeGen/8051/divide-signed-byte.ll
+
+diff --git a/llvm/include/llvm/IR/RuntimeLibcalls.td b/llvm/include/llvm/IR/RuntimeLibcalls.td
+index 31252a7d0..68344bd24 100644
+--- a/llvm/include/llvm/IR/RuntimeLibcalls.td
++++ b/llvm/include/llvm/IR/RuntimeLibcalls.td
+@@ -2594,6 +2594,7 @@ def isMCS51 : RuntimeLibcallPredicate<"TT.getArch() == Triple::mcs51">;
+ def MCS51SystemLibrary
+     : SystemRuntimeLibrary<isMCS51,
+           (add memcpy, memmove, memset,
++               __divqi3, __modqi3,
+                __divhi3, __modhi3, __udivhi3, __umodhi3,
+                __divsi3, __modsi3, __udivsi3, __umodsi3,
+                __ashlsi3, __lshrsi3, __ashrsi3,
+diff --git a/llvm/lib/Target/MCS51/MCS51ISelLowering.cpp b/llvm/lib/Target/MCS51/MCS51ISelLowering.cpp
+index 3a8ba23e6..02a2dd4a0 100644
+--- a/llvm/lib/Target/MCS51/MCS51ISelLowering.cpp
++++ b/llvm/lib/Target/MCS51/MCS51ISelLowering.cpp
+@@ -355,6 +355,8 @@ MCS51TargetLowering::MCS51TargetLowering(const TargetMachine &TM,
+   addRegisterClass(MVT::i16, &MCS51::MCS51GPR16RegClass);
+   setOperationAction(ISD::UDIV, MVT::i8, Legal);
+   setOperationAction(ISD::UREM, MVT::i8, Legal);
++  setOperationAction({ISD::SDIV, ISD::SREM}, MVT::i8, LibCall);
++  setOperationAction({ISD::SDIVREM, ISD::UDIVREM}, {MVT::i8, MVT::i16}, Expand);
+   setOperationAction(ISD::UDIV, MVT::i16, LibCall);
+   setOperationAction(ISD::UREM, MVT::i16, LibCall);
+   setOperationAction(ISD::SDIV, MVT::i16, LibCall);
+diff --git a/llvm/lib/Target/MCS51/mcs51-runtime.c b/llvm/lib/Target/MCS51/mcs51-runtime.c
+index e92c11747..8f81cabfb 100644
+--- a/llvm/lib/Target/MCS51/mcs51-runtime.c
++++ b/llvm/lib/Target/MCS51/mcs51-runtime.c
+@@ -1629,6 +1629,68 @@ int32_t __ashrsi3(int32_t Value, int Count) {
+ }
+ #endif
+ 
++#ifdef __mcs51__
++__asm__(R"(; Integer arithmetic.
++;
++; Direct addresses: 48 is IP0, the first word of arguments and results; 129 SP,
++; 130 DPL, 131 DPH, 224 A, 240 B. Bits: 213 F0 of PSW, 224+n of A, 240+n of B.
++; Every routine keeps R2-R7 and the preserved bytes from 56 up.
++
++; int8_t __divqi3(int8_t, int8_t), __modqi3: R7 / R6, result in A.
++.section .text.__divqi3,"ax",@progbits
++.globl __divqi3
++.type __divqi3,@function
++__divqi3:
++  mov a, r7
++  xrl a, r6
++  mov c, 231
++  mov 213, c
++  mov a, r6
++  jnb 231, .Ldivqi3_rhs
++  cpl a
++  inc a
++.Ldivqi3_rhs:
++  mov 240, a
++  mov a, r7
++  jnb 231, .Ldivqi3_lhs
++  cpl a
++  inc a
++.Ldivqi3_lhs:
++  div ab
++  jnb 213, .Ldivqi3_done
++  cpl a
++  inc a
++.Ldivqi3_done:
++  ret
++.size __divqi3, .-__divqi3
++
++.section .text.__modqi3,"ax",@progbits
++.globl __modqi3
++.type __modqi3,@function
++__modqi3:
++  mov a, r6
++  jnb 231, .Lmodqi3_rhs
++  cpl a
++  inc a
++.Lmodqi3_rhs:
++  mov 240, a
++  mov a, r7
++  jnb 231, .Lmodqi3_positive
++  cpl a
++  inc a
++  div ab
++  mov a, 240
++  cpl a
++  inc a
++  ret
++.Lmodqi3_positive:
++  div ab
++  mov a, 240
++  ret
++.size __modqi3, .-__modqi3
++)");
++#endif
++
+ /* 32-bit multiply, called instead of expanding four word multiplies at every
+    use. Written over byte products so it needs no multiply of its own. */
+ uint32_t __mulsi3(uint32_t LHS, uint32_t RHS) {
+diff --git a/llvm/test/CodeGen/8051/divide-signed-byte.ll b/llvm/test/CodeGen/8051/divide-signed-byte.ll
+new file mode 100644
+index 000000000..2dce40667
+--- /dev/null
++++ b/llvm/test/CodeGen/8051/divide-signed-byte.ll
+@@ -0,0 +1,27 @@
++; RUN: llc -mtriple=mcs51 -O2 -verify-machineinstrs -o - %s | FileCheck %s
++; RUN: llc -mtriple=mcs51 -O0 -verify-machineinstrs -filetype=null %s
++
++; CHECK-LABEL: sdiv8:
++; CHECK: lcall __divqi3
++define i8 @sdiv8(i8 %a, i8 %b) {
++  %r = sdiv i8 %a, %b
++  ret i8 %r
++}
++
++; CHECK-LABEL: srem8:
++; CHECK: lcall __modqi3
++define i8 @srem8(i8 %a, i8 %b) {
++  %r = srem i8 %a, %b
++  ret i8 %r
++}
++
++; Quotient and remainder of the same operands are two calls, not one node.
++; CHECK-LABEL: udivrem16:
++; CHECK-DAG: lcall __udivhi3
++; CHECK-DAG: lcall __umodhi3
++define i16 @udivrem16(i16 %a, i16 %b) {
++  %q = udiv i16 %a, %b
++  %r = urem i16 %a, %b
++  %x = xor i16 %q, %r
++  ret i16 %x
++}

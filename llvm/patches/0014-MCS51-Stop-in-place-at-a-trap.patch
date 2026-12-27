@@ -1,0 +1,99 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Luke Lee <zekaizer@gmail.com>
+Date: Sat, 26 Dec 2026 15:25:16 +0900
+Subject: [PATCH] MCS51: Stop in place at a trap
+
+llvm.trap became a call of abort, which nothing defines on this target: a Rust
+program with -Cpanic=immediate-abort did not link. A jump to itself does what
+abort of a runtime library could do here, in 2 bytes instead of 3 and without a
+symbol. The trap-func-name attribute still names a function to call instead.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ llvm/lib/Target/MCS51/MCS51ISelLowering.cpp |  1 +
+ llvm/lib/Target/MCS51/MCS51InstrInfo.td     | 11 ++++++
+ llvm/test/CodeGen/8051/trap.ll              | 41 +++++++++++++++++++++
+ 3 files changed, 53 insertions(+)
+ create mode 100644 llvm/test/CodeGen/8051/trap.ll
+
+diff --git a/llvm/lib/Target/MCS51/MCS51ISelLowering.cpp b/llvm/lib/Target/MCS51/MCS51ISelLowering.cpp
+index 7e16dc496..80d5af995 100644
+--- a/llvm/lib/Target/MCS51/MCS51ISelLowering.cpp
++++ b/llvm/lib/Target/MCS51/MCS51ISelLowering.cpp
+@@ -517,6 +517,7 @@ MCS51TargetLowering::MCS51TargetLowering(const TargetMachine &TM,
+   setOperationAction(ISD::SINT_TO_FP, MVT::i64, LibCall);
+   setOperationAction(ISD::UINT_TO_FP, MVT::i64, LibCall);
+   setOperationAction(ISD::BR_JT, MVT::Other, Expand);
++  setOperationAction(ISD::TRAP, MVT::Other, Legal);
+   setOperationAction(ISD::MUL, MVT::i16, Custom);
+   setOperationAction(ISD::MUL, MVT::i32, Custom);
+   // Variable 32-bit shifts use the runtime helpers.
+diff --git a/llvm/lib/Target/MCS51/MCS51InstrInfo.td b/llvm/lib/Target/MCS51/MCS51InstrInfo.td
+index 765fff08b..d2d9c4869 100644
+--- a/llvm/lib/Target/MCS51/MCS51InstrInfo.td
++++ b/llvm/lib/Target/MCS51/MCS51InstrInfo.td
+@@ -849,6 +849,17 @@ def CJNE_RN : MCS51CJNE_RN<0xB8>;
+ 
+ let isBarrier = 1 in
+ def SJMP : MCS51RelBranch<0x80, "sjmp">;
++// Jumps to itself. Not a branch for the code generator, which would look for a
++// target block.
++let isCodeGenOnly = 1, isTrap = 1, hasSideEffects = 1, Size = 2 in
++def TRAP : Instruction {
++  let Namespace = "MCS51";
++  let OutOperandList = (outs);
++  let InOperandList = (ins);
++  let AsmString = "sjmp .";
++  let Pattern = [(trap)];
++  bits<16> Inst = 0xFE80;
++}
+ def JZ : MCS51RelBranch<0x60, "jz"> { let Uses = [A]; }
+ def JNZ : MCS51RelBranch<0x70, "jnz"> { let Uses = [A]; }
+ def JC : MCS51RelBranch<0x40, "jc"> { let Uses = [C]; }
+diff --git a/llvm/test/CodeGen/8051/trap.ll b/llvm/test/CodeGen/8051/trap.ll
+new file mode 100644
+index 000000000..45ca9ce6c
+--- /dev/null
++++ b/llvm/test/CodeGen/8051/trap.ll
+@@ -0,0 +1,41 @@
++; A trap waits for ever, for a watchdog or a debugger. It needs no symbol: the
++; 8051 has no trap instruction, and a call of abort would be longer.
++; RUN: llc -mtriple=mcs51 < %s | FileCheck %s
++; RUN: llc -mtriple=mcs51 -O0 < %s | FileCheck %s
++; RUN: llc -mtriple=mcs51 -filetype=obj < %s | llvm-objdump -dr - | FileCheck %s --check-prefix=OBJ
++
++target triple = "mcs51"
++
++; CHECK-LABEL: stop:
++; CHECK:       sjmp .
++; CHECK-NOT:   ret
++; OBJ-LABEL: <stop>:
++; OBJ-NEXT:    0: 80 fe sjmp 0
++; OBJ-EMPTY:
++define void @stop() {
++  call void @llvm.trap()
++  unreachable
++}
++
++; CHECK-LABEL: divide:
++; CHECK-DAG:   sjmp .
++; CHECK-DAG:   ret
++define i8 @divide(i8 %a, i8 %b) {
++  %zero = icmp eq i8 %b, 0
++  br i1 %zero, label %panic, label %ok
++panic:
++  call void @llvm.trap()
++  unreachable
++ok:
++  %q = udiv i8 %a, %b
++  ret i8 %q
++}
++
++; A program can still name a function to call instead.
++; CHECK-LABEL: custom:
++; CHECK:       lcall fatal
++define void @custom() {
++  call void @llvm.trap() #0
++  unreachable
++}
++attributes #0 = { "trap-func-name"="fatal" }

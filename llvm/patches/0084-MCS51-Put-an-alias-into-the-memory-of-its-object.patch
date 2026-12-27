@@ -1,0 +1,140 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Luke Lee <zekaizer@gmail.com>
+Date: Sat, 26 Dec 2026 22:49:58 +0900
+Subject: [PATCH] MCS51: Put an alias into the memory of its object
+
+The memory model moved an object to its memory, but its other names stayed plain
+pointers. The address of such a name, as a number, was one in XDATA, and the
+linker refused it when the object is in CODE or internal RAM. The address of
+another name of a function had the same fault.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ llvm/lib/Target/MCS51/MCS51MemoryModel.cpp   | 28 +++++++++
+ llvm/test/CodeGen/8051/memory-model-alias.ll | 64 ++++++++++++++++++++
+ 2 files changed, 92 insertions(+)
+ create mode 100644 llvm/test/CodeGen/8051/memory-model-alias.ll
+
+diff --git a/llvm/lib/Target/MCS51/MCS51MemoryModel.cpp b/llvm/lib/Target/MCS51/MCS51MemoryModel.cpp
+index 39eea9090..b4c098bff 100644
+--- a/llvm/lib/Target/MCS51/MCS51MemoryModel.cpp
++++ b/llvm/lib/Target/MCS51/MCS51MemoryModel.cpp
+@@ -163,6 +163,7 @@ private:
+   void rewriteBlockOperation(CallBase &Call, unsigned DstMemory,
+                              unsigned SrcMemory);
+   void moveGlobals();
++  void moveAliases();
+   void forgetLibrary();
+   Value *inMemory(Value *Pointer, unsigned Memory, Instruction &At);
+   Value *convert(Value *Pointer, unsigned Space);
+@@ -1360,6 +1361,32 @@ void MemoryModel::moveGlobals() {
+   }
+ }
+ 
++// Another name of an object is in the memory of that object.
++void MemoryModel::moveAliases() {
++  for (GlobalAlias &Alias : make_early_inc_range(M.aliases())) {
++    if (Alias.getAddressSpace() != Default)
++      continue;
++    APInt Offset(DL.getIndexTypeSizeInBits(Plain), 0);
++    Value *Object = Alias.getAliasee()->stripAndAccumulateConstantOffsets(
++        DL, Offset, /*AllowNonInbounds=*/true);
++    // The instructions for the address of a function only know the function.
++    if (isa<Function>(Object) && !Alias.isInterposable())
++      Alias.replaceAllUsesWith(Alias.getAliasee());
++    auto *GV = dyn_cast<GlobalVariable>(Object);
++    if (!GV)
++      continue;
++    auto *Moved = GlobalAlias::create(
++        Alias.getValueType(), GV->getAddressSpace(), Alias.getLinkage(), "",
++        ConstantExpr::getGetElementPtr(Type::getInt8Ty(C), GV,
++                                       ConstantInt::get(C, Offset)),
++        &M);
++    Moved->copyAttributesFrom(&Alias);
++    Moved->takeName(&Alias);
++    Alias.replaceAllUsesWith(ConstantExpr::getAddrSpaceCast(Moved, Plain));
++    Alias.eraseFromParent();
++  }
++}
++
+ // From here on a function decides itself which memory its pointers mean. A pass
+ // that takes one for a function of the C library, by its name, would replace a
+ // call by accesses through the plain pointers of the caller.
+@@ -1404,6 +1431,7 @@ void MemoryModel::run() {
+   else
+     placeLocals();
+   moveGlobals();
++  moveAliases();
+   forgetLibrary();
+   // The hardware stack keeps no alignment.
+   for (Function &F : M)
+diff --git a/llvm/test/CodeGen/8051/memory-model-alias.ll b/llvm/test/CodeGen/8051/memory-model-alias.ll
+new file mode 100644
+index 000000000..d84669074
+--- /dev/null
++++ b/llvm/test/CodeGen/8051/memory-model-alias.ll
+@@ -0,0 +1,64 @@
++; RUN: llc -mtriple=mcs51 -mcs51-ram=xdata < %s | FileCheck %s --check-prefixes=CHECK,XDATA
++; RUN: llc -mtriple=mcs51 -mcs51-ram=idata < %s | FileCheck %s --check-prefixes=CHECK,IDATA
++
++; An alias is in the memory of the object that it names.
++
++@constant = internal constant [2 x i16] [i16 4660, i16 1]
++@variable = internal global i8 0
++@name = alias i16, ptr @constant
++@second = weak alias i16, getelementptr (i8, ptr @constant, i16 2)
++@same = alias i8, ptr @variable
++@table = internal constant [2 x ptr] [ptr @name, ptr @second]
++
++; CHECK-LABEL: number:
++; CHECK-NOT: xlo8
++; CHECK: #clo8(name)
++; CHECK-NEXT: #chi8(name)
++; CHECK: ret
++define i16 @number() {
++  ret i16 ptrtoint (ptr @name to i16)
++}
++
++; CHECK-LABEL: other:
++; CHECK-NOT: xlo8
++; CHECK: #clo8(second)
++; CHECK: ret
++define i16 @other() {
++  ret i16 ptrtoint (ptr @second to i16)
++}
++
++; CHECK-LABEL: read:
++; CHECK-NOT: movx
++; CHECK: second
++; CHECK: movc a, @a+dptr
++; CHECK-NOT: movx
++; CHECK: ret
++define i16 @read() {
++  %v = load volatile i16, ptr @second
++  ret i16 %v
++}
++
++; CHECK-LABEL: write:
++; XDATA: mov dptr, #xdata16(same)
++; XDATA: movx @dptr, a
++; IDATA-NOT: movx
++; IDATA: #same
++; CHECK: ret
++define void @write(i8 %v) {
++  store volatile i8 %v, ptr @same
++  ret void
++}
++
++define internal void @callee() {
++  ret void
++}
++@function = alias void (), ptr @callee
++
++; CHECK-LABEL: address:
++; CHECK-NOT: xlo8
++; CHECK: ret
++define i16 @address() {
++  ret i16 ptrtoint (ptr @function to i16)
++}
++
++; CHECK: second = constant+2

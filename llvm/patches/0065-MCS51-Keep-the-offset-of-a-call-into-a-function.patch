@@ -1,0 +1,53 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Luke Lee <zekaizer@gmail.com>
+Date: Sat, 26 Dec 2026 20:45:36 +0900
+Subject: [PATCH] MCS51: Keep the offset of a call into a function
+
+A call of `f + n` went to `f`.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ llvm/lib/Target/MCS51/MCS51ISelLowering.cpp  |  4 +++-
+ llvm/test/CodeGen/8051/call-into-function.ll | 13 +++++++++++++
+ 2 files changed, 16 insertions(+), 1 deletion(-)
+ create mode 100644 llvm/test/CodeGen/8051/call-into-function.ll
+
+diff --git a/llvm/lib/Target/MCS51/MCS51ISelLowering.cpp b/llvm/lib/Target/MCS51/MCS51ISelLowering.cpp
+index 0fc3d8504..435450051 100644
+--- a/llvm/lib/Target/MCS51/MCS51ISelLowering.cpp
++++ b/llvm/lib/Target/MCS51/MCS51ISelLowering.cpp
+@@ -1686,12 +1686,14 @@ SDValue MCS51TargetLowering::LowerCall(
+     // so a call that passes stack arguments must use the trampoline even
+     // within the same bank.
+     if (Bank && (Bank != CallerBank || CallFrameSize)) {
++      if (GA->getOffset())
++        report_fatal_error("a call into the middle of a banked function");
+       std::string Thunk = getMCS51BankThunkName(GV->getName());
+       MCSymbol *ThunkSym = MF.getContext().getOrCreateSymbol(Thunk);
+       Callee = DAG.getTargetExternalSymbol(ThunkSym->getName().data(),
+                                            MVT::i16);
+     } else {
+-      Callee = DAG.getTargetGlobalAddress(GV, DL, MVT::i16);
++      Callee = DAG.getTargetGlobalAddress(GV, DL, MVT::i16, GA->getOffset());
+     }
+   } else if (auto *ES = dyn_cast<ExternalSymbolSDNode>(Callee))
+     Callee = DAG.getTargetExternalSymbol(ES->getSymbol(), MVT::i16);
+diff --git a/llvm/test/CodeGen/8051/call-into-function.ll b/llvm/test/CodeGen/8051/call-into-function.ll
+new file mode 100644
+index 000000000..10bfc67be
+--- /dev/null
++++ b/llvm/test/CodeGen/8051/call-into-function.ll
+@@ -0,0 +1,13 @@
++; A call of an address within a function goes there and not to its beginning.
++; RUN: llc -mtriple=mcs51 -verify-machineinstrs < %s | FileCheck %s
++; RUN: llc -mtriple=mcs51 -O0 < %s | FileCheck %s
++
++declare void @table()
++
++; CHECK-LABEL: second_entry:
++; CHECK: lcall table+3
++; CHECK: ret
++define void @second_entry() {
++  call void getelementptr (i8, ptr @table, i16 3)()
++  ret void
++}

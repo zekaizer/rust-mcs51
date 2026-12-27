@@ -1,0 +1,73 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Luke Lee <zekaizer@gmail.com>
+Date: Sat, 26 Dec 2026 23:50:55 +0900
+Subject: [PATCH] [lld][MCS51] Accept addresses of constants that are merged
+
+A constant of 4, 8, 16 or 32 bytes is in a section with SHF_MERGE, which is no
+InputSection. The check of the address spaces took it for something outside of
+every section, so a program that loads the address of such a table for a CODE
+access did not link.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ lld/ELF/Arch/MCS51.cpp                   |  7 +++---
+ lld/test/ELF/mcs51-mergeable-constants.s | 32 ++++++++++++++++++++++++
+ 2 files changed, 36 insertions(+), 3 deletions(-)
+ create mode 100644 lld/test/ELF/mcs51-mergeable-constants.s
+
+diff --git a/lld/ELF/Arch/MCS51.cpp b/lld/ELF/Arch/MCS51.cpp
+index f9ee7f1ec..5478f0a84 100644
+--- a/lld/ELF/Arch/MCS51.cpp
++++ b/lld/ELF/Arch/MCS51.cpp
+@@ -668,9 +668,10 @@ void MCS51::relocateAlloc(InputSection &sec, uint8_t *buf) const {
+     MCS51AddressSpace sourceSpace = getMCS51AccessSpace(rel.type);
+     if (rel.sym && sourceSpace != MCS51AddressSpace::Unknown) {
+       auto *target = dyn_cast<Defined>(rel.sym);
+-      auto *targetSec = target
+-                            ? dyn_cast_or_null<InputSection>(target->section)
+-                            : nullptr;
++      // Constants of some sizes are in a MergeInputSection.
++      auto *targetSec =
++          target ? dyn_cast_or_null<InputSectionBase>(target->section)
++                 : nullptr;
+       MCS51AddressSpace targetSpace =
+           targetSec ? getMCS51AddressSpace(targetSec->name)
+                     : MCS51AddressSpace::Unknown;
+diff --git a/lld/test/ELF/mcs51-mergeable-constants.s b/lld/test/ELF/mcs51-mergeable-constants.s
+new file mode 100644
+index 000000000..68a587648
+--- /dev/null
++++ b/lld/test/ELF/mcs51-mergeable-constants.s
+@@ -0,0 +1,32 @@
++# RUN: llvm-mc -triple=mcs51 -filetype=obj %s -o %t.o
++# RUN: ld.lld -m elf32-mcs51 -Ttext=0x100 --section-start=.mcs51.code.rodata=0x200 -e start %t.o -o %t
++# RUN: llvm-objdump -d --no-show-raw-insn %t | FileCheck %s
++# RUN: llvm-mc -triple=mcs51 -filetype=obj --defsym WRONG=1 %s -o %t-wrong.o
++# RUN: not ld.lld -m elf32-mcs51 -Ttext=0x100 -e start %t-wrong.o -o /dev/null 2>&1 | FileCheck %s --check-prefix=WRONG
++
++# Constants of 4, 8, 16 and 32 bytes are in sections that the linker merges.
++# They are in CODE like all others.
++
++# CHECK: mov dptr, #512
++# CHECK-NEXT: mov 130, #4
++
++# WRONG: error: {{.*}}MCS-51 XDATA access from section '.text' targets symbol {{.*}} in section '.mcs51.code.rodata' (CODE)
++
++        .text
++        .globl start
++start:
++.ifdef WRONG
++        mov dptr, #xdata16(second)
++.else
++        mov dptr, #code16(first)
++        mov 130, #clo8(second)
++.endif
++        ret
++
++        .section .mcs51.code.rodata,"aM",@progbits,4
++        .type first,@object
++first:  .byte 1, 2, 3, 4
++        .size first, 4
++        .type second,@object
++second: .byte 5, 6, 7, 8
++        .size second, 4

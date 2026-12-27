@@ -1,0 +1,207 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Luke Lee <zekaizer@gmail.com>
+Date: Sat, 26 Dec 2026 16:15:04 +0900
+Subject: [PATCH] MCS51: Hold the address of a word in R0 only during the
+ access
+
+A word in internal RAM or PDATA was read and written through a virtual
+register of the class {R0, R1}. R1 is reserved for frames, so the address had
+to be in R0 for as long as it lived, and nothing else could use @Ri in the
+meantime, not even a spill of it: "ran out of registers during register
+allocation". The pseudo instructions now take the address in any register and
+copy it to R0 at the access, which bytes have always done.
+
+peephole-sp-cache-arg-push.ll: other registers are allocated, and the frame is
+addressed again after the pushes with the offset that this takes.
+
+corpus/cases/ctest: 26103 bytes of code before and after with
+-mcs51-ram=xdata, 25807 before and 25799 after with idata.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ llvm/lib/Target/MCS51/MCS51ISelLowering.cpp   | 29 ++++++++++---------
+ llvm/lib/Target/MCS51/MCS51InstrInfo.td       |  5 ++--
+ .../CodeGen/8051/idata-global-and-pointer.ll  | 23 +++++++++++++++
+ llvm/test/CodeGen/8051/idata-word-pointer.ll  | 28 ++++++++++++++++++
+ .../8051/peephole-sp-cache-arg-push.ll        | 14 ++++-----
+ 5 files changed, 75 insertions(+), 24 deletions(-)
+ create mode 100644 llvm/test/CodeGen/8051/idata-global-and-pointer.ll
+ create mode 100644 llvm/test/CodeGen/8051/idata-word-pointer.ll
+
+diff --git a/llvm/lib/Target/MCS51/MCS51ISelLowering.cpp b/llvm/lib/Target/MCS51/MCS51ISelLowering.cpp
+index c1d43685c..6e0d7973c 100644
+--- a/llvm/lib/Target/MCS51/MCS51ISelLowering.cpp
++++ b/llvm/lib/Target/MCS51/MCS51ISelLowering.cpp
+@@ -4201,21 +4201,23 @@ MachineBasicBlock *MCS51TargetLowering::emitCustomInserter(
+     MI.eraseFromParent();
+     return MBB;
+   }
++  // The address of a word is in R0 only during the access, like that of a byte.
++  // R1 is reserved, so an address that lives longer in R0 leaves nothing for
++  // the accesses in between.
+   if (MI.getOpcode() == MCS51::LOADI16 || MI.getOpcode() == MCS51::LOADP16) {
+     Register Dst = MI.getOperand(0).getReg();
+     Register Addr = MI.getOperand(1).getReg();
+     MachineRegisterInfo &MRI = MBB->getParent()->getRegInfo();
+-    Register AddrPlus1 = MRI.createVirtualRegister(
+-        &MCS51::MCS51Indirect8RegClass);
+     unsigned LoadOpcode = MI.getOpcode() == MCS51::LOADI16
+                               ? MCS51::MOV_A_IND_RI
+                               : MCS51::MOVX_A_IND_RI;
+-    BuildMI(*MBB, MII, DL, TII.get(LoadOpcode)).addReg(Addr);
++    BuildMI(*MBB, MII, DL, TII.get(TargetOpcode::COPY), MCS51::R0).addReg(Addr);
++    BuildMI(*MBB, MII, DL, TII.get(LoadOpcode)).addReg(MCS51::R0);
+     Register Lo = saveAToImag(*MBB, MII, DL, TII, MRI);
+-    // INC Rn is one byte and leaves A alone; it is a plain increment of the
+-    // pointer when the original is dead afterwards.
+-    BuildMI(*MBB, MII, DL, TII.get(MCS51::INC_RN), AddrPlus1).addReg(Addr);
+-    BuildMI(*MBB, MII, DL, TII.get(LoadOpcode)).addReg(AddrPlus1);
++    // INC Rn is one byte and leaves A alone.
++    BuildMI(*MBB, MII, DL, TII.get(MCS51::INC_RN), MCS51::R0)
++        .addReg(MCS51::R0);
++    BuildMI(*MBB, MII, DL, TII.get(LoadOpcode)).addReg(MCS51::R0);
+     Register Hi = saveAToImag(*MBB, MII, DL, TII, MRI);
+     buildWord(*MBB, MII, DL, TII, Dst, Lo, Hi);
+     MI.eraseFromParent();
+@@ -4224,20 +4226,19 @@ MachineBasicBlock *MCS51TargetLowering::emitCustomInserter(
+   if (MI.getOpcode() == MCS51::STOREI16 || MI.getOpcode() == MCS51::STOREP16) {
+     Register Addr = MI.getOperand(0).getReg();
+     Register Src = MI.getOperand(1).getReg();
+-    Register AddrPlus1 = MBB->getParent()->getRegInfo().createVirtualRegister(
+-        &MCS51::MCS51Indirect8RegClass);
+     unsigned StoreOpcode = MI.getOpcode() == MCS51::STOREI16
+                                ? MCS51::MOV_IND_RI_A
+                                : MCS51::MOVX_IND_RI_A;
++    BuildMI(*MBB, MII, DL, TII.get(TargetOpcode::COPY), MCS51::R0).addReg(Addr);
+     BuildMI(*MBB, MII, DL, TII.get(TargetOpcode::COPY), MCS51::A)
+         .addReg(Src, RegState{}, MCS51::sub_lo);
+-    BuildMI(*MBB, MII, DL, TII.get(StoreOpcode)).addReg(Addr);
+-    // INC Rn is one byte and leaves A alone; it is a plain increment of the
+-    // pointer when the original is dead afterwards.
+-    BuildMI(*MBB, MII, DL, TII.get(MCS51::INC_RN), AddrPlus1).addReg(Addr);
++    BuildMI(*MBB, MII, DL, TII.get(StoreOpcode)).addReg(MCS51::R0);
++    // INC Rn is one byte and leaves A alone.
++    BuildMI(*MBB, MII, DL, TII.get(MCS51::INC_RN), MCS51::R0)
++        .addReg(MCS51::R0);
+     BuildMI(*MBB, MII, DL, TII.get(TargetOpcode::COPY), MCS51::A)
+         .addReg(Src, RegState{}, MCS51::sub_hi);
+-    BuildMI(*MBB, MII, DL, TII.get(StoreOpcode)).addReg(AddrPlus1);
++    BuildMI(*MBB, MII, DL, TII.get(StoreOpcode)).addReg(MCS51::R0);
+     MI.eraseFromParent();
+     return MBB;
+   }
+diff --git a/llvm/lib/Target/MCS51/MCS51InstrInfo.td b/llvm/lib/Target/MCS51/MCS51InstrInfo.td
+index 58b685a09..4b35ed731 100644
+--- a/llvm/lib/Target/MCS51/MCS51InstrInfo.td
++++ b/llvm/lib/Target/MCS51/MCS51InstrInfo.td
+@@ -1424,8 +1424,8 @@ class MCS51IndirectWordPseudo<bits<1> IsLoad> : Instruction {
+   let Namespace = "MCS51";
+   let OutOperandList = !if(IsLoad, (outs MCS51GPR16:$dst), (outs));
+   let InOperandList = !if(IsLoad,
+-                          (ins MCS51Indirect8:$addr),
+-                          (ins MCS51Indirect8:$addr, MCS51GPR16:$src));
++                          (ins MCS51GPR8:$addr),
++                          (ins MCS51GPR8:$addr, MCS51GPR16:$src));
+   let AsmString = "";
+   let Size = 0;
+   let isPseudo = 1;
+@@ -1433,6 +1433,7 @@ class MCS51IndirectWordPseudo<bits<1> IsLoad> : Instruction {
+   let usesCustomInserter = 1;
+   let mayLoad = IsLoad;
+   let mayStore = !not(IsLoad);
++  let Defs = [A, R0];
+ }
+ 
+ def LOADI16 : MCS51IndirectWordPseudo<1>;
+diff --git a/llvm/test/CodeGen/8051/idata-global-and-pointer.ll b/llvm/test/CodeGen/8051/idata-global-and-pointer.ll
+new file mode 100644
+index 000000000..2bfe88370
+--- /dev/null
++++ b/llvm/test/CodeGen/8051/idata-global-and-pointer.ll
+@@ -0,0 +1,23 @@
++; RUN: llc -mtriple=mcs51 < %s | FileCheck %s
++
++; Between two accesses to @pos a word is read through a pointer. Both need R0,
++; the only register for @Ri that is free. Keeping the address of @pos in it left
++; none for the pointer: "ran out of registers".
++
++@pos = internal unnamed_addr addrspace(2) global i8 0
++
++define i16 @f(i8 %i) {
++; CHECK-LABEL: f:
++; CHECK: mov r0, #pos
++; CHECK: mov @r0, #1
++; CHECK: mov a, @r0
++; CHECK: mov r0, #pos
++; CHECK-NEXT: mov @r0, #2
++; CHECK: ret
++  %p = inttoptr i8 %i to ptr addrspace(2)
++  store volatile i8 1, ptr addrspace(2) @pos
++  %q = getelementptr i8, ptr addrspace(2) %p, i8 2
++  %w = load volatile i16, ptr addrspace(2) %q
++  store volatile i8 2, ptr addrspace(2) @pos
++  ret i16 %w
++}
+diff --git a/llvm/test/CodeGen/8051/idata-word-pointer.ll b/llvm/test/CodeGen/8051/idata-word-pointer.ll
+new file mode 100644
+index 000000000..49d512c43
+--- /dev/null
++++ b/llvm/test/CodeGen/8051/idata-word-pointer.ll
+@@ -0,0 +1,28 @@
++; RUN: llc -mtriple=mcs51 -mcs51-ram=idata < %s | FileCheck %s
++
++; R0 is the only free register for @Ri. The address of a word is there only
++; during the access. The four addresses of the i64 are ready before the last
++; access to @pos, and each of them took R0 for as long as it lived: "ran out of
++; registers during register allocation".
++
++@pos = internal global i8 0
++
++define fastcc i64 @f(ptr %p) {
++; CHECK-LABEL: f:
++; CHECK: mov r0, #pos
++; CHECK: mov a, @r0
++; CHECK: inc r0
++; CHECK-NEXT: mov a, @r0
++; CHECK: ret
++  %u = call fastcc i16 @g(ptr addrspacecast (ptr addrspace(2) null to ptr))
++  store volatile i32 0, ptr addrspace(2) null
++  %n = load i8, ptr @pos
++  %m = or i8 %n, 1
++  %w = zext i8 %m to i16
++  %x = inttoptr i16 %w to ptr addrspace(4)
++  store i8 0, ptr addrspace(4) %x
++  store i8 0, ptr @pos
++  %v = load i64, ptr %p, align 1
++  ret i64 %v
++}
++declare fastcc i16 @g(ptr)
+diff --git a/llvm/test/CodeGen/8051/peephole-sp-cache-arg-push.ll b/llvm/test/CodeGen/8051/peephole-sp-cache-arg-push.ll
+index c9b18fe09..f77d9cfb4 100644
+--- a/llvm/test/CodeGen/8051/peephole-sp-cache-arg-push.ll
++++ b/llvm/test/CodeGen/8051/peephole-sp-cache-arg-push.ll
+@@ -10,18 +10,16 @@ declare i32 @callee32(i32, i32, i32, i32, ptr)
+ 
+ define i32 @caller32(i32 %a, i32 %b, i32 %c, i32 %d) {
+ ; CHECK-LABEL: caller32:
+-; CHECK:       mov 57, r4
+-; CHECK-NEXT:  push 57
+-; CHECK-NEXT:  push 56
+-; CHECK-NEXT:  mov 56, r2
++; CHECK:       mov @r1, r0
++; CHECK-NEXT:  mov a, r1
++; CHECK-NEXT:  add a, #{{[0-9]+}}
++; CHECK-NEXT:  mov r1, a
++; CHECK-COUNT-4: push 56
+ ; CHECK-NEXT:  mov a, 129
+ ; CHECK-NEXT:  add a, #248
+ ; CHECK-NEXT:  mov r1, a
+ ; CHECK-NEXT:  mov r0, @r1
+-; CHECK-NEXT:  mov 57, r0
+-; CHECK-NEXT:  push 57
+-; CHECK-NEXT:  push 56
+-; CHECK-NEXT:  lcall __mcs51_bankcall_callee32
++; CHECK:       lcall __mcs51_bankcall_callee32
+ entry:
+   %r = alloca i32, align 1, addrspace(2)
+   %r.ascast = addrspacecast ptr addrspace(2) %r to ptr

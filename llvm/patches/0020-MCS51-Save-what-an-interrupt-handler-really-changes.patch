@@ -1,0 +1,588 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Luke Lee <zekaizer@gmail.com>
+Date: Sat, 26 Dec 2026 15:29:32 +0900
+Subject: [PATCH] MCS51: Save what an interrupt handler really changes
+
+The prologue looked for changed registers before the frame accesses, the
+frame itself and the late peepholes were expanded, so a handler could lose
+A, R0, R1, DPTR or the carry of the interrupted code. The shared routine
+that saves R2 and up ran before A and DPTR were pushed, and it changes both.
+A write of any special function register counted as a change of B and DPTR,
+and a call of a small local function as a change of all 15 registers that a
+call may change.
+
+Decide at the end instead, from the final instructions, and push before
+anything else. A direct write changes the byte at its address. A function
+that is compiled already changes what it changes, not what the convention
+allows.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ llvm/lib/Target/MCS51/CMakeLists.txt          |   1 +
+ llvm/lib/Target/MCS51/MCS51FrameLowering.cpp  | 133 -------------
+ llvm/lib/Target/MCS51/MCS51Interrupt.cpp      | 188 ++++++++++++++++++
+ llvm/lib/Target/MCS51/MCS51TargetMachine.cpp  |   1 +
+ llvm/lib/Target/MCS51/MCS51TargetMachine.h    |   1 +
+ .../CodeGen/8051/interrupt-epilogue-order.c   |  19 +-
+ llvm/test/CodeGen/8051/interrupt-saves.ll     | 120 +++++++++++
+ 7 files changed, 321 insertions(+), 142 deletions(-)
+ create mode 100644 llvm/lib/Target/MCS51/MCS51Interrupt.cpp
+ create mode 100644 llvm/test/CodeGen/8051/interrupt-saves.ll
+
+diff --git a/llvm/lib/Target/MCS51/CMakeLists.txt b/llvm/lib/Target/MCS51/CMakeLists.txt
+index 528cc93e5..69daecafa 100644
+--- a/llvm/lib/Target/MCS51/CMakeLists.txt
++++ b/llvm/lib/Target/MCS51/CMakeLists.txt
+@@ -34,6 +34,7 @@ add_llvm_target(MCS51CodeGen
+   MCS51GenericPointerLowering.cpp
+   MCS51Overlay.cpp
+   MCS51InstrInfo.cpp
++  MCS51Interrupt.cpp
+   MCS51ISelDAGToDAG.cpp
+   MCS51ISelLowering.cpp
+   MCS51RegisterInfo.cpp
+diff --git a/llvm/lib/Target/MCS51/MCS51FrameLowering.cpp b/llvm/lib/Target/MCS51/MCS51FrameLowering.cpp
+index 11787bee1..694385f30 100644
+--- a/llvm/lib/Target/MCS51/MCS51FrameLowering.cpp
++++ b/llvm/lib/Target/MCS51/MCS51FrameLowering.cpp
+@@ -1,5 +1,4 @@
+ #include "MCS51FrameLowering.h"
+-#include <set>
+ #include "MCS51InstrInfo.h"
+ #include "MCS51RegisterInfo.h"
+ #include "MCTargetDesc/MCS51MCTargetDesc.h"
+@@ -236,116 +235,6 @@ static void emitStackAdjustment(MachineBasicBlock &MBB,
+         .setMIFlag(FrameFlag);
+ }
+ 
+-static SmallVector<unsigned, 40>
+-getInterruptSaveAddresses(const MachineFunction &MF, bool Reverse) {
+-  // An interrupt may arrive with arbitrary values in the register bank, so
+-  // save every architectural register that the handler actually clobbers.
+-  // Calls carry their complete clobber list and therefore remain conservative.
+-  bool SavePSW = false, SaveA = false, SaveB = false;
+-  bool SaveDPL = false, SaveDPH = false;
+-  bool SaveR[8] = {};
+-  const auto &TRI = *MF.getSubtarget().getRegisterInfo();
+-  // Imaginary registers are DATA RAM bytes the interrupted code may be using.
+-  std::set<unsigned> SaveImag;
+-  auto Mark = [&](MCRegister Reg) {
+-    if (MCS51::MCS51Imag8RegClass.contains(Reg)) {
+-      SaveImag.insert(TRI.getEncodingValue(Reg));
+-      return;
+-    }
+-    if (MCS51::MCS51GPR16RegClass.contains(Reg)) {
+-      SaveImag.insert(TRI.getEncodingValue(TRI.getSubReg(Reg, MCS51::sub_lo)));
+-      SaveImag.insert(TRI.getEncodingValue(TRI.getSubReg(Reg, MCS51::sub_hi)));
+-      return;
+-    }
+-    switch (Reg) {
+-    case MCS51::PSW: SavePSW = true; break;
+-    case MCS51::C: SavePSW = true; break;
+-    case MCS51::A: SaveA = true; break;
+-    case MCS51::B: SaveB = true; break;
+-    case MCS51::DPTR: SaveDPL = SaveDPH = true; break;
+-    case MCS51::DPL: SaveDPL = true; break;
+-    case MCS51::DPH: SaveDPH = true; break;
+-    case MCS51::R0: SaveR[0] = true; break;
+-    case MCS51::R1: SaveR[1] = true; break;
+-    case MCS51::R2: SaveR[2] = true; break;
+-    case MCS51::R3: SaveR[3] = true; break;
+-    case MCS51::R4: SaveR[4] = true; break;
+-    case MCS51::R5: SaveR[5] = true; break;
+-    case MCS51::R6: SaveR[6] = true; break;
+-    case MCS51::R7: SaveR[7] = true; break;
+-    case MCS51::R2R3: SaveR[2] = SaveR[3] = true; break;
+-    case MCS51::R4R5: SaveR[4] = SaveR[5] = true; break;
+-    case MCS51::R6R7: SaveR[6] = SaveR[7] = true; break;
+-    default: break;
+-    }
+-  };
+-  auto MarkDirectWrite = [&](unsigned Address) {
+-    switch (Address) {
+-    case 0xd0:
+-      // A direct PSW write can also change the active register bank.
+-      SavePSW = true;
+-      for (bool &Save : SaveR)
+-        Save = true;
+-      break;
+-    case 0xe0: Mark(MCS51::A); break;
+-    case 0xf0: Mark(MCS51::B); break;
+-    case 0x82: Mark(MCS51::DPL); break;
+-    case 0x83: Mark(MCS51::DPH); break;
+-    default:
+-      if (Address < 8)
+-        SaveR[Address] = true;
+-      break;
+-    }
+-  };
+-  for (const MachineBasicBlock &MBB : MF)
+-    for (const MachineInstr &MI : MBB) {
+-      for (const MachineOperand &MO : MI.operands())
+-        if (MO.isReg() && MO.isDef() && MO.getReg().isPhysical())
+-          Mark(MO.getReg());
+-        else if (MO.isRegMask())
+-          for (unsigned Imag = MCS51::IM0; Imag <= MCS51::IM23; ++Imag)
+-            if (MO.clobbersPhysReg(Imag))
+-              Mark(Imag);
+-      if (MI.getFlag(MachineInstr::FrameSetup) ||
+-          MI.getFlag(MachineInstr::FrameDestroy) || MI.getNumOperands() == 0 ||
+-          !MI.getOperand(0).isImm())
+-        continue;
+-      switch (MI.getOpcode()) {
+-      case MCS51::MOV_DIRECT_A:
+-      case MCS51::ANL_DIRECT_A:
+-      case MCS51::ORL_DIRECT_A:
+-      case MCS51::XRL_DIRECT_A:
+-      case MCS51::MOV_DIRECT_IMM:
+-      case MCS51::ANL_DIRECT_IMM:
+-      case MCS51::ORL_DIRECT_IMM:
+-      case MCS51::XRL_DIRECT_IMM:
+-      case MCS51::MOV_DIRECT_DIRECT:
+-      case MCS51::MOV_DIRECT_RN:
+-      case MCS51::INC_DIRECT:
+-      case MCS51::DEC_DIRECT:
+-      case MCS51::POP_DIRECT:
+-        MarkDirectWrite(MI.getOperand(0).getImm());
+-        break;
+-      default:
+-        break;
+-      }
+-    }
+-
+-  SmallVector<unsigned, 40> Addresses;
+-  if (SavePSW) Addresses.push_back(0xd0);
+-  if (SaveA) Addresses.push_back(0xe0);
+-  if (SaveB) Addresses.push_back(0xf0);
+-  if (SaveDPL) Addresses.push_back(0x82);
+-  if (SaveDPH) Addresses.push_back(0x83);
+-  for (unsigned I = 0; I != 8; ++I)
+-    if (SaveR[I]) Addresses.push_back(I);
+-  for (unsigned Address : SaveImag)
+-    Addresses.push_back(Address);
+-  if (Reverse)
+-    std::reverse(Addresses.begin(), Addresses.end());
+-  return Addresses;
+-}
+-
+ void MCS51FrameLowering::emitPrologue(MachineFunction &MF,
+                                      MachineBasicBlock &MBB) const {
+   const TargetInstrInfo &TII = *MF.getSubtarget().getInstrInfo();
+@@ -357,7 +246,6 @@ void MCS51FrameLowering::emitPrologue(MachineFunction &MF,
+                        " bytes of locals and " +
+                        Twine(MF.getFrameInfo().getCalleeSavedInfo().size()) +
+                        " saved registers");
+-  bool IsInterrupt = MF.getFunction().hasFnAttribute("interrupt");
+   // Frame-setup instructions load incoming stack arguments relative to the
+   // entry SP, so the frame is allocated after the last of them. Copies that
+   // the allocator placed ahead of some of them do not end the sequence.
+@@ -367,15 +255,6 @@ void MCS51FrameLowering::emitPrologue(MachineFunction &MF,
+       I = std::next(It);
+   while (I != MBB.end() && I->isDebugInstr())
+     ++I;
+-  if (IsInterrupt) {
+-    // The 8051 hardware already saved the return PC. Preserve the subset of
+-    // registers the allocated handler can change.
+-    for (unsigned Address : getInterruptSaveAddresses(MF, false))
+-      BuildMI(MBB, I, DebugLoc(), TII.get(MCS51::PUSH_DIRECT))
+-          .addImm(Address)
+-          .addReg(MCS51::SP, RegState::ImplicitDefine)
+-          .setMIFlag(MachineInstr::FrameSetup);
+-  }
+   emitStackAdjustment(MBB, I, TII, StackSize, /*Deallocate=*/false);
+ }
+ 
+@@ -413,18 +292,6 @@ void MCS51FrameLowering::emitEpilogue(MachineFunction &MF,
+     --Release;
+   emitStackAdjustment(MBB, Release, TII, StackSize, /*Deallocate=*/true,
+                       ALive);
+-  if (MF.getFunction().hasFnAttribute("interrupt")) {
+-    // The prologue pushed the callee-saved registers before the interrupt
+-    // save set, so the interrupt registers must be popped before the
+-    // callee-saved restores that PEI placed directly ahead of the
+-    // terminator. Popping at the terminator instead inverts the order
+-    // and restores every saved slot from the wrong stack position.
+-    for (unsigned Address : getInterruptSaveAddresses(MF, true))
+-      BuildMI(MBB, Release, DebugLoc(), TII.get(MCS51::POP_DIRECT))
+-          .addImm(Address)
+-          .addReg(MCS51::SP, RegState::ImplicitDefine)
+-          .setMIFlag(MachineInstr::FrameDestroy);
+-  }
+ }
+ 
+ StackOffset MCS51FrameLowering::getFrameIndexReference(
+diff --git a/llvm/lib/Target/MCS51/MCS51Interrupt.cpp b/llvm/lib/Target/MCS51/MCS51Interrupt.cpp
+new file mode 100644
+index 000000000..324251f94
+--- /dev/null
++++ b/llvm/lib/Target/MCS51/MCS51Interrupt.cpp
+@@ -0,0 +1,188 @@
++//===-- MCS51Interrupt.cpp - MCS-51 interrupt handlers --------------------===//
++//
++// Part of the LLVM Project, under the Apache License v2.0 with LLVM Exceptions.
++// See https://llvm.org/LICENSE.txt for license information.
++// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
++//
++//===----------------------------------------------------------------------===//
++//
++// A function with the attribute "interrupt"="N" serves interrupt N: it returns
++// with RETI, keeps every register, and the slot of vector N gets a jump to it.
++//
++//===----------------------------------------------------------------------===//
++
++#include "MCS51.h"
++#include "MCS51TargetMachine.h"
++#include "llvm/CodeGen/MachineFrameInfo.h"
++#include "llvm/CodeGen/MachineFunctionPass.h"
++#include "llvm/CodeGen/MachineInstrBuilder.h"
++#include "llvm/IR/Function.h"
++#include <bitset>
++
++using namespace llvm;
++
++namespace {
++/// Direct addresses of registers: R0-R7 of bank 0, the imaginary registers and
++/// the special function registers that hold compiler state.
++using RegisterBytes = std::bitset<256>;
++
++/// Makes interrupt handlers keep what they change. Runs when nothing but
++/// branches changes any more: the frame code and the last peepholes use
++/// registers that no earlier pass knows of.
++class MCS51InterruptSaves final : public MachineFunctionPass {
++  // What the functions compiled so far change for their caller.
++  DenseMap<const Function *, RegisterBytes> Known;
++
++  static void add(RegisterBytes &Bytes, MCRegister Reg,
++                  const TargetRegisterInfo &TRI) {
++    for (MCPhysReg Part : TRI.subregs_inclusive(Reg)) {
++      switch (Part) {
++      case MCS51::PSW:
++      case MCS51::C: Bytes.set(0xd0); break;
++      case MCS51::A: Bytes.set(0xe0); break;
++      case MCS51::B: Bytes.set(0xf0); break;
++      case MCS51::DPL: Bytes.set(0x82); break;
++      case MCS51::DPH: Bytes.set(0x83); break;
++      default:
++        if (MCS51::MCS51ByteRegClass.contains(Part))
++          Bytes.set(TRI.getEncodingValue(Part));
++      }
++    }
++  }
++
++  /// The direct address that MI writes, if it writes one that is known here.
++  static std::optional<unsigned> getDirectWrite(const MachineInstr &MI) {
++    unsigned Op = 0;
++    switch (MI.getOpcode()) {
++    default:
++      return std::nullopt;
++    case MCS51::XCH_A_DIRECT:
++      Op = 1;
++      break;
++    case MCS51::SETB_BIT:
++    case MCS51::CLR_BIT:
++    case MCS51::CPL_BIT:
++    case MCS51::MOV_BIT_C:
++    case MCS51::JBC:
++      if (!MI.getOperand(0).isImm() || MI.getOperand(0).getImm() < 0x80)
++        return std::nullopt;
++      return MI.getOperand(0).getImm() & 0xf8;
++    case MCS51::MOV_DIRECT_A:
++    case MCS51::ANL_DIRECT_A:
++    case MCS51::ORL_DIRECT_A:
++    case MCS51::XRL_DIRECT_A:
++    case MCS51::MOV_DIRECT_IMM:
++    case MCS51::ANL_DIRECT_IMM:
++    case MCS51::ORL_DIRECT_IMM:
++    case MCS51::XRL_DIRECT_IMM:
++    case MCS51::MOV_DIRECT_DIRECT:
++    case MCS51::MOV_DIRECT_IM:
++    case MCS51::MOV_DIRECT_RN:
++    case MCS51::MOV_DIRECT_R0_IND:
++    case MCS51::MOV_DIRECT_R1_IND:
++    case MCS51::INC_DIRECT:
++    case MCS51::DEC_DIRECT:
++    case MCS51::DJNZ_DIRECT:
++    case MCS51::POP_DIRECT:
++      break;
++    }
++    if (!MI.getOperand(Op).isImm())
++      return std::nullopt;
++    return MI.getOperand(Op).getImm() & 0xff;
++  }
++
++  RegisterBytes getChanged(const MachineFunction &MF) const {
++    const TargetRegisterInfo &TRI = *MF.getSubtarget().getRegisterInfo();
++    RegisterBytes Changed;
++    for (const MachineBasicBlock &MBB : MF)
++      for (const MachineInstr &MI : MBB) {
++        if (MI.isMetaInstruction())
++          continue;
++        if (MI.getOpcode() == MCS51::LCALL && MI.getOperand(0).isGlobal()) {
++          auto Callee =
++              Known.find(dyn_cast<Function>(MI.getOperand(0).getGlobal()));
++          if (Callee != Known.end()) {
++            Changed |= Callee->second;
++            continue;
++          }
++        }
++        std::optional<unsigned> Direct = getDirectWrite(MI);
++        if (Direct)
++          Changed.set(*Direct);
++        // The definitions of DPTR and B on direct writes stand for all special
++        // function registers. The address says which one it is.
++        bool Exact = Direct && MI.getOpcode() != MCS51::XCH_A_DIRECT;
++        for (const MachineOperand &MO : MI.operands()) {
++          if (MO.isReg() && MO.isDef() && !Exact)
++            add(Changed, MO.getReg(), TRI);
++          if (MO.isRegMask())
++            for (MCPhysReg Reg = 1; Reg != TRI.getNumRegs(); ++Reg)
++              if (MO.clobbersPhysReg(Reg))
++                add(Changed, Reg, TRI);
++        }
++      }
++    // Registers that the prologue saves by itself.
++    for (const CalleeSavedInfo &CS : MF.getFrameInfo().getCalleeSavedInfo()) {
++      RegisterBytes Saved;
++      add(Saved, CS.getReg(), TRI);
++      Changed &= ~Saved;
++    }
++    return Changed;
++  }
++
++public:
++  static char ID;
++  MCS51InterruptSaves() : MachineFunctionPass(ID) {}
++  StringRef getPassName() const override { return "MCS-51 interrupt saves"; }
++
++  bool runOnMachineFunction(MachineFunction &MF) override {
++    const Function &F = MF.getFunction();
++    RegisterBytes Changed = getChanged(MF);
++    if (!F.hasFnAttribute("interrupt")) {
++      if (F.isDefinitionExact())
++        Known[&F] = Changed;
++      return false;
++    }
++    SmallVector<unsigned, 40> Saves;
++    for (unsigned Address : {0xd0, 0xe0, 0xf0, 0x82, 0x83})
++      if (Changed[Address])
++        Saves.push_back(Address);
++    for (unsigned Reg : MCS51::MCS51ByteRegClass) {
++      unsigned Address = MF.getSubtarget().getRegisterInfo()->getEncodingValue(Reg);
++      if (Reg != MCS51::DPL && Reg != MCS51::DPH && Changed[Address])
++        Saves.push_back(Address);
++    }
++
++    const TargetInstrInfo &TII = *MF.getSubtarget().getInstrInfo();
++    bool Returns = false;
++    for (MachineBasicBlock &MBB : MF)
++      for (MachineInstr &MI : MBB.terminators())
++        if (MI.getOpcode() == MCS51::RETI) {
++          Returns = true;
++          for (unsigned Address : reverse(Saves))
++            BuildMI(MBB, MI, MI.getDebugLoc(), TII.get(MCS51::POP_DIRECT))
++                .addImm(Address)
++                .setMIFlag(MachineInstr::FrameDestroy);
++        }
++    if (!Returns || Saves.empty())
++      return false;
++    MachineBasicBlock *Entry = &MF.front();
++    if (!Entry->pred_empty()) {
++      Entry = MF.CreateMachineBasicBlock();
++      Entry->addSuccessor(&MF.front());
++      MF.push_front(Entry);
++    }
++    auto Begin = Entry->begin();
++    for (unsigned Address : Saves)
++      BuildMI(*Entry, Begin, DebugLoc(), TII.get(MCS51::PUSH_DIRECT))
++          .addImm(Address)
++          .setMIFlag(MachineInstr::FrameSetup);
++    return true;
++  }
++};
++char MCS51InterruptSaves::ID = 0;
++} // namespace
++
++FunctionPass *llvm::createMCS51InterruptSavesPass() {
++  return new MCS51InterruptSaves();
++}
+diff --git a/llvm/lib/Target/MCS51/MCS51TargetMachine.cpp b/llvm/lib/Target/MCS51/MCS51TargetMachine.cpp
+index b097866a1..743015338 100644
+--- a/llvm/lib/Target/MCS51/MCS51TargetMachine.cpp
++++ b/llvm/lib/Target/MCS51/MCS51TargetMachine.cpp
+@@ -2893,6 +2893,7 @@ public:
+   void addPreEmitPass() override {
+     addPass(new MCS51PostRAPeephole());
+     addPass(new MCS51ConstantByteGrouping());
++    addPass(createMCS51InterruptSavesPass());
+     addPass(&BranchRelaxationPassID);
+     addPass(new MCS51BranchIslandSharing());
+   }
+diff --git a/llvm/lib/Target/MCS51/MCS51TargetMachine.h b/llvm/lib/Target/MCS51/MCS51TargetMachine.h
+index 8085a333e..315619dd4 100644
+--- a/llvm/lib/Target/MCS51/MCS51TargetMachine.h
++++ b/llvm/lib/Target/MCS51/MCS51TargetMachine.h
+@@ -52,6 +52,7 @@ FunctionPass *createMCS51StackAddressLoweringPass();
+ FunctionPass *createMCS51ClassicStackEscapeDiagnosticPass(bool HasAlias);
+ ModulePass *createMCS51OverlayPass();
+ ModulePass *createMCS51CodeConstantEscapePass();
++FunctionPass *createMCS51InterruptSavesPass();
+ void initializeMCS51AsmPrinterPass(PassRegistry &PR);
+ void initializeMCS51DAGToDAGISelLegacyPass(PassRegistry &PR);
+ 
+diff --git a/llvm/test/CodeGen/8051/interrupt-epilogue-order.c b/llvm/test/CodeGen/8051/interrupt-epilogue-order.c
+index 64f3e94f5..41a2671c4 100644
+--- a/llvm/test/CodeGen/8051/interrupt-epilogue-order.c
++++ b/llvm/test/CodeGen/8051/interrupt-epilogue-order.c
+@@ -13,16 +13,17 @@ void __attribute__((interrupt(0), noinline)) handler(void) {
+   result = a + b + frame[0] + frame[1];
+ }
+ 
+-// The handler's ordinary callee-saved registers are pushed before its
+-// interrupt save set. The local frame is released first, then the interrupt
+-// save set is popped, and finally the ordinary callee-saved values are restored.
++// The interrupt save set comes first: the routine that saves the callee-saved
++// registers changes A and DPTR. The epilogue undoes the steps in reverse.
+ // CHECK-LABEL: handler:
+-// CHECK: lcall __mcs51_save_r6
+-// CHECK: push 2
++// CHECK: push 224
++// CHECK: push 1{{$}}
++// CHECK-NEXT: lcall __mcs51_save_r6
+ // CHECK: mov 129, a
+ // CHECK: add a, #252
+ // CHECK-NEXT: mov 129, a
+-// CHECK: pop 55
+-// CHECK: pop 54
+-// CHECK: lcall __mcs51_restore_r6
+-// CHECK: reti
++// CHECK-NEXT: lcall __mcs51_restore_r6
++// CHECK-NEXT: pop 1{{$}}
++// CHECK: pop 224
++// CHECK-NEXT: pop 208
++// CHECK-NEXT: reti
+diff --git a/llvm/test/CodeGen/8051/interrupt-saves.ll b/llvm/test/CodeGen/8051/interrupt-saves.ll
+new file mode 100644
+index 000000000..90357cf01
+--- /dev/null
++++ b/llvm/test/CodeGen/8051/interrupt-saves.ll
+@@ -0,0 +1,120 @@
++; RUN: llc -mtriple=mcs51 -verify-machineinstrs -o - %s | FileCheck %s
++
++; An interrupt handler saves what it and the functions it calls change, and
++; nothing else. The saves come before any other instruction.
++
++@ticks = addrspace(1) global i8 0
++@flag = global i8 0
++
++declare void @unknown()
++
++; INC changes no register.
++; CHECK-LABEL: counter:
++; CHECK-NOT: push
++; CHECK: inc ticks
++; CHECK-NEXT: reti
++define void @counter() "interrupt"="0" {
++  %t = load volatile i8, ptr addrspace(1) @ticks
++  %n = add i8 %t, 1
++  store volatile i8 %n, ptr addrspace(1) @ticks
++  ret void
++}
++
++; CHECK-LABEL: clear:
++; CHECK-NEXT: ; %bb.0:
++; CHECK-NEXT: push 224
++; CHECK-NEXT: push 130
++; CHECK-NEXT: push 131
++; CHECK-NEXT: mov dptr,
++; CHECK-NOT: push
++; CHECK: pop 131
++; CHECK-NEXT: pop 130
++; CHECK-NEXT: pop 224
++; CHECK-NEXT: reti
++define void @clear() "interrupt"="1" {
++  store volatile i8 0, ptr @flag
++  ret void
++}
++
++; A function of this module that is compiled already.
++; CHECK-LABEL: known:
++; CHECK-NEXT: ; %bb.0:
++; CHECK-NEXT: push 224
++; CHECK-NEXT: push 130
++; CHECK-NEXT: push 131
++; CHECK-NEXT: lcall set
++define internal void @set() noinline {
++  store volatile i8 7, ptr @flag
++  ret void
++}
++define void @known() "interrupt"="2" {
++  call void @set()
++  ret void
++}
++
++; CHECK-LABEL: other:
++; CHECK-NEXT: ; %bb.0:
++; CHECK-NEXT: push 208
++; CHECK-NEXT: push 224
++; CHECK-NEXT: push 240
++; CHECK-NEXT: push 130
++; CHECK-NEXT: push 131
++; CHECK-NEXT: push 48
++; CHECK: push 55
++; CHECK-NEXT: push 0
++; CHECK-NEXT: push 1
++; CHECK-NEXT: lcall unknown
++; CHECK-NEXT: pop 1
++define void @other() "interrupt"="3" {
++  call void @unknown()
++  ret void
++}
++
++; The shared routines that save R2 and up change A and DPTR.
++; CHECK-LABEL: many:
++; CHECK-NEXT: ; %bb.0:
++; CHECK-NEXT: push 208
++; CHECK-NEXT: push 224
++; CHECK-NEXT: push 240
++; CHECK-NEXT: push 130
++; CHECK-NEXT: push 131
++; CHECK: lcall __mcs51_save_im{{[0-9]+}}
++; CHECK: lcall __mcs51_restore_im{{[0-9]+}}
++; CHECK-NEXT: pop
++; CHECK: pop 131
++; CHECK-NEXT: pop 130
++; CHECK-NEXT: pop 240
++; CHECK-NEXT: pop 224
++; CHECK-NEXT: pop 208
++; CHECK-NEXT: reti
++@w = global [4 x i16] zeroinitializer
++define void @many() "interrupt"="4" {
++  %a = load volatile i16, ptr @w
++  %b = load volatile i16, ptr getelementptr (i8, ptr @w, i16 2)
++  %c = load volatile i16, ptr getelementptr (i8, ptr @w, i16 4)
++  %d = load volatile i16, ptr getelementptr (i8, ptr @w, i16 6)
++  call void @unknown()
++  store volatile i16 %a, ptr getelementptr (i8, ptr @w, i16 6)
++  store volatile i16 %b, ptr getelementptr (i8, ptr @w, i16 4)
++  store volatile i16 %c, ptr getelementptr (i8, ptr @w, i16 2)
++  store volatile i16 %d, ptr @w
++  ret void
++}
++
++; The saves run once even when the first block is the head of a loop.
++; CHECK-LABEL: loop:
++; CHECK: push 224
++; CHECK-NEXT: [[HEAD:.L[A-Z0-9_]+]]:
++; CHECK-NOT: push
++; CHECK: jz [[HEAD]]
++; CHECK: pop 224
++; CHECK-NEXT: reti
++define void @loop() "interrupt"="5" {
++  br label %head
++head:
++  %v = load volatile i8, ptr addrspace(1) @ticks
++  %c = icmp eq i8 %v, 0
++  br i1 %c, label %head, label %done
++done:
++  ret void
++}

@@ -1,0 +1,134 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Luke Lee <zekaizer@gmail.com>
+Date: Sat, 26 Dec 2026 16:39:15 +0900
+Subject: [PATCH] MCS51: Move whole bytes in constant shifts of wide integers
+
+The shifts that put bytes or words together to an i32, as from_be_bytes and
+from_le_bytes of Rust do, were opaque nodes with zero halves, and the ORs of
+these zeros stayed in the code. At -O2 the SLP vectorizer hid that for groups of
+four bytes, by turning them into a vector.
+
+A shift of an i32 that leaves only one word is now a shift of this word. A shift
+of an i64 or i128 by whole bytes no longer calls the runtime: the default
+expansion moves the bytes. Four bytes to an i32: 95 to 9 bytes of code. Eight
+bytes to an i64: 499 to 79. A u128 to its bytes: 871 to 276. ctest: 22133 to
+21693.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ llvm/lib/Target/MCS51/MCS51ISelLowering.cpp | 23 +++++++-
+ llvm/test/CodeGen/8051/shift-whole-bytes.ll | 61 +++++++++++++++++++++
+ 2 files changed, 82 insertions(+), 2 deletions(-)
+ create mode 100644 llvm/test/CodeGen/8051/shift-whole-bytes.ll
+
+diff --git a/llvm/lib/Target/MCS51/MCS51ISelLowering.cpp b/llvm/lib/Target/MCS51/MCS51ISelLowering.cpp
+index 64c9978ce..be4be6a5c 100644
+--- a/llvm/lib/Target/MCS51/MCS51ISelLowering.cpp
++++ b/llvm/lib/Target/MCS51/MCS51ISelLowering.cpp
+@@ -725,11 +725,11 @@ void MCS51TargetLowering::ReplaceNodeResults(
+     return;
+   }
+   if (EVT VT = N->getValueType(0); VT == MVT::i64 || VT == MVT::i128) {
+-    // The default expansion of a shift by whole words only moves them.
++    // The default expansion of a shift by whole bytes only moves them.
+     bool IsShift = N->getOpcode() == ISD::SHL || N->getOpcode() == ISD::SRL ||
+                    N->getOpcode() == ISD::SRA;
+     auto *Count = dyn_cast<ConstantSDNode>(N->getOperand(1));
+-    if (!IsShift || !Count || Count->getZExtValue() % 16)
++    if (!IsShift || !Count || Count->getZExtValue() % 8)
+       Results.push_back(lowerWideArithmetic(N, DAG));
+     return;
+   }
+@@ -2196,6 +2196,25 @@ SDValue MCS51TargetLowering::PerformDAGCombine(SDNode *N,
+                                N->getOperand(0), Zero);
+       SDValue Hi = DAG.getNode(ISD::EXTRACT_ELEMENT, DL, MVT::i16,
+                                N->getOperand(0), One);
++      // A shift by whole bytes that leaves no more than one word is a shift of
++      // this word, which combines with the bytes that an OR puts beside it.
++      uint64_t Bits = Amount->getZExtValue();
++      bool IsLeft = N->getOpcode() == ISD::SHL;
++      if (N->getOpcode() != ISD::SRA && (Bits == 16 || Bits == 24)) {
++        SDValue Word = DAG.getNode(N->getOpcode(), DL, MVT::i16,
++                                   IsLeft ? Lo : Hi,
++                                   DAG.getConstant(Bits - 16, DL, MVT::i16));
++        return DAG.getNode(ISD::BUILD_PAIR, DL, MVT::i32, IsLeft ? Zero : Word,
++                           IsLeft ? Word : Zero);
++      }
++      if (IsLeft && Bits == 8 &&
++          DAG.MaskedValueIsZero(N->getOperand(0),
++                                APInt::getHighBitsSet(32, 24)))
++        return DAG.getNode(
++            ISD::BUILD_PAIR, DL, MVT::i32,
++            DAG.getNode(ISD::SHL, DL, MVT::i16, Lo,
++                        DAG.getConstant(8, DL, MVT::i16)),
++            Zero);
+       unsigned Opcode = N->getOpcode() == ISD::SHL
+                             ? MCS51ISD::SHL32_PARTS
+                             : N->getOpcode() == ISD::SRA
+diff --git a/llvm/test/CodeGen/8051/shift-whole-bytes.ll b/llvm/test/CodeGen/8051/shift-whole-bytes.ll
+new file mode 100644
+index 000000000..daddf8ca3
+--- /dev/null
++++ b/llvm/test/CodeGen/8051/shift-whole-bytes.ll
+@@ -0,0 +1,61 @@
++; RUN: llc -mtriple=mcs51 -O2 -verify-machineinstrs -o - %s | FileCheck %s
++
++; A shift by whole bytes moves them, and the shifts that put bytes together to a
++; wide integer vanish.
++
++; CHECK-LABEL: join32:
++; CHECK-NEXT: ; %bb.0:
++; CHECK-DAG: mov 48, r4
++; CHECK-DAG: mov 49, r5
++; CHECK-DAG: mov 50, r6
++; CHECK-DAG: mov 51, r7
++; CHECK-NEXT: ret
++define i32 @join32(i8 %a, i8 %b, i8 %c, i8 %d) {
++  %a1 = zext i8 %a to i32
++  %b1 = zext i8 %b to i32
++  %c1 = zext i8 %c to i32
++  %d1 = zext i8 %d to i32
++  %a2 = shl i32 %a1, 24
++  %b2 = shl i32 %b1, 16
++  %c2 = shl i32 %c1, 8
++  %x = or disjoint i32 %a2, %b2
++  %y = or disjoint i32 %x, %c2
++  %z = or disjoint i32 %y, %d1
++  ret i32 %z
++}
++
++; CHECK-LABEL: words:
++; CHECK-NOT: {{orl|call}}
++; CHECK: ret
++define i32 @words(i16 %h, i16 %l) {
++  %h1 = zext i16 %h to i32
++  %l1 = zext i16 %l to i32
++  %h2 = shl i32 %h1, 16
++  %z = or disjoint i32 %h2, %l1
++  ret i32 %z
++}
++
++; CHECK-LABEL: byte5:
++; CHECK-NOT: __mcs51_shr8
++; CHECK: ret
++define i8 @byte5(i64 %x) {
++  %s = lshr i64 %x, 40
++  %b = trunc i64 %s to i8
++  ret i8 %b
++}
++
++; CHECK-LABEL: shl8:
++; CHECK-NOT: __mcs51_shl8
++; CHECK: ret
++define i64 @shl8(i64 %x) {
++  %s = shl i64 %x, 8
++  ret i64 %s
++}
++
++; Any other constant takes the routine.
++; CHECK-LABEL: shl9:
++; CHECK: lcall __mcs51_shl8
++define i64 @shl9(i64 %x) {
++  %s = shl i64 %x, 9
++  ret i64 %s
++}

@@ -1,0 +1,71 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Luke Lee <zekaizer@gmail.com>
+Date: Sun, 27 Dec 2026 02:57:56 +0900
+Subject: [PATCH] MCS51: Put constants for "ri" operands of assembly in
+ registers
+
+LLVM prefers an immediate and printed the number, but an instruction writes
+an immediate as #5. "mov a, %0" read the byte at address 5 of internal RAM.
+A constant for "ri", "g" or "X" is in a register now, like any other value.
+An operand that can only be an immediate stays a number.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ llvm/lib/Target/MCS51/MCS51ISelLowering.cpp     | 17 +++++++++++++----
+ .../test/CodeGen/8051/inline-asm-any-operand.ll | 12 ++++++++++--
+ 2 files changed, 23 insertions(+), 6 deletions(-)
+
+diff --git a/llvm/lib/Target/MCS51/MCS51ISelLowering.cpp b/llvm/lib/Target/MCS51/MCS51ISelLowering.cpp
+index bbf62ca59..1b46a05ad 100644
+--- a/llvm/lib/Target/MCS51/MCS51ISelLowering.cpp
++++ b/llvm/lib/Target/MCS51/MCS51ISelLowering.cpp
+@@ -516,11 +516,20 @@ MCS51TargetLowering::getConstraintType(StringRef Constraint) const {
+ void MCS51TargetLowering::ComputeConstraintToUse(AsmOperandInfo &OpInfo,
+                                                  SDValue Op,
+                                                  SelectionDAG *DAG) const {
+-  // LLVM prefers memory, but no instruction reads every memory.
++  // What may be in a register is in one, although LLVM prefers an immediate
++  // and then memory. No instruction reads every memory, and a number without #
++  // is an address.
+   MVT VT = OpInfo.ConstraintVT;
+-  if (!OpInfo.isIndirect && (VT == MVT::i8 || VT == MVT::i16) &&
+-      is_contained(OpInfo.Codes, "r"))
+-    erase(OpInfo.Codes, "m");
++  if (!OpInfo.isIndirect && (VT == MVT::i8 || VT == MVT::i16)) {
++    if (OpInfo.Codes[0] == "X" &&
++        isa_and_nonnull<ConstantInt>(OpInfo.CallOperandVal))
++      OpInfo.Codes[0] = "r";
++    if (is_contained(OpInfo.Codes, "r"))
++      erase_if(OpInfo.Codes, [&](StringRef Code) {
++        ConstraintType Type = getConstraintType(Code);
++        return Type == C_Memory || Type == C_Immediate || Type == C_Other;
++      });
++  }
+   TargetLowering::ComputeConstraintToUse(OpInfo, Op, DAG);
+ }
+ 
+diff --git a/llvm/test/CodeGen/8051/inline-asm-any-operand.ll b/llvm/test/CodeGen/8051/inline-asm-any-operand.ll
+index cd5b13196..120642d94 100644
+--- a/llvm/test/CodeGen/8051/inline-asm-any-operand.ll
++++ b/llvm/test/CodeGen/8051/inline-asm-any-operand.ll
+@@ -40,10 +40,18 @@ define void @long(i32 %v) {
+   ret void
+ }
+ 
++; An immediate is written another way than a register, so a constant is in a
++; register as well.
+ ; CHECK-LABEL: constant:
+-; CHECK: ; use #5
++; CHECK: mov [[R:r[0-7]]], #5
++; CHECK: ; use [[R]]{{$}}
++; CHECK: mov [[R:r[0-7]]], #6
++; CHECK: ; use [[R]]{{$}}
++; CHECK: ; use #7
+ define void @constant() {
+-  call void asm sideeffect "; use #$0", "imr"(i8 5)
++  call void asm sideeffect "; use $0", "imr"(i8 5)
++  call void asm sideeffect "; use $0", "X"(i8 6)
++  call void asm sideeffect "; use #$0", "in"(i8 7)
+   ret void
+ }
+ 

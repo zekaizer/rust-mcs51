@@ -1,0 +1,122 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Luke Lee <zekaizer@gmail.com>
+Date: Sat, 26 Dec 2026 15:21:39 +0900
+Subject: [PATCH] MCS51: Fail on a call to an undefined weak function
+
+An undefined weak symbol is 0, and address 0 is the reset vector: such a call
+restarted the program without any message. It is an error now, as it is for a
+symbol that is not weak. A program that looks at the address of the symbol
+anywhere, as in 'if (handler) handler();', still links.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ lld/ELF/Arch/MCS51.cpp                   | 31 +++++++++++++++++
+ lld/test/ELF/mcs51-undefined-weak-call.s | 43 ++++++++++++++++++++++++
+ 2 files changed, 74 insertions(+)
+ create mode 100644 lld/test/ELF/mcs51-undefined-weak-call.s
+
+diff --git a/lld/ELF/Arch/MCS51.cpp b/lld/ELF/Arch/MCS51.cpp
+index cc4e46acc..35b441ff6 100644
+--- a/lld/ELF/Arch/MCS51.cpp
++++ b/lld/ELF/Arch/MCS51.cpp
+@@ -12,6 +12,8 @@
+ #include "SymbolTable.h"
+ #include "Symbols.h"
+ #include "Target.h"
++#include "llvm/ADT/DenseSet.h"
++#include "llvm/ADT/MapVector.h"
+ #include "llvm/ADT/SmallVector.h"
+ #include "llvm/BinaryFormat/ELF.h"
+ #include "llvm/Support/Endian.h"
+@@ -146,6 +148,7 @@ public:
+   MCS51(Ctx &ctx) : TargetInfo(ctx) { defaultImageBase = 0; }
+   RelExpr getRelExpr(RelType type, const Symbol &s,
+                      const uint8_t *loc) const override;
++  void finalizeRelocScan() override;
+   bool relaxOnce(int pass) const override;
+   void finalizeRelax(int passes) const override;
+   void relocate(uint8_t *loc, const Relocation &rel,
+@@ -224,6 +227,34 @@ RelExpr MCS51::getRelExpr(RelType type, const Symbol &, const uint8_t *) const {
+   }
+ }
+ 
++// An undefined weak symbol is 0, which is the reset vector. Going there is
++// right only behind a test of the address, so there must be a use of the
++// address besides the calls and jumps.
++void MCS51::finalizeRelocScan() {
++  DenseSet<const Symbol *> addressTaken;
++  MapVector<const Symbol *, std::pair<InputSectionBase *, uint64_t>> branches;
++  for (ELFFileBase *file : ctx.objectFiles)
++    for (InputSectionBase *sec : file->getSections()) {
++      if (!sec || !sec->isLive() || !(sec->flags & SHF_ALLOC))
++        continue;
++      for (const Relocation &r : sec->relocs()) {
++        if (!r.sym || !r.sym->isUndefWeak())
++          continue;
++        if (r.type == R_8051_16_BE || r.type == R_8051_11 ||
++            r.type == R_8051_PCREL8)
++          branches.insert({r.sym, {sec, r.offset}});
++        else if (r.type != R_8051_RELAX)
++          addressTaken.insert(r.sym);
++      }
++    }
++  for (auto &[sym, place] : branches)
++    if (!addressTaken.contains(sym))
++      Err(ctx) << "undefined symbol: " << sym << "\n>>> referenced by "
++               << place.first->getObjMsg(place.second)
++               << "\n>>> the symbol is weak, but nothing tests its address "
++                  "before the call";
++}
++
+ bool MCS51::relaxOnce(int Pass) const {
+   if (!ctx.arg.relax)
+     return false;
+diff --git a/lld/test/ELF/mcs51-undefined-weak-call.s b/lld/test/ELF/mcs51-undefined-weak-call.s
+new file mode 100644
+index 000000000..42ee05d26
+--- /dev/null
++++ b/lld/test/ELF/mcs51-undefined-weak-call.s
+@@ -0,0 +1,43 @@
++# Address 0 is the reset vector: a call to a weak function that nobody defines
++# restarts the program. That is an error, unless the program looks at the
++# address first.
++# RUN: rm -rf %t && split-file %s %t && cd %t
++# RUN: llvm-mc -triple=mcs51 -filetype=obj call.s -o call.o
++# RUN: llvm-mc -triple=mcs51 -filetype=obj test.s -o test.o
++# RUN: llvm-mc -triple=mcs51 -filetype=obj def.s -o def.o
++# RUN: not ld.lld -m elf32-mcs51 -Ttext=0 call.o -o out 2>&1 | FileCheck %s --implicit-check-not=error:
++# CHECK: error: undefined symbol: handler
++# CHECK-NEXT: >>> referenced by call.o:(_start)
++# CHECK-NEXT: >>> the symbol is weak, but nothing tests its address before the call
++# CHECK: error: undefined symbol: next
++# CHECK-NEXT: >>> referenced by call.o:(_start)
++# CHECK: error: undefined symbol: near
++# CHECK-NEXT: >>> referenced by call.o:(_start)
++
++# RUN: ld.lld -m elf32-mcs51 -Ttext=0 call.o def.o -o out
++# RUN: ld.lld -m elf32-mcs51 -Ttext=0 call.o test.o -o out
++
++## The test of an address in a section that is not part of the image is none.
++# RUN: not ld.lld -m elf32-mcs51 -Ttext=0 --gc-sections call.o test.o -o out 2>&1 | FileCheck %s
++
++#--- call.s
++.weak handler, next, near
++.globl _start
++.type _start, @function
++_start:
++  lcall handler
++  ljmp next
++  acall near
++.size _start, .-_start
++#--- test.s
++.weak handler, next, near
++.section .text.unused,"ax",@progbits
++  mov dptr, #handler
++  mov dptr, #next
++  .2byte near
++#--- def.s
++.globl handler, next, near
++handler:
++next:
++near:
++  ret

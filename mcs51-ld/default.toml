@@ -1,0 +1,89 @@
+# Every key of a profile with its default. The defaults describe a plain 8052: 64 KiB of CODE, 64 KiB of XDATA RAM and
+# 256 bytes of internal RAM. A profile needs only the keys that differ.
+#
+# A range is [first, last], both included. Ranges are in ascending order and do not touch what the program must leave
+# alone: a hole is the space between two ranges.
+
+# The RAM that a plain reference means, "xdata" or "idata" (internal RAM). Statics and locals live there too: in internal
+# RAM, locals are on the stack. A chip without XDATA needs "idata".
+ram = "xdata"
+
+[code]
+ranges = [[0x0000, 0xffff]]
+
+# RAM that the program may use for its statics and locals, at most 8 ranges. Nothing is put at the addresses 0 and
+# 0xffff: a reference is never null, and the end of an object has an address too.
+# With ram = "idata" the default is none; a chip that has XDATA nevertheless says here where. Only the variables that ask
+# for it by name are there, such as those of the macro `place!`.
+[xdata]
+ranges = [[0x0000, 0xffff]]
+
+[iram]
+# 128 or 256 bytes.
+size = 256
+# What the program may use beside R0 to R7, which it always uses. Virtual registers, variables and the stack go here.
+# Default: 0x08 to the end.
+ranges = [[0x08, 0xff]]
+# Bytes that the compiler uses like registers: 8, 16 or 24, next to each other and below 0x80. Fewer of them leave more
+# internal RAM to the program and make most programs larger. With 8, 128-bit integers cannot be multiplied, divided or
+# shifted.
+registers = { first = 0x30, count = 24 }
+
+# The stack of the startup code and `main`. Tasks have others, see [tasks.NAME].
+# The link computes how much stack the program and its interrupt handlers need, and fails if it is more than there is.
+# The report `name.size` shows the functions that take it. With [startup] stack = false it can compare only with a range.
+[stack]
+# Default: from the last variable in internal RAM, or from the last stack of a task, to the end of the last range of
+# [iram].
+# range = [0x80, 0xff]
+# The link also fails if it cannot tell how much the program needs, for example because a function calls itself. State
+# here how much that is, if you know it. Then so much must be left for the stack, and nothing checks whether it is enough.
+# size = 100
+
+# The stack of the task NAME (docs/contexts.md). Only a task that needs one of these keys belongs here: the link computes
+# how much each task needs, interrupt handlers included, and puts the stacks behind the variables, in the order of the
+# names. A name that the program does not have is an error.
+# [tasks.NAME]
+# A fixed place in the ranges of [iram]. The link fails if the task needs more.
+# range = [0x80, 0x9f]
+# Or the bytes of its stack, if the link cannot tell how much the task needs. Nothing checks whether they are enough,
+# unless the link can tell after all.
+# size = 32
+
+# What happens before `main`. A step that is off is the task of whoever starts the image. A step with nothing to do
+# takes no code. Variables of the macro `place!` of the crate `mcs51` count as statics here.
+[startup]
+# Set the stack pointer.
+stack = true
+# Copy the initial values of statics from CODE to RAM. If this is off, a static with a value is an error.
+copy = true
+# Clear the other statics, in XDATA and in internal RAM. If this is off, such a static is an error.
+clear = true
+
+# Interrupt number n starts at CODE address first + n * step. A program without handlers starts at the first byte of
+# CODE and uses the place of the vectors.
+[interrupts]
+# A handler for a number from here on is an error.
+count = 6
+# Default: 3 bytes after the start of CODE, where the jump to the startup code is.
+first = 0x0003
+step = 8
+# The levels that the program can choose for an interrupt. A handler interrupts only those of a lower level, so this many
+# can be on the stack at once. Some chips have 4.
+priorities = 2
+# The special function registers that set these levels. All interrupts have the same level until the program writes to one
+# of them, so as long as it does not, only the deepest handler counts for the stack. Otherwise one counts for each level.
+# [] if a program can set a level in another way too, such as with movx. The default is IP and, for the many successors of
+# the 8052 that have it, IPH. If count, first, step or priorities is not as here, the default is [].
+priority_registers = [0xb7, 0xb8]
+# Functions of SDCC that the program calls only while no interrupt can come. The names are those of the symbols, with the
+# underscore. Any other one that has parameters or locals at fixed places is an error if two of main, the handlers and
+# the tasks can run it at the same time, see docs/sdcc.md.
+protected = []
+
+# The link fails if the program takes more bytes than this. Default: no limit but the ranges.
+[budget]
+# code = 0x8000
+# xdata = 0x1000
+# Bytes at fixed places in internal RAM: R0 to R7, virtual registers, variables. The stack does not count.
+# iram = 64

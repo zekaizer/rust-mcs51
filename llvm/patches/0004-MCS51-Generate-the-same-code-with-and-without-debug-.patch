@@ -1,0 +1,235 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Luke Lee <zekaizer@gmail.com>
+Date: Sat, 26 Dec 2026 15:13:04 +0900
+Subject: [PATCH] MCS51: Generate the same code with and without debug
+ information
+
+The passes after register allocation match neighbouring instructions with
+std::next, so a DBG_VALUE between two of them kept them from combining and -g
+made programs larger. Take the debug instructions out of the function while
+these passes run and put them back afterwards. A value whose register is no
+longer written becomes undefined instead of wrong.
+
+Compared by code bytes and relocations at -O0 and -O2, with debugify: all
+inputs of test/CodeGen/8051 and the C corpus, and 940 compilations of tests of
+other targets.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ llvm/lib/Target/MCS51/MCS51DebugInstrLift.h   | 111 ++++++++++++++++++
+ llvm/lib/Target/MCS51/MCS51TargetMachine.cpp  |   4 +
+ .../test/CodeGen/8051/debug-info-same-code.ll |  51 ++++++++
+ 3 files changed, 166 insertions(+)
+ create mode 100644 llvm/lib/Target/MCS51/MCS51DebugInstrLift.h
+ create mode 100644 llvm/test/CodeGen/8051/debug-info-same-code.ll
+
+diff --git a/llvm/lib/Target/MCS51/MCS51DebugInstrLift.h b/llvm/lib/Target/MCS51/MCS51DebugInstrLift.h
+new file mode 100644
+index 000000000..eb2b89581
+--- /dev/null
++++ b/llvm/lib/Target/MCS51/MCS51DebugInstrLift.h
+@@ -0,0 +1,111 @@
++//===- MCS51DebugInstrLift.h - Hide debug instructions from a pass --------===//
++//
++// Part of the LLVM Project, under the Apache License v2.0 with LLVM Exceptions.
++// See https://llvm.org/LICENSE.txt for license information.
++// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
++//
++//===----------------------------------------------------------------------===//
++
++#ifndef LLVM_LIB_TARGET_MCS51_MCS51DEBUGINSTRLIFT_H
++#define LLVM_LIB_TARGET_MCS51_MCS51DEBUGINSTRLIFT_H
++
++#include "llvm/ADT/DenseMap.h"
++#include "llvm/ADT/STLExtras.h"
++#include "llvm/ADT/SmallVector.h"
++#include "llvm/CodeGen/MachineBasicBlock.h"
++#include "llvm/CodeGen/MachineFunction.h"
++#include "llvm/CodeGen/MachineInstr.h"
++#include "llvm/CodeGen/TargetSubtargetInfo.h"
++
++namespace llvm {
++
++/// Takes the debug instructions out of a function while a pass that matches
++/// neighbouring instructions runs, so that the pass writes the same code with
++/// and without debug information. The destructor puts them back in front of the
++/// instruction that followed them, or of the next one that is left. A value
++/// that was in a register whose definition the pass removed becomes undefined.
++/// For passes after register allocation.
++class MCS51DebugInstrLift final : MachineFunction::Delegate {
++  MachineFunction &MF;
++  const TargetRegisterInfo &TRI;
++  DenseMap<const MachineInstr *, SmallVector<MachineInstr *, 2>> Before;
++  DenseMap<const MachineBasicBlock *, SmallVector<MachineInstr *, 2>> AtEnd;
++
++  void undefine(ArrayRef<MachineInstr *> Values, Register Reg) {
++    for (MachineInstr *Value : Values)
++      if (Value->isDebugValue() &&
++          any_of(Value->debug_operands(), [&](const MachineOperand &MO) {
++            return MO.isReg() && MO.getReg() &&
++                   TRI.regsOverlap(MO.getReg(), Reg);
++          }))
++        Value->setDebugValueUndef();
++  }
++
++  void MF_HandleInsertion(MachineInstr &) override {}
++
++  void MF_HandleRemoval(MachineInstr &MI) override {
++    MachineBasicBlock &MBB = *MI.getParent();
++    MachineInstr *Next = MI.getNextNode();
++    if (auto It = Before.find(&MI); It != Before.end()) {
++      SmallVector<MachineInstr *, 2> Values = std::move(It->second);
++      Before.erase(It);
++      auto &To = Next ? Before[Next] : AtEnd[&MBB];
++      To.insert(To.begin(), Values.begin(), Values.end());
++    }
++    for (const MachineOperand &MO : MI.all_defs()) {
++      MachineInstr *I = Next;
++      for (; I; I = I->getNextNode()) {
++        if (auto It = Before.find(I); It != Before.end())
++          undefine(It->second, MO.getReg());
++        if (I->modifiesRegister(MO.getReg(), &TRI))
++          break;
++      }
++      if (!I)
++        if (auto It = AtEnd.find(&MBB); It != AtEnd.end())
++          undefine(It->second, MO.getReg());
++    }
++  }
++
++public:
++  explicit MCS51DebugInstrLift(MachineFunction &MF)
++      : MF(MF), TRI(*MF.getSubtarget().getRegisterInfo()) {
++    for (MachineBasicBlock &MBB : MF) {
++      SmallVector<MachineInstr *, 2> Values;
++      for (MachineInstr &MI : make_early_inc_range(MBB)) {
++        if (MI.isDebugInstr())
++          Values.push_back(MBB.remove(&MI));
++        else if (!Values.empty())
++          Before[&MI] = std::exchange(Values, {});
++      }
++      if (!Values.empty())
++        AtEnd[&MBB] = std::move(Values);
++    }
++    MF.setDelegate(this);
++  }
++
++  ~MCS51DebugInstrLift() {
++    MF.resetDelegate(this);
++    for (MachineBasicBlock &MBB : MF) {
++      for (MachineInstr &MI : MBB)
++        if (auto It = Before.find(&MI); It != Before.end())
++          for (MachineInstr *Value : It->second)
++            MBB.insert(MI.getIterator(), Value);
++      if (auto It = AtEnd.find(&MBB); It != AtEnd.end()) {
++        for (MachineInstr *Value : It->second)
++          MBB.insert(MBB.end(), Value);
++        AtEnd.erase(It);
++      }
++    }
++    // What is left belonged to blocks that the pass removed.
++    for (auto &[MBB, Values] : AtEnd)
++      for (MachineInstr *Value : Values)
++        MF.deleteMachineInstr(Value);
++  }
++
++  MCS51DebugInstrLift(const MCS51DebugInstrLift &) = delete;
++  MCS51DebugInstrLift &operator=(const MCS51DebugInstrLift &) = delete;
++};
++
++} // namespace llvm
++
++#endif
+diff --git a/llvm/lib/Target/MCS51/MCS51TargetMachine.cpp b/llvm/lib/Target/MCS51/MCS51TargetMachine.cpp
+index a31573b53..a0eca40d6 100644
+--- a/llvm/lib/Target/MCS51/MCS51TargetMachine.cpp
++++ b/llvm/lib/Target/MCS51/MCS51TargetMachine.cpp
+@@ -1,6 +1,7 @@
+ #include "MCS51TargetMachine.h"
+ #include "MCS51TargetTransformInfo.h"
+ #include "MCS51MachineFunctionInfo.h"
++#include "MCS51DebugInstrLift.h"
+ #include "MCS51InstrInfo.h"
+ #include "MCS51.h"
+ #include "MCTargetDesc/MCS51MCTargetDesc.h"
+@@ -926,6 +927,7 @@ public:
+   MCS51RedundantSpillCopyElimination() : MachineFunctionPass(ID) {}
+ 
+   bool runOnMachineFunction(MachineFunction &MF) override {
++    MCS51DebugInstrLift Lift(MF);
+     const TargetRegisterInfo *TRI = MF.getSubtarget().getRegisterInfo();
+     bool Changed = false;
+     for (MachineBasicBlock &MBB : MF) {
+@@ -983,6 +985,7 @@ public:
+   MCS51PostRAPeephole() : MachineFunctionPass(ID) {}
+ 
+   bool runOnMachineFunction(MachineFunction &MF) override {
++    MCS51DebugInstrLift Lift(MF);
+     const TargetInstrInfo *TII = MF.getSubtarget().getInstrInfo();
+     const TargetRegisterInfo *TRI = MF.getSubtarget().getRegisterInfo();
+     MachineRegisterInfo &MRI = MF.getRegInfo();
+@@ -2302,6 +2305,7 @@ public:
+   }
+ 
+   bool runOnMachineFunction(MachineFunction &MF) override {
++    MCS51DebugInstrLift Lift(MF);
+     const auto &TII =
+         *static_cast<const MCS51InstrInfo *>(MF.getSubtarget().getInstrInfo());
+     const TargetRegisterInfo *TRI = MF.getSubtarget().getRegisterInfo();
+diff --git a/llvm/test/CodeGen/8051/debug-info-same-code.ll b/llvm/test/CodeGen/8051/debug-info-same-code.ll
+new file mode 100644
+index 000000000..f9e858690
+--- /dev/null
++++ b/llvm/test/CodeGen/8051/debug-info-same-code.ll
+@@ -0,0 +1,51 @@
++; Debug information must not change the code. The peepholes match neighbouring
++; instructions, so a DBG_VALUE between two of them must not hide the match.
++; RUN: opt -passes=debugify -S %s -o %t.g.ll
++; RUN: llc -mtriple=mcs51 -O0 -filetype=obj %s -o %t0.o
++; RUN: llc -mtriple=mcs51 -O0 -filetype=obj %t.g.ll -o %t0.g.o
++; RUN: llvm-objcopy -O binary --only-section=.text %t0.o %t0.bin
++; RUN: llvm-objcopy -O binary --only-section=.text %t0.g.o %t0.g.bin
++; RUN: cmp %t0.bin %t0.g.bin
++; RUN: llc -mtriple=mcs51 -O2 -filetype=obj %s -o %t2.o
++; RUN: llc -mtriple=mcs51 -O2 -filetype=obj %t.g.ll -o %t2.g.o
++; RUN: llvm-objcopy -O binary --only-section=.text %t2.o %t2.bin
++; RUN: llvm-objcopy -O binary --only-section=.text %t2.g.o %t2.g.bin
++; RUN: cmp %t2.bin %t2.g.bin
++
++; The values are still described.
++; RUN: llvm-dwarfdump --debug-info %t2.g.o | FileCheck %s
++; CHECK: DW_AT_name ("append")
++; CHECK: DW_OP_reg{{[0-7]}} R
++
++target triple = "mcs51"
++
++@pos = external global i8
++@buf = external global [256 x i8]
++
++; JNB acc.0
++define i8 @test_bit(i8 %flags, i8 %x) {
++  %bit = and i8 %flags, 1
++  %set = icmp ne i8 %bit, 0
++  br i1 %set, label %yes, label %no
++yes:
++  %sum = add i8 %x, 3
++  ret i8 %sum
++no:
++  ret i8 %x
++}
++
++; INC A between a load and a store
++define void @append(i8 %value) {
++  %old = load i8, ptr @pos
++  %new = add i8 %old, 1
++  store i8 %new, ptr @pos
++  %index = zext i8 %old to i16
++  %slot = getelementptr [256 x i8], ptr @buf, i16 0, i16 %index
++  store i8 %value, ptr %slot
++  ret void
++}
++
++define zeroext i1 @equal(i16 %a, i16 %b) {
++  %same = icmp eq i16 %a, %b
++  ret i1 %same
++}

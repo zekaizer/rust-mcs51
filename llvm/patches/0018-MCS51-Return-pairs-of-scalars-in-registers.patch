@@ -1,0 +1,283 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Luke Lee <zekaizer@gmail.com>
+Date: Sat, 26 Dec 2026 15:19:19 +0900
+Subject: [PATCH] MCS51: Return pairs of scalars in registers
+
+A result that was neither one byte nor all words, such as the { i1, i8 }
+behind Option<u8>, went through a hidden pointer. rustc returns every
+aggregate of up to 4 bytes this way, so it is common, and it was wrong as
+well: see the next change.
+
+Let the calling convention decide: the first byte in A, further bytes in
+IM0-IM7, words in IP0-IP3. Copy the parts to their registers in one glued
+group, A last, because the instructions that compute one part use A. A byte
+with an extension attribute stays a byte: the caller reads only A.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ llvm/lib/Target/MCS51/MCS51CallingConv.td   |  4 +-
+ llvm/lib/Target/MCS51/MCS51ISelLowering.cpp | 83 +++++++++------------
+ llvm/lib/Target/MCS51/MCS51ISelLowering.h   |  7 ++
+ llvm/lib/Target/MCS51/MCS51InstrInfo.td     | 16 ----
+ llvm/test/CodeGen/8051/return-pair.ll       | 43 +++++++++++
+ 5 files changed, 87 insertions(+), 66 deletions(-)
+ create mode 100644 llvm/test/CodeGen/8051/return-pair.ll
+
+diff --git a/llvm/lib/Target/MCS51/MCS51CallingConv.td b/llvm/lib/Target/MCS51/MCS51CallingConv.td
+index 33d079520..94d56267d 100644
+--- a/llvm/lib/Target/MCS51/MCS51CallingConv.td
++++ b/llvm/lib/Target/MCS51/MCS51CallingConv.td
+@@ -9,8 +9,10 @@ def CC_MCS51 : CallingConv<[
+   CCIfType<[i8], CCAssignToStack<1, 1>>,
+   CCIfType<[i16], CCAssignToStack<2, 1>>
+ ]>;
++// The first byte of a result comes back in A, words in imaginary pairs. More
++// bytes, as in the pair behind Option<u8>, take what the words leave.
+ def RetCC_MCS51 : CallingConv<[
+-  CCIfType<[i8], CCAssignToReg<[A]>>,
++  CCIfType<[i8], CCAssignToReg<[A, IM0, IM1, IM2, IM3, IM4, IM5, IM6, IM7]>>,
+   CCIfType<[i16], CCAssignToReg<[IP0, IP1, IP2, IP3]>>
+ ]>;
+ 
+diff --git a/llvm/lib/Target/MCS51/MCS51ISelLowering.cpp b/llvm/lib/Target/MCS51/MCS51ISelLowering.cpp
+index fa6692737..bb6658571 100644
+--- a/llvm/lib/Target/MCS51/MCS51ISelLowering.cpp
++++ b/llvm/lib/Target/MCS51/MCS51ISelLowering.cpp
+@@ -1613,22 +1613,16 @@ SDValue MCS51TargetLowering::LowerCall(
+ }
+ 
+ bool MCS51TargetLowering::CanLowerReturn(
+-    CallingConv::ID, MachineFunction &, bool,
+-    const SmallVectorImpl<ISD::OutputArg> &Outs, LLVMContext &,
++    CallingConv::ID CallConv, MachineFunction &MF, bool IsVarArg,
++    const SmallVectorImpl<ISD::OutputArg> &Outs, LLVMContext &Context,
+     const Type *) const {
+-  // A byte comes back in A, a value of up to four words in IP0-IP3.
+-  if (Outs.empty())
+-    return true;
+-  if (Outs.size() == 1 && Outs.front().VT == MVT::i8)
+-    return true;
+-  return Outs.size() <= 4 &&
+-         llvm::all_of(Outs, [](const ISD::OutputArg &Arg) {
+-           return Arg.VT == MVT::i16;
+-         });
++  SmallVector<CCValAssign, 4> RetLocs;
++  CCState RetInfo(CallConv, IsVarArg, MF, RetLocs, Context);
++  return RetInfo.CheckReturn(Outs, RetCC_MCS51);
+ }
+ 
+ SDValue MCS51TargetLowering::LowerReturn(
+-    SDValue Chain, CallingConv::ID, bool,
++    SDValue Chain, CallingConv::ID CallConv, bool IsVarArg,
+     const SmallVectorImpl<ISD::OutputArg> &Outs,
+     const SmallVectorImpl<SDValue> &OutVals, const SDLoc &DL,
+     SelectionDAG &DAG) const {
+@@ -1639,23 +1633,8 @@ SDValue MCS51TargetLowering::LowerReturn(
+       report_fatal_error("MCS-51 interrupt handlers must return void");
+     return DAG.getNode(MCS51ISD::RET_INTERRUPT, DL, MVT::Other, Chain);
+   }
+-  if (Outs.size() > 1) {
+-    // A value of several words: low word first, in IP0 upwards.
+-    static constexpr MCRegister WordRegs[] = {MCS51::IP0, MCS51::IP1,
+-                                              MCS51::IP2, MCS51::IP3};
+-    for (unsigned I = 0; I != Outs.size(); ++I)
+-      Chain = DAG.getCopyToReg(Chain, DL, WordRegs[I], OutVals[I]);
+-    return DAG.getNode(MCS51ISD::RET_WORD, DL, MVT::Other, Chain,
+-                       DAG.getTargetConstant(Outs.size(), DL, MVT::i8));
+-  } else if (!OutVals.empty() &&
+-             (Outs.front().VT == MVT::i8 ||
+-              DAG.getMachineFunction().getFunction().getReturnType()
+-                  ->isIntegerTy(1) ||
+-              DAG.getMachineFunction().getFunction().getReturnType()
+-                  ->isIntegerTy(8))) {
++  if (Outs.size() == 1 && Outs.front().VT == MVT::i8) {
+     SDValue RetVal = OutVals.front();
+-    if (RetVal.getValueType() == MVT::i16)
+-      RetVal = DAG.getNode(ISD::TRUNCATE, DL, MVT::i8, RetVal);
+     if (isa<ConstantSDNode>(RetVal)) {
+       uint8_t Value = cast<ConstantSDNode>(RetVal)->getZExtValue();
+       SDValue Imm = DAG.getConstant(Value, DL, MVT::i8);
+@@ -1663,7 +1642,8 @@ SDValue MCS51TargetLowering::LowerReturn(
+     }
+     SDValue Ops[] = {Chain, RetVal};
+     return DAG.getNode(MCS51ISD::RET_A, DL, MVT::Other, Ops);
+-  } else if (!OutVals.empty() && Outs.front().VT == MVT::i16) {
++  }
++  if (Outs.size() == 1) {
+     SDValue RetVal = OutVals.front();
+     int Extension = -1;
+     SDValue ByteValue;
+@@ -1673,9 +1653,6 @@ SDValue MCS51TargetLowering::LowerReturn(
+         RetVal.getOperand(0).getValueType() == MVT::i8) {
+       Extension = RetVal.getOpcode() == ISD::SIGN_EXTEND ? 1 : 0;
+       ByteValue = RetVal.getOperand(0);
+-    } else if (RetVal.getValueType() == MVT::i8) {
+-      Extension = 0;
+-      ByteValue = RetVal;
+     } else if ((RetVal.getOpcode() == ISD::ZERO_EXTEND ||
+                 RetVal.getOpcode() == ISD::ANY_EXTEND) &&
+                RetVal.getOperand(0).getValueType() == MVT::i1) {
+@@ -1696,14 +1673,31 @@ SDValue MCS51TargetLowering::LowerReturn(
+                                   : MCS51ISD::RET_ZEXT8;
+       return DAG.getNode(Opcode, DL, MVT::Other, Ops);
+     }
+-    if (RetVal.getValueType() == MVT::i8)
+-      RetVal = DAG.getNode(ISD::ZERO_EXTEND, DL, MVT::i16, RetVal);
+-    Chain = DAG.getCopyToReg(Chain, DL, MCS51::IP0, RetVal);
+-  }
+-  if (!Outs.empty() && Outs.front().VT == MVT::i16)
+-    return DAG.getNode(MCS51ISD::RET_WORD, DL, MVT::Other, Chain,
+-                       DAG.getTargetConstant(1, DL, MVT::i8));
+-  return DAG.getNode(MCS51ISD::RET_GLUE, DL, MVT::Other, Chain);
++  }
++
++  SmallVector<CCValAssign, 4> RetLocs;
++  CCState RetInfo(CallConv, IsVarArg, DAG.getMachineFunction(), RetLocs,
++                  *DAG.getContext());
++  RetInfo.AnalyzeReturn(Outs, RetCC_MCS51);
++  // The copies are glued, so that nothing that computes one part can change a
++  // register that holds another. A comes last: most instructions use it.
++  SDValue Glue;
++  SmallVector<SDValue, 6> Ops(1);
++  auto CopyParts = [&](bool ToA) {
++    for (const auto &[VA, Value] : llvm::zip_equal(RetLocs, OutVals)) {
++      if ((VA.getLocReg() == MCS51::A) != ToA)
++        continue;
++      Chain = DAG.getCopyToReg(Chain, DL, VA.getLocReg(), Value, Glue);
++      Glue = Chain.getValue(1);
++      Ops.push_back(DAG.getRegister(VA.getLocReg(), VA.getLocVT()));
++    }
++  };
++  CopyParts(/*ToA=*/false);
++  CopyParts(/*ToA=*/true);
++  Ops[0] = Chain;
++  if (Glue)
++    Ops.push_back(Glue);
++  return DAG.getNode(MCS51ISD::RET_GLUE, DL, MVT::Other, Ops);
+ }
+ 
+ SDValue MCS51TargetLowering::PerformDAGCombine(SDNode *N,
+@@ -3417,15 +3411,6 @@ MachineBasicBlock *MCS51TargetLowering::emitCustomInserter(
+     MI.eraseFromParent();
+     return MBB;
+   }
+-  if (MI.getOpcode() == MCS51::RET16) {
+-    MachineInstrBuilder Ret = BuildMI(*MBB, MII, DL, TII.get(MCS51::RET_NOA));
+-    static constexpr MCRegister WordRegs[] = {MCS51::IP0, MCS51::IP1,
+-                                              MCS51::IP2, MCS51::IP3};
+-    for (int64_t I = 0; I != MI.getOperand(0).getImm(); ++I)
+-      Ret.addReg(WordRegs[I], RegState::Implicit);
+-    MI.eraseFromParent();
+-    return MBB;
+-  }
+   if (MI.getOpcode() == MCS51::SRL16_8) {
+     // The high byte becomes the low byte.
+     MachineRegisterInfo &MRI = MBB->getParent()->getRegInfo();
+diff --git a/llvm/lib/Target/MCS51/MCS51ISelLowering.h b/llvm/lib/Target/MCS51/MCS51ISelLowering.h
+index dcd381d11..7d85b99bd 100644
+--- a/llvm/lib/Target/MCS51/MCS51ISelLowering.h
++++ b/llvm/lib/Target/MCS51/MCS51ISelLowering.h
+@@ -35,6 +35,13 @@ public:
+   void ReplaceNodeResults(SDNode *N, SmallVectorImpl<SDValue> &Results,
+                           SelectionDAG &DAG) const override;
+ 
++  // A byte comes back in A; the caller reads nothing else, whatever the
++  // extension attribute of the result says.
++  EVT getTypeForExtReturn(LLVMContext &Context, EVT VT,
++                          ISD::NodeType) const override {
++    return VT.bitsLT(MVT::i8) ? EVT(MVT::i8) : VT;
++  }
++
+   SDValue LowerFormalArguments(SDValue Chain, CallingConv::ID CallConv,
+                                bool IsVarArg,
+                                const SmallVectorImpl<ISD::InputArg> &Ins,
+diff --git a/llvm/lib/Target/MCS51/MCS51InstrInfo.td b/llvm/lib/Target/MCS51/MCS51InstrInfo.td
+index ba4406b87..fbc3d94b0 100644
+--- a/llvm/lib/Target/MCS51/MCS51InstrInfo.td
++++ b/llvm/lib/Target/MCS51/MCS51InstrInfo.td
+@@ -10,9 +10,6 @@ def MCS51ret_zext8 : SDNode<"MCS51ISD::RET_ZEXT8", SDT_MCS51RetA,
+                              [SDNPHasChain]>;
+ def MCS51ret_sext8 : SDNode<"MCS51ISD::RET_SEXT8", SDT_MCS51RetA,
+                              [SDNPHasChain]>;
+-def SDT_MCS51RetWord : SDTypeProfile<0, 1, [SDTCisVT<0, i8>]>;
+-def MCS51retword : SDNode<"MCS51ISD::RET_WORD", SDT_MCS51RetWord,
+-                          [SDNPHasChain]>;
+ def MCS51retinterrupt : SDNode<"MCS51ISD::RET_INTERRUPT", SDTNone,
+                                [SDNPHasChain]>;
+ def SDT_MCS51ShiftWord8 : SDTypeProfile<1, 1, [SDTCisVT<0, i16>,
+@@ -295,18 +292,6 @@ def MOVX_AR1 : MCS51Inst<0xE3, "movx a, @r1"> {
+ def MOVX_DPTRA : MCS51Inst<0xF0, "movx @dptr, a"> {
+   let Uses = [A, DPTR]; let mayStore = 1;
+ }
+-def RET16 : Instruction {
+-  let Namespace = "MCS51";
+-  let OutOperandList = (outs);
+-  let InOperandList = (ins i8imm:$n);
+-  let AsmString = "";
+-  let Size = 0;
+-  let isPseudo = 1;
+-  let isCodeGenOnly = 1;
+-  let usesCustomInserter = 1;
+-  let isReturn = 1;
+-  let isTerminator = 1;
+-}
+ def RET_A : Instruction {
+   let Namespace = "MCS51";
+   let OutOperandList = (outs);
+@@ -542,7 +527,6 @@ def : Pat<(MCS51ret_zext8 MCS51GPR8:$value),
+ def : Pat<(MCS51ret_sext8 MCS51GPR8:$value),
+           (RET_SEXT8 MCS51GPR8:$value)>;
+ def : Pat<(MCS51retinterrupt), (RETI)>;
+-def : Pat<(MCS51retword timm:$n), (RET16 timm:$n)>;
+ def : Pat<(MCS51srl16_8 MCS51GPR16:$src), (SRL16_8 MCS51GPR16:$src)>;
+ def : Pat<(MCS51shl16_8 MCS51GPR16:$src), (SHL16_8 MCS51GPR16:$src)>;
+ def : Pat<(MCS51srl16 MCS51GPR16:$src, MCS51GPR16:$amount),
+diff --git a/llvm/test/CodeGen/8051/return-pair.ll b/llvm/test/CodeGen/8051/return-pair.ll
+new file mode 100644
+index 000000000..da09a2331
+--- /dev/null
++++ b/llvm/test/CodeGen/8051/return-pair.ll
+@@ -0,0 +1,43 @@
++; RUN: llc -mtriple=mcs51 -verify-machineinstrs -o - %s | FileCheck %s
++
++; The first byte of a result is in A, the next in IM0; words are in IP0-IP3.
++
++; CHECK-LABEL: option:
++; CHECK: mov 48, r7
++; CHECK-NEXT: ret
++define { i1, i8 } @option(i8 %x) {
++  %c = icmp ne i8 %x, 0
++  %a = insertvalue { i1, i8 } poison, i1 %c, 0
++  %b = insertvalue { i1, i8 } %a, i8 %x, 1
++  ret { i1, i8 } %b
++}
++
++; CHECK-LABEL: use_option:
++; CHECK: lcall option
++; CHECK-NEXT: mov r0, 48
++; CHECK-NEXT: anl a, #1
++define i8 @use_option(i8 %x) {
++  %r = call { i1, i8 } @option(i8 %x)
++  %c = extractvalue { i1, i8 } %r, 0
++  %v = extractvalue { i1, i8 } %r, 1
++  %s = select i1 %c, i8 %v, i8 77
++  ret i8 %s
++}
++
++; CHECK-LABEL: word_byte:
++; CHECK: mov a, r7
++; CHECK-NEXT: ret
++define { i16, i8 } @word_byte(i16 %w, i8 %x) {
++  %a = insertvalue { i16, i8 } poison, i16 %w, 0
++  %b = insertvalue { i16, i8 } %a, i8 %x, 1
++  ret { i16, i8 } %b
++}
++
++; CHECK-LABEL: slice:
++; CHECK-NOT: mov
++; CHECK: ret
++define { ptr, i16 } @slice(ptr %p, i16 %n) {
++  %a = insertvalue { ptr, i16 } poison, ptr %p, 0
++  %b = insertvalue { ptr, i16 } %a, i16 %n, 1
++  ret { ptr, i16 } %b
++}

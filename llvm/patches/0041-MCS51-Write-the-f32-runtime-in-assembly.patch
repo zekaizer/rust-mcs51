@@ -1,0 +1,2023 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Luke Lee <zekaizer@gmail.com>
+Date: Sat, 26 Dec 2026 16:28:48 +0900
+Subject: [PATCH] MCS51: Write the f32 runtime in assembly
+
+Every operation on f32 hung or gave wrong results. clang compiles the test for
+NaN in __unordsf2 to a call of __unordsf2, and __addsf3 and the others test their
+operands with it.
+
+The functions are now assembly: 1179 bytes for all of them instead of 9744, and
+no state besides the registers, and at most 5 bytes of stack below the return
+address. They round to nearest, ties to even, and handle subnormal numbers,
+infinities and NaN. fmodf is new, for `%` of Rust.
+
+One function, __mcs51_fixsf, converts to every integer up to 64 bits. It limits
+its result to the type, so the conversions of Rust, which saturate, are one call
+instead of one call and three comparisons. The type legalizer has no hook for
+f32, so the call is made before it runs. __floatdisf and __floatundisf convert
+from 64 bits; i128 goes through integer operations.
+
+Comparisons return int like those of compiler_builtins.
+
+The host test runtime-float-correctness.c included the C source and is gone; the
+corpus of the toolchain runs these functions in a simulator.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ llvm/include/llvm/IR/RuntimeLibcalls.td       |    8 +-
+ llvm/lib/Target/MCS51/MCS51ISelLowering.cpp   |   63 +-
+ llvm/lib/Target/MCS51/MCS51ISelLowering.h     |    4 +
+ llvm/lib/Target/MCS51/mcs51-runtime.c         | 1438 ++++++++++-------
+ llvm/test/CodeGen/8051/float-convert.ll       |   77 +
+ llvm/test/CodeGen/8051/float-i64-runtime.c    |    4 +-
+ llvm/test/CodeGen/8051/float-runtime.c        |    3 +-
+ .../CodeGen/8051/runtime-float-correctness.c  |  248 ---
+ 8 files changed, 1005 insertions(+), 840 deletions(-)
+ create mode 100644 llvm/test/CodeGen/8051/float-convert.ll
+ delete mode 100644 llvm/test/CodeGen/8051/runtime-float-correctness.c
+
+diff --git a/llvm/include/llvm/IR/RuntimeLibcalls.td b/llvm/include/llvm/IR/RuntimeLibcalls.td
+index b60a46a05..bb9d8b09e 100644
+--- a/llvm/include/llvm/IR/RuntimeLibcalls.td
++++ b/llvm/include/llvm/IR/RuntimeLibcalls.td
+@@ -2590,8 +2590,8 @@ def AVRSystemLibrary
+ 
+ def isMCS51 : RuntimeLibcallPredicate<"TT.getArch() == Triple::mcs51">;
+ 
+-// The functions that mcs51-runtime.c defines. Integers of 8 and 16 bytes use
+-// routines with a convention of their own, see MCS51ISelLowering.cpp.
++// The functions that mcs51-runtime.c defines. For integers of 8 and 16 bytes and
++// for conversions of float to integers it has others, see MCS51ISelLowering.cpp.
+ def MCS51SystemLibrary
+     : SystemRuntimeLibrary<isMCS51,
+           (add memcpy, memmove, memset,
+@@ -2602,8 +2602,8 @@ def MCS51SystemLibrary
+                __addsf3, __subsf3, __mulsf3, __divsf3,
+                __eqsf2, __nesf2, __ltsf2, __lesf2, __gesf2, __gtsf2,
+                __unordsf2,
+-               __fixsfsi, __fixunssfsi, __floatsisf, __floatunsisf,
+-               __fixsfdi, __fixunssfdi, __floatdisf, __floatundisf)>;
++               __floatsisf, __floatunsisf, __floatdisf, __floatundisf,
++               fmodf)>;
+ 
+ //===----------------------------------------------------------------------===//
+ // DXIL Runtime Libcalls
+diff --git a/llvm/lib/Target/MCS51/MCS51ISelLowering.cpp b/llvm/lib/Target/MCS51/MCS51ISelLowering.cpp
+index 02bf30794..25ba81731 100644
+--- a/llvm/lib/Target/MCS51/MCS51ISelLowering.cpp
++++ b/llvm/lib/Target/MCS51/MCS51ISelLowering.cpp
+@@ -411,10 +411,9 @@ MCS51TargetLowering::MCS51TargetLowering(const TargetMachine &TM,
+   setOperationAction(ISD::FSUB, MVT::f32, LibCall);
+   setOperationAction(ISD::FMUL, MVT::f32, LibCall);
+   setOperationAction(ISD::FDIV, MVT::f32, LibCall);
+-  setOperationAction(ISD::FP_TO_SINT, MVT::i64, LibCall);
+-  setOperationAction(ISD::FP_TO_UINT, MVT::i64, LibCall);
+-  setOperationAction(ISD::SINT_TO_FP, MVT::i64, LibCall);
+-  setOperationAction(ISD::UINT_TO_FP, MVT::i64, LibCall);
++  setTargetDAGCombine({ISD::FP_TO_SINT, ISD::FP_TO_UINT, ISD::FP_TO_SINT_SAT,
++                       ISD::FP_TO_UINT_SAT});
++  setMaxLargeFPConvertBitWidthSupported(64);
+   setOperationAction(ISD::BR_JT, MVT::Other, Expand);
+   setOperationAction(ISD::TRAP, MVT::Other, Legal);
+   setOperationAction(ISD::MUL, MVT::i16, Custom);
+@@ -640,6 +639,55 @@ static SDValue lowerWideArithmetic(SDNode *N, SelectionDAG &DAG) {
+   return Parts[0];
+ }
+ 
++// Conversions of f32 to integers with a runtime function that only this backend
++// knows; nothing for all others. The type legalizer does not ask the target about
++// operations on f32, so this has to happen before.
++static SDValue lowerFloatToInt(SDNode *N, const TargetLowering &TLI,
++                               SelectionDAG &DAG) {
++  SDLoc DL(N);
++  EVT VT = N->getValueType(0);
++  SDValue Src = N->getOperand(0);
++  unsigned Opcode = N->getOpcode();
++  bool IsSigned = Opcode == ISD::FP_TO_SINT || Opcode == ISD::FP_TO_SINT_SAT;
++  bool IsSaturating =
++      Opcode == ISD::FP_TO_SINT_SAT || Opcode == ISD::FP_TO_UINT_SAT;
++  // __mcs51_fixsf limits its result to 8, 16, 32 or 64 bits, so it serves the
++  // conversions that saturate as well as those that need not.
++  EVT LimitVT = IsSaturating ? cast<VTSDNode>(N->getOperand(1))->getVT() : VT;
++  if (Src.getValueType() != MVT::f32 || VT.isVector() ||
++      LimitVT.getSizeInBits() > 64)
++    return SDValue();
++  EVT IntVT = LimitVT.getRoundIntegerType(*DAG.getContext());
++  SDValue Limit = DAG.getConstant(
++      IntVT.getSizeInBits() + (IsSigned ? 126 : 127), DL, MVT::i8);
++  // A byte would be returned in A.
++  EVT ResultVT = IntVT == MVT::i8 ? MVT::i16 : IntVT;
++  LLVMContext &Ctx = *DAG.getContext();
++  TargetLowering::ArgListTy Args;
++  Args.emplace_back(Src, Type::getFloatTy(Ctx));
++  Args.emplace_back(Limit, Type::getInt8Ty(Ctx));
++  TargetLowering::CallLoweringInfo CLI(DAG);
++  CLI.setDebugLoc(DL).setChain(DAG.getEntryNode()).setLibCallee(
++      CallingConv::C, ResultVT.getTypeForEVT(Ctx),
++      DAG.getExternalSymbol("__mcs51_fixsf", MVT::i16), std::move(Args));
++  SDValue Result = TLI.LowerCallTo(CLI).first;
++  Result = DAG.getNode(ISD::TRUNCATE, DL, IntVT, Result);
++  if (IsSaturating && LimitVT != IntVT) {
++    unsigned Bits = LimitVT.getSizeInBits(), IntBits = IntVT.getSizeInBits();
++    if (IsSigned)
++      Result = DAG.getNode(
++          ISD::SMAX, DL, IntVT, Result,
++          DAG.getConstant(APInt::getSignedMinValue(Bits).sext(IntBits), DL,
++                          IntVT));
++    Result = DAG.getNode(
++        IsSigned ? ISD::SMIN : ISD::UMIN, DL, IntVT, Result,
++        DAG.getConstant(IsSigned ? APInt::getSignedMaxValue(Bits).sext(IntBits)
++                                 : APInt::getMaxValue(Bits).zext(IntBits),
++                        DL, IntVT));
++  }
++  return DAG.getExtOrTrunc(IsSigned, Result, DL, VT);
++}
++
+ void MCS51TargetLowering::ReplaceNodeResults(
+     SDNode *N, SmallVectorImpl<SDValue> &Results, SelectionDAG &DAG) const {
+   if (N->getOpcode() == ISD::LOAD) {
+@@ -1748,6 +1796,13 @@ SDValue MCS51TargetLowering::LowerReturn(
+ 
+ SDValue MCS51TargetLowering::PerformDAGCombine(SDNode *N,
+                                                 DAGCombinerInfo &DCI) const {
++  switch (N->getOpcode()) {
++  case ISD::FP_TO_SINT:
++  case ISD::FP_TO_UINT:
++  case ISD::FP_TO_SINT_SAT:
++  case ISD::FP_TO_UINT_SAT:
++    return lowerFloatToInt(N, *this, DCI.DAG);
++  }
+   // A one-bit field extracted from a shifted word can be read from the
+   // original byte directly. In particular, (word >> 7) & 4 only needs bit 9
+   // of the word; shifting the whole word seven times is wasteful.
+diff --git a/llvm/lib/Target/MCS51/MCS51ISelLowering.h b/llvm/lib/Target/MCS51/MCS51ISelLowering.h
+index cb488f2ef..dc7b1a969 100644
+--- a/llvm/lib/Target/MCS51/MCS51ISelLowering.h
++++ b/llvm/lib/Target/MCS51/MCS51ISelLowering.h
+@@ -14,6 +14,10 @@ public:
+   MCS51TargetLowering(const TargetMachine &TM,
+                       const MCS51Subtarget &STI);
+ 
++  // The runtime returns int, like compiler_builtins.
++  MVT::SimpleValueType getCmpLibcallReturnType() const override {
++    return MVT::i16;
++  }
+   EVT getSetCCResultType(const DataLayout &DL, LLVMContext &Context,
+                          EVT VT) const override;
+ 
+diff --git a/llvm/lib/Target/MCS51/mcs51-runtime.c b/llvm/lib/Target/MCS51/mcs51-runtime.c
+index cbcc0d5d4..3f5c66bd1 100644
+--- a/llvm/lib/Target/MCS51/mcs51-runtime.c
++++ b/llvm/lib/Target/MCS51/mcs51-runtime.c
+@@ -11,572 +11,6 @@ typedef volatile uint8_t __attribute__((address_space(3))) *MCS51PDataPtr;
+ typedef volatile uint8_t __attribute__((address_space(4))) *MCS51XDataPtr;
+ typedef const volatile uint8_t __attribute__((address_space(5))) *MCS51CodePtr;
+ 
+-int32_t __unordsf2(float LHS, float RHS) {
+-  Float32Bits A = {.Float = LHS};
+-  Float32Bits B = {.Float = RHS};
+-  uint32_t AExponent = A.Bits & UINT32_C(0x7f800000);
+-  uint32_t BExponent = B.Bits & UINT32_C(0x7f800000);
+-  return (AExponent == UINT32_C(0x7f800000) &&
+-          (A.Bits & UINT32_C(0x007fffff))) ||
+-         (BExponent == UINT32_C(0x7f800000) &&
+-          (B.Bits & UINT32_C(0x007fffff)));
+-}
+-
+-static __attribute__((noinline)) int8_t compare_float32_ordered(uint32_t A,
+-                                                                uint32_t B) {
+-  const uint32_t SignMask = UINT32_C(0x80000000);
+-  uint32_t AKey = (A ^ (SignMask | (0 - (A >> 31)))) + (A >> 31);
+-  uint32_t BKey = (B ^ (SignMask | (0 - (B >> 31)))) + (B >> 31);
+-  return (int8_t)(AKey > BKey) - (int8_t)(AKey < BKey);
+-}
+-
+-int32_t __lesf2(float LHS, float RHS) {
+-  Float32Bits A = {.Float = LHS};
+-  Float32Bits B = {.Float = RHS};
+-  if (__unordsf2(LHS, RHS))
+-    return 1;
+-  return compare_float32_ordered(A.Bits, B.Bits);
+-}
+-
+-int32_t __ltsf2(float LHS, float RHS) { return __lesf2(LHS, RHS); }
+-int32_t __eqsf2(float LHS, float RHS) { return __lesf2(LHS, RHS); }
+-int32_t __nesf2(float LHS, float RHS) { return __lesf2(LHS, RHS); }
+-
+-int32_t __gesf2(float LHS, float RHS) {
+-  Float32Bits A = {.Float = LHS};
+-  Float32Bits B = {.Float = RHS};
+-  if (__unordsf2(LHS, RHS))
+-    return -1;
+-  return compare_float32_ordered(A.Bits, B.Bits);
+-}
+-
+-int32_t __gtsf2(float LHS, float RHS) { return __gesf2(LHS, RHS); }
+-
+-int32_t __fixsfsi(float Value) {
+-  const uint32_t SignificandMask = UINT32_C(0x007fffff);
+-  const uint32_t HiddenBit = UINT32_C(0x00800000);
+-  Float32Bits Bits = {.Float = Value};
+-  uint32_t Sign = Bits.Bits >> 31;
+-  uint32_t SignMask = 0 - Sign;
+-  uint32_t RawExponent = (Bits.Bits >> 23) & 0xff;
+-  uint32_t Exponent = RawExponent - 127;
+-  uint32_t Underflow = Exponent >> 31;
+-  uint32_t Overflow = ((RawExponent - 158) >> 31) ^ 1;
+-  uint32_t Valid = (Underflow ^ 1) & (Overflow ^ 1);
+-  uint32_t Significand = (Bits.Bits & SignificandMask) | HiddenBit;
+-  uint32_t ShiftLeft = ((Exponent - 23) >> 31) ^ 1;
+-  uint32_t ShiftMask = 0 - ShiftLeft;
+-  uint32_t RightShift = (23 - Exponent) & 31;
+-  uint32_t LeftShift = (Exponent - 23) & 31;
+-  uint32_t RightMagnitude = Significand >> RightShift;
+-  uint32_t LeftMagnitude = Significand << LeftShift;
+-  uint32_t Magnitude = (RightMagnitude & ~ShiftMask) |
+-                       (LeftMagnitude & ShiftMask);
+-  uint32_t SignedMagnitude = (Magnitude ^ SignMask) + Sign;
+-  uint32_t Saturated = UINT32_C(0x7fffffff) ^ SignMask;
+-  uint32_t ValidMask = 0 - Valid;
+-  uint32_t OverflowMask = 0 - Overflow;
+-  return (int32_t)((SignedMagnitude & ValidMask) |
+-                   (Saturated & OverflowMask));
+-}
+-
+-uint32_t __fixunssfsi(float Value) {
+-  const uint32_t SignificandMask = UINT32_C(0x007fffff);
+-  const uint32_t HiddenBit = UINT32_C(0x00800000);
+-  Float32Bits Bits = {.Float = Value};
+-  uint32_t Sign = Bits.Bits >> 31;
+-  uint32_t RawExponent = (Bits.Bits >> 23) & 0xff;
+-  uint32_t Exponent = RawExponent - 127;
+-  uint32_t Underflow = Exponent >> 31;
+-  uint32_t Overflow = ((RawExponent - 159) >> 31) ^ 1;
+-  uint32_t Valid = (Sign ^ 1) & (Underflow ^ 1) & (Overflow ^ 1);
+-  uint32_t Saturate = (Sign ^ 1) & Overflow;
+-  uint32_t Significand = (Bits.Bits & SignificandMask) | HiddenBit;
+-  uint32_t ShiftLeft = ((Exponent - 23) >> 31) ^ 1;
+-  uint32_t ShiftMask = 0 - ShiftLeft;
+-  uint32_t RightShift = (23 - Exponent) & 31;
+-  uint32_t LeftShift = (Exponent - 23) & 31;
+-  uint32_t RightMagnitude = Significand >> RightShift;
+-  uint32_t LeftMagnitude = Significand << LeftShift;
+-  uint32_t Magnitude = (RightMagnitude & ~ShiftMask) |
+-                       (LeftMagnitude & ShiftMask);
+-  uint32_t ValidMask = 0 - Valid;
+-  uint32_t SaturateMask = 0 - Saturate;
+-  return (Magnitude & ValidMask) | (UINT32_MAX & SaturateMask);
+-}
+-
+-static uint32_t uint64_to_float32_bits(uint64_t Magnitude, uint32_t Sign) {
+-  if (!Magnitude)
+-    return 0;
+-
+-  int Exponent = 23;
+-  uint64_t Probe = Magnitude;
+-  while (Probe >= UINT64_C(0x01000000)) {
+-    Probe >>= 1;
+-    ++Exponent;
+-  }
+-  while (Probe < UINT64_C(0x00800000)) {
+-    Probe <<= 1;
+-    --Exponent;
+-  }
+-
+-  uint64_t Significand;
+-  if (Exponent > 23) {
+-    unsigned Shift = Exponent - 23;
+-    Significand = Magnitude >> Shift;
+-    uint64_t Discarded = Magnitude & ((UINT64_C(1) << Shift) - 1);
+-    uint64_t Halfway = UINT64_C(1) << (Shift - 1);
+-    if (Discarded > Halfway ||
+-        (Discarded == Halfway && (Significand & 1)))
+-      ++Significand;
+-  } else {
+-    Significand = Magnitude << (23 - Exponent);
+-  }
+-
+-  if (Significand == UINT64_C(0x01000000)) {
+-    Significand >>= 1;
+-    ++Exponent;
+-  }
+-
+-  return (Sign << 31) | ((uint32_t)(Exponent + 127) << 23) |
+-         ((uint32_t)Significand & UINT32_C(0x007fffff));
+-}
+-
+-float __floatsisf(int32_t Value) {
+-  uint32_t Bits = (uint32_t)Value;
+-  uint32_t Sign = Bits >> 31;
+-  uint32_t SignMask = 0 - Sign;
+-  uint32_t Magnitude = (Bits ^ SignMask) + Sign;
+-  Float32Bits Result = {.Bits = uint64_to_float32_bits(Magnitude, Sign)};
+-  return Result.Float;
+-}
+-
+-float __floatunsisf(uint32_t Value) {
+-  Float32Bits Result = {.Bits = uint64_to_float32_bits(Value, 0)};
+-  return Result.Float;
+-}
+-
+-int64_t __fixsfdi(float Value) {
+-  const uint64_t SignificandMask = UINT64_C(0x007fffff);
+-  const uint64_t HiddenBit = UINT64_C(0x00800000);
+-  Float32Bits Bits = {.Float = Value};
+-  uint32_t Sign = Bits.Bits >> 31;
+-  uint64_t SignMask = 0 - (uint64_t)Sign;
+-  uint32_t RawExponent = (Bits.Bits >> 23) & 0xff;
+-  uint32_t Exponent = RawExponent - 127;
+-  uint32_t Underflow = Exponent >> 31;
+-  uint32_t Overflow = ((RawExponent - 190) >> 31) ^ 1;
+-  uint32_t Valid = (Underflow ^ 1) & (Overflow ^ 1);
+-  uint64_t Significand = (Bits.Bits & SignificandMask) | HiddenBit;
+-  uint32_t ShiftLeft = ((Exponent - 23) >> 31) ^ 1;
+-  uint64_t ShiftMask = 0 - (uint64_t)ShiftLeft;
+-  uint32_t RightShift = (23 - Exponent) & 63;
+-  uint32_t LeftShift = (Exponent - 23) & 63;
+-  uint64_t RightMagnitude = Significand >> RightShift;
+-  uint64_t LeftMagnitude = Significand << LeftShift;
+-  uint64_t Magnitude = (RightMagnitude & ~ShiftMask) |
+-                       (LeftMagnitude & ShiftMask);
+-  uint64_t SignedMagnitude = (Magnitude ^ SignMask) + Sign;
+-  uint64_t Saturated = UINT64_C(0x7fffffffffffffff) ^ SignMask;
+-  uint64_t ValidMask = 0 - (uint64_t)Valid;
+-  uint64_t OverflowMask = 0 - (uint64_t)Overflow;
+-  return (int64_t)((SignedMagnitude & ValidMask) |
+-                   (Saturated & OverflowMask));
+-}
+-
+-uint64_t __fixunssfdi(float Value) {
+-  const uint64_t SignificandMask = UINT64_C(0x007fffff);
+-  const uint64_t HiddenBit = UINT64_C(0x00800000);
+-  Float32Bits Bits = {.Float = Value};
+-  uint32_t Sign = Bits.Bits >> 31;
+-  uint32_t RawExponent = (Bits.Bits >> 23) & 0xff;
+-  uint32_t Exponent = RawExponent - 127;
+-  uint32_t Underflow = Exponent >> 31;
+-  uint32_t Overflow = ((RawExponent - 191) >> 31) ^ 1;
+-  uint32_t Valid = (Sign ^ 1) & (Underflow ^ 1) & (Overflow ^ 1);
+-  uint32_t Saturate = (Sign ^ 1) & Overflow;
+-  uint64_t Significand = (Bits.Bits & SignificandMask) | HiddenBit;
+-  uint32_t ShiftLeft = ((Exponent - 23) >> 31) ^ 1;
+-  uint64_t ShiftMask = 0 - (uint64_t)ShiftLeft;
+-  uint32_t RightShift = (23 - Exponent) & 63;
+-  uint32_t LeftShift = (Exponent - 23) & 63;
+-  uint64_t RightMagnitude = Significand >> RightShift;
+-  uint64_t LeftMagnitude = Significand << LeftShift;
+-  uint64_t Magnitude = (RightMagnitude & ~ShiftMask) |
+-                       (LeftMagnitude & ShiftMask);
+-  uint64_t ValidMask = 0 - (uint64_t)Valid;
+-  uint64_t SaturateMask = 0 - (uint64_t)Saturate;
+-  return (Magnitude & ValidMask) | (UINT64_MAX & SaturateMask);
+-}
+-
+-float __floatdisf(int64_t Value) {
+-  uint64_t Bits = (uint64_t)Value;
+-  uint32_t Sign = Bits >> 63;
+-  uint64_t SignMask = 0 - (uint64_t)Sign;
+-  uint64_t Magnitude = (Bits ^ SignMask) + Sign;
+-  Float32Bits Result = {.Bits = uint64_to_float32_bits(Magnitude, Sign)};
+-  return Result.Float;
+-}
+-
+-float __floatundisf(uint64_t Value) {
+-  Float32Bits Result = {.Bits = uint64_to_float32_bits(Value, 0)};
+-  return Result.Float;
+-}
+-
+-static uint32_t shift_right_jam32(uint32_t Value, unsigned Count) {
+-  if (!Count)
+-    return Value;
+-  if (Count < 32)
+-    return (Value >> Count) | ((Value << (32 - Count)) != 0);
+-  return Value != 0;
+-}
+-
+-float __addsf3(float LHS, float RHS) {
+-  const uint32_t SignMask = UINT32_C(0x80000000);
+-  const uint32_t ExponentMask = UINT32_C(0x7f800000);
+-  const uint32_t FractionMask = UINT32_C(0x007fffff);
+-  const uint32_t HiddenBit = UINT32_C(0x00800000);
+-  const uint32_t QuietBit = UINT32_C(0x00400000);
+-  Float32Bits A = {.Float = LHS};
+-  Float32Bits B = {.Float = RHS};
+-  uint32_t AAbs = A.Bits & ~SignMask;
+-  uint32_t BAbs = B.Bits & ~SignMask;
+-
+-  if ((AAbs & ExponentMask) == ExponentMask && (AAbs & FractionMask)) {
+-    A.Bits |= QuietBit;
+-    return A.Float;
+-  }
+-  if ((BAbs & ExponentMask) == ExponentMask && (BAbs & FractionMask)) {
+-    B.Bits |= QuietBit;
+-    return B.Float;
+-  }
+-  if (AAbs == ExponentMask || BAbs == ExponentMask) {
+-    if (AAbs == ExponentMask && BAbs == ExponentMask &&
+-        ((A.Bits ^ B.Bits) & SignMask)) {
+-      Float32Bits NaN = {.Bits = UINT32_C(0x7fc00000)};
+-      return NaN.Float;
+-    }
+-    return AAbs == ExponentMask ? A.Float : B.Float;
+-  }
+-  if (!AAbs)
+-    return !BAbs ? (Float32Bits){.Bits = A.Bits & B.Bits}.Float : B.Float;
+-  if (!BAbs)
+-    return A.Float;
+-
+-  if (BAbs > AAbs) {
+-    Float32Bits Temp = A;
+-    A = B;
+-    B = Temp;
+-  }
+-
+-  int AExponent = (int)((A.Bits & ExponentMask) >> 23);
+-  int BExponent = (int)((B.Bits & ExponentMask) >> 23);
+-  uint32_t ASignificand = A.Bits & FractionMask;
+-  uint32_t BSignificand = B.Bits & FractionMask;
+-  if (!AExponent && ASignificand) {
+-    AExponent = 1;
+-    while (!(ASignificand & HiddenBit)) {
+-      ASignificand <<= 1;
+-      --AExponent;
+-    }
+-  }
+-  if (!BExponent && BSignificand) {
+-    BExponent = 1;
+-    while (!(BSignificand & HiddenBit)) {
+-      BSignificand <<= 1;
+-      --BExponent;
+-    }
+-  }
+-
+-  uint32_t ResultSign = A.Bits & SignMask;
+-  int Subtract = (A.Bits ^ B.Bits) & SignMask;
+-  ASignificand = (ASignificand | HiddenBit) << 3;
+-  BSignificand = (BSignificand | HiddenBit) << 3;
+-  BSignificand = shift_right_jam32(BSignificand,
+-                                   (unsigned)(AExponent - BExponent));
+-
+-  if (Subtract) {
+-    ASignificand -= BSignificand;
+-    if (!ASignificand) {
+-      Float32Bits Zero = {.Bits = 0};
+-      return Zero.Float;
+-    }
+-    while (ASignificand < (HiddenBit << 3)) {
+-      ASignificand <<= 1;
+-      --AExponent;
+-    }
+-  } else {
+-    ASignificand += BSignificand;
+-    if (ASignificand & (HiddenBit << 4)) {
+-      ASignificand = shift_right_jam32(ASignificand, 1);
+-      ++AExponent;
+-    }
+-  }
+-
+-  if (AExponent >= 255) {
+-    Float32Bits Infinity = {.Bits = ExponentMask | ResultSign};
+-    return Infinity.Float;
+-  }
+-  if (AExponent <= 0) {
+-    ASignificand = shift_right_jam32(ASignificand,
+-                                     (unsigned)(1 - AExponent));
+-    AExponent = 0;
+-  }
+-
+-  uint32_t RoundGuardSticky = ASignificand & 7;
+-  Float32Bits Result = {
+-      .Bits = ResultSign | ((uint32_t)AExponent << 23) |
+-              ((ASignificand >> 3) & FractionMask)};
+-  if (RoundGuardSticky > 4 ||
+-      (RoundGuardSticky == 4 && (Result.Bits & 1)))
+-    ++Result.Bits;
+-  return Result.Float;
+-}
+-
+-float __subsf3(float LHS, float RHS) {
+-  Float32Bits Operand = {.Float = RHS};
+-  Operand.Bits ^= UINT32_C(0x80000000);
+-  return __addsf3(LHS, Operand.Float);
+-}
+-
+-static uint64_t round_shift_right_even64(uint64_t Value, unsigned Count) {
+-  if (!Count)
+-    return Value;
+-  if (Count >= 64)
+-    return 0;
+-  uint64_t Quotient = Value >> Count;
+-  uint64_t Remainder = Value - (Quotient << Count);
+-  uint64_t Halfway = UINT64_C(1) << (Count - 1);
+-  return Quotient +
+-         (Remainder > Halfway ||
+-          (Remainder == Halfway && (Quotient & 1)));
+-}
+-
+-float __mulsf3(float LHS, float RHS) {
+-  const uint32_t SignMask = UINT32_C(0x80000000);
+-  const uint32_t ExponentMask = UINT32_C(0x7f800000);
+-  const uint32_t FractionMask = UINT32_C(0x007fffff);
+-  const uint32_t HiddenBit = UINT32_C(0x00800000);
+-  const uint32_t QuietBit = UINT32_C(0x00400000);
+-  Float32Bits A = {.Float = LHS};
+-  Float32Bits B = {.Float = RHS};
+-  uint32_t AAbs = A.Bits & ~SignMask;
+-  uint32_t BAbs = B.Bits & ~SignMask;
+-  uint32_t ResultSign = (A.Bits ^ B.Bits) & SignMask;
+-
+-  if ((AAbs & ExponentMask) == ExponentMask && (AAbs & FractionMask)) {
+-    A.Bits |= QuietBit;
+-    return A.Float;
+-  }
+-  if ((BAbs & ExponentMask) == ExponentMask && (BAbs & FractionMask)) {
+-    B.Bits |= QuietBit;
+-    return B.Float;
+-  }
+-  if (AAbs == ExponentMask || BAbs == ExponentMask) {
+-    uint32_t Other = AAbs == ExponentMask ? BAbs : AAbs;
+-    if (!Other) {
+-      Float32Bits NaN = {.Bits = UINT32_C(0x7fc00000)};
+-      return NaN.Float;
+-    }
+-    Float32Bits Infinity = {.Bits = ExponentMask | ResultSign};
+-    return Infinity.Float;
+-  }
+-  if (!AAbs || !BAbs) {
+-    Float32Bits Zero = {.Bits = ResultSign};
+-    return Zero.Float;
+-  }
+-
+-  int AExponent = (int)((A.Bits & ExponentMask) >> 23);
+-  int BExponent = (int)((B.Bits & ExponentMask) >> 23);
+-  uint32_t ASignificand = A.Bits & FractionMask;
+-  uint32_t BSignificand = B.Bits & FractionMask;
+-  if (!AExponent) {
+-    AExponent = -126;
+-    while (!(ASignificand & HiddenBit)) {
+-      ASignificand <<= 1;
+-      --AExponent;
+-    }
+-  } else {
+-    AExponent -= 127;
+-    ASignificand |= HiddenBit;
+-  }
+-  if (!BExponent) {
+-    BExponent = -126;
+-    while (!(BSignificand & HiddenBit)) {
+-      BSignificand <<= 1;
+-      --BExponent;
+-    }
+-  } else {
+-    BExponent -= 127;
+-    BSignificand |= HiddenBit;
+-  }
+-
+-  uint64_t Product = (uint64_t)ASignificand * BSignificand;
+-  int HasTopBit = (Product & (UINT64_C(1) << 47)) != 0;
+-  int ResultExponent = AExponent + BExponent + HasTopBit;
+-  if (ResultExponent > 127) {
+-    Float32Bits Infinity = {.Bits = ExponentMask | ResultSign};
+-    return Infinity.Float;
+-  }
+-
+-  uint64_t RoundedSignificand;
+-  if (ResultExponent >= -126) {
+-    RoundedSignificand = round_shift_right_even64(Product,
+-                                                 HasTopBit ? 24 : 23);
+-    if (RoundedSignificand == (UINT64_C(1) << 24)) {
+-      RoundedSignificand >>= 1;
+-      ++ResultExponent;
+-    }
+-    if (ResultExponent > 127) {
+-      Float32Bits Infinity = {.Bits = ExponentMask | ResultSign};
+-      return Infinity.Float;
+-    }
+-    Float32Bits Result = {
+-        .Bits = ResultSign | ((uint32_t)(ResultExponent + 127) << 23) |
+-                ((uint32_t)RoundedSignificand & FractionMask)};
+-    return Result.Float;
+-  }
+-
+-  int SubnormalShift = -(AExponent + BExponent + 103);
+-  if (SubnormalShift >= 49)
+-    RoundedSignificand = 0;
+-  else
+-    RoundedSignificand =
+-        round_shift_right_even64(Product, (unsigned)SubnormalShift);
+-  Float32Bits Result = {.Bits = ResultSign | (uint32_t)RoundedSignificand};
+-  return Result.Float;
+-}
+-
+-float __divsf3(float LHS, float RHS) {
+-  const uint32_t SignMask = UINT32_C(0x80000000);
+-  const uint32_t ExponentMask = UINT32_C(0x7f800000);
+-  const uint32_t FractionMask = UINT32_C(0x007fffff);
+-  const uint32_t HiddenBit = UINT32_C(0x00800000);
+-  const uint32_t QuietBit = UINT32_C(0x00400000);
+-  Float32Bits A = {.Float = LHS};
+-  Float32Bits B = {.Float = RHS};
+-  uint32_t AAbs = A.Bits & ~SignMask;
+-  uint32_t BAbs = B.Bits & ~SignMask;
+-  uint32_t ResultSign = (A.Bits ^ B.Bits) & SignMask;
+-
+-  if ((AAbs & ExponentMask) == ExponentMask && (AAbs & FractionMask)) {
+-    A.Bits |= QuietBit;
+-    return A.Float;
+-  }
+-  if ((BAbs & ExponentMask) == ExponentMask && (BAbs & FractionMask)) {
+-    B.Bits |= QuietBit;
+-    return B.Float;
+-  }
+-  if (AAbs == ExponentMask || BAbs == ExponentMask) {
+-    if (AAbs == ExponentMask && BAbs == ExponentMask) {
+-      Float32Bits NaN = {.Bits = UINT32_C(0x7fc00000)};
+-      return NaN.Float;
+-    }
+-    if (BAbs == ExponentMask) {
+-      Float32Bits Zero = {.Bits = ResultSign};
+-      return Zero.Float;
+-    }
+-    Float32Bits Infinity = {.Bits = ExponentMask | ResultSign};
+-    return Infinity.Float;
+-  }
+-  if (!BAbs) {
+-    if (!AAbs) {
+-      Float32Bits NaN = {.Bits = UINT32_C(0x7fc00000)};
+-      return NaN.Float;
+-    }
+-    Float32Bits Infinity = {.Bits = ExponentMask | ResultSign};
+-    return Infinity.Float;
+-  }
+-  if (!AAbs) {
+-    Float32Bits Zero = {.Bits = ResultSign};
+-    return Zero.Float;
+-  }
+-
+-  int AExponent = (int)((A.Bits & ExponentMask) >> 23);
+-  int BExponent = (int)((B.Bits & ExponentMask) >> 23);
+-  uint32_t ASignificand = A.Bits & FractionMask;
+-  uint32_t BSignificand = B.Bits & FractionMask;
+-  if (!AExponent) {
+-    AExponent = -126;
+-    while (!(ASignificand & HiddenBit)) {
+-      ASignificand <<= 1;
+-      --AExponent;
+-    }
+-  } else {
+-    AExponent -= 127;
+-    ASignificand |= HiddenBit;
+-  }
+-  if (!BExponent) {
+-    BExponent = -126;
+-    while (!(BSignificand & HiddenBit)) {
+-      BSignificand <<= 1;
+-      --BExponent;
+-    }
+-  } else {
+-    BExponent -= 127;
+-    BSignificand |= HiddenBit;
+-  }
+-
+-  int ResultExponent = AExponent - BExponent;
+-  if (ASignificand < BSignificand) {
+-    ASignificand <<= 1;
+-    --ResultExponent;
+-  }
+-  uint32_t Remainder = ASignificand;
+-  uint32_t ExtendedSignificand = 0;
+-  for (unsigned I = 0; I != 27; ++I) {
+-    ExtendedSignificand <<= 1;
+-    if (Remainder >= BSignificand) {
+-      Remainder -= BSignificand;
+-      ExtendedSignificand |= 1;
+-    }
+-    Remainder <<= 1;
+-  }
+-  if (Remainder)
+-    ExtendedSignificand |= 1;
+-
+-  if (ResultExponent > 127) {
+-    Float32Bits Infinity = {.Bits = ExponentMask | ResultSign};
+-    return Infinity.Float;
+-  }
+-  if (ResultExponent < -126)
+-    ExtendedSignificand =
+-        shift_right_jam32(ExtendedSignificand,
+-                          (unsigned)(-126 - ResultExponent));
+-
+-  uint32_t RoundGuardSticky = ExtendedSignificand & 7;
+-  uint32_t RoundedSignificand = ExtendedSignificand >> 3;
+-  if (RoundGuardSticky > 4 ||
+-      (RoundGuardSticky == 4 && (RoundedSignificand & 1)))
+-    ++RoundedSignificand;
+-
+-  uint32_t ResultExponentField;
+-  if (ResultExponent < -126) {
+-    if (RoundedSignificand >= HiddenBit) {
+-      ResultExponentField = 1;
+-      RoundedSignificand = 0;
+-    } else {
+-      ResultExponentField = 0;
+-    }
+-  } else {
+-    if (RoundedSignificand == (HiddenBit << 1)) {
+-      RoundedSignificand >>= 1;
+-      ++ResultExponent;
+-    }
+-    if (ResultExponent > 127) {
+-      Float32Bits Infinity = {.Bits = ExponentMask | ResultSign};
+-      return Infinity.Float;
+-    }
+-    ResultExponentField = (uint32_t)(ResultExponent + 127);
+-  }
+-
+-  Float32Bits Result = {.Bits = ResultSign | (ResultExponentField << 23) |
+-                                (RoundedSignificand & FractionMask)};
+-  return Result.Float;
+-}
+-
+-/* The MCS-51 backend has no native 64-bit multiply. Multiply bytes and carry
+- * row by row so signed and unsigned callers share modulo-2^64 semantics. */
+ #ifdef __mcs51__
+ /* Variable 32-bit shifts take the value in IP0:IP1 (direct addresses 48-51,
+    48 the low byte) and the count in IP2 (52, 53), and return the result in
+@@ -1685,7 +1119,7 @@ __modqi3:
+ .size __modqi3, .-__modqi3
+ 
+ ; uint16_t __udivhi3(uint16_t, uint16_t). Leaves the remainder in R1 and B.
+-.section .text.__udivhi3,"ax",@progbits
++.section .text.__mcs51_udivhi3,"ax",@progbits
+ .globl __udivhi3
+ .type __udivhi3,@function
+ __udivhi3:
+@@ -1727,7 +1161,7 @@ __udivhi3:
+   ret
+ .size __udivhi3, .-__udivhi3
+ 
+-.section .text.__umodhi3,"ax",@progbits
++.section .text.__mcs51_umodhi3,"ax",@progbits
+ .globl __umodhi3
+ .type __umodhi3,@function
+ __umodhi3:
+@@ -1819,7 +1253,7 @@ __mulsi3:
+ 
+ ; uint32_t __udivsi3(uint32_t, uint32_t). Leaves the remainder in R1, B, DPL and
+ ; DPH.
+-.section .text.__udivsi3,"ax",@progbits
++.section .text.__mcs51_udivsi3,"ax",@progbits
+ .globl __udivsi3
+ .type __udivsi3,@function
+ __udivsi3:
+@@ -1885,7 +1319,22 @@ __udivsi3:
+   ret
+ .size __udivsi3, .-__udivsi3
+ 
+-.section .text.__umodsi3,"ax",@progbits
++.section .text.__mcs51_negate,"ax",@progbits
++; Negates the 4 bytes, or R1 bytes, at R0, which ends after them.
++.Lnegate_long_at_r0:
++  mov r1, #4
++.Lnegate_bytes:
++  setb c
++.Lnegate_byte:
++  mov a, @r0
++  cpl a
++  addc a, #0
++  mov @r0, a
++  inc r0
++  djnz r1, .Lnegate_byte
++  ret
++
++.section .text.__mcs51_umodsi3,"ax",@progbits
+ .globl __umodsi3
+ .type __umodsi3,@function
+ __umodsi3:
+@@ -1911,16 +1360,7 @@ __divsi3:
+   jnb 231, .Lpositive_long
+ .Lnegate_long:
+   mov r0, #48
+-.Lnegate_long_at_r0:
+-  mov r1, #4
+-  setb c
+-.Lnegate_long_byte:
+-  mov a, @r0
+-  cpl a
+-  addc a, #0
+-  mov @r0, a
+-  inc r0
+-  djnz r1, .Lnegate_long_byte
++  ljmp .Lnegate_long_at_r0
+ .Lpositive_long:
+   ret
+ .Labs_longs:
+@@ -2260,6 +1700,844 @@ __mcs51_sar16:
+   djnz r1, .Lwide_shift_right_byte
+   sjmp .Lwide_shift_check
+ .size __mcs51_sar16, .-__mcs51_sar16
++
++; float: 48 to 51 hold the first operand and the result, 52 to 55 the second one.
++;
++; Between unpacking and packing, a value is a significand S of 32 bits and an
++; exponent e, for S * 2^(e - 158): the 24 bits of the format and 8 bits below
++; them, the lowest of which also stands for everything that was shifted out. DPTR
++; holds e as a signed number, F0 the sign of the result.
++.section .text.__mcs51_unpack,"ax",@progbits
++; F0 = the sign of a product or quotient; then as below.
++.Lunpack_signed:
++  mov a, 51
++  xrl a, 55
++  rlc a
++  mov 213, c
++; Unpacks both operands. DPL and A = the exponents. B = what they are, the first
++; operand in the high half: bit 0 zero, bit 1 infinite, bit 2 no number.
++.Lunpack_both:
++  mov 240, #0
++  mov r0, #48
++  lcall .Lunpack
++  mov 130, a
++  mov a, 240
++  swap a
++  mov 240, a
++  mov r0, #52
++; Unpacks the operand at R0 and leaves the address of its high byte there. A and
++; R1 = its exponent, 1 for zero and subnormal numbers.
++.Lunpack:
++  clr a
++  xch a, @r0
++  inc r0
++  xch a, @r0
++  inc r0
++  xch a, @r0
++  inc r0
++  xch a, @r0
++  mov r1, a
++  mov a, @r0
++  rlc a
++  mov a, r1
++  rlc a
++  mov r1, a
++  add a, #255
++  mov a, @r0
++  mov 231, c
++  mov @r0, a
++  clr 231
++  dec r0
++  orl a, @r0
++  dec r0
++  orl a, @r0
++  inc r0
++  inc r0
++  cjne r1, #0, .Lunpack_normal
++  inc r1
++  jnz .Lunpack_done
++  setb 240
++.Lunpack_normal:
++  cjne r1, #255, .Lunpack_done
++  jnz .Lunpack_no_number
++  setb 241
++  sjmp .Lunpack_done
++.Lunpack_no_number:
++  setb 242
++.Lunpack_done:
++  mov a, r1
++  ret
++; DPTR += A.
++.Lexponent_add:
++  add a, 130
++  mov 130, a
++  clr a
++  addc a, 131
++  mov 131, a
++  ret
++
++.section .text.__mcs51_pack,"ax",@progbits
++; Shifts the nonzero significand whose high byte is at R0 left until its top bit
++; is set.
++.Lnormalize:
++  mov a, @r0
++  jb 231, .Lnormalize_done
++  dec r0
++  dec r0
++  dec r0
++  mov r1, #4
++  clr c
++.Lnormalize_byte:
++  mov a, @r0
++  rlc a
++  mov @r0, a
++  inc r0
++  djnz r1, .Lnormalize_byte
++  dec r0
++  mov a, 130
++  jnz .Lnormalize_low
++  dec 131
++.Lnormalize_low:
++  dec 130
++  sjmp .Lnormalize
++; Shifts the significand whose high byte is at R0 right by one; the second entry
++; shifts the carry in.
++.Lshift_right:
++  clr c
++.Lshift_right_carry:
++  mov r1, #4
++.Lshift_right_byte:
++  mov a, @r0
++  rrc a
++  mov @r0, a
++  dec r0
++  djnz r1, .Lshift_right_byte
++  jnc .Lnormalize_done
++  inc r0
++  mov a, @r0
++  orl a, #1
++  mov @r0, a
++.Lnormalize_done:
++  ret
++; A = 0 if the significand at 48 is.
++.Ltest_zero:
++  mov a, 48
++  orl a, 49
++  orl a, 50
++  orl a, 51
++  ret
++; Packs the significand at 48 with DPTR and F0, rounded to nearest, ties to even.
++.Lpack:
++  lcall .Ltest_zero
++  jz .Lpack_sign
++  mov r0, #51
++  lcall .Lnormalize
++  sjmp .Lpack_subnormal
++.Lpack_shift:
++  mov r0, #51
++  lcall .Lshift_right
++  inc dptr
++.Lpack_subnormal:
++  mov a, 131
++  jb 231, .Lpack_shift
++  orl a, 130
++  jz .Lpack_shift
++  mov a, 130
++  add a, #1
++  clr a
++  addc a, 131
++  jnz .Linfinity
++; The leading one of the significand adds the last one to e - 1, and a carry of
++; the rounding can go through to the exponent as well.
++  mov a, 130
++  dec a
++  clr c
++  rrc a
++  xch a, 51
++  jnc .Lpack_even
++  add a, #128
++  jnc .Lpack_even
++  inc 51
++.Lpack_even:
++  mov 240, a
++  mov a, 49
++  rrc a
++  mov a, 48
++  addc a, #127
++  clr a
++  addc a, 49
++  mov 48, a
++  clr a
++  addc a, 50
++  mov 49, a
++  clr a
++  addc a, 240
++  mov 50, a
++  clr a
++  addc a, 51
++  mov 51, a
++.Lpack_sign:
++  mov a, 51
++  mov c, 213
++  mov 231, c
++  mov 51, a
++  ret
++.Lnan:
++  clr 213
++  mov 50, #192
++  sjmp .Linfinity_high
++.Linfinity:
++  mov 50, #128
++.Linfinity_high:
++  mov 51, #127
++  sjmp .Lzero_low
++.Lzero:
++  clr a
++  mov 51, a
++  mov 50, a
++.Lzero_low:
++  clr a
++  mov 49, a
++  mov 48, a
++  sjmp .Lpack_sign
++
++.section .text.__addsf3,"ax",@progbits
++.globl __subsf3
++.type __subsf3,@function
++__subsf3:
++  xrl 55, #128
++.size __subsf3, .-__subsf3
++.globl __addsf3
++.type __addsf3,@function
++__addsf3:
++  mov a, 55
++  clr 231
++  mov 240, a
++  clr c
++  mov a, 48
++  subb a, 52
++  mov a, 49
++  subb a, 53
++  mov a, 50
++  subb a, 54
++  mov a, 51
++  anl a, #127
++  subb a, 240
++  jnc .Ladd_ordered
++  mov r0, #48
++  mov r1, #52
++.Ladd_swap:
++  mov a, @r0
++  xch a, @r1
++  mov @r0, a
++  inc r0
++  inc r1
++  cjne r0, #52, .Ladd_swap
++; The first operand is the larger one, and no number if any of them is none. DPH
++; tells whether the signs differ.
++.Ladd_ordered:
++  mov a, 51
++  mov c, 231
++  mov 213, c
++  xrl a, 55
++  mov 131, a
++  lcall .Lunpack_both
++  jb 246, .Ladd_nan
++  jnb 245, .Ladd_finite
++  jnb 241, .Ladd_infinity
++  mov a, 131
++  jnb 231, .Ladd_infinity
++.Ladd_nan:
++  ljmp .Lnan
++.Ladd_infinity:
++  ljmp .Linfinity
++.Ladd_finite:
++  cpl a
++  inc a
++  add a, 130
++  jz .Ladd_aligned
++  cjne a, #32, .Ladd_distance
++.Ladd_distance:
++  jc .Ladd_near
++  mov a, #32
++.Ladd_near:
++  mov 240, a
++.Ladd_align:
++  mov r0, #55
++  lcall .Lshift_right
++  djnz 240, .Ladd_align
++.Ladd_aligned:
++  mov r0, #48
++  mov r1, #52
++  mov 240, #4
++  clr c
++  mov a, 131
++  mov 131, #0
++  jb 231, .Ladd_subtract
++.Ladd_byte:
++  mov a, @r0
++  addc a, @r1
++  mov @r0, a
++  inc r0
++  inc r1
++  djnz 240, .Ladd_byte
++  jnc .Ladd_pack
++  dec r0
++  lcall .Lshift_right_carry
++  inc dptr
++.Ladd_pack:
++  ljmp .Lpack
++.Ladd_subtract:
++  mov a, @r0
++  subb a, @r1
++  mov @r0, a
++  inc r0
++  inc r1
++  djnz 240, .Ladd_subtract
++  lcall .Ltest_zero
++  jnz .Ladd_pack
++  clr 213
++  sjmp .Ladd_pack
++.size __addsf3, .-__addsf3
++
++.section .text.__mulsf3,"ax",@progbits
++.globl __mulsf3
++.type __mulsf3,@function
++__mulsf3:
++  lcall .Lunpack_signed
++  mov 131, #255
++  lcall .Lexponent_add
++  mov a, 240
++  anl a, #0x44
++  jnz .Lmul_nan
++  jb 245, .Lmul_infinite_lhs
++  jb 241, .Lmul_infinite_rhs
++  mov a, 240
++  jz .Lmul_finite
++  ljmp .Lzero
++.Lmul_infinite_lhs:
++  jb 240, .Lmul_nan
++  sjmp .Lmul_infinity
++.Lmul_infinite_rhs:
++  jb 244, .Lmul_nan
++.Lmul_infinity:
++  ljmp .Linfinity
++.Lmul_nan:
++  ljmp .Lnan
++.Lmul_finite:
++  mov a, #130
++  lcall .Lexponent_add
++  mov r0, #51
++  lcall .Lnormalize
++  mov r0, #55
++  lcall .Lnormalize
++  push 130
++  push 131
++  push 55
++  push 54
++  push 53
++; The product of 49 to 51 and the 3 bytes on the stack goes to 49 to 54. A row is
++; the product with one byte of the first factor, which it replaces; 55 is the
++; address of that byte, from 51 down.
++  clr a
++  mov 53, a
++  mov 54, a
++  mov 55, #51
++.Lmul_row:
++  mov r0, 55
++  mov 130, @r0
++  clr a
++  mov @r0, a
++  mov 131, a
++  mov r1, 129
++.Lmul_byte:
++  mov a, @r1
++  mov 240, 130
++  mul ab
++  add a, @r0
++  xch a, 240
++  addc a, #0
++  xch a, 240
++  add a, 131
++  mov @r0, a
++  clr a
++  addc a, 240
++  mov 131, a
++  dec r1
++  inc r0
++  mov a, r1
++  add a, #3
++  cjne a, 129, .Lmul_byte
++  mov a, 131
++.Lmul_carry:
++  add a, @r0
++  mov @r0, a
++  inc r0
++  clr a
++  rlc a
++  jnz .Lmul_carry
++  dec 55
++  mov a, 55
++  cjne a, #48, .Lmul_row
++  pop 224
++  pop 224
++  pop 224
++  pop 131
++  pop 130
++  mov a, 49
++  orl a, 50
++  add a, #255
++  clr a
++  rlc a
++  orl a, 51
++  mov 48, a
++  mov 49, 52
++  mov 50, 53
++  mov 51, 54
++  ljmp .Lpack
++.size __mulsf3, .-__mulsf3
++
++.section .text.__mcs51_divide_bits,"ax",@progbits
++; Divides 49 to 51 by 53 to 55, whose top bit is set, and shifts R0 bits of the
++; quotient (256 for 0) into B, R1, 52 and 48. The remainder, times two, replaces
++; the dividend, its top bit is the carry, both before and after.
++.Ldivide_bits:
++  jc .Ldivide_fits
++  mov a, 49
++  subb a, 53
++  mov a, 50
++  subb a, 54
++  mov a, 51
++  subb a, 55
++  cpl c
++  jnc .Ldivide_next
++.Ldivide_fits:
++  clr c
++  mov a, 49
++  subb a, 53
++  mov 49, a
++  mov a, 50
++  subb a, 54
++  mov 50, a
++  mov a, 51
++  subb a, 55
++  mov 51, a
++  setb c
++.Ldivide_next:
++  mov a, 48
++  rlc a
++  mov 48, a
++  mov a, 52
++  rlc a
++  mov 52, a
++  mov a, r1
++  rlc a
++  mov r1, a
++  mov a, 240
++  rlc a
++  mov 240, a
++  clr c
++  mov a, 49
++  rlc a
++  mov 49, a
++  mov a, 50
++  rlc a
++  mov 50, a
++  mov a, 51
++  rlc a
++  mov 51, a
++  djnz r0, .Ldivide_bits
++  ret
++
++.section .text.__divsf3,"ax",@progbits
++.globl __divsf3
++.type __divsf3,@function
++__divsf3:
++  lcall .Lunpack_signed
++  mov a, 240
++  anl a, #0x44
++  jnz .Ldiv_nan
++  mov a, 240
++  swap a
++  anl a, 240
++  jnz .Ldiv_nan
++  jb 245, .Ldiv_infinity
++  jb 240, .Ldiv_infinity
++  mov a, 240
++  jz .Ldiv_finite
++  ljmp .Lzero
++.Ldiv_infinity:
++  ljmp .Linfinity
++.Ldiv_nan:
++  ljmp .Lnan
++; e = e1 - e2 + 127 = e1 + ~e2 + 128.
++.Ldiv_finite:
++  push 130
++  mov 130, r1
++  mov 131, #0
++  mov r0, #55
++  lcall .Lnormalize
++  xrl 130, #255
++  xrl 131, #255
++  pop 224
++  lcall .Lexponent_add
++  mov a, #128
++  lcall .Lexponent_add
++  mov r0, #51
++  lcall .Lnormalize
++  mov r0, #32
++  clr c
++  lcall .Ldivide_bits
++  clr a
++  rlc a
++  orl a, 49
++  orl a, 50
++  orl a, 51
++  add a, #255
++  clr a
++  rlc a
++  orl 48, a
++  mov 49, 52
++  mov 50, r1
++  mov 51, 240
++  ljmp .Lpack
++.size __divsf3, .-__divsf3
++
++.section .text.fmodf,"ax",@progbits
++.globl fmodf
++.type fmodf,@function
++fmodf:
++  mov a, 51
++  mov c, 231
++  mov 213, c
++  lcall .Lunpack_both
++  mov 131, #0
++  mov a, 240
++  anl a, #0x65
++  jz .Lfmod_number
++  ljmp .Lnan
++.Lfmod_number:
++  jb 241, .Lfmod_pack
++  push 130
++  mov 130, r1
++  mov r0, #55
++  lcall .Lnormalize
++  pop 224
++  clr c
++  subb a, 130
++  mov r0, a
++  clr a
++  subb a, 131
++  jnb 231, .Lfmod_divide
++; The first operand is the smaller one and stays.
++  mov a, r0
++  add a, 130
++  mov 130, a
++  mov 131, #0
++  sjmp .Lfmod_pack
++.Lfmod_divide:
++  inc r0
++  clr c
++  jz .Lfmod_last
++  mov a, r0
++  push 224
++  mov r0, #0
++  lcall .Ldivide_bits
++  pop 224
++  mov r0, a
++.Lfmod_last:
++  lcall .Ldivide_bits
++  mov 48, #0
++  mov r0, #51
++  lcall .Lshift_right_carry
++.Lfmod_pack:
++  ljmp .Lpack
++.size fmodf, .-fmodf
++
++; int __ltsf2(float, float) and so on: the result relates to 0 like the operands
++; to each other; without an order it is 1, or -1 for __gesf2 and __gtsf2.
++.section .text.__cmpsf2,"ax",@progbits
++.globl __gesf2
++.type __gesf2,@function
++__gesf2:
++.globl __gtsf2
++.type __gtsf2,@function
++__gtsf2:
++  mov 240, #255
++  sjmp .Lcompare
++.globl __eqsf2
++.type __eqsf2,@function
++__eqsf2:
++.globl __nesf2
++.type __nesf2,@function
++__nesf2:
++.globl __ltsf2
++.type __ltsf2,@function
++__ltsf2:
++.globl __lesf2
++.type __lesf2,@function
++__lesf2:
++  mov 240, #1
++.Lcompare:
++  lcall .Lunordered
++  jb 231, .Lcompare_unordered
++  lcall .Lkey
++  mov r0, #51
++  lcall .Lkey
++  clr c
++  mov a, 48
++  subb a, 52
++  mov 48, a
++  mov a, 49
++  subb a, 53
++  orl 48, a
++  mov a, 50
++  subb a, 54
++  orl 48, a
++  mov a, 51
++  subb a, 55
++  orl a, 48
++  jz .Lcompare_result
++  subb a, 224
++  orl a, #1
++.Lcompare_result:
++  mov 48, a
++  rlc a
++  subb a, 224
++  mov 49, a
++  ret
++.Lcompare_unordered:
++  mov a, 240
++  sjmp .Lcompare_result
++; Turns the number whose high byte is at R0 into an unsigned key with the same
++; order: -x below zero, else x + 2^31, so both zeros are 2^31.
++.Lkey:
++  mov a, @r0
++  jb 231, .Lkey_negative
++  setb 231
++  mov @r0, a
++  ret
++.Lkey_negative:
++  dec r0
++  dec r0
++  dec r0
++  ljmp .Lnegate_long_at_r0
++.size __gesf2, .-__gesf2
++
++.section .text.__mcs51_unordsf2,"ax",@progbits
++.globl __unordsf2
++.type __unordsf2,@function
++__unordsf2:
++  lcall .Lunordered
++  rl a
++  anl a, #1
++  mov 48, a
++  mov 49, #0
++  ret
++; Bit 7 of A = one of the operands is no number. Else R0 = 55.
++.Lunordered:
++  mov r0, #48
++  lcall .Lno_number
++  jb 231, .Lno_number_done
++  inc r0
++; Bit 7 of A = the operand at R0 is no number: |x| + 0x7fffff >= 2^31. Leaves the
++; address of its high byte in R0.
++.Lno_number:
++  mov a, @r0
++  add a, #255
++  inc r0
++  mov a, @r0
++  addc a, #255
++  inc r0
++  mov a, @r0
++  addc a, #127
++  inc r0
++  mov a, @r0
++  anl a, #127
++  addc a, #0
++.Lno_number_done:
++  ret
++.size __unordsf2, .-__unordsf2
++
++.section .text.__floatsisf,"ax",@progbits
++.globl __floatsisf
++.type __floatsisf,@function
++__floatsisf:
++  mov a, 51
++  mov c, 231
++  mov 213, c
++  jnc .Lfloat_long
++  mov r0, #48
++  lcall .Lnegate_long_at_r0
++  sjmp .Lfloat_long
++.globl __floatunsisf
++.type __floatunsisf,@function
++__floatunsisf:
++  clr 213
++.Lfloat_long:
++  mov dptr, #158
++  ljmp .Lpack
++.size __floatsisf, .-__floatsisf
++
++; float __floatdisf(int64_t), __floatundisf(uint64_t): the operand is
++; on the stack.
++.section .text.__mcs51_floatdisf,"ax",@progbits
++.globl __floatundisf
++.type __floatundisf,@function
++__floatundisf:
++  clr a
++  sjmp .Lfloat_wide
++.globl __floatdisf
++.type __floatdisf,@function
++__floatdisf:
++  mov a, 129
++  add a, #247
++  mov r0, a
++  mov a, @r0
++; Bit 7 of A = the sign. The magnitude goes to 48 to 55.
++.Lfloat_wide:
++  rlc a
++  mov 213, c
++  subb a, 224
++  mov 240, a
++  mov a, 129
++  dec a
++  dec a
++  mov r0, a
++  mov r1, #48
++  mov 130, #8
++  mov c, 213
++.Lfloat_wide_byte:
++  mov a, @r0
++  xrl a, 240
++  addc a, #0
++  mov @r1, a
++  dec r0
++  inc r1
++  djnz 130, .Lfloat_wide_byte
++  mov dptr, #158
++.Lfloat_wide_check:
++  mov a, 52
++  orl a, 53
++  orl a, 54
++  orl a, 55
++  jz .Lfloat_wide_pack
++  mov r0, #55
++  mov r1, #8
++  clr c
++  lcall .Lshift_right_byte
++  inc dptr
++  sjmp .Lfloat_wide_check
++.Lfloat_wide_pack:
++  ljmp .Lpack
++.size __floatdisf, .-__floatdisf
++
++; uint64_t __mcs51_fixsf(float x, uint8_t limit): x without its fraction, limited
++; to an integer type of 8, 16, 32 or 64 bits; limit is 126 + bits for a signed and
++; 127 + bits for an unsigned one. 0 for no number. The bytes above the integer
++; type mean nothing.
++.section .text.__mcs51_fixsf,"ax",@progbits
++.globl __mcs51_fixsf
++.type __mcs51_fixsf,@function
++__mcs51_fixsf:
++  mov a, 51
++  mov c, 231
++  mov 213, c
++  mov 240, #0
++  mov r0, #48
++  lcall .Lunpack
++  jb 242, .Lfix_zero
++  jnb 213, .Lfix_positive
++  mov a, r7
++  jb 224, .Lfix_zero
++.Lfix_positive:
++  mov a, r1
++  clr c
++  subb a, r7
++  jnc .Lfix_saturate
++  clr a
++  mov 52, a
++  mov 53, a
++  mov 54, a
++  mov 55, a
++  mov a, r1
++  clr c
++  subb a, #158
++  jnc .Lfix_left
++  cpl a
++  inc a
++  cjne a, #32, .Lfix_distance
++.Lfix_distance:
++  jc .Lfix_near
++  mov a, #32
++.Lfix_near:
++  mov 240, a
++.Lfix_right_bit:
++  mov r0, #51
++  mov r1, #4
++  clr c
++.Lfix_right_byte:
++  mov a, @r0
++  rrc a
++  mov @r0, a
++  dec r0
++  djnz r1, .Lfix_right_byte
++  djnz 240, .Lfix_right_bit
++  sjmp .Lfix_sign
++.Lfix_left:
++  jz .Lfix_sign
++  mov 240, a
++.Lfix_left_bit:
++  mov r0, #48
++  mov r1, #8
++  clr c
++.Lfix_left_byte:
++  mov a, @r0
++  rlc a
++  mov @r0, a
++  inc r0
++  djnz r1, .Lfix_left_byte
++  djnz 240, .Lfix_left_bit
++.Lfix_sign:
++  jnb 213, .Lfix_done
++  mov r0, #48
++  mov r1, #8
++  ljmp .Lnegate_bytes
++; The largest magnitude: 0x7f or 0xff and bytes of 0xff, or 0x80 and zeros.
++.Lfix_saturate:
++  mov c, 213
++  mov a, #255
++  addc a, #0
++  lcall .Lfix_fill
++  mov r1, a
++  mov a, r7
++  add a, #130
++  rr a
++  rr a
++  rr a
++  anl a, #31
++  add a, #47
++  mov r0, a
++  mov a, r7
++  rrc a
++  mov a, #254
++  rrc a
++  xrl a, r1
++  cpl a
++  mov @r0, a
++  ret
++.Lfix_zero:
++  clr a
++.Lfix_fill:
++  mov r0, #48
++  mov r1, #8
++.Lfix_fill_byte:
++  mov @r0, a
++  inc r0
++  djnz r1, .Lfix_fill_byte
++.Lfix_done:
++  ret
++.size __mcs51_fixsf, .-__mcs51_fixsf
+ )");
+ #endif
+ 
+diff --git a/llvm/test/CodeGen/8051/float-convert.ll b/llvm/test/CodeGen/8051/float-convert.ll
+new file mode 100644
+index 000000000..aab909e70
+--- /dev/null
++++ b/llvm/test/CodeGen/8051/float-convert.ll
+@@ -0,0 +1,77 @@
++; RUN: llc -mtriple=mcs51 -O2 -verify-machineinstrs -o - %s | FileCheck %s
++; RUN: llc -mtriple=mcs51 -O0 -verify-machineinstrs -o - %s | FileCheck %s
++
++; One routine converts f32 to every integer up to 64 bits. R7 has the limit: 126
++; plus the bits of a signed integer, 127 plus those of an unsigned one. It limits
++; the result, so the saturating conversions of Rust need nothing else.
++
++; CHECK-LABEL: to_i8:
++; CHECK: mov r7, #-122
++; CHECK: lcall __mcs51_fixsf
++define i8 @to_i8(float %x) {
++  %r = call i8 @llvm.fptosi.sat.i8.f32(float %x)
++  ret i8 %r
++}
++
++; CHECK-LABEL: to_u16:
++; CHECK: mov r7, #-113
++; CHECK: lcall __mcs51_fixsf
++; CHECK-NOT: call
++; CHECK: ret
++define i16 @to_u16(float %x) {
++  %r = call i16 @llvm.fptoui.sat.i16.f32(float %x)
++  ret i16 %r
++}
++
++; CHECK-LABEL: to_i32:
++; CHECK: mov r7, #-98
++; CHECK: lcall __mcs51_fixsf
++; CHECK-NOT: call
++; CHECK: ret
++define i32 @to_i32(float %x) {
++  %r = fptosi float %x to i32
++  ret i32 %r
++}
++
++; CHECK-LABEL: to_u64:
++; CHECK: mov r7, #-65
++; CHECK: lcall __mcs51_fixsf
++; CHECK-NOT: call
++; CHECK: ret
++define i64 @to_u64(float %x) {
++  %r = call i64 @llvm.fptoui.sat.i64.f32(float %x)
++  ret i64 %r
++}
++
++; The limits of other widths come after it.
++; CHECK-LABEL: to_i7:
++; CHECK: mov r7, #-122
++; CHECK: lcall __mcs51_fixsf
++; CHECK: #63
++define i7 @to_i7(float %x) {
++  %r = call i7 @llvm.fptosi.sat.i7.f32(float %x)
++  ret i7 %r
++}
++
++; CHECK-LABEL: to_i128:
++; CHECK-NOT: __fix
++; CHECK: ret
++define void @to_i128(float %x, ptr addrspace(4) %p) {
++  %r = fptosi float %x to i128
++  store i128 %r, ptr addrspace(4) %p
++  ret void
++}
++
++; CHECK-LABEL: from_i64:
++; CHECK: lcall __floatdisf
++define float @from_i64(i64 %x) {
++  %r = sitofp i64 %x to float
++  ret float %r
++}
++
++; CHECK-LABEL: from_i8:
++; CHECK: lcall __floatsisf
++define float @from_i8(i8 %x) {
++  %r = sitofp i8 %x to float
++  ret float %r
++}
+diff --git a/llvm/test/CodeGen/8051/float-i64-runtime.c b/llvm/test/CodeGen/8051/float-i64-runtime.c
+index 61bb53ee6..1be32af19 100644
+--- a/llvm/test/CodeGen/8051/float-i64-runtime.c
++++ b/llvm/test/CodeGen/8051/float-i64-runtime.c
+@@ -62,7 +62,7 @@ int main(void) {
+   return 0;
+ }
+ 
+-// FIX-SFDI-DAG: Name: __fixsfdi
+-// FIX-UNSFDI-DAG: Name: __fixunssfdi
++// FIX-SFDI-DAG: Name: __mcs51_fixsf
++// FIX-UNSFDI-DAG: Name: __mcs51_fixsf
+ // FLOATDISF-DAG: Name: __floatdisf
+ // FLOATUNDISF-DAG: Name: __floatundisf
+diff --git a/llvm/test/CodeGen/8051/float-runtime.c b/llvm/test/CodeGen/8051/float-runtime.c
+index 3f306ae90..0d44a9f70 100644
+--- a/llvm/test/CodeGen/8051/float-runtime.c
++++ b/llvm/test/CodeGen/8051/float-runtime.c
+@@ -71,7 +71,6 @@ int main(void) {
+ // LINK-DAG: Name: __divsf3
+ // LINK-DAG: Name: __ltsf2
+ // LINK-DAG: Name: __unordsf2
+-// LINK-DAG: Name: __fixsfsi
+-// LINK-DAG: Name: __fixunssfsi
++// LINK-DAG: Name: __mcs51_fixsf
+ // LINK-DAG: Name: __floatsisf
+ // LINK-DAG: Name: __floatunsisf
+diff --git a/llvm/test/CodeGen/8051/runtime-float-correctness.c b/llvm/test/CodeGen/8051/runtime-float-correctness.c
+deleted file mode 100644
+index f7eec9cf7..000000000
+--- a/llvm/test/CodeGen/8051/runtime-float-correctness.c
++++ /dev/null
+@@ -1,248 +0,0 @@
+-// RUN: cc -O2 -fno-builtin %s -o %t
+-// RUN: %t
+-
+-#include <stdint.h>
+-#include <stdio.h>
+-#include <limits.h>
+-
+-#include "../../../lib/Target/MCS51/mcs51-runtime.c"
+-
+-typedef union {
+-  uint32_t Bits;
+-  float Float;
+-} TestFloat32Bits;
+-
+-static int is_nan(uint32_t Bits) {
+-  return (Bits & UINT32_C(0x7f800000)) == UINT32_C(0x7f800000) &&
+-         (Bits & UINT32_C(0x007fffff));
+-}
+-
+-static int32_t expected_float_to_i32(TestFloat32Bits Value) {
+-  if (is_nan(Value.Bits))
+-    return Value.Bits >> 31 ? INT32_MIN : INT32_MAX;
+-  if (Value.Float >= 2147483648.0f)
+-    return INT32_MAX;
+-  if (Value.Float <= -2147483648.0f)
+-    return INT32_MIN;
+-  return (int32_t)(double)Value.Float;
+-}
+-
+-static uint32_t expected_float_to_u32(TestFloat32Bits Value) {
+-  uint32_t Exponent = (Value.Bits >> 23) & 0xff;
+-  if ((Value.Bits >> 31) || Exponent < 127)
+-    return 0;
+-  if (Exponent >= 159)
+-    return UINT32_MAX;
+-  return (uint32_t)(double)Value.Float;
+-}
+-
+-static int64_t expected_float_to_i64(TestFloat32Bits Value) {
+-  if (is_nan(Value.Bits))
+-    return Value.Bits >> 31 ? INT64_MIN : INT64_MAX;
+-  if ((double)Value.Float >= 9223372036854775808.0)
+-    return INT64_MAX;
+-  if ((double)Value.Float <= -9223372036854775808.0)
+-    return INT64_MIN;
+-  return (int64_t)(double)Value.Float;
+-}
+-
+-static uint64_t expected_float_to_u64(TestFloat32Bits Value) {
+-  uint32_t Exponent = (Value.Bits >> 23) & 0xff;
+-  if ((Value.Bits >> 31) || Exponent < 127)
+-    return 0;
+-  if (Exponent >= 191)
+-    return UINT64_MAX;
+-  return (uint64_t)(double)Value.Float;
+-}
+-
+-static int check(uint32_t LHSBits, uint32_t RHSBits) {
+-  TestFloat32Bits LHS = {.Bits = LHSBits};
+-  TestFloat32Bits RHS = {.Bits = RHSBits};
+-  volatile float ExpectedSum = LHS.Float + RHS.Float;
+-  volatile float ExpectedDifference = LHS.Float - RHS.Float;
+-  volatile float ExpectedProduct = LHS.Float * RHS.Float;
+-  volatile float ExpectedQuotient = LHS.Float / RHS.Float;
+-  TestFloat32Bits Sum = {.Float = __addsf3(LHS.Float, RHS.Float)};
+-  TestFloat32Bits Difference = {.Float = __subsf3(LHS.Float, RHS.Float)};
+-  TestFloat32Bits Product = {.Float = __mulsf3(LHS.Float, RHS.Float)};
+-  TestFloat32Bits Quotient = {.Float = __divsf3(LHS.Float, RHS.Float)};
+-  TestFloat32Bits SumExpected = {.Float = ExpectedSum};
+-  TestFloat32Bits DifferenceExpected = {.Float = ExpectedDifference};
+-  TestFloat32Bits ProductExpected = {.Float = ExpectedProduct};
+-  TestFloat32Bits QuotientExpected = {.Float = ExpectedQuotient};
+-  int32_t Converted = __fixsfsi(LHS.Float);
+-  int32_t ConvertedExpected = expected_float_to_i32(LHS);
+-  if (Converted != ConvertedExpected) {
+-    fprintf(stderr, "float-to-int mismatch: %08x = %d, expected %d\n",
+-            LHSBits, Converted, ConvertedExpected);
+-    return 0;
+-  }
+-  uint32_t UnsignedConverted = __fixunssfsi(LHS.Float);
+-  uint32_t UnsignedExpected = expected_float_to_u32(LHS);
+-  if (UnsignedConverted != UnsignedExpected) {
+-    fprintf(stderr, "float-to-unsigned mismatch: %08x = %u, expected %u\n",
+-            LHSBits, UnsignedConverted, UnsignedExpected);
+-    return 0;
+-  }
+-  int64_t WideConverted = __fixsfdi(LHS.Float);
+-  int64_t WideExpected = expected_float_to_i64(LHS);
+-  if (WideConverted != WideExpected) {
+-    fprintf(stderr, "float-to-i64 mismatch: %08x = %lld, expected %lld\n",
+-            LHSBits, (long long)WideConverted, (long long)WideExpected);
+-    return 0;
+-  }
+-  uint64_t WideUnsignedConverted = __fixunssfdi(LHS.Float);
+-  uint64_t WideUnsignedExpected = expected_float_to_u64(LHS);
+-  if (WideUnsignedConverted != WideUnsignedExpected) {
+-    fprintf(stderr, "float-to-u64 mismatch: %08x = %llu, expected %llu\n",
+-            LHSBits, (unsigned long long)WideUnsignedConverted,
+-            (unsigned long long)WideUnsignedExpected);
+-    return 0;
+-  }
+-
+-  if (is_nan(SumExpected.Bits) ? !is_nan(Sum.Bits)
+-                               : SumExpected.Bits != Sum.Bits) {
+-    fprintf(stderr, "add mismatch: %08x + %08x = %08x, expected %08x\n",
+-            LHSBits, RHSBits, Sum.Bits, SumExpected.Bits);
+-    return 0;
+-  }
+-  if (is_nan(QuotientExpected.Bits) ? !is_nan(Quotient.Bits)
+-                                    : QuotientExpected.Bits != Quotient.Bits) {
+-    fprintf(stderr, "div mismatch: %08x / %08x = %08x, expected %08x\n",
+-            LHSBits, RHSBits, Quotient.Bits, QuotientExpected.Bits);
+-    return 0;
+-  }
+-  if (is_nan(ProductExpected.Bits) ? !is_nan(Product.Bits)
+-                                   : ProductExpected.Bits != Product.Bits) {
+-    fprintf(stderr, "mul mismatch: %08x * %08x = %08x, expected %08x\n",
+-            LHSBits, RHSBits, Product.Bits, ProductExpected.Bits);
+-    return 0;
+-  }
+-  if (is_nan(DifferenceExpected.Bits)
+-          ? !is_nan(Difference.Bits)
+-          : DifferenceExpected.Bits != Difference.Bits) {
+-    fprintf(stderr, "sub mismatch: %08x - %08x = %08x, expected %08x\n",
+-            LHSBits, RHSBits, Difference.Bits, DifferenceExpected.Bits);
+-    return 0;
+-  }
+-  int32_t ExpectedCompare =
+-      is_nan(LHSBits) || is_nan(RHSBits)
+-          ? 1
+-          : LHS.Float < RHS.Float ? -1 : LHS.Float > RHS.Float ? 1 : 0;
+-  if (__lesf2(LHS.Float, RHS.Float) != ExpectedCompare ||
+-      __ltsf2(LHS.Float, RHS.Float) != ExpectedCompare ||
+-      __eqsf2(LHS.Float, RHS.Float) != ExpectedCompare ||
+-      __nesf2(LHS.Float, RHS.Float) != ExpectedCompare) {
+-    fprintf(stderr, "ordered compare mismatch: %08x, %08x\n", LHSBits,
+-            RHSBits);
+-    return 0;
+-  }
+-  int32_t ExpectedGreater =
+-      is_nan(LHSBits) || is_nan(RHSBits) ? -1 : ExpectedCompare;
+-  if (__gesf2(LHS.Float, RHS.Float) != ExpectedGreater ||
+-      __gtsf2(LHS.Float, RHS.Float) != ExpectedGreater) {
+-    fprintf(stderr, "greater compare mismatch: %08x, %08x\n", LHSBits,
+-            RHSBits);
+-    return 0;
+-  }
+-  if (__unordsf2(LHS.Float, RHS.Float) !=
+-      (is_nan(LHSBits) || is_nan(RHSBits))) {
+-    fprintf(stderr, "unordered compare mismatch: %08x, %08x\n", LHSBits,
+-            RHSBits);
+-    return 0;
+-  }
+-  return 1;
+-}
+-
+-static int check_integer_to_float(int32_t SignedValue, uint32_t UnsignedValue,
+-                                  int64_t WideSignedValue,
+-                                  uint64_t WideUnsignedValue) {
+-  TestFloat32Bits SignedActual = {.Float = __floatsisf(SignedValue)};
+-  TestFloat32Bits SignedExpected = {.Float = (float)SignedValue};
+-  if (SignedActual.Bits != SignedExpected.Bits) {
+-    fprintf(stderr, "signed int-to-float mismatch: %d = %08x, expected %08x\n",
+-            SignedValue, SignedActual.Bits, SignedExpected.Bits);
+-    return 0;
+-  }
+-
+-  TestFloat32Bits UnsignedActual = {.Float = __floatunsisf(UnsignedValue)};
+-  TestFloat32Bits UnsignedExpected = {.Float = (float)UnsignedValue};
+-  if (UnsignedActual.Bits != UnsignedExpected.Bits) {
+-    fprintf(stderr, "unsigned int-to-float mismatch: %u = %08x, expected %08x\n",
+-            UnsignedValue, UnsignedActual.Bits, UnsignedExpected.Bits);
+-    return 0;
+-  }
+-
+-  TestFloat32Bits WideSignedActual = {.Float = __floatdisf(WideSignedValue)};
+-  TestFloat32Bits WideSignedExpected = {.Float = (float)WideSignedValue};
+-  if (WideSignedActual.Bits != WideSignedExpected.Bits) {
+-    fprintf(stderr, "signed i64-to-float mismatch: %lld = %08x, expected %08x\n",
+-            (long long)WideSignedValue, WideSignedActual.Bits,
+-            WideSignedExpected.Bits);
+-    return 0;
+-  }
+-
+-  TestFloat32Bits WideUnsignedActual = {
+-      .Float = __floatundisf(WideUnsignedValue)};
+-  TestFloat32Bits WideUnsignedExpected = {.Float = (float)WideUnsignedValue};
+-  if (WideUnsignedActual.Bits != WideUnsignedExpected.Bits) {
+-    fprintf(stderr, "unsigned i64-to-float mismatch: %llu = %08x, expected %08x\n",
+-            (unsigned long long)WideUnsignedValue, WideUnsignedActual.Bits,
+-            WideUnsignedExpected.Bits);
+-    return 0;
+-  }
+-  return 1;
+-}
+-
+-int main(void) {
+-  static const uint32_t EdgeValues[] = {
+-      0,          UINT32_C(0x80000000), UINT32_C(0x00000001),
+-      UINT32_C(0x007fffff), UINT32_C(0x00800000), UINT32_C(0x3f800000),
+-      UINT32_C(0xbf800000), UINT32_C(0x7f7fffff), UINT32_C(0xff7fffff),
+-      UINT32_C(0x7f800000), UINT32_C(0xff800000), UINT32_C(0x7fc00001),
+-      UINT32_C(0xff800123)};
+-  for (unsigned I = 0; I != sizeof(EdgeValues) / sizeof(EdgeValues[0]); ++I)
+-    for (unsigned J = 0; J != sizeof(EdgeValues) / sizeof(EdgeValues[0]); ++J)
+-      if (!check(EdgeValues[I], EdgeValues[J]))
+-        return 1;
+-
+-  static const uint64_t WideEdges[] = {
+-      0, 1, UINT64_C(0x00ffffff), UINT64_C(0x01000000),
+-      UINT64_C(0x01000001), UINT64_C(0x7fffffffffffffff),
+-      UINT64_C(0x8000000000000000), UINT64_MAX};
+-  for (unsigned I = 0; I != sizeof(WideEdges) / sizeof(WideEdges[0]); ++I)
+-    for (unsigned J = 0; J != sizeof(WideEdges) / sizeof(WideEdges[0]); ++J)
+-      if (!check_integer_to_float((int32_t)WideEdges[I], (uint32_t)WideEdges[J],
+-                                  (int64_t)WideEdges[I], WideEdges[J]))
+-        return 1;
+-
+-  static const int32_t SignedEdges[] = {
+-      INT32_MIN, INT32_MIN + 1, -16777217, -16777216, -1, 0, 1,
+-      16777215, 16777216, 16777217, INT32_MAX};
+-  static const uint32_t UnsignedEdges[] = {
+-      0, 1, 16777215, 16777216, 16777217, UINT32_C(0x7fffffff),
+-      UINT32_C(0x80000000), UINT32_MAX};
+-  for (unsigned I = 0; I != sizeof(SignedEdges) / sizeof(SignedEdges[0]); ++I)
+-    for (unsigned J = 0; J != sizeof(UnsignedEdges) / sizeof(UnsignedEdges[0]);
+-         ++J)
+-      if (!check_integer_to_float(SignedEdges[I], UnsignedEdges[J],
+-                                  SignedEdges[I], UnsignedEdges[J]))
+-        return 1;
+-
+-  uint32_t State = UINT32_C(0x12345678);
+-  for (unsigned I = 0; I != 20000; ++I) {
+-    State = State * UINT32_C(1664525) + UINT32_C(1013904223);
+-    int32_t SignedValue = (int32_t)State;
+-    uint32_t UnsignedValue = State;
+-    State = State * UINT32_C(1664525) + UINT32_C(1013904223);
+-    uint64_t WideValue = ((uint64_t)State << 32) | UnsignedValue;
+-    if (!check_integer_to_float(SignedValue, UnsignedValue,
+-                                (int64_t)WideValue, WideValue))
+-      return 3;
+-    uint32_t LHS = State;
+-    State = State * UINT32_C(1664525) + UINT32_C(1013904223);
+-    if (!check(LHS, State))
+-      return 2;
+-  }
+-  return 0;
+-}

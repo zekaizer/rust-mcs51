@@ -1,0 +1,154 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Luke Lee <zekaizer@gmail.com>
+Date: Sat, 26 Dec 2026 15:21:41 +0900
+Subject: [PATCH] MCS51: Name the memory of each line in the link map
+
+The same address exists in each memory, so the addresses in the map were
+ambiguous.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ lld/ELF/MapFile.cpp           | 29 +++++++++++++++++++----------
+ lld/test/ELF/mcs51-memories.s | 15 ++++++++++++++-
+ 2 files changed, 33 insertions(+), 11 deletions(-)
+
+diff --git a/lld/ELF/MapFile.cpp b/lld/ELF/MapFile.cpp
+index 05ae25fc8..f6cfc850b 100644
+--- a/lld/ELF/MapFile.cpp
++++ b/lld/ELF/MapFile.cpp
+@@ -24,6 +24,7 @@
+ #include "OutputSections.h"
+ #include "Symbols.h"
+ #include "SyntheticSections.h"
++#include "Target.h"
+ #include "llvm/ADT/MapVector.h"
+ #include "llvm/ADT/SetVector.h"
+ #include "llvm/ADT/SmallPtrSet.h"
+@@ -42,13 +43,20 @@ using SymbolMapTy = DenseMap<const SectionBase *,
+ static constexpr char indent8[] = "        ";          // 8 spaces
+ static constexpr char indent16[] = "                "; // 16 spaces
+ 
+-// Print out the first three columns of a line.
++// Whether the target has more than one memory, so that an address says little
++// without the name of its memory.
++static bool hasMemories(Ctx &ctx) { return ctx.arg.emachine == ELF::EM_8051; }
++
++// Print out the columns of a line before the names.
+ static void writeHeader(Ctx &ctx, raw_ostream &os, uint64_t vma, uint64_t lma,
+-                        uint64_t size, uint64_t align) {
++                        uint64_t size, uint64_t align,
++                        const OutputSection *osec) {
+   if (ctx.arg.is64)
+     os << format("%16llx %16llx %8llx %5lld ", vma, lma, size, align);
+   else
+     os << format("%8llx %8llx %8llx %5lld ", vma, lma, size, align);
++  if (hasMemories(ctx))
++    os << left_justify(osec ? ctx.target->getMemory(*osec) : "", 12) << ' ';
+ }
+ 
+ // Returns a list of all symbols that we want to print out.
+@@ -98,7 +106,7 @@ getSymbolStrings(Ctx &ctx, ArrayRef<Defined *> syms) {
+     OutputSection *osec = syms[i]->getOutputSection();
+     uint64_t vma = syms[i]->getVA(ctx);
+     uint64_t lma = osec ? osec->getLMA() + vma - osec->getVA(0) : 0;
+-    writeHeader(ctx, os, vma, lma, syms[i]->getSize(), 1);
++    writeHeader(ctx, os, vma, lma, syms[i]->getSize(), 1, osec);
+     os << indent16 << toStr(ctx, *syms[i]);
+   });
+ 
+@@ -141,7 +149,7 @@ static void printEhFrame(Ctx &ctx, raw_ostream &os, const EhFrameSection *sec) {
+   const OutputSection *osec = sec->getOutputSection();
+   for (EhSectionPiece &p : pieces) {
+     writeHeader(ctx, os, osec->addr + p.outputOff, osec->getLMA() + p.outputOff,
+-                p.size, 1);
++                p.size, 1, osec);
+     os << indent8 << toStr(ctx, p.sec->file) << ":(" << p.sec->name << "+0x"
+        << Twine::utohexstr(p.inputOff) + ")\n";
+   }
+@@ -156,7 +164,8 @@ static void writeMapFile(Ctx &ctx, raw_fd_ostream &os) {
+   // Print out the header line.
+   int w = ctx.arg.is64 ? 16 : 8;
+   os << right_justify("VMA", w) << ' ' << right_justify("LMA", w)
+-     << "     Size Align Out     In      Symbol\n";
++     << "     Size Align " << (hasMemories(ctx) ? "Memory       " : "")
++     << "Out     In      Symbol\n";
+ 
+   OutputSection *osec = nullptr;
+   for (SectionCommand *cmd : ctx.script->sectionCommands) {
+@@ -164,7 +173,7 @@ static void writeMapFile(Ctx &ctx, raw_fd_ostream &os) {
+       if (assign->provide && !assign->sym)
+         continue;
+       uint64_t lma = osec ? osec->getLMA() + assign->addr - osec->getVA(0) : 0;
+-      writeHeader(ctx, os, assign->addr, lma, assign->size, 1);
++      writeHeader(ctx, os, assign->addr, lma, assign->size, 1, nullptr);
+       os << assign->commandString << '\n';
+       continue;
+     }
+@@ -173,7 +182,7 @@ static void writeMapFile(Ctx &ctx, raw_fd_ostream &os) {
+ 
+     osec = &cast<OutputDesc>(cmd)->osec;
+     writeHeader(ctx, os, osec->addr, osec->getLMA(), osec->size,
+-                osec->addralign);
++                osec->addralign, osec);
+     os << osec->name << '\n';
+ 
+     // Dump symbols for each input section.
+@@ -186,7 +195,7 @@ static void writeMapFile(Ctx &ctx, raw_fd_ostream &os) {
+           }
+ 
+           writeHeader(ctx, os, isec->getVA(), osec->getLMA() + isec->outSecOff,
+-                      isec->getSize(), isec->addralign);
++                      isec->getSize(), isec->addralign, osec);
+           os << indent8 << toStr(ctx, isec) << '\n';
+           for (Symbol *sym : llvm::make_first_range(sectionSyms[isec]))
+             os << symStr[sym] << '\n';
+@@ -196,7 +205,7 @@ static void writeMapFile(Ctx &ctx, raw_fd_ostream &os) {
+ 
+       if (auto *data = dyn_cast<ByteCommand>(subCmd)) {
+         writeHeader(ctx, os, osec->addr + data->offset,
+-                    osec->getLMA() + data->offset, data->size, 1);
++                    osec->getLMA() + data->offset, data->size, 1, osec);
+         os << indent8 << data->commandString << '\n';
+         continue;
+       }
+@@ -206,7 +215,7 @@ static void writeMapFile(Ctx &ctx, raw_fd_ostream &os) {
+           continue;
+         writeHeader(ctx, os, assign->addr,
+                     osec->getLMA() + assign->addr - osec->getVA(0),
+-                    assign->size, 1);
++                    assign->size, 1, osec);
+         os << indent8 << assign->commandString << '\n';
+         continue;
+       }
+diff --git a/lld/test/ELF/mcs51-memories.s b/lld/test/ELF/mcs51-memories.s
+index a5bbe2b23..b98f81be8 100644
+--- a/lld/test/ELF/mcs51-memories.s
++++ b/lld/test/ELF/mcs51-memories.s
+@@ -2,13 +2,26 @@
+ # in two of them may have the same addresses, sections in one of them may not.
+ # RUN: rm -rf %t && split-file %s %t && cd %t
+ # RUN: llvm-mc -triple=mcs51 -filetype=obj a.s -o a.o
+-# RUN: ld.lld -m elf32-mcs51 -T ok.ld a.o -o ok
++# RUN: ld.lld -m elf32-mcs51 -T ok.ld a.o -o ok -Map=ok.map
+ # RUN: llvm-readelf -S ok | FileCheck %s --check-prefix=OK
+ # OK: .text  PROGBITS 00000000
+ # OK: .data  PROGBITS 00000000
+ # OK: .iram  NOBITS   00000000
+ # OK: .bits  NOBITS   00000000
+ 
++## The map names the memory of each section and symbol.
++# RUN: FileCheck %s --check-prefix=MAP --match-full-lines < ok.map
++# MAP:           VMA      LMA     Size Align Memory       Out     In      Symbol
++# MAP-NEXT:        0        0        4     4 CODE         .text
++# MAP-NEXT:        0        0        4     4 CODE                 a.o:(.text)
++# MAP-NEXT:        0        0        0     1 CODE                         _start
++# MAP-NEXT:        0        4        2     1 XDATA        .data
++# MAP:             0        4        2     1 XDATA                        counter
++# MAP:             0        0        8     1 internal RAM .iram
++# MAP:             0        0        8     1 internal RAM                 fast
++# MAP:             0        0        1     1 BIT          .bits
++# MAP:             0        0        1     1 BIT                          flag
++
+ # RUN: ld.lld -m elf32-mcs51 -T ok.ld a.o -o ok --print-memory-usage | FileCheck %s --check-prefix=USAGE
+ # USAGE:      CODE:          6 B
+ # USAGE-NEXT: XRAM:          2 B

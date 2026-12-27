@@ -1,0 +1,149 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Luke Lee <zekaizer@gmail.com>
+Date: Sun, 27 Dec 2026 05:48:00 +0900
+Subject: [PATCH] MCS51: Keep the carry of a sign extension that is read
+
+The rotates that fill a byte with its sign leave A.6 in the carry, the
+shorter ADD A,ACC; SUBB A,ACC leaves A.7. The shorter one now needs a dead
+carry.
+
+No function changes in 2425 modules of the corpus, of the generators, of
+gcc-torture and c-testsuite, and in the reference firmware.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ llvm/lib/Target/MCS51/MCS51TargetMachine.cpp  |  7 +-
+ .../8051/peephole-register-liveness.mir       | 91 +++++++++++++++++++
+ 2 files changed, 95 insertions(+), 3 deletions(-)
+
+diff --git a/llvm/lib/Target/MCS51/MCS51TargetMachine.cpp b/llvm/lib/Target/MCS51/MCS51TargetMachine.cpp
+index 8f22f31a1..f52492bf1 100644
+--- a/llvm/lib/Target/MCS51/MCS51TargetMachine.cpp
++++ b/llvm/lib/Target/MCS51/MCS51TargetMachine.cpp
+@@ -1444,8 +1444,9 @@ public:
+         }
+ 
+         // Repeatedly copying A.7 to carry and rotating right seven times
+-        // sign-extends the original high bit to 0x00/0xff. Preserve both A
+-        // and carry with the shorter equivalent: carry = A.7; A = 0 - carry.
++        // sign-extends the original high bit to 0x00/0xff. The shorter
++        // equivalent is carry = A.7; A = 0 - carry. It leaves A.7 in the
++        // carry, the rotates leave A.6.
+         if (!HasObservablePSWAccess && I->getOpcode() == MCS51::MOV_C_BIT &&
+             I->getNumOperands() > 0 &&
+             I->getOperand(0).isImm() && I->getOperand(0).getImm() == 0xE7) {
+@@ -1470,7 +1471,7 @@ public:
+             }
+             RotateSequence.push_back(&*Cursor++);
+           }
+-          if (IsSignExtend) {
++          if (IsSignExtend && !isLiveAfter(*RotateSequence.back(), MCS51::C)) {
+             auto Insert = std::next(I);
+             BuildMI(MBB, Insert, I->getDebugLoc(), TII->get(MCS51::CLR_A));
+             BuildMI(MBB, Insert, I->getDebugLoc(),
+diff --git a/llvm/test/CodeGen/8051/peephole-register-liveness.mir b/llvm/test/CodeGen/8051/peephole-register-liveness.mir
+index 39050a768..8bf70ff1e 100644
+--- a/llvm/test/CodeGen/8051/peephole-register-liveness.mir
++++ b/llvm/test/CodeGen/8051/peephole-register-liveness.mir
+@@ -10,6 +10,9 @@
+   define void @stack_sum_carry() { ret void }
+   define void @stack_top_in_a_of_successor() { ret void }
+   define void @stack_step_in_a() { ret void }
++  define void @sign_fill() { ret void }
++  define void @sign_fill_carry() { ret void }
++  define void @sign_fill_carry_in_successor() { ret void }
+ ...
+ 
+ # An address in R1 is reached from the one before it, if nothing reads the sum in A
+@@ -109,3 +112,91 @@ body:             |
+     MOV_R1_IND_IMM 7, implicit $r1
+     RET_NOA implicit $a
+ ...
++
++# Seven rotations fill A with its sign. They leave bit 6 in the carry, SUBB leaves
++# bit 7.
++# CHECK-LABEL: name: sign_fill
++# CHECK:       MOV_C_BIT 231
++# CHECK-NEXT:  CLR_A
++# CHECK-NEXT:  SUBB_A_IMM 0
++# CHECK-NEXT:  RET_NOA
++---
++name:            sign_fill
++tracksRegLiveness: true
++body:             |
++  bb.0:
++    liveins: $a
++    MOV_C_BIT 231, implicit-def $c, implicit $a
++    RRC_A implicit-def $a, implicit-def dead $c, implicit $a, implicit killed $c
++    MOV_C_BIT 231, implicit-def $c, implicit $a
++    RRC_A implicit-def $a, implicit-def dead $c, implicit $a, implicit killed $c
++    MOV_C_BIT 231, implicit-def $c, implicit $a
++    RRC_A implicit-def $a, implicit-def dead $c, implicit $a, implicit killed $c
++    MOV_C_BIT 231, implicit-def $c, implicit $a
++    RRC_A implicit-def $a, implicit-def dead $c, implicit $a, implicit killed $c
++    MOV_C_BIT 231, implicit-def $c, implicit $a
++    RRC_A implicit-def $a, implicit-def dead $c, implicit $a, implicit killed $c
++    MOV_C_BIT 231, implicit-def $c, implicit $a
++    RRC_A implicit-def $a, implicit-def dead $c, implicit $a, implicit killed $c
++    MOV_C_BIT 231, implicit-def $c, implicit $a
++    RRC_A implicit-def $a, implicit-def dead $c, implicit $a, implicit killed $c
++    RET_NOA implicit $a
++...
++
++# CHECK-LABEL: name: sign_fill_carry
++# CHECK-COUNT-7: RRC_A
++# CHECK-NOT:   SUBB_A_IMM
++# CHECK:       RET_NOA
++---
++name:            sign_fill_carry
++tracksRegLiveness: true
++body:             |
++  bb.0:
++    liveins: $a
++    MOV_C_BIT 231, implicit-def $c, implicit $a
++    RRC_A implicit-def $a, implicit-def dead $c, implicit $a, implicit killed $c
++    MOV_C_BIT 231, implicit-def $c, implicit $a
++    RRC_A implicit-def $a, implicit-def dead $c, implicit $a, implicit killed $c
++    MOV_C_BIT 231, implicit-def $c, implicit $a
++    RRC_A implicit-def $a, implicit-def dead $c, implicit $a, implicit killed $c
++    MOV_C_BIT 231, implicit-def $c, implicit $a
++    RRC_A implicit-def $a, implicit-def dead $c, implicit $a, implicit killed $c
++    MOV_C_BIT 231, implicit-def $c, implicit $a
++    RRC_A implicit-def $a, implicit-def dead $c, implicit $a, implicit killed $c
++    MOV_C_BIT 231, implicit-def $c, implicit $a
++    RRC_A implicit-def $a, implicit-def dead $c, implicit $a, implicit killed $c
++    MOV_C_BIT 231, implicit-def $c, implicit $a
++    RRC_A implicit-def $a, implicit-def $c, implicit $a, implicit killed $c
++    RET_NOA implicit $a, implicit $c
++...
++
++# CHECK-LABEL: name: sign_fill_carry_in_successor
++# CHECK-COUNT-7: RRC_A
++# CHECK-NOT:   SUBB_A_IMM
++# CHECK:       RET_NOA
++---
++name:            sign_fill_carry_in_successor
++tracksRegLiveness: true
++body:             |
++  bb.0:
++    successors: %bb.1
++    liveins: $a
++    MOV_C_BIT 231, implicit-def $c, implicit $a
++    RRC_A implicit-def $a, implicit-def dead $c, implicit $a, implicit killed $c
++    MOV_C_BIT 231, implicit-def $c, implicit $a
++    RRC_A implicit-def $a, implicit-def dead $c, implicit $a, implicit killed $c
++    MOV_C_BIT 231, implicit-def $c, implicit $a
++    RRC_A implicit-def $a, implicit-def dead $c, implicit $a, implicit killed $c
++    MOV_C_BIT 231, implicit-def $c, implicit $a
++    RRC_A implicit-def $a, implicit-def dead $c, implicit $a, implicit killed $c
++    MOV_C_BIT 231, implicit-def $c, implicit $a
++    RRC_A implicit-def $a, implicit-def dead $c, implicit $a, implicit killed $c
++    MOV_C_BIT 231, implicit-def $c, implicit $a
++    RRC_A implicit-def $a, implicit-def dead $c, implicit $a, implicit killed $c
++    MOV_C_BIT 231, implicit-def $c, implicit $a
++    RRC_A implicit-def $a, implicit-def $c, implicit $a, implicit killed $c
++
++  bb.1:
++    liveins: $a, $c
++    RET_NOA implicit $a, implicit $c
++...

@@ -1,0 +1,110 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Luke Lee <zekaizer@gmail.com>
+Date: Sat, 26 Dec 2026 16:40:22 +0900
+Subject: [PATCH] MCS51: Accept constants of any width when looking for
+ pointers
+
+The search for what a pointer means follows additions of constants, because
+an address can pass through integers. It read every constant as a number of
+64 bits and stopped with an assertion for an i128. Only the low 16 bits
+matter to an address, so take the low bits of the constant.
+
+Found by fuzzing (rust-139).
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ llvm/lib/Target/MCS51/MCS51PointsTo.cpp | 19 ++++++++++++++-----
+ llvm/test/CodeGen/8051/memory-model.ll  | 15 +++++++++++++++
+ 2 files changed, 29 insertions(+), 5 deletions(-)
+
+diff --git a/llvm/lib/Target/MCS51/MCS51PointsTo.cpp b/llvm/lib/Target/MCS51/MCS51PointsTo.cpp
+index cb4eff28f..1f496b543 100644
+--- a/llvm/lib/Target/MCS51/MCS51PointsTo.cpp
++++ b/llvm/lib/Target/MCS51/MCS51PointsTo.cpp
+@@ -26,6 +26,14 @@ using namespace llvm::MCS51;
+ // Fields recorded for one object before their positions are given up.
+ static constexpr unsigned MaxFields = 256;
+ 
++// Numbers of any width as an address, and as an offset.
++static uint64_t address(const APInt &Number) {
++  return Number.zextOrTrunc(16).getZExtValue();
++}
++static int64_t offset(const APInt &Number) {
++  return Number.sextOrTrunc(16).getSExtValue();
++}
++
+ Position Position::get(int64_t Base, uint64_t Stride) {
+   if (Stride) {
+     Base %= static_cast<int64_t>(Stride);
+@@ -230,7 +238,7 @@ PointerSet PointsTo::evaluate(const Constant *C, unsigned Leaf) {
+   }
+   if (CE->getOpcode() == Instruction::IntToPtr)
+     if (auto *Number = dyn_cast<ConstantInt>(CE->getOperand(0))) {
+-      Result.add(fixedObject(Number->getZExtValue()), Position());
++      Result.add(fixedObject(address(Number->getValue())), Position());
+       return Result;
+     }
+   if (CE->isCast()) {
+@@ -241,7 +249,8 @@ PointerSet PointsTo::evaluate(const Constant *C, unsigned Leaf) {
+                      ? dyn_cast<ConstantInt>(CE->getOperand(1))
+                      : nullptr;
+   if (Number) {
+-    Result.merge(evaluate(CE->getOperand(0), 0), {Number->getSExtValue(), 0});
++    Result.merge(evaluate(CE->getOperand(0), 0),
++                 {offset(Number->getValue()), 0});
+     return Result;
+   }
+   for (const Use &Operand : CE->operands())
+@@ -256,7 +265,7 @@ PointerSet PointsTo::evaluate(const Constant *C, unsigned Leaf) {
+ static uint64_t getDivisor(const Value *V,
+                            SmallPtrSetImpl<const Value *> &Seen) {
+   if (auto *C = dyn_cast<ConstantInt>(V))
+-    return C->getValue().abs().getZExtValue();
++    return C->getValue().abs().tryZExtValue().value_or(1);
+   auto *I = dyn_cast<Operator>(V);
+   if (!I || Seen.size() > 16)
+     return 1;
+@@ -628,7 +637,7 @@ void PointsTo::visit(const Instruction &I) {
+       if (Op->getOpcode() == Instruction::Add ||
+           (Op->getOpcode() == Instruction::Or &&
+            cast<PossiblyDisjointInst>(Op)->isDisjoint())) {
+-        addTo(&I, 0, get(Op->getOperand(0)), {C->getSExtValue(), 0});
++        addTo(&I, 0, get(Op->getOperand(0)), {offset(C->getValue()), 0});
+         return;
+       }
+   // Everything else mixes its operands.
+@@ -653,7 +662,7 @@ void PointsTo::seedNumbers() {
+         Number = GEP->getOperand(1);
+       if (Number && get(&I).empty()) {
+         uint64_t Least =
+-            computeKnownBits(Number, DL).getMinValue().getZExtValue();
++            address(computeKnownBits(Number, DL).getMinValue());
+         addTo(&I, 0, Least > 0xff ? fixedObject(Least) : UnknownId);
+       }
+       if (auto *Call = dyn_cast<CallBase>(&I))
+diff --git a/llvm/test/CodeGen/8051/memory-model.ll b/llvm/test/CodeGen/8051/memory-model.ll
+index e0389e763..324e34640 100644
+--- a/llvm/test/CodeGen/8051/memory-model.ll
++++ b/llvm/test/CodeGen/8051/memory-model.ll
+@@ -113,6 +113,21 @@ define void @tick() "interrupt"="1" {
+   ret void
+ }
+ 
++; Numbers that are wider than an address.
++@byte = internal global i8 0
++define i8 @wide(i128 %n) {
++; CHECK-LABEL: wide:
++; CHECK: movx @dptr, a
++; CHECK: ret
++  %x = xor i128 %n, 47490019960250612341171190712189419861
++  %y = add i128 %x, 170141183460469231731687303715884105728
++  %z = lshr i128 %y, 120
++  %i = trunc i128 %z to i8
++  %p = getelementptr i8, ptr @byte, i128 0
++  store i8 %i, ptr %p
++  ret i8 %i
++}
++
+ ; CHECK-LABEL: names:
+ ; CHECK-NEXT: .{{short|2byte}} table
+ ; CHECK-NEXT: .{{short|2byte}} table+2

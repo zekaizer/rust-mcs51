@@ -1,0 +1,241 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Luke Lee <zekaizer@gmail.com>
+Date: Sun, 27 Dec 2026 09:25:15 +0900
+Subject: [PATCH] MCS51: Keep DPL and DPH out of instructions for R0 to R7
+
+A register of MCS51GPR8 that is copied to a half of DPTR can become that half
+in the coalescer, in the instruction that sets it too. Instruction selection
+gives such a register a class of R0 to R7, but the pass that computes
+addresses in DPTR makes more of these copies, for DPH also. C like
+
+  *(volatile __xdata u8 *)((u16)(u8)(a ^ b) << 8 | low) = 7;
+
+with low on the stack stopped the compiler: "a half of DPTR in the place of a
+working register".
+
+The pass now ends with the same step for the copies it leaves. The two places
+that look for a copy of a constant to R0 to R7 take that class as well, or the
+constant would stay in A, where another value is live.
+
+No function changes in 2422 modules of the corpus, of the generators, of
+gcc-torture and c-testsuite, and in the reference firmware.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ llvm/lib/Target/MCS51/MCS51AddressFolding.cpp | 28 +++++--
+ llvm/lib/Target/MCS51/MCS51TargetMachine.cpp  |  2 +-
+ .../CodeGen/8051/address-from-stack-byte.ll   | 42 ++++++++++
+ .../8051/address-halves-in-registers.mir      | 82 +++++++++++++++++++
+ 4 files changed, 147 insertions(+), 7 deletions(-)
+ create mode 100644 llvm/test/CodeGen/8051/address-from-stack-byte.ll
+ create mode 100644 llvm/test/CodeGen/8051/address-halves-in-registers.mir
+
+diff --git a/llvm/lib/Target/MCS51/MCS51AddressFolding.cpp b/llvm/lib/Target/MCS51/MCS51AddressFolding.cpp
+index 3092f3ca8..49f77e267 100644
+--- a/llvm/lib/Target/MCS51/MCS51AddressFolding.cpp
++++ b/llvm/lib/Target/MCS51/MCS51AddressFolding.cpp
+@@ -71,14 +71,33 @@ public:
+       for (MachineInstr &MI : make_early_inc_range(MBB))
+         Changed |= foldFixedCopy(MI);
+     }
+-    if (Changed)
++    if (Changed) {
+       for (MCRegister Reg : {MCS51::A, MCS51::B, MCS51::C, MCS51::DPL,
+                              MCS51::DPH, MCS51::DPTR})
+         MRI->clearKillFlags(Reg);
++      for (MachineBasicBlock &MBB : MF)
++        for (MachineInstr &MI : MBB)
++          keepOutOfDptr(MI);
++    }
+     return Changed;
+   }
+ 
+ private:
++  /// Gives a byte that \p MI copies from or to a half of DPTR one of R0 to R7.
++  /// A register of MCS51GPR8 could become that half, in instructions that have
++  /// no encoding for it.
++  void keepOutOfDptr(MachineInstr &MI) {
++    if (!MI.isCopy())
++      return;
++    for (unsigned I : {0, 1}) {
++      Register Half = MI.getOperand(I).getReg();
++      Register Byte = MI.getOperand(1 - I).getReg();
++      if ((Half == MCS51::DPL || Half == MCS51::DPH) && Byte.isVirtual() &&
++          MRI->getRegClass(Byte) == &MCS51::MCS51GPR8RegClass)
++        MRI->setRegClass(Byte, &MCS51::MCS51WorkingRegRegClass);
++    }
++  }
++
+   bool isDirectByte(Register Reg) const {
+     return Reg.isVirtual() &&
+            MRI->getRegClass(Reg) == &MCS51::MCS51Imag8RegClass;
+@@ -545,9 +564,6 @@ private:
+     if (Last->isRegSequence() && isDirectByte(From.Reg) && !IsForR0)
+       return false;
+     MRI->clearKillFlags(From.Reg);
+-    // A register of MCS51GPR8 could become the half of DPTR.
+-    if (MRI->getRegClass(From.Reg) == &MCS51::MCS51GPR8RegClass)
+-      MRI->setRegClass(From.Reg, &MCS51::MCS51WorkingRegRegClass);
+     buildCopy(Use, To, From.Reg, From.SubReg);
+     if (IsForR0)
+       MRI->setRegClass(From.Reg, &MCS51::MCS51WorkingRegRegClass);
+@@ -680,8 +696,8 @@ private:
+   /// Whether \p Use copies a byte to a virtual register of R0 to R7.
+   bool isCopyToR(const MachineInstr &Use) const {
+     return Use.isCopy() && Use.getOperand(0).getReg().isVirtual() &&
+-           MRI->getRegClass(Use.getOperand(0).getReg()) ==
+-               &MCS51::MCS51GPR8RegClass;
++           MCS51::MCS51GPR8RegClass.hasSubClassEq(
++               MRI->getRegClass(Use.getOperand(0).getReg()));
+   }
+ 
+   /// Whether \p MI defines a virtual register that can only become \p Reg. A
+diff --git a/llvm/lib/Target/MCS51/MCS51TargetMachine.cpp b/llvm/lib/Target/MCS51/MCS51TargetMachine.cpp
+index af572b83e..7f3960114 100644
+--- a/llvm/lib/Target/MCS51/MCS51TargetMachine.cpp
++++ b/llvm/lib/Target/MCS51/MCS51TargetMachine.cpp
+@@ -914,7 +914,7 @@ class MCS51AccCopyHoisting final : public MachineFunctionPass {
+       return false;
+     Register Dest = MI.getOperand(0).getReg();
+     return Dest.isVirtual() &&
+-           MRI.getRegClass(Dest) == &MCS51::MCS51GPR8RegClass &&
++           MCS51::MCS51GPR8RegClass.hasSubClassEq(MRI.getRegClass(Dest)) &&
+            MRI.hasOneDef(Dest);
+   }
+ 
+diff --git a/llvm/test/CodeGen/8051/address-from-stack-byte.ll b/llvm/test/CodeGen/8051/address-from-stack-byte.ll
+new file mode 100644
+index 000000000..f42b9e1aa
+--- /dev/null
++++ b/llvm/test/CodeGen/8051/address-from-stack-byte.ll
+@@ -0,0 +1,42 @@
++; RUN: llc -mtriple=mcs51 -O2 -mcs51-ram=xdata -verify-machineinstrs -o - %s | FileCheck %s
++; RUN: llc -mtriple=mcs51 -O2 -mcs51-ram=xdata -filetype=obj -o /dev/null %s
++; RUN: llc -mtriple=mcs51 -O2 -mcs51-ram=idata -filetype=obj -o /dev/null %s
++
++; One byte of an address is computed in the accumulator, the other comes from
++; the stack. The instruction that loads it can set R0 to R7, not DPL or DPH.
++
++define void @low(i8 %a, i8 %b, i8 %c, i8 %d, i8 %e, i8 %f, i8 %g, i8 %h, i8 %i, i8 %low) {
++; CHECK-LABEL: low:
++; CHECK-NOT: mov dp{{[lh]}},
++; CHECK: mov 131, a
++; CHECK-NOT: mov dp{{[lh]}},
++; CHECK: mov 130, {{a|r[0-7]}}
++; CHECK-NOT: mov dp{{[lh]}},
++; CHECK: movx @dptr, a
++  %x = xor i8 %a, %b
++  %high = zext i8 %x to i16
++  %shifted = shl i16 %high, 8
++  %wide = zext i8 %low to i16
++  %address = or i16 %shifted, %wide
++  %p = inttoptr i16 %address to ptr addrspace(4)
++  store volatile i8 7, ptr addrspace(4) %p
++  ret void
++}
++
++define void @high(i8 %a, i8 %b, i8 %c, i8 %d, i8 %e, i8 %f, i8 %g, i8 %h, i8 %i, i8 %high) {
++; CHECK-LABEL: high:
++; CHECK-NOT: mov dp{{[lh]}},
++; CHECK: mov 130, a
++; CHECK-NOT: mov dp{{[lh]}},
++; CHECK: mov 131, {{a|r[0-7]}}
++; CHECK-NOT: mov dp{{[lh]}},
++; CHECK: movx @dptr, a
++  %x = xor i8 %a, %b
++  %wide = zext i8 %high to i16
++  %shifted = shl i16 %wide, 8
++  %low = zext i8 %x to i16
++  %address = or i16 %shifted, %low
++  %p = inttoptr i16 %address to ptr addrspace(4)
++  store volatile i8 7, ptr addrspace(4) %p
++  ret void
++}
+diff --git a/llvm/test/CodeGen/8051/address-halves-in-registers.mir b/llvm/test/CodeGen/8051/address-halves-in-registers.mir
+new file mode 100644
+index 000000000..d03b11386
+--- /dev/null
++++ b/llvm/test/CodeGen/8051/address-halves-in-registers.mir
+@@ -0,0 +1,82 @@
++# RUN: llc -mtriple=mcs51 -O2 -mcs51-ram=xdata -verify-machineinstrs \
++# RUN:   -start-after=finalize-isel -o - %s | FileCheck %s
++# RUN: llc -mtriple=mcs51 -O2 -mcs51-ram=xdata -start-after=finalize-isel \
++# RUN:   -filetype=obj -o /dev/null %s
++
++# MOV Rn,#imm has no encoding for DPL and DPH.
++
++# CHECK-LABEL: low:
++# CHECK: mov [[LOW:r[0-7]]], #5
++# CHECK: mov 130, [[LOW]]
++# CHECK: movx @dptr, a
++---
++name: low
++tracksRegLiveness: true
++isSSA: true
++body: |
++  bb.0:
++    liveins: $r7, $r6
++    %0:mcs51gpr8 = COPY $r7
++    %1:mcs51gpr8 = COPY $r6
++    %2:mcs51gpr8 = MOV_RN_IMM 5
++    MOV_A_RN %0, implicit-def $a
++    ADD_A_RN %1, implicit-def $a, implicit-def $c, implicit $a
++    %3:mcs51imag8 = COPY $a
++    %4:mcs51gpr16 = REG_SEQUENCE %2, %subreg.sub_lo, %3, %subreg.sub_hi
++    $dptr = COPY %4
++    MOV_A_RN %0, implicit-def $a
++    MOVX_DPTRA implicit $a, implicit $dptr
++    RET
++...
++
++# CHECK-LABEL: high:
++# CHECK: mov [[HIGH:r[0-7]]], #5
++# CHECK: mov 131, [[HIGH]]
++# CHECK: movx @dptr, a
++---
++name: high
++tracksRegLiveness: true
++isSSA: true
++body: |
++  bb.0:
++    liveins: $r7, $r6
++    %0:mcs51gpr8 = COPY $r7
++    %1:mcs51gpr8 = COPY $r6
++    %2:mcs51gpr8 = MOV_RN_IMM 5
++    MOV_A_RN %0, implicit-def $a
++    ADD_A_RN %1, implicit-def $a, implicit-def $c, implicit $a
++    %3:mcs51imag8 = COPY $a
++    %4:mcs51gpr16 = REG_SEQUENCE %3, %subreg.sub_lo, %2, %subreg.sub_hi
++    $dptr = COPY %4
++    MOV_A_RN %0, implicit-def $a
++    MOVX_DPTRA implicit $a, implicit $dptr
++    RET
++...
++
++# The byte to store stays in the accumulator, so the constant must not take it
++# on its way to a register.
++# CHECK-LABEL: constant_from_accumulator:
++# CHECK: mov 131, a
++# CHECK-NEXT: mov [[HALF:r[0-7]]], #5
++# CHECK-NEXT: mov 130, [[HALF]]
++# CHECK-NEXT: movx @dptr, a
++---
++name: constant_from_accumulator
++tracksRegLiveness: true
++isSSA: true
++body: |
++  bb.0:
++    liveins: $r7, $r6
++    %0:mcs51gpr8 = COPY $r7
++    %1:mcs51gpr8 = COPY $r6
++    MOV_A_RN %0, implicit-def $a
++    XRL_A_RN %1, implicit-def $a, implicit $a
++    %3:mcs51imag8 = COPY $a
++    %2:mcs51areg = MOV_A_IMM 5
++    %4:mcs51gpr8 = COPY %2
++    %5:mcs51gpr16 = REG_SEQUENCE %4, %subreg.sub_lo, %3, %subreg.sub_hi
++    $dptr = COPY %5
++    $a = COPY %3
++    MOVX_DPTRA implicit $a, implicit $dptr
++    RET
++...

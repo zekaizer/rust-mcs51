@@ -1,0 +1,97 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Luke Lee <zekaizer@gmail.com>
+Date: Sun, 27 Dec 2026 09:47:45 +0900
+Subject: [PATCH] InferAddressSpaces: Drop inbounds where the index is narrower
+
+An offset that is in bounds in a flat space with an index of 16 bits can be
+negative in a space with one of eight: the end of an object of 128 bytes is.
+With the flags of the flat getelementptr, no address was below that end any
+more.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ .../Transforms/Scalar/InferAddressSpaces.cpp  | 14 +++++++-
+ .../8051/infer-address-spaces-narrow.ll       | 35 +++++++++++++++++++
+ 2 files changed, 48 insertions(+), 1 deletion(-)
+ create mode 100644 llvm/test/CodeGen/8051/infer-address-spaces-narrow.ll
+
+diff --git a/llvm/lib/Transforms/Scalar/InferAddressSpaces.cpp b/llvm/lib/Transforms/Scalar/InferAddressSpaces.cpp
+index 1082625d1..7062dee76 100644
+--- a/llvm/lib/Transforms/Scalar/InferAddressSpaces.cpp
++++ b/llvm/lib/Transforms/Scalar/InferAddressSpaces.cpp
+@@ -865,6 +865,13 @@ Value *InferAddressSpacesImpl::clonePtrMaskWithNewAddressSpace(
+                            {NewPtr, MaskOp});
+ }
+ 
++// An offset that is in bounds in the type of a wide index can be negative in a
++// narrow one, so the flags of a getelementptr do not hold there.
++static bool hasNarrowerIndex(Type *NewPtrTy, Type *PtrTy,
++                             const DataLayout &DL) {
++  return DL.getIndexTypeSizeInBits(NewPtrTy) < DL.getIndexTypeSizeInBits(PtrTy);
++}
++
+ // Returns a clone of `I` with its operands converted to those specified in
+ // ValueWithNewAddrSpace. Due to potential cycles in the data flow graph, an
+ // operand whose address space needs to be modified might not exist in
+@@ -939,7 +946,8 @@ Value *InferAddressSpacesImpl::cloneInstructionWithNewAddressSpace(
+     GetElementPtrInst *NewGEP = GetElementPtrInst::Create(
+         GEP->getSourceElementType(), NewPointerOperands[0],
+         SmallVector<Value *, 4>(GEP->indices()));
+-    NewGEP->setIsInBounds(GEP->isInBounds());
++    NewGEP->setIsInBounds(GEP->isInBounds() &&
++                          !hasNarrowerIndex(NewPtrType, GEP->getType(), *DL));
+     return NewGEP;
+   }
+   case Instruction::Select:
+@@ -1036,6 +1044,10 @@ Value *InferAddressSpacesImpl::cloneConstantExprWithNewAddressSpace(
+     return nullptr;
+ 
+   if (CE->getOpcode() == Instruction::GetElementPtr) {
++    if (hasNarrowerIndex(TargetType, CE->getType(), *DL))
++      return ConstantExpr::getGetElementPtr(
++          cast<GEPOperator>(CE)->getSourceElementType(), NewOperands[0],
++          ArrayRef(NewOperands).slice(1));
+     // Needs to specify the source type while constructing a getelementptr
+     // constant expression.
+     return CE->getWithOperands(NewOperands, TargetType, /*OnlyIfReduced=*/false,
+diff --git a/llvm/test/CodeGen/8051/infer-address-spaces-narrow.ll b/llvm/test/CodeGen/8051/infer-address-spaces-narrow.ll
+new file mode 100644
+index 000000000..5e4370965
+--- /dev/null
++++ b/llvm/test/CodeGen/8051/infer-address-spaces-narrow.ll
+@@ -0,0 +1,35 @@
++; RUN: opt -mtriple=mcs51 -passes=infer-address-spaces,instcombine -assume-default-is-flat-addrspace -S < %s | FileCheck %s
++
++; The end of an object of 128 bytes is in bounds, but with an index of eight bits
++; its offset is negative. With inbounds, no address would be below it.
++
++target datalayout = "e-p:16:8-p1:8:8-p2:8:8-p3:8:8-p4:16:8-p5:16:8-p6:8:8-p7:8:8-p8:32:8-A2-i1:8-i8:8-i16:8-i32:8-i64:8-f32:8-f64:8-n8:16"
++target triple = "mcs51"
++
++@internal = external addrspace(2) global [128 x i8]
++@xdata = external addrspace(4) global [200 x i8]
++
++define i1 @constant_end(ptr addrspace(2) %place) {
++; CHECK-LABEL: @constant_end(
++; CHECK: icmp ult ptr addrspace(2) %place, getelementptr (i8, ptr addrspace(2) @internal, i8 -128)
++  %plain = addrspacecast ptr addrspace(2) %place to ptr
++  %below = icmp ult ptr %plain, getelementptr inbounds nuw (i8, ptr addrspacecast (ptr addrspace(2) @internal to ptr), i16 128)
++  ret i1 %below
++}
++
++define i1 @variable_place(i16 %index) {
++; CHECK-LABEL: @variable_place(
++; CHECK: %place = getelementptr i8, ptr addrspace(2) @internal, i8 %
++; CHECK: icmp ult ptr addrspace(2) %place,
++  %place = getelementptr inbounds nuw i8, ptr addrspacecast (ptr addrspace(2) @internal to ptr), i16 %index
++  %below = icmp ult ptr %place, getelementptr inbounds nuw (i8, ptr addrspacecast (ptr addrspace(2) @internal to ptr), i16 128)
++  ret i1 %below
++}
++
++define i8 @same_width(i16 %index) {
++; CHECK-LABEL: @same_width(
++; CHECK: getelementptr inbounds i8, ptr addrspace(4) @xdata, i16 %index
++  %place = getelementptr inbounds nuw i8, ptr addrspacecast (ptr addrspace(4) @xdata to ptr), i16 %index
++  %value = load i8, ptr %place
++  ret i8 %value
++}

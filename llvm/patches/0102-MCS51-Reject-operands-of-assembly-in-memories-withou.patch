@@ -1,0 +1,119 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Luke Lee <zekaizer@gmail.com>
+Date: Sun, 27 Dec 2026 02:57:51 +0900
+Subject: [PATCH] MCS51: Reject operands of assembly in memories without a
+ pointer
+
+A memory operand in CODE was @dptr, which reads XDATA, and one in SFR or BIT
+was @r0, which reads internal RAM.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ llvm/lib/Target/MCS51/MCS51AsmOperands.cpp    | 22 +++++++-
+ llvm/test/CodeGen/8051/inline-asm-memories.ll | 50 +++++++++++++++++++
+ 2 files changed, 71 insertions(+), 1 deletion(-)
+ create mode 100644 llvm/test/CodeGen/8051/inline-asm-memories.ll
+
+diff --git a/llvm/lib/Target/MCS51/MCS51AsmOperands.cpp b/llvm/lib/Target/MCS51/MCS51AsmOperands.cpp
+index 2be8b9c5d..291d65453 100644
+--- a/llvm/lib/Target/MCS51/MCS51AsmOperands.cpp
++++ b/llvm/lib/Target/MCS51/MCS51AsmOperands.cpp
+@@ -10,7 +10,7 @@
+ // and does not notice when two of them share one: the last one wins. That is
+ // common here. A memory operand in XDATA is @dptr and one in internal RAM is
+ // @r0, as R1 is reserved, and "d" is DPTR as well. This pass rejects such
+-// statements.
++// statements, and memory operands where these pointers do not lead.
+ //
+ // A memory operand that the text does not name only says which memory the
+ // statement accesses. It loses its address, and with that its register.
+@@ -154,6 +154,11 @@ private:
+             const Value *Pointer = Info.CallOperandVal;
+             if (isa<UndefValue>(Pointer))
+               continue;
++            if (const char *Memory = getMemoryWithoutPointer(
++                    Pointer->getType()->getPointerAddressSpace()))
++              return ("operand " + Twine(N) + " of inline assembly is in " +
++                      Memory + ", but @r0 and @dptr lead to RAM")
++                  .str();
+             unsigned Width = DL.getIndexTypeSizeInBits(Pointer->getType());
+             New.Reg = Width == 8 ? MCS51::R0 : MCS51::DPTR;
+             New.Offset = APInt(Width, 0);
+@@ -189,6 +194,21 @@ private:
+     return Named;
+   }
+ 
++  static const char *getMemoryWithoutPointer(unsigned Space) {
++    switch (Space) {
++    case MCS51::Code:
++      return "CODE";
++    case MCS51::Bit:
++      return "BIT";
++    case MCS51::SFR:
++      return "SFR";
++    case MCS51::Generic:
++      return "any memory";
++    default:
++      return nullptr;
++    }
++  }
++
+   // Clobbers come last.
+   static bool collide(const Holder &A, const Holder &B,
+                       const TargetRegisterInfo &TRI) {
+diff --git a/llvm/test/CodeGen/8051/inline-asm-memories.ll b/llvm/test/CodeGen/8051/inline-asm-memories.ll
+new file mode 100644
+index 000000000..73eee67bf
+--- /dev/null
++++ b/llvm/test/CodeGen/8051/inline-asm-memories.ll
+@@ -0,0 +1,50 @@
++; RUN: split-file %s %t
++; RUN: llc -mtriple=mcs51 -O2 -verify-machineinstrs -o - %t/ram.ll | FileCheck %s
++; RUN: not llc -mtriple=mcs51 -O2 -o /dev/null %t/other.ll 2>&1 | FileCheck %s --check-prefix=OTHER --implicit-check-not=error:
++; RUN: not llc -mtriple=mcs51 -O0 -mcs51-ram=idata -o /dev/null %t/other.ll 2>&1 | FileCheck %s --check-prefix=OTHER
++
++; Only RAM is behind @r0, @r1 and @dptr.
++
++;--- ram.ll
++target datalayout = "e-p:16:8-p1:8:8-p2:8:8-p3:8:8-p4:16:8-p5:16:8-p6:8:8-p7:8:8-p8:32:8-A2-i1:8-i8:8-i16:8-i32:8-i64:8-f32:8-f64:8-n8:16"
++target triple = "mcs51"
++
++; CHECK-LABEL: internal:
++; CHECK: ; use @r{{[01]$}}
++; CHECK: ; use @r{{[01]$}}
++define void @internal(ptr addrspace(1) %d, ptr addrspace(2) %i) {
++  call void asm sideeffect "; use $0", "*m"(ptr addrspace(1) elementtype(i8) %d)
++  call void asm sideeffect "; use $0", "*m"(ptr addrspace(2) elementtype(i8) %i)
++  ret void
++}
++
++; CHECK-LABEL: external:
++; CHECK: ; use @r{{[01]}} @dptr{{$}}
++define void @external(ptr addrspace(3) %p, ptr addrspace(4) %x) {
++  call void asm sideeffect "; use $0 $1", "*m,*m"(ptr addrspace(3) elementtype(i8) %p, ptr addrspace(4) elementtype(i8) %x)
++  ret void
++}
++
++;--- other.ll
++target datalayout = "e-p:16:8-p1:8:8-p2:8:8-p3:8:8-p4:16:8-p5:16:8-p6:8:8-p7:8:8-p8:32:8-A2-i1:8-i8:8-i16:8-i32:8-i64:8-f32:8-f64:8-n8:16"
++target triple = "mcs51"
++
++@table = addrspace(5) constant i8 7
++
++; OTHER: error: operand 0 of inline assembly is in CODE, but @r0 and @dptr lead to RAM
++define void @code() {
++  call void asm sideeffect "; use $0", "*m"(ptr addrspace(5) elementtype(i8) @table)
++  ret void
++}
++
++; OTHER: error: operand 1 of inline assembly is in SFR, but @r0 and @dptr lead to RAM
++define void @sfr(i8 %a) {
++  call void asm sideeffect "; use $0 $1", "a,*m"(i8 %a, ptr addrspace(7) elementtype(i8) inttoptr (i8 144 to ptr addrspace(7)))
++  ret void
++}
++
++; OTHER: error: operand 0 of inline assembly is in BIT, but @r0 and @dptr lead to RAM
++define void @bit(ptr addrspace(6) %p) {
++  call void asm sideeffect "; use $0", "=*m"(ptr addrspace(6) elementtype(i8) %p)
++  ret void
++}

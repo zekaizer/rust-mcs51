@@ -1,0 +1,373 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Luke Lee <zekaizer@gmail.com>
+Date: Sun, 27 Dec 2026 09:20:26 +0900
+Subject: [PATCH] MCS51: Give generic pointers the tag of the memory they lead
+ to
+
+A plain pointer became a generic one with the tag of XDATA, whatever memory
+it leads to: with internal RAM as the plain memory, and for constants and
+functions with either, the program read another memory.
+
+The memory model answers which memory a plain pointer means, as it does for
+the tags that SDCC gets. A pointer of unknown origin means the RAM of
+-mcs51-ram. If two memories are possible, the tag is made where they come
+together, functions are copied for their callers, or the conflict is an
+error.
+
+Initializers were encoded before any pass ran. A pass behind the memory model
+does it now, when the variables have their memories.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ .../MCS51/MCS51GenericPointerLowering.cpp     |  43 ++++++-
+ llvm/lib/Target/MCS51/MCS51MemoryModel.cpp    |  50 +++++++-
+ llvm/lib/Target/MCS51/MCS51TargetMachine.cpp  |   1 +
+ llvm/lib/Target/MCS51/MCS51TargetMachine.h    |   1 +
+ llvm/lib/Target/MCS51/README.md               |  10 +-
+ .../test/CodeGen/8051/memory-model-generic.ll | 114 ++++++++++++++++++
+ 6 files changed, 207 insertions(+), 12 deletions(-)
+ create mode 100644 llvm/test/CodeGen/8051/memory-model-generic.ll
+
+diff --git a/llvm/lib/Target/MCS51/MCS51GenericPointerLowering.cpp b/llvm/lib/Target/MCS51/MCS51GenericPointerLowering.cpp
+index f41f242f7..2a7d6800c 100644
+--- a/llvm/lib/Target/MCS51/MCS51GenericPointerLowering.cpp
++++ b/llvm/lib/Target/MCS51/MCS51GenericPointerLowering.cpp
+@@ -14,6 +14,7 @@
+ #include "llvm/ADT/SmallPtrSet.h"
+ #include "llvm/ADT/SmallVector.h"
+ #include "llvm/ADT/Twine.h"
++#include "llvm/Analysis/ValueTracking.h"
+ #include "llvm/IR/Attributes.h"
+ #include "llvm/IR/DiagnosticInfo.h"
+ #include "llvm/IR/ReplaceConstant.h"
+@@ -294,7 +295,7 @@ public:
+   // Static initializers cannot hold the tagged 32-bit value as one data
+   // relocation, so store each converted address as its own 1- or 2-byte
+   // relocated field followed by the constant tag bytes.
+-  bool doInitialization(Module &M) override {
++  static bool encodeInitializers(Module &M) {
+     bool Changed = false;
+     const DataLayout &DL = M.getDataLayout();
+     for (GlobalVariable &GV : make_early_inc_range(M.globals())) {
+@@ -1193,11 +1194,24 @@ private:
+ 
+   static uint8_t getGenericTag(unsigned AddressSpace, Value *Pointer) {
+     // Match the classic MCS-51 generic pointer encoding used by the runtime:
+-    // CODE=0x80, DATA/IDATA=0x40, PDATA=0x60, XDATA=0x00. The default near
+-    // pointer uses XDATA, while addresses rooted in local allocas use IDATA.
++    // CODE=0x80, DATA/IDATA=0x40, PDATA=0x60, XDATA=0x00. The memory model
++    // leaves only constants as default near pointers. One with no object that
++    // tells its memory means the RAM of -mcs51-ram, or XDATA without that
++    // option, while addresses rooted in local allocas use IDATA.
+     switch (AddressSpace) {
+-    case MCS51::Default:
+-      return pointsToStackObject(Pointer) ? 0x40 : 0x00;
++    case MCS51::Default: {
++      if (auto *Object = dyn_cast<GlobalValue>(getUnderlyingObject(Pointer))) {
++        if (isa_and_nonnull<Function>(Object->getAliaseeObject()))
++          return 0x80;
++        unsigned Space = Object->getAddressSpace();
++        if (Space != MCS51::Default && isGenericTagSupported(Space))
++          return getGenericTag(Space, Pointer);
++      }
++      return pointsToStackObject(Pointer) ||
++                     MCS51::getPlainMemory() == MCS51::IData
++                 ? 0x40
++                 : 0x00;
++    }
+     case MCS51::XData:
+       return 0x00;
+     case MCS51::Data:
+@@ -1746,11 +1760,30 @@ private:
+     SI.eraseFromParent();
+   }
+ };
++
++// Runs behind the memory model, which gives the variables their memories.
++class MCS51GenericInitializers final : public ModulePass {
++public:
++  static char ID;
++  MCS51GenericInitializers() : ModulePass(ID) {}
++
++  bool runOnModule(Module &M) override {
++    return MCS51GenericPointerLowering::encodeInitializers(M);
++  }
++
++  StringRef getPassName() const override {
++    return "MCS-51 generic pointers in initializers";
++  }
++};
+ } // namespace
+ 
+ char MCS51GenericPointerLowering::ID = 0;
++char MCS51GenericInitializers::ID = 0;
+ 
+ namespace llvm {
++ModulePass *createMCS51GenericInitializersPass() {
++  return new MCS51GenericInitializers();
++}
+ FunctionPass *createMCS51GenericPointerLoweringPass() {
+   return new MCS51GenericPointerLowering();
+ }
+diff --git a/llvm/lib/Target/MCS51/MCS51MemoryModel.cpp b/llvm/lib/Target/MCS51/MCS51MemoryModel.cpp
+index ff1076a03..c469ed8e1 100644
+--- a/llvm/lib/Target/MCS51/MCS51MemoryModel.cpp
++++ b/llvm/lib/Target/MCS51/MCS51MemoryModel.cpp
+@@ -175,6 +175,7 @@ private:
+   void forEachAccess(Function &F, function_ref<void(Access)> Visit) const;
+   bool hasTag(Value *Pointer, SmallPtrSetImpl<Value *> &Seen) const;
+   SmallVector<CallBase *, 8> markers(SdccMarker Kind);
++  SmallVector<AddrSpaceCastInst *, 8> genericCasts();
+   void forEachUntagged(function_ref<void(Access)> Visit);
+   bool resolve(ArrayRef<Access> Conflicts);
+   bool separate(Instruction &Merge);
+@@ -196,6 +197,7 @@ private:
+   // Rewriting
+   void placeLocals();
+   void rewriteTags();
++  void rewriteGenericCasts();
+   void checkAddresses(SdccMarker Kind, unsigned Memory);
+   void rewriteAddresses();
+   void rewriteRAMPointers();
+@@ -1125,11 +1127,15 @@ void MemoryModel::reportConflict(const Access &A) {
+ //===----------------------------------------------------------------------===//
+ 
+ void MemoryModel::forEachUntagged(function_ref<void(Access)> Visit) {
+-  for (CallBase *Marker : markers(SdccMarker::MemoryTag)) {
++  auto Add = [&](Instruction &I) {
+     SmallPtrSet<Value *, 8> Seen;
+-    if (!hasTag(Marker->getArgOperand(0), Seen))
+-      Visit({Marker, 0, false});
+-  }
++    if (!hasTag(I.getOperand(0), Seen))
++      Visit({&I, 0, false});
++  };
++  for (CallBase *Marker : markers(SdccMarker::MemoryTag))
++    Add(*Marker);
++  for (AddrSpaceCastInst *Cast : genericCasts())
++    Add(*Cast);
+ }
+ 
+ // C reads what the pointer leads to from Memory.
+@@ -1646,6 +1652,41 @@ void MemoryModel::rewriteTags() {
+   }
+ }
+ 
++// The conversions of plain pointers to generic ones, which carry a tag as well.
++SmallVector<AddrSpaceCastInst *, 8> MemoryModel::genericCasts() {
++  SmallVector<AddrSpaceCastInst *, 8> Casts;
++  for (Function &F : M)
++    for (Instruction &I : instructions(F))
++      if (auto *Cast = dyn_cast<AddrSpaceCastInst>(&I);
++          Cast && Cast->getSrcTy() == Plain &&
++          Cast->getDestAddressSpace() == Generic)
++        Casts.push_back(Cast);
++  return Casts;
++}
++
++void MemoryModel::rewriteGenericCasts() {
++  for (AddrSpaceCastInst *Cast : genericCasts()) {
++    Value *Pointer = Cast->getPointerOperand();
++    MemoryMask Mask = memoriesOf(PT->get(Pointer));
++    IRBuilder<> B(Cast);
++    Value *Result;
++    if (isPowerOf2_32(Mask)) {
++      Result = B.CreateAddrSpaceCast(inMemory(Pointer, Log2_32(Mask), *Cast),
++                                     Cast->getType());
++    } else {
++      // The tag is above the address. Null has none.
++      Type *I32 = B.getInt32Ty();
++      Value *Tag = B.CreateShl(B.CreateZExt(tagOf(Pointer), I32), 16);
++      Tag = B.CreateSelect(B.CreateIsNull(Pointer), B.getInt32(0), Tag);
++      Value *Address = B.CreatePtrToInt(Pointer, B.getInt16Ty());
++      Result = B.CreateIntToPtr(B.CreateOr(B.CreateZExt(Address, I32), Tag),
++                                Cast->getType());
++    }
++    Cast->replaceAllUsesWith(Result);
++    Cast->eraseFromParent();
++  }
++}
++
+ void MemoryModel::rewriteAddresses() {
+   for (SdccMarker Kind : {SdccMarker::XDataAddress, SdccMarker::IDataAddress,
+                           SdccMarker::CodeAddress})
+@@ -1816,6 +1857,7 @@ void MemoryModel::run() {
+   for (const auto &[F, Why] : Reentrant)
+     const_cast<Function *>(F)->addFnAttr(LocalsOnStackAttr, Why);
+   rewriteTags();
++  rewriteGenericCasts();
+   rewriteAddresses();
+   rewriteAccesses();
+   if (RAM == IData)
+diff --git a/llvm/lib/Target/MCS51/MCS51TargetMachine.cpp b/llvm/lib/Target/MCS51/MCS51TargetMachine.cpp
+index 02a9246b1..af572b83e 100644
+--- a/llvm/lib/Target/MCS51/MCS51TargetMachine.cpp
++++ b/llvm/lib/Target/MCS51/MCS51TargetMachine.cpp
+@@ -2497,6 +2497,7 @@ public:
+     if (MCS51::getPlainMemory() == MCS51::Default)
+       addPass(createMCS51ClassicStackEscapeDiagnosticPass(
+           getMCS51TargetMachine().getTargetCPU().equals_insensitive("cc2530")));
++    addPass(createMCS51GenericInitializersPass());
+     addPass(createMCS51GenericPointerLoweringPass());
+     addPass(new MCS51OutlineXDataI32Compare());
+     addPass(new MCS51NarrowByteMaskTests());
+diff --git a/llvm/lib/Target/MCS51/MCS51TargetMachine.h b/llvm/lib/Target/MCS51/MCS51TargetMachine.h
+index 7c31115b0..84ac3f925 100644
+--- a/llvm/lib/Target/MCS51/MCS51TargetMachine.h
++++ b/llvm/lib/Target/MCS51/MCS51TargetMachine.h
+@@ -79,6 +79,7 @@ FunctionPass *createMCS51AsmOperandsPass();
+ FunctionPass *createMCS51AddressFoldingPass();
+ FunctionPass *createMCS51DptrValuesPass();
+ FunctionPass *createMCS51ConstantOperandsPass(bool IsLast);
++ModulePass *createMCS51GenericInitializersPass();
+ FunctionPass *createMCS51GenericPointerLoweringPass();
+ FunctionPass *createMCS51StackAddressLoweringPass();
+ FunctionPass *createMCS51ClassicStackEscapeDiagnosticPass(bool HasAlias);
+diff --git a/llvm/lib/Target/MCS51/README.md b/llvm/lib/Target/MCS51/README.md
+index b8e3ff98f..dec4426a5 100644
+--- a/llvm/lib/Target/MCS51/README.md
++++ b/llvm/lib/Target/MCS51/README.md
+@@ -111,7 +111,7 @@ helpers `__mcs51_gptr_read_byte`/`__mcs51_gptr_write_byte`:
+ 
+ | Source space        | Tag  | Address bytes            | Access          |
+ |---------------------|------|--------------------------|-----------------|
+-| XDATA, plain global | 0x00 | 16-bit address           | `movx @dptr`    |
++| XDATA               | 0x00 | 16-bit address           | `movx @dptr`    |
+ | DATA, IDATA, locals | 0x40 | 8-bit address, high = 0  | `mov @r0`       |
+ | PDATA               | 0x60 | 8-bit offset, high = 0   | `movx @r0`      |
+ | CODE                | 0x80 | 16-bit address           | `movc @a+dptr`  |
+@@ -119,8 +119,12 @@ helpers `__mcs51_gptr_read_byte`/`__mcs51_gptr_write_byte`:
+ Conversions:
+ 
+ * To generic: zero-extend the address to 16 bits and add the tag. A plain
+-  (AS0) pointer gets tag 0x40 when it is derived from a local stack object
+-  (whose address is an IDATA address), otherwise tag 0x00.
++  (AS0) pointer gets the tag of the memory that it leads to, as the memory
++  model finds it: the RAM of `-mcs51-ram` if the origin is not known. A
++  pointer that can lead to two memories has the tag made where the memories
++  come together; if nothing in the program tells them apart, that is an error.
++  Without `-mcs51-ram` the tag is 0x40 when the pointer is derived from a local
++  stack object (whose address is an IDATA address), otherwise 0x00.
+ * From generic: take the low 16 bits (XDATA, CODE, plain) or the low 8 bits
+   (DATA, IDATA, PDATA). The tag is not checked, as in other MCS-51
+   compilers; converting to the wrong space is undefined.
+diff --git a/llvm/test/CodeGen/8051/memory-model-generic.ll b/llvm/test/CodeGen/8051/memory-model-generic.ll
+new file mode 100644
+index 000000000..705e44148
+--- /dev/null
++++ b/llvm/test/CodeGen/8051/memory-model-generic.ll
+@@ -0,0 +1,114 @@
++; A generic pointer that is made of a plain one gets the tag of the memory that
++; the plain one leads to.
++;
++; RUN: rm -rf %t && split-file %s %t
++; RUN: llc -mtriple=mcs51 -mcs51-ram=xdata -verify-machineinstrs -o - %t/unknown.ll | FileCheck %t/unknown.ll --check-prefixes=CHECK,XRAM
++; RUN: llc -mtriple=mcs51 -mcs51-ram=idata -verify-machineinstrs -o - %t/unknown.ll | FileCheck %t/unknown.ll --check-prefixes=CHECK,IRAM
++; RUN: llc -mtriple=mcs51 -mcs51-ram=xdata -verify-machineinstrs -o - %t/known.ll | FileCheck %t/known.ll --check-prefixes=CHECK,XRAM
++; RUN: llc -mtriple=mcs51 -mcs51-ram=idata -verify-machineinstrs -o - %t/known.ll | FileCheck %t/known.ll --check-prefixes=CHECK,IRAM
++; RUN: llc -mtriple=mcs51 -mcs51-ram=xdata -O0 -verify-machineinstrs -o - %t/known.ll | FileCheck %t/known.ll --check-prefixes=CHECK,XRAM
++; RUN: not llc -mtriple=mcs51 -mcs51-ram=xdata -o /dev/null %t/mixed.ll 2>&1 | FileCheck %t/mixed.ll
++; RUN: not llc -mtriple=mcs51 -mcs51-ram=idata -o /dev/null %t/mixed.ll 2>&1 | FileCheck %t/mixed.ll
++
++;--- unknown.ll
++declare void @use(ptr addrspace(8))
++
++; The caller is not in the program: the pointer leads to the RAM of the option.
++; CHECK-LABEL: argument:
++; XRAM-NOT: #64
++; IRAM: #64
++; CHECK: lcall use
++define void @argument(ptr %p) {
++  %g = addrspacecast ptr %p to ptr addrspace(8)
++  call void @use(ptr addrspace(8) %g)
++  ret void
++}
++
++; A number is an address in RAM.
++; CHECK-LABEL: number:
++; XRAM-NOT: #64
++; IRAM: #64
++; CHECK: lcall use
++define void @number() {
++  call void @use(ptr addrspace(8) addrspacecast (ptr inttoptr (i16 48 to ptr) to ptr addrspace(8)))
++  ret void
++}
++
++;--- known.ll
++declare void @use(ptr addrspace(8))
++@text = internal constant [4 x i8] c"text"
++@bytes = internal global [4 x i8] zeroinitializer
++
++; All callers pass a constant.
++; CHECK-LABEL: in_code:
++; CHECK: #{{128|-128}}
++; CHECK: lcall use
++define internal void @in_code(ptr %p) noinline {
++  %g = addrspacecast ptr %p to ptr addrspace(8)
++  call void @use(ptr addrspace(8) %g)
++  ret void
++}
++
++define void @caller() {
++  call void @in_code(ptr @text)
++  ret void
++}
++
++; The address of a function.
++; CHECK-LABEL: of_function:
++; CHECK: #{{128|-128}}
++; CHECK: lcall use
++define void @of_function() {
++  call void @use(ptr addrspace(8) addrspacecast (ptr @caller to ptr addrspace(8)))
++  ret void
++}
++
++; One of two memories: the tag is made where the choice is.
++; CHECK-LABEL: chosen:
++; CHECK: #{{128|-128}}
++; CHECK: lcall use
++define void @chosen(i1 %which, i16 %at) {
++  %base = select i1 %which, ptr @text, ptr @bytes
++  %p = getelementptr i8, ptr %base, i16 %at
++  %g = addrspacecast ptr %p to ptr addrspace(8)
++  call void @use(ptr addrspace(8) %g)
++  ret void
++}
++
++; CHECK-LABEL: static_ram:
++; XRAM: .byte 0
++; IRAM: .byte 64
++; CHECK-LABEL: static_function:
++; CHECK: .byte 128
++; CHECK-LABEL: static_alias:
++; CHECK: .byte 128
++; CHECK-LABEL: static_text:
++; CHECK: .short text+1
++; CHECK-NEXT: .byte 128
++@static_ram = global ptr addrspace(8) addrspacecast (ptr @bytes to ptr addrspace(8))
++@static_function = global ptr addrspace(8) addrspacecast (ptr @caller to ptr addrspace(8))
++@static_alias = global ptr addrspace(8) addrspacecast (ptr @alias to ptr addrspace(8))
++@static_text = global ptr addrspace(8) addrspacecast (ptr getelementptr (i8, ptr @text, i16 1) to ptr addrspace(8))
++
++@alias = weak alias void (), ptr @caller
++
++;--- mixed.ll
++; The variable holds both, and nothing says which.
++; CHECK: in 'mixed': a plain pointer can mean constant 'text' ("text") in CODE or static 'bytes' in {{.*}}; it must have one memory
++declare void @use(ptr addrspace(8))
++@text = internal constant [4 x i8] c"text"
++@bytes = internal global [4 x i8] zeroinitializer
++@held = internal global ptr null
++
++define void @set(i1 %which) {
++  %p = select i1 %which, ptr @text, ptr @bytes
++  store volatile ptr %p, ptr @held
++  ret void
++}
++
++define void @mixed() {
++  %p = load volatile ptr, ptr @held
++  %g = addrspacecast ptr %p to ptr addrspace(8)
++  call void @use(ptr addrspace(8) %g)
++  ret void
++}

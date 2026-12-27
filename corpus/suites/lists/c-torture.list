@@ -1,0 +1,1684 @@
+# The programs of gcc.c-torture/execute.
+# origin: https://github.com/gcc-mirror/gcc
+# version: releases/gcc-15.2.0
+# commit: 5115c7e447fc07457443df874bf57840e8316d5f
+# licence: GPL-3.0-or-later
+# source: gcc
+# paths: /gcc/testsuite/gcc.c-torture/execute/ /COPYING3
+pass,pass     20000112-1.c
+pass,pass     20000113-1.c
+pass,pass     20000121-1.c
+pass,pass     20000205-1.c
+pass,pass     20000217-1.c
+pass,pass     20000223-1.c
+pass,pass     20000224-1.c
+pass,pass     20000225-1.c
+pass,pass     20000227-1.c
+pass,pass     20000313-1.c
+pass,pass     20000314-1.c
+pass,pass     20000314-2.c
+pass,pass     20000314-3.c
+pass,pass     20000402-1.c
+pass,pass     20000403-1.c
+pass,pass     20000412-1.c
+fail,fail     20000412-2.c # stack reaches the end of internal RAM # stack reaches the end of internal RAM
+pass,pass     20000412-3.c
+pass,pass     20000412-4.c
+pass,pass     20000412-5.c
+pass,pass     20000412-6.c
+pass,pass     20000419-1.c
+pass,pass     20000422-1.c
+pass,pass     20000503-1.c
+pass,pass     20000511-1.c
+reject,reject 20000519-1.c # variable arguments # variable arguments
+pass,pass     20000519-2.c
+pass,pass     20000523-1.c
+pass,pass     20000528-1.c
+pass,reject   20000603-1.c #  # no runtime function for an operation
+pass,pass     20000605-1.c
+pass,pass     20000605-2.c
+pass,pass     20000605-3.c
+pass,pass     20000622-1.c
+pass,pass     20000703-1.c
+pass,pass     20000706-1.c
+pass,pass     20000706-2.c
+pass,pass     20000706-3.c
+pass,pass     20000706-4.c
+pass,pass     20000706-5.c
+pass,pass     20000707-1.c
+pass,pass     20000715-1.c
+pass,pass     20000715-2.c
+pass,pass     20000717-1.c
+pass,pass     20000717-2.c
+pass,pass     20000717-3.c
+pass,pass     20000717-4.c
+pass,pass     20000717-5.c
+pass,pass     20000722-1.c
+pass,pass     20000726-1.c
+reject,reject 20000731-1.c # no runtime function for an operation # no runtime function for an operation
+pass,pass     20000731-2.c
+pass,pass     20000801-1.c
+pass,pass     20000801-2.c
+pass,pass     20000801-3.c
+pass,pass     20000801-4.c
+pass,pass     20000808-1.c
+pass,pass     20000815-1.c
+pass,pass     20000818-1.c
+pass,pass     20000819-1.c
+n/a           20000822-1.c # needs functions in functions
+pass,pass     20000910-1.c
+pass,pass     20000910-2.c
+pass,pass     20000914-1.c
+pass,pass     20000917-1.c
+pass,pass     20001009-1.c
+pass,pass     20001009-2.c
+pass,pass     20001011-1.c
+pass,pass     20001013-1.c
+pass,pass     20001017-1.c
+pass,pass     20001017-2.c
+pass,pass     20001024-1.c
+pass,pass     20001026-1.c
+pass,pass     20001027-1.c
+pass,pass     20001031-1.c
+n/a           20001101.c # needs __builtin_apply
+pass,pass     20001108-1.c
+n/a           20001111-1.c # clang: use of unknown builtin '__builtin_exit' [-Wimplicit-function-declaration]
+pass,pass     20001112-1.c
+pass,pass     20001121-1.c
+pass,pass     20001124-1.c
+pass,pass     20001130-1.c
+pass,pass     20001130-2.c
+pass,pass     20001203-1.c
+pass,pass     20001203-2.c
+pass,pass     20001221-1.c
+pass,pass     20001228-1.c
+pass,pass     20001229-1.c
+pass,pass     20010106-1.c
+pass,pass     20010114-1.c
+pass,pass     20010116-1.c
+pass,reject   20010118-1.c #  # no runtime function for an operation
+pass,pass     20010119-1.c
+n/a           20010122-1.c # needs __builtin_return_address
+pass,pass     20010123-1.c
+pass,pass     20010129-1.c
+pass,pass     20010206-1.c
+n/a           20010209-1.c # clang: function definition is not allowed here
+pass,pass     20010221-1.c
+pass,pass     20010222-1.c
+pass,pass     20010224-1.c
+pass,pass     20010325-1.c
+pass,pass     20010329-1.c
+pass,pass     20010403-1.c
+pass,pass     20010409-1.c
+pass,pass     20010422-1.c
+pass,pass     20010518-1.c
+pass,pass     20010518-2.c
+pass,pass     20010520-1.c
+pass,pass     20010604-1.c
+n/a           20010605-1.c # clang: function definition is not allowed here
+n/a           20010605-2.c # clang: call to undeclared library function 'exit' with type 'void (int) __attribute__((noreturn))
+pass,pass     20010711-1.c
+pass,pass     20010717-1.c
+pass,pass     20010723-1.c
+n/a           20010904-1.c # assertion in the interpreter, with a 16-bit int
+n/a           20010904-2.c # assertion in the interpreter, with a 16-bit int
+pass,pass     20010910-1.c
+pass,pass     20010915-1.c
+pass,pass     20010924-1.c
+pass,pass     20010925-1.c
+pass,pass     20011008-3.c
+pass,pass     20011019-1.c
+pass,pass     20011024-1.c
+pass,pass     20011109-1.c
+pass,pass     20011109-2.c
+pass,pass     20011113-1.c
+pass,pass     20011114-1.c
+pass,pass     20011115-1.c
+pass,pass     20011121-1.c
+pass,pass     20011126-1.c
+pass,pass     20011126-2.c
+pass,pass     20011128-1.c
+pass,pass     20011217-1.c
+pass,pass     20011219-1.c
+pass,pass     20011223-1.c
+pass,pass     20020103-1.c
+pass,pass     20020107-1.c
+pass,pass     20020108-1.c
+pass,pass     20020118-1.c
+pass,pass     20020127-1.c
+pass,pass     20020129-1.c
+pass,pass     20020201-1.c
+pass,pass     20020206-1.c
+pass,pass     20020206-2.c
+pass,pass     20020213-1.c
+pass,pass     20020215-1.c
+pass,pass     20020216-1.c
+pass,pass     20020219-1.c
+pass,pass     20020225-1.c
+pass,pass     20020225-2.c
+pass,pass     20020226-1.c
+pass,pass     20020227-1.c
+pass,pass     20020307-1.c
+pass,reject   20020314-1.c #  # no runtime function for an operation
+pass,pass     20020320-1.c
+pass,pass     20020321-1.c
+pass,pass     20020328-1.c
+pass,pass     20020402-1.c
+pass,pass     20020402-2.c
+pass,pass     20020402-3.c
+n/a           20020404-1.c # needs an int of 32 bits
+pass,pass     20020406-1.c
+pass,pass     20020411-1.c
+n/a           20020412-1.c # clang: fields must have a constant size: 'variable length array in structure' extension will neve
+reject,reject 20020413-1.c # no runtime function for an operation # no runtime function for an operation
+pass,pass     20020418-1.c
+pass,pass     20020423-1.c
+pass,pass     20020503-1.c
+pass,pass     20020506-1.c
+pass,pass     20020508-1.c
+pass,pass     20020508-2.c
+pass,pass     20020508-3.c
+pass,pass     20020510-1.c
+pass,pass     20020529-1.c
+pass,pass     20020611-1.c
+pass,pass     20020614-1.c
+pass,pass     20020615-1.c
+pass,pass     20020619-1.c
+pass,pass     20020716-1.c
+pass,pass     20020720-1.c
+pass,pass     20020805-1.c
+pass,pass     20020810-1.c
+pass,pass     20020819-1.c
+pass,pass     20020904-1.c
+pass,pass     20020911-1.c
+pass,pass     20020916-1.c
+pass,pass     20020920-1.c
+pass,pass     20021010-1.c
+pass,pass     20021010-2.c
+pass,pass     20021011-1.c
+pass,pass     20021015-1.c
+n/a           20021024-1.c # needs an int of 32 bits
+pass,pass     20021111-1.c
+pass,pass     20021113-1.c
+pass,pass     20021118-1.c
+pass,reject   20021118-2.c #  # no runtime function for an operation
+pass,pass     20021118-3.c
+pass,pass     20021119-1.c
+reject,reject 20021120-1.c # no runtime function for an operation # no runtime function for an operation
+pass,pass     20021120-2.c
+pass,pass     20021120-3.c
+pass,pass     20021127-1.c
+pass,pass     20021204-1.c
+pass,pass     20021219-1.c
+pass,pass     20030105-1.c
+pass,pass     20030109-1.c
+pass,pass     20030117-1.c
+pass,pass     20030120-1.c
+pass,pass     20030120-2.c
+pass,pass     20030125-1.c
+pass,pass     20030128-1.c
+pass,pass     20030203-1.c
+n/a           20030209-1.c # clang: array is too large (100 elements)
+pass,pass     20030216-1.c
+pass,pass     20030218-1.c
+pass,pass     20030221-1.c
+reject,reject 20030222-1.c # llc: error: could not allocate output register for constraint 'r' at line 495 # llc: error: could not allocate output register for constraint 'r' at line 495
+pass,pass     20030224-2.c
+pass,pass     20030307-1.c
+pass,pass     20030313-1.c
+pass,pass     20030316-1.c
+n/a           20030323-1.c # needs __builtin_return_address
+pass,pass     20030330-1.c
+pass,pass     20030401-1.c
+pass,pass     20030403-1.c
+pass,pass     20030404-1.c
+pass,pass     20030408-1.c
+n/a           20030501-1.c # clang: function definition is not allowed here
+pass,pass     20030606-1.c
+pass,pass     20030613-1.c
+pass,pass     20030626-1.c
+pass,pass     20030626-2.c
+pass,pass     20030714-1.c
+pass,pass     20030715-1.c
+pass,pass     20030717-1.c
+pass,pass     20030718-1.c
+n/a           20030811-1.c # needs __builtin_return_address
+pass,pass     20030821-1.c
+pass,pass     20030828-1.c
+pass,pass     20030828-2.c
+pass,pass     20030903-1.c
+pass,pass     20030909-1.c
+pass,pass     20030910-1.c
+pass,pass     20030913-1.c
+reject,reject 20030914-1.c # no runtime function for an operation # no runtime function for an operation
+pass,pass     20030914-2.c
+pass,pass     20030916-1.c
+pass,pass     20030920-1.c
+pass,pass     20030928-1.c
+pass,pass     20031003-1.c
+pass,pass     20031010-1.c
+pass,pass     20031011-1.c
+pass,pass     20031012-1.c
+pass,pass     20031020-1.c
+pass,pass     20031201-1.c
+pass,pass     20031204-1.c
+pass,pass     20031211-1.c
+pass,pass     20031211-2.c
+pass,pass     20031214-1.c
+pass,pass     20031215-1.c
+pass,pass     20031216-1.c
+pass,pass     20040208-1.c
+pass,pass     20040218-1.c
+pass,pass     20040223-1.c
+pass,pass     20040302-1.c
+pass,pass     20040307-1.c
+n/a           20040308-1.c # clang: fields must have a constant size: 'variable length array in structure' extension will neve
+pass,pass     20040309-1.c
+pass,pass     20040311-1.c
+pass,pass     20040313-1.c
+pass,pass     20040319-1.c
+pass,pass     20040331-1.c
+pass,pass     20040409-1.c
+pass,pass     20040409-1w.c
+pass,pass     20040409-2.c
+pass,pass     20040409-2w.c
+pass,pass     20040409-3.c
+pass,pass     20040409-3w.c
+pass,pass     20040411-1.c
+n/a           20040423-1.c # clang: fields must have a constant size: 'variable length array in structure' extension will neve
+n/a           20040520-1.c # clang: function definition is not allowed here
+pass,pass     20040625-1.c
+n/a           20040629-1.c # needs an int of 32 bits
+n/a           20040703-1.c # needs an int of 32 bits
+pass,pass     20040704-1.c
+n/a           20040705-1.c # needs an int of 32 bits
+n/a           20040705-2.c # needs an int of 32 bits
+pass,pass     20040706-1.c
+pass,pass     20040707-1.c
+n/a           20040709-1.c # needs an int of 32 bits
+n/a           20040709-2.c # needs an int of 32 bits
+n/a           20040709-3.c # needs an int of 32 bits
+pass,pass     20040805-1.c
+n/a           20040811-1.c # needs an int of 32 bits
+pass,pass     20040820-1.c
+pass,pass     20040823-1.c
+pass,pass     20040831-1.c
+pass,pass     20040917-1.c
+pass,pass     20041011-1.c
+pass,pass     20041019-1.c
+pass,pass     20041112-1.c
+reject,reject 20041113-1.c # variable arguments # variable arguments
+pass,pass     20041114-1.c
+pass,pass     20041124-1.c
+pass,pass     20041126-1.c
+pass,pass     20041201-1.c
+pass,pass     20041210-1.c
+pass,pass     20041212-1.c
+pass,pass     20041213-2.c
+reject,reject 20041214-1.c # variable arguments # variable arguments
+pass,pass     20041218-1.c
+n/a           20041218-2.c # clang: fields must have a constant size: 'variable length array in structure' extension will neve
+pass,pass     20050104-1.c
+pass,pass     20050106-1.c
+pass,pass     20050107-1.c
+pass,pass     20050111-1.c
+pass,pass     20050119-1.c
+pass,pass     20050119-2.c
+pass,reject   20050121-1.c #  # no runtime function for an operation
+pass,pass     20050124-1.c
+pass,pass     20050125-1.c
+pass,pass     20050131-1.c
+pass,pass     20050203-1.c
+pass,pass     20050215-1.c
+pass,pass     20050218-1.c
+pass,pass     20050224-1.c
+n/a           20050316-1.c # needs an int of 32 bits
+pass,pass     20050316-2.c
+pass,pass     20050316-3.c
+pass,pass     20050410-1.c
+pass,pass     20050502-1.c
+pass,pass     20050502-2.c
+pass,pass     20050604-1.c
+pass,pass     20050607-1.c
+pass,pass     20050613-1.c
+pass,pass     20050713-1.c
+pass,pass     20050826-1.c
+pass,pass     20050826-2.c
+pass,pass     20050929-1.c
+n/a           20051012-1.c # needs __builtin_apply
+pass,pass     20051021-1.c
+pass,reject   20051104-1.c #  # writes to a constant
+pass,pass     20051110-1.c
+pass,pass     20051110-2.c
+pass,pass     20051113-1.c
+pass,pass     20051215-1.c
+pass,pass     20060102-1.c
+pass,pass     20060110-1.c
+pass,pass     20060110-2.c
+pass,pass     20060127-1.c
+pass,pass     20060412-1.c
+pass,pass     20060420-1.c
+pass,pass     20060905-1.c
+pass,pass     20060910-1.c
+pass,pass     20060929-1.c
+pass,pass     20060930-1.c
+pass,pass     20060930-2.c
+pass,pass     20061031-1.c
+n/a           20061101-1.c # needs an int of 32 bits
+pass,pass     20061101-2.c
+n/a           20061220-1.c # clang: function definition is not allowed here
+pass,pass     20070201-1.c
+pass,pass     20070212-1.c
+pass,pass     20070212-2.c
+pass,pass     20070212-3.c
+pass,pass     20070424-1.c
+pass,pass     20070517-1.c
+reject,reject 20070614-1.c # no runtime function for an operation # no runtime function for an operation
+pass,pass     20070623-1.c
+pass,pass     20070724-1.c
+pass,reject   20070824-1.c #  # a local of variable size
+n/a           20070919-1.c # clang: fields must have a constant size: 'variable length array in structure' extension will neve
+pass,pass     20071011-1.c
+pass,pass     20071018-1.c
+pass,pass     20071029-1.c
+pass,pass     20071030-1.c
+pass,pass     20071108-1.c
+pass,pass     20071120-1.c
+pass,pass     20071202-1.c
+pass,pass     20071205-1.c
+pass,pass     20071210-1.c
+n/a           20071211-1.c # assertion in the interpreter, with a 16-bit int
+reject,reject 20071213-1.c # variable arguments # variable arguments
+pass,pass     20071216-1.c
+pass,pass     20071219-1.c
+pass,pass     20071220-1.c
+pass,pass     20071220-2.c
+pass,pass     20080117-1.c
+pass,pass     20080122-1.c
+pass,pass     20080222-1.c
+pass,pass     20080408-1.c
+pass,pass     20080424-1.c
+reject,reject 20080502-1.c # no runtime function for an operation # no runtime function for an operation
+pass,pass     20080506-1.c
+pass,pass     20080506-2.c
+pass,pass     20080519-1.c
+pass,pass     20080522-1.c
+pass,pass     20080529-1.c
+pass,pass     20080604-1.c
+pass,pass     20080719-1.c
+pass,pass     20080813-1.c
+pass,pass     20081103-1.c
+pass,pass     20081112-1.c
+n/a           20081117-1.c # needs an int of 32 bits
+pass,pass     20081218-1.c
+pass,pass     20090113-1.c
+pass,pass     20090113-2.c
+pass,pass     20090113-3.c
+pass,pass     20090207-1.c
+n/a           20090219-1.c # clang: function definition is not allowed here
+pass,pass     20090527-1.c
+pass,pass     20090623-1.c
+pass,pass     20090711-1.c
+pass,pass     20090814-1.c
+pass,pass     20091229-1.c
+pass,pass     20100209-1.c
+pass,pass     20100316-1.c
+pass,pass     20100416-1.c
+pass,pass     20100430-1.c
+pass,pass     20100708-1.c
+pass,pass     20100805-1.c
+pass,pass     20100827-1.c
+pass,pass     20101011-1.c
+pass,pass     20101013-1.c
+pass,pass     20101025-1.c
+pass,pass     20110418-1.c
+pass,pass     20111208-1.c
+pass,pass     20111212-1.c
+pass,pass     20111227-1.c
+pass,pass     20120105-1.c
+pass,pass     20120111-1.c
+pass,pass     20120207-1.c
+pass,pass     20120427-1.c
+pass,pass     20120427-2.c
+pass,pass     20120615-1.c
+pass,pass     20120808-1.c
+pass,pass     20120817-1.c
+n/a           20120919-1.c # needs an int of 32 bits
+pass,pass     20121108-1.c
+pass,pass     20131127-1.c
+pass,pass     20140212-1.c
+pass,pass     20140212-2.c
+pass,pass     20140326-1.c
+pass,pass     20140425-1.c
+pass,pass     20140622-1.c
+pass,pass     20140828-1.c
+pass,pass     20141022-1.c
+pass,pass     20141107-1.c
+pass,pass     20141125-1.c
+pass,pass     20150611-1.c
+pass,pass     20170111-1.c
+pass,pass     20170401-1.c
+pass,pass     20170401-2.c
+pass,pass     20170419-1.c
+pass,pass     20171008-1.c
+pass,pass     20180112-1.c
+n/a,pass      20180131-1.c # undefined behaviour: Unreachable code. in the interpreter, with a 16-bit int
+pass,pass     20180226-1.c
+n/a           20180921-1.c # clang: chained comparison 'X < Y <= Z' does not behave the same as a mathematical expression [-Wp
+n/a           20181120-1.c # needs an int of 32 bits
+pass,pass     20190228-1.c
+n/a           20190820-1.c # needs an int of 32 bits
+n/a           20190901-1.c # needs a double of 64 bits
+pass,pass     20191023-1.c
+n/a           20210505-1.c # needs <setjmp.h>
+reject,reject 20221006-1.c # a local of variable size # a local of variable size
+pass,pass     20230509-1.c
+pass,pass     20230510-1.c
+pass,pass     20230630-1.c
+n/a           20230630-2.c # assertion in the interpreter, with a 16-bit int; on this computer: exit code -6
+pass,pass     20230630-3.c
+n/a           20230630-4.c # assertion in the interpreter, with a 16-bit int; on this computer: exit code -6
+pass,pass     20230802-1.c
+n/a           20241029-1.c # clang: use of unknown builtin '__builtin_puts' [-Wimplicit-function-declaration]
+pass,pass     900409-1.c
+pass,pass     920202-1.c
+n/a           920302-1.c # clang: incompatible pointer types passing 'short (*)[5]' to parameter of type 'short *' [-Wincomp
+pass,pass     920409-1.c
+n/a           920410-1.c # clang: array is too large (40'000 elements)
+pass,pass     920411-1.c
+n/a           920415-1.c # clang: function definition is not allowed here
+pass,pass     920428-1.c
+n/a           920428-2.c # needs functions in functions
+pass,pass     920429-1.c
+n/a           920501-1.c # needs __builtin_apply
+pass,pass     920501-2.c
+pass,pass     920501-3.c
+pass,pass     920501-4.c
+pass,pass     920501-5.c
+fail,fail     920501-6.c # does not halt in 2.5 * 10^9 clocks # does not halt in 2.5 * 10^9 clocks
+n/a           920501-7.c # needs functions in functions
+reject,reject 920501-8.c # variable arguments # variable arguments
+pass,pass     920501-9.c
+pass,pass     920506-1.c
+pass,pass     920520-1.c
+pass,pass     920603-1.c
+pass,pass     920604-1.c
+pass,pass     920612-1.c
+n/a           920612-2.c # needs functions in functions
+pass,pass     920618-1.c
+n/a           920625-1.c # undefined behaviour: Mismatched byval attribute between callee and callsite. in the interpreter, with a 16-bit int
+pass,pass     920710-1.c
+pass,pass     920711-1.c
+pass,pass     920721-1.c
+pass,pass     920721-2.c
+pass,pass     920721-3.c
+n/a           920721-4.c # clang: function definition is not allowed here
+reject,reject 920726-1.c # variable arguments # variable arguments
+n/a           920728-1.c # clang: non-void function 'f' should return a value [-Wreturn-mismatch]
+pass,pass     920730-1.c
+pass,pass     920731-1.c
+pass,pass     920810-1.c
+pass,pass     920812-1.c
+pass,pass     920829-1.c
+n/a           920908-1.c # undefined behaviour: Mismatched byval attribute between callee and callsite. in the interpreter, with a 16-bit int
+pass,pass     920908-2.c
+pass,pass     920909-1.c
+pass,pass     920922-1.c
+pass,reject   920929-1.c #  # a local of variable size
+pass,pass     921006-1.c
+pass,pass     921007-1.c
+pass,pass     921013-1.c
+pass,pass     921016-1.c
+n/a           921017-1.c # needs functions in functions
+pass,pass     921019-1.c
+pass,pass     921019-2.c
+pass,pass     921029-1.c
+pass,pass     921104-1.c
+pass,pass     921110-1.c
+pass,pass     921112-1.c
+reject,reject 921113-1.c # no runtime function for an operation # no runtime function for an operation
+pass,pass     921117-1.c
+pass,pass     921123-1.c
+pass,pass     921123-2.c
+pass,reject   921124-1.c #  # no runtime function for an operation
+n/a           921202-1.c # needs __builtin_apply
+pass,pass     921202-2.c
+pass,pass     921204-1.c
+pass,pass     921207-1.c
+pass,reject   921208-1.c #  # no runtime function for an operation
+n/a           921208-2.c # needs __builtin_apply
+n/a           921215-1.c # needs functions in functions
+pass,pass     921218-1.c
+pass,pass     921218-2.c
+n/a           930106-1.c # clang: array is too large (399'999 elements)
+pass,pass     930111-1.c
+pass,pass     930123-1.c
+pass,pass     930126-1.c
+pass,pass     930208-1.c
+pass,pass     930406-1.c
+pass,pass     930408-1.c
+pass,pass     930429-1.c
+pass,pass     930429-2.c
+n/a,reject    930513-1.c # prints floating point # variable arguments
+pass,pass     930513-2.c
+pass,pass     930518-1.c
+pass,pass     930526-1.c
+pass,pass     930527-1.c
+n/a           930529-1.c # on this computer: no end
+pass,reject   930603-1.c #  # no runtime function for an operation
+pass,pass     930603-2.c
+pass,pass     930603-3.c
+pass,pass     930608-1.c
+pass,reject   930614-1.c #  # no runtime function for an operation
+pass,pass     930614-2.c
+pass,pass     930621-1.c
+pass,pass     930622-1.c
+pass,reject   930622-2.c #  # no runtime function for an operation
+pass,pass     930628-1.c
+pass,pass     930630-1.c
+pass,reject   930702-1.c #  # no runtime function for an operation
+pass,pass     930713-1.c
+pass,pass     930718-1.c
+pass,pass     930719-1.c
+pass,pass     930725-1.c
+pass,reject   930818-1.c #  # no runtime function for an operation
+pass,pass     930916-1.c
+pass,pass     930921-1.c
+pass,pass     930929-1.c
+pass,pass     930930-1.c
+pass,pass     930930-2.c
+n/a           931002-1.c # needs functions in functions
+pass,pass     931004-1.c
+n/a           931004-10.c # undefined behaviour: Mismatched byval attribute between callee and callsite. in the interpreter, with a 16-bit int
+pass,pass     931004-11.c
+n/a           931004-12.c # undefined behaviour: Mismatched byval attribute between callee and callsite. in the interpreter, with a 16-bit int
+pass,pass     931004-13.c
+n/a           931004-14.c # undefined behaviour: Mismatched byval attribute between callee and callsite. in the interpreter, with a 16-bit int
+n/a           931004-2.c # undefined behaviour: Mismatched byval attribute between callee and callsite. in the interpreter, with a 16-bit int
+pass,pass     931004-3.c
+n/a           931004-4.c # undefined behaviour: Mismatched byval attribute between callee and callsite. in the interpreter, with a 16-bit int
+pass,pass     931004-5.c
+n/a           931004-6.c # undefined behaviour: Mismatched byval attribute between callee and callsite. in the interpreter, with a 16-bit int
+pass,pass     931004-7.c
+n/a           931004-8.c # undefined behaviour: Mismatched byval attribute between callee and callsite. in the interpreter, with a 16-bit int
+pass,pass     931004-9.c
+pass,pass     931005-1.c
+pass,pass     931009-1.c
+pass,pass     931012-1.c
+pass,pass     931017-1.c
+pass,pass     931018-1.c
+pass,pass     931031-1.c
+pass,pass     931102-1.c
+pass,pass     931102-2.c
+pass,pass     931110-1.c
+pass,pass     931110-2.c
+pass,pass     931208-1.c
+pass,pass     931228-1.c
+pass,pass     940115-1.c
+pass,pass     940122-1.c
+pass,pass     941014-1.c
+pass,pass     941014-2.c
+pass,pass     941015-1.c
+pass,reject   941021-1.c #  # no runtime function for an operation
+pass,pass     941025-1.c
+pass,pass     941031-1.c
+pass,pass     941101-1.c
+pass,pass     941110-1.c
+pass,pass     941202-1.c
+pass,pass     950221-1.c
+pass,pass     950322-1.c
+pass,pass     950426-1.c
+pass,pass     950426-2.c
+pass,pass     950503-1.c
+pass,pass     950511-1.c
+pass,pass     950512-1.c
+pass,pass     950605-1.c
+pass,pass     950607-1.c
+pass,pass     950607-2.c
+pass,pass     950612-1.c
+pass,pass     950621-1.c
+pass,pass     950628-1.c
+pass,pass     950704-1.c
+pass,pass     950706-1.c
+pass,pass     950710-1.c
+pass,pass     950714-1.c
+pass,pass     950809-1.c
+pass,pass     950906-1.c
+pass,pass     950915-1.c
+pass,pass     950929-1.c
+pass,pass     951003-1.c
+pass,pass     951115-1.c
+pass,pass     951204-1.c
+pass,pass     960116-1.c
+pass,pass     960117-1.c
+pass,pass     960209-1.c
+reject,reject 960215-1.c # no runtime function for an operation # no runtime function for an operation
+pass,pass     960218-1.c
+pass,pass     960219-1.c
+pass,pass     960301-1.c
+pass,pass     960302-1.c
+pass,pass     960311-1.c
+pass,pass     960311-2.c
+pass,pass     960311-3.c
+pass,pass     960312-1.c
+pass,pass     960317-1.c
+pass,pass     960321-1.c
+pass,pass     960326-1.c
+pass,pass     960327-1.c
+pass,pass     960402-1.c
+reject,reject 960405-1.c # no runtime function for an operation # no runtime function for an operation
+pass,pass     960416-1.c
+pass,pass     960419-1.c
+pass,pass     960419-2.c
+pass,reject   960512-1.c #  # no runtime function for an operation
+pass,reject   960513-1.c #  # no runtime function for an operation
+n/a           960521-1.c # undefined behaviour: Memory access is out of bounds. Accessed size: 2, Address: 0 in the interpreter, with a 16-bit int
+pass,pass     960608-1.c
+pass,pass     960801-1.c
+pass,pass     960802-1.c
+pass,pass     960830-1.c
+pass,pass     960909-1.c
+pass,pass     961004-1.c
+pass,pass     961017-1.c
+pass,pass     961017-2.c
+pass,pass     961026-1.c
+pass,pass     961112-1.c
+pass,pass     961122-1.c
+pass,pass     961122-2.c
+pass,pass     961125-1.c
+pass,pass     961206-1.c
+pass,pass     961213-1.c
+pass,reject   961223-1.c #  # no runtime function for an operation
+pass,pass     970214-1.c
+pass,pass     970214-2.c
+pass,pass     970217-1.c
+pass,pass     970923-1.c
+reject,reject 980205.c # variable arguments # variable arguments
+pass,pass     980223.c
+pass,pass     980424-1.c
+pass,pass     980505-1.c
+pass,pass     980505-2.c
+pass,pass     980506-1.c
+pass,pass     980506-2.c
+pass,pass     980506-3.c
+pass,pass     980526-1.c
+pass,pass     980526-2.c
+pass,pass     980526-3.c
+pass,pass     980602-1.c
+pass,pass     980602-2.c
+pass,pass     980604-1.c
+n/a           980605-1.c # clang: array is too large (100'000 elements)
+reject,reject 980608-1.c # variable arguments # variable arguments
+pass,pass     980612-1.c
+pass,pass     980617-1.c
+pass,pass     980618-1.c
+pass,pass     980701-1.c
+pass,pass     980707-1.c
+reject,reject 980709-1.c # no runtime function for an operation # no runtime function for an operation
+reject,reject 980716-1.c # variable arguments # variable arguments
+pass,pass     980929-1.c
+pass,pass     981001-1.c
+pass,pass     981019-1.c
+pass,pass     981130-1.c
+pass,pass     981206-1.c
+pass,pass     990106-1.c
+pass,pass     990106-2.c
+pass,reject   990117-1.c #  # no runtime function for an operation
+pass,pass     990127-1.c
+pass,reject   990127-2.c #  # no runtime function for an operation
+pass,pass     990128-1.c
+pass,pass     990130-1.c
+n/a,pass      990208-1.c # assertion in the interpreter, with a 16-bit int; on this computer: exit code -6
+pass,pass     990211-1.c
+pass,pass     990222-1.c
+pass,pass     990324-1.c
+pass,pass     990326-1.c
+pass,pass     990404-1.c
+n/a           990413-2.c # clang: invalid output constraint '=t' in asm
+pass,pass     990513-1.c
+pass,pass     990524-1.c
+pass,pass     990525-1.c
+pass,pass     990525-2.c
+pass,pass     990527-1.c
+pass,pass     990531-1.c
+pass,pass     990604-1.c
+pass,pass     990628-1.c
+pass,pass     990804-1.c
+pass,pass     990811-1.c
+pass,pass     990826-0.c
+pass,pass     990827-1.c
+pass,reject   990829-1.c #  # no runtime function for an operation
+pass,pass     990923-1.c
+pass,pass     991014-1.c
+pass,pass     991016-1.c
+pass,reject   991019-1.c #  # no runtime function for an operation
+pass,pass     991023-1.c
+reject,reject 991030-1.c # no runtime function for an operation # no runtime function for an operation
+pass,pass     991112-1.c
+pass,pass     991118-1.c
+pass,pass     991201-1.c
+pass,pass     991202-1.c
+pass,pass     991202-2.c
+pass,pass     991202-3.c
+pass,pass     991216-1.c
+reject,reject 991216-2.c # variable arguments # variable arguments
+pass,pass     991216-4.c
+pass,pass     991221-1.c
+pass,pass     991227-1.c
+pass,pass     991228-1.c
+n/a,pass      alias-1.c # undefined behaviour: Memory access is out of bounds. Accessed size: 4, Address: 0 in the interpreter, with a 16-bit int; on this computer: exit code -6
+pass,pass     alias-2.c
+pass,pass     alias-3.c
+pass,pass     alias-4.c
+pass,pass     alias-access-path-1.c
+pass,pass     alias-access-path-2.c
+pass,pass     align-1.c
+reject,reject align-2.c # no runtime function for an operation # no runtime function for an operation
+pass,pass     align-3.c
+n/a           align-nest.c # clang: fields must have a constant size: 'variable length array in structure' extension will neve
+pass,pass     alloca-1.c
+pass,pass     anon-1.c
+pass,pass     arith-1.c
+n/a           arith-rand-ll.c # undefined behaviour: Branch on poison condition. in the interpreter, with a 16-bit int
+pass,pass     arith-rand.c
+pass,pass     ashldi-1.c
+pass,pass     ashrdi-1.c
+pass,pass     bcp-1.c
+pass,pass     bf-layout-1.c
+pass,pass     bf-pack-1.c
+pass,pass     bf-sign-1.c
+pass,pass     bf-sign-2.c
+pass,pass     bf64-1.c
+pass,pass     bitfld-1.c
+pass,pass     bitfld-10.c
+pass,pass     bitfld-2.c
+n/a           bitfld-3.c # assertion in the interpreter, with a 16-bit int; on this computer: exit code -6
+n/a           bitfld-4.c # needs an int of 32 bits
+n/a           bitfld-5.c # assertion in the interpreter, with a 16-bit int; on this computer: exit code -6
+n/a           bitfld-6.c # needs an int of 32 bits
+n/a           bitfld-7.c # needs an int of 32 bits
+pass,pass     bitfld-8.c
+pass,pass     bitfld-9.c
+pass,pass     bitfld-signed1-1.c
+pass,pass     bitops-1.c
+pass,pass     bswap-1.c
+n/a           bswap-2.c # needs an int of 32 bits
+n/a           bswap-3.c # needs an int of 32 bits
+n/a           built-in-setjmp.c # clang: __builtin_longjmp is not supported for the current target
+pass,pass     builtin-bitops-1.c
+pass,pass     builtin-constant.c
+n/a           builtin-prefetch-1.c # does not link with support/libc.c: llvm-link: llvm-link: error: linked module is broken!
+n/a           builtin-prefetch-2.c # does not link with support/libc.c: llvm-link: llvm-link: error: linked module is broken!
+n/a           builtin-prefetch-3.c # does not link with support/libc.c: llvm-link: llvm-link: error: linked module is broken!
+n/a           builtin-prefetch-4.c # does not link with support/libc.c: llvm-link: llvm-link: error: linked module is broken!
+n/a           builtin-prefetch-5.c # does not link with support/libc.c: llvm-link: llvm-link: error: linked module is broken!
+n/a           builtin-prefetch-6.c # does not link with support/libc.c: llvm-link: llvm-link: error: linked module is broken!
+pass,pass     builtin-types-compatible-p.c
+n/a           call-trap-1.c # needs __builtin_apply
+pass,reject   cbrt.c #  # no runtime function for an operation
+pass,pass     cmpdi-1.c
+pass,pass     cmpsf-1.c
+pass,pass     cmpsi-1.c
+n/a           cmpsi-2.c # needs an int of 32 bits
+pass,pass     comp-goto-1.c
+n/a           comp-goto-2.c # needs functions in functions
+pass,pass     compare-1.c
+pass,pass     compare-2.c
+pass,pass     compare-3.c
+pass,reject   complex-1.c #  # no runtime function for an operation
+reject,reject complex-2.c # no runtime function for an operation # no runtime function for an operation
+pass,pass     complex-3.c
+pass,pass     complex-4.c
+reject,reject complex-5.c # undefined __divsc3 # undefined __divsc3
+pass,reject   complex-6.c #  # no runtime function for an operation
+reject,reject complex-7.c # no runtime function for an operation # no runtime function for an operation
+pass,pass     compndlit-1.c
+pass,pass     const-addr-expr-1.c
+pass,reject   conversion.c #  # no runtime function for an operation
+pass,reject   cvt-1.c #  # no runtime function for an operation
+pass,pass     dbra-1.c
+pass,pass     divcmp-1.c
+pass,pass     divcmp-2.c
+pass,pass     divcmp-3.c
+pass,pass     divcmp-4.c
+pass,pass     divcmp-5.c
+pass,pass     divconst-1.c
+pass,pass     divconst-2.c
+pass,pass     divconst-3.c
+n/a,pass      divmod-1.c # assertion in the interpreter, with a 16-bit int
+pass,pass     doloop-1.c
+pass,pass     doloop-2.c
+n/a           eeprof-1.c # needs __builtin_return_address
+pass,pass     enum-1.c
+pass,pass     enum-2.c
+pass,pass     enum-3.c
+pass,pass     extzvsi.c
+pass,pass     ffs-1.c
+pass,pass     ffs-2.c
+reject,reject float-floor.c # no runtime function for an operation # no runtime function for an operation
+pass,pass     floatunsisf-1.c
+pass,pass     fprintf-1.c
+n/a           fprintf-2.c # needs files
+n/a,reject    fprintf-chk-1.c # assertion in the interpreter, with a 16-bit int; on this computer: exit code -6 # variable arguments
+n/a           frame-address.c # needs __builtin_return_address
+pass,reject   func-ptr-1.c #  # no runtime function for an operation
+pass,reject   gofast.c #  # no runtime function for an operation
+pass,pass     ifcvt-onecmpl-abs-1.c
+pass,pass     index-1.c
+pass,pass     inst-check.c
+pass,pass     int-compare.c
+pass,pass     ipa-sra-1.c
+n/a           ipa-sra-2.c # needs an int of 32 bits
+pass,pass     longlong.c
+pass,pass     loop-1.c
+pass,pass     loop-10.c
+pass,pass     loop-11.c
+pass,pass     loop-12.c
+pass,pass     loop-13.c
+pass,pass     loop-14.c
+pass,pass     loop-15.c
+pass,pass     loop-2.c
+pass,pass     loop-2b.c
+pass,pass     loop-2c.c
+pass,pass     loop-2d.c
+pass,pass     loop-2e.c
+n/a           loop-2f.c # needs mmap
+n/a           loop-2g.c # needs mmap
+pass,pass     loop-3.c
+pass,pass     loop-3b.c
+pass,pass     loop-3c.c
+pass,pass     loop-4.c
+pass,pass     loop-4b.c
+pass,pass     loop-5.c
+pass,pass     loop-6.c
+pass,pass     loop-7.c
+reject,reject loop-8.c # no runtime function for an operation # no runtime function for an operation
+pass,pass     loop-9.c
+pass,pass     loop-ivopts-1.c
+pass,pass     loop-ivopts-2.c
+pass,pass     lshrdi-1.c
+pass,pass     lto-tbaa-1.c
+pass,pass     mayalias-1.c
+pass,pass     mayalias-2.c
+pass,pass     mayalias-3.c
+pass,pass     medce-1.c
+pass,pass     memchr-1.c
+n/a           memclr.c # needs too much time
+n/a           memcpy-1.c # clang: 'src' declared as an array with a negative size
+pass,pass     memcpy-2.c
+n/a           memcpy-a1.c # needs too much time
+n/a           memcpy-a2.c # needs too much time
+n/a           memcpy-a4.c # needs too much time
+n/a           memcpy-a8.c # needs too much time
+pass,pass     memcpy-bi.c
+pass,pass     memset-1.c
+pass,pass     memset-2.c
+pass,pass     memset-3.c
+pass,pass     memset-4.c
+pass,pass     minmaxcmp-1.c
+pass,pass     misalign.c
+pass,pass     mod-1.c
+pass,pass     mode-dependent-address.c
+pass,pass     mul-sext.c
+pass,pass     multdi-1.c
+reject,reject multi-ix.c # variable arguments # variable arguments
+n/a           nest-align-1.c # clang: function definition is not allowed here
+n/a           nest-stdar-1.c # clang: function definition is not allowed here
+n/a           nestfunc-1.c # needs functions in functions
+n/a           nestfunc-2.c # needs functions in functions
+n/a           nestfunc-3.c # needs functions in functions
+fail,fail     nestfunc-4.c # stack reaches the end of internal RAM # stack reaches the end of internal RAM
+n/a           nestfunc-5.c # needs functions in functions
+n/a           nestfunc-6.c # needs functions in functions
+n/a           nestfunc-7.c # clang: function definition is not allowed here
+pass,pass     p18298.c
+pass,pass     packed-1.c
+pass,pass     packed-2.c
+reject,reject packed-aligned.c # no runtime function for an operation # no runtime function for an operation
+pass,pass     pending-4.c
+pass,pass     postmod-1.c
+pass,pass     pr100453.c
+pass,pass     pr101188.c
+pass,pass     pr101335.c
+pass,pass     pr102134.c
+n/a           pr103052.c # clang: use of unknown builtin '__builtin_exit' [-Wimplicit-function-declaration]
+pass,pass     pr103209.c
+pass,pass     pr103255.c
+pass,pass     pr103376.c
+n/a           pr103405.c # clang: function definition is not allowed here
+n/a           pr103417.c # needs an int of 32 bits
+pass,pass     pr10352-1.c
+pass,pass     pr104196.c
+pass,pass     pr104604.c
+pass,pass     pr104814.c
+pass,pass     pr104839.c
+n/a           pr105613.c # clang: __int128 is not supported on this target
+n/a           pr105777.c # clang: pr105777.c' file not found
+n/a           pr105984.c # clang: use of unknown builtin '__builtin_mul_overflow_p' [-Wimplicit-function-declaration]
+pass,pass     pr106032.c
+pass,pass     pr106523.c
+pass,pass     pr107131.c
+reject,reject pr107879.c # no runtime function for an operation # no runtime function for an operation
+pass,pass     pr107881-1.c
+pass,pass     pr108064.c
+n/a           pr108292.c # clang: address of vector element requested
+pass,pass     pr108498-1.c
+n/a           pr108498-2.c # needs an int of 32 bits
+pass,pass     pr108789.c
+pass,pass     pr109040.c
+pass,pass     pr109778.c
+pass,pass     pr109925.c
+n/a           pr109938.c # needs an int of 32 bits
+n/a           pr109986.c # needs an int of 32 bits
+pass,pass     pr110115.c
+pass,pass     pr110165-1.c
+pass,pass     pr110166-1.c
+pass,pass     pr110252-1.c
+pass,pass     pr110252-2.c
+pass,pass     pr110252-3.c
+pass,pass     pr110252-4.c
+pass,pass     pr110666-1.c
+pass,pass     pr110817-1.c
+pass,pass     pr110817-2.c
+pass,pass     pr110817-3.c
+pass,pass     pr110914.c
+pass,pass     pr110954-1.c
+pass,pass     pr111151.c
+pass,pass     pr111331-1.c
+pass,pass     pr111331-2.c
+pass,pass     pr111331-3.c
+pass,pass     pr111408.c
+pass,pass     pr111422.c
+pass,pass     pr111431-1.c
+pass,pass     pr111469-1.c
+pass,pass     pr111613.c
+pass,pass     pr111863-1.c
+n/a           pr112581-1.c # needs an int of 32 bits
+pass,pass     pr112758.c
+pass,pass     pr113010.c
+pass,pass     pr113787.c
+pass,pass     pr114207.c
+pass,pass     pr114396.c
+pass,pass     pr114552.c
+pass,pass     pr114965.c
+n/a           pr115033.c # clang: use of unknown builtin '__builtin_exit' [-Wimplicit-function-declaration]
+pass,pass     pr115277.c
+pass,pass     pr116799.c
+pass,pass     pr117095.c
+n/a           pr117432.c # clang: ISO C requires a named parameter before '...'
+pass,pass     pr117498.c
+pass,pass     pr118623.c
+pass,pass     pr118638.c
+pass,pass     pr118915.c
+pass,pass     pr119030.c
+pass,pass     pr119071.c
+pass,pass     pr119291.c
+pass,pass     pr119428.c
+pass,pass     pr120677.c
+pass,pass     pr15262-1.c
+pass,pass     pr15262-2.c
+pass,pass     pr15262.c
+pass,pass     pr15296.c
+pass,pass     pr16790-1.c
+pass,pass     pr17078-1.c
+pass,pass     pr17133.c
+pass,pass     pr17252.c
+n/a           pr17377.c # needs __builtin_return_address
+pass,pass     pr19005.c
+pass,pass     pr19449.c
+pass,pass     pr19515.c
+pass,pass     pr19606.c
+pass,pass     pr19687.c
+n/a           pr19689.c # needs an int of 32 bits
+pass,pass     pr20100-1.c
+pass,pass     pr20187-1.c
+pass,pass     pr20466-1.c
+pass,pass     pr20527-1.c
+pass,pass     pr20601-1.c
+pass,pass     pr20621-1.c
+pass,pass     pr21173.c
+pass,pass     pr21331.c
+pass,pass     pr21964-1.c
+pass,reject   pr22061-1.c #  # a local of variable size
+pass,pass     pr22061-2.c
+n/a           pr22061-3.c # clang: function definition is not allowed here
+n/a           pr22061-4.c # clang: function definition is not allowed here
+pass,pass     pr22098-1.c
+pass,pass     pr22098-2.c
+pass,pass     pr22098-3.c
+pass,pass     pr22141-1.c
+pass,pass     pr22141-2.c
+pass,pass     pr22348.c
+pass,pass     pr22429.c
+pass,pass     pr22493-1.c
+pass,pass     pr22630.c
+pass,pass     pr23047.c
+pass,pass     pr23135.c
+pass,reject   pr23324.c #  # no runtime function for an operation
+n/a           pr23467.c # assertion in the interpreter, with a 16-bit int
+pass,pass     pr23604.c
+reject,reject pr23941.c # no runtime function for an operation # no runtime function for an operation
+n/a           pr24135.c # needs functions in functions
+pass,pass     pr24141.c
+pass,pass     pr24142.c
+pass,pass     pr24716.c
+pass,pass     pr24851.c
+pass,pass     pr25125.c
+pass,pass     pr25737.c
+pass,pass     pr27073.c
+pass,pass     pr27260.c
+pass,pass     pr27285.c
+pass,pass     pr27364.c
+pass,pass     pr27671-1.c
+pass,pass     pr28289.c
+pass,pass     pr28403.c
+pass,pass     pr28651.c
+pass,pass     pr28778.c
+n/a           pr28865.c # clang: initialization of flexible array member is not allowed
+reject,reject pr28982a.c # needs more stack than there is # needs more stack than there is
+n/a           pr28982b.c # clang: array is too large (65'536 elements)
+pass,pass     pr29006.c
+pass,pass     pr29156.c
+pass,pass     pr29695-1.c
+pass,pass     pr29695-2.c
+n/a           pr29797-1.c # needs an int of 32 bits
+pass,pass     pr29797-2.c
+pass,reject   pr29798.c #  # no runtime function for an operation
+pass,pass     pr30185.c
+n/a           pr30314.c # clang: pr30314.c' file not found
+pass,pass     pr30778.c
+pass,pass     pr31072.c
+pass,pass     pr31136.c
+pass,pass     pr31169.c
+pass,pass     pr31448-2.c
+n/a           pr31448.c # needs an int of 32 bits
+pass,pass     pr31605.c
+n/a           pr32244-1.c # assertion in the interpreter, with a 16-bit int; on this computer: exit code -6
+pass,pass     pr32500.c
+pass,pass     pr33142.c
+pass,pass     pr33382.c
+pass,pass     pr33631.c
+pass,pass     pr33669.c
+pass,pass     pr33779-1.c
+pass,pass     pr33779-2.c
+pass,pass     pr33870-1.c
+pass,pass     pr33870.c
+pass,pass     pr33992.c
+pass,pass     pr34070-1.c
+pass,pass     pr34070-2.c
+pass,pass     pr34099-2.c
+pass,pass     pr34099.c
+pass,pass     pr34130.c
+pass,pass     pr34154.c
+pass,pass     pr34176.c
+pass,pass     pr34415.c
+n/a           pr34456.c # undefined behaviour: Indirect call through a function pointer with mismatched sig in the interpreter, with a 16-bit int
+pass,pass     pr34768-1.c
+pass,pass     pr34768-2.c
+n/a           pr34971.c # assertion in the interpreter, with a 16-bit int; on this computer: exit code -6
+pass,pass     pr34982.c
+pass,pass     pr35163.c
+pass,pass     pr35231.c
+pass,pass     pr35390.c
+reject,reject pr35456.c # no runtime function for an operation # no runtime function for an operation
+pass,pass     pr35472.c
+pass,pass     pr35800.c
+reject,reject pr36034-1.c # no runtime function for an operation # no runtime function for an operation
+reject,reject pr36034-2.c # no runtime function for an operation # no runtime function for an operation
+pass,pass     pr36038.c
+pass,pass     pr36077.c
+pass,reject   pr36321.c #  # a local of variable size
+pass,pass     pr36339.c
+pass,pass     pr36343.c
+pass,pass     pr36691.c
+pass,pass     pr36765.c
+pass,pass     pr37102.c
+pass,pass     pr37125.c
+n/a           pr37573.c # needs an int of 32 bits
+pass,pass     pr37780.c
+pass,pass     pr37882.c
+pass,pass     pr37924.c
+pass,pass     pr37931.c
+pass,pass     pr38048-1.c
+pass,pass     pr38048-2.c
+pass,pass     pr38051.c
+n/a           pr38151.c # needs an int of 32 bits
+pass,pass     pr38212.c
+pass,pass     pr38236.c
+pass,pass     pr38422.c
+pass,pass     pr38533.c
+pass,pass     pr38819.c
+pass,pass     pr38969.c
+pass,pass     pr39100.c
+pass,pass     pr39120.c
+n/a           pr39228.c # clang: use of unknown builtin '__builtin_isinff' [-Wimplicit-function-declaration]
+pass,pass     pr39233.c
+pass,pass     pr39240.c
+pass,pass     pr39339.c
+reject,reject pr39501.c # no runtime function for an operation # no runtime function for an operation
+pass,pass     pr40022.c
+pass,pass     pr40057.c
+pass,pass     pr40386.c
+pass,pass     pr40404.c
+pass,pass     pr40493.c
+pass,pass     pr40579.c
+pass,pass     pr40657.c
+pass,pass     pr40668.c
+pass,pass     pr40747.c
+reject,reject pr41239.c # a pointer into two memories # a pointer into two memories
+pass,pass     pr41317.c
+pass,pass     pr41395-1.c
+pass,pass     pr41395-2.c
+pass,pass     pr41463.c
+pass,pass     pr41750.c
+pass,pass     pr41917.c
+pass,pass     pr41919.c
+n/a           pr41935.c # clang: fields must have a constant size: 'variable length array in structure' extension will neve
+pass,pass     pr42006.c
+pass,pass     pr42142.c
+pass,pass     pr42154.c
+pass,pass     pr42231.c
+pass,reject   pr42248.c #  # no runtime function for an operation
+pass,pass     pr42269-2.c
+pass,pass     pr42512.c
+pass,pass     pr42544.c
+pass,pass     pr42570.c
+pass,pass     pr42614.c
+reject,reject pr42691.c # no runtime function for an operation # no runtime function for an operation
+pass,pass     pr42721.c
+pass,pass     pr42833.c
+pass,pass     pr43008.c
+n/a           pr43220.c # needs an int of 32 bits
+pass,pass     pr43236.c
+pass,pass     pr43269.c
+pass,pass     pr43385.c
+pass,pass     pr43438.c
+reject,reject pr43560.c # a pointer into two memories # a pointer into two memories
+pass,pass     pr43629.c
+pass,pass     pr43784.c
+pass,pass     pr43835.c
+pass,pass     pr43987.c
+pass,pass     pr44164.c
+pass,pass     pr44202-1.c
+pass,pass     pr44468.c
+pass,pass     pr44555.c
+n/a           pr44575.c # undefined behaviour: Mismatched byval attribute between callee and callsite. in the interpreter, with a 16-bit int
+reject,reject pr44683.c # no runtime function for an operation # no runtime function for an operation
+pass,pass     pr44828.c
+pass,pass     pr44852.c
+pass,pass     pr44858.c
+reject,reject pr44942.c # variable arguments # variable arguments
+pass,pass     pr45034.c
+pass,pass     pr45070.c
+n/a           pr45262.c # needs an int of 32 bits
+pass,pass     pr45695.c
+pass,pass     pr46019.c
+pass,pass     pr46309.c
+pass,pass     pr46316.c
+pass,pass     pr46909-1.c
+pass,pass     pr46909-2.c
+pass,pass     pr47148.c
+pass,pass     pr47155.c
+n/a           pr47237.c # needs __builtin_apply
+pass,pass     pr47299.c
+pass,pass     pr47337.c
+reject,reject pr47538.c # no runtime function for an operation # no runtime function for an operation
+pass,pass     pr47925.c
+pass,pass     pr48197.c
+pass,pass     pr48571-1.c
+pass,pass     pr48717.c
+pass,pass     pr48809.c
+pass,pass     pr48814-1.c
+pass,pass     pr48814-2.c
+pass,pass     pr48973-1.c
+pass,pass     pr48973-2.c
+pass,pass     pr49039.c
+pass,pass     pr49073.c
+pass,pass     pr49123.c
+pass,pass     pr49161.c
+pass,pass     pr49186.c
+pass,pass     pr49218.c
+pass,pass     pr49279.c
+pass,pass     pr49281.c
+pass,pass     pr49390.c
+pass,pass     pr49419.c
+pass,reject   pr49644.c #  # no runtime function for an operation
+pass,pass     pr49712.c
+pass,pass     pr49768.c
+pass,pass     pr49886.c
+pass,pass     pr50865.c
+pass,pass     pr51023.c
+pass,pass     pr51323.c
+n/a           pr51447.c # clang: function definition is not allowed here
+pass,pass     pr51466.c
+n/a           pr51581-1.c # needs an int of 32 bits
+n/a           pr51581-2.c # needs an int of 32 bits
+pass,pass     pr51877.c
+pass,pass     pr51933.c
+pass,pass     pr52129.c
+pass,pass     pr52209.c
+reject,reject pr52286.c # llc: error: could not allocate output register for constraint 'r' at line 201 # llc: error: could not allocate output register for constraint 'r' at line 201
+pass,pass     pr52760.c
+n/a           pr52979-1.c # needs an int of 32 bits
+n/a           pr52979-2.c # needs an int of 32 bits
+pass,pass     pr53084.c
+pass,pass     pr53160.c
+pass,pass     pr53465.c
+pass,pass     pr53645-2.c
+n/a           pr53645.c # assertion in the interpreter, with a 16-bit int
+pass,pass     pr53688.c
+pass,pass     pr54471.c
+pass,pass     pr54937.c
+pass,pass     pr54985.c
+pass,pass     pr55137.c
+pass,pass     pr55750.c
+pass,pass     pr55875.c
+pass,pass     pr56051.c
+reject,reject pr56205.c # variable arguments # variable arguments
+pass,pass     pr56250.c
+n/a           pr56799.c # needs an int of 32 bits
+pass,pass     pr56837.c
+pass,pass     pr56866.c
+pass,pass     pr56899.c
+pass,pass     pr56962.c
+n/a           pr56982.c # needs <setjmp.h>
+n/a           pr57124.c # needs an int of 32 bits
+pass,pass     pr57130.c
+pass,pass     pr57131.c
+pass,pass     pr57144.c
+pass,pass     pr57281.c
+pass,pass     pr57321.c
+pass,pass     pr57344-1.c
+n/a           pr57344-2.c # needs an int of 32 bits
+pass,pass     pr57344-3.c
+pass,pass     pr57344-4.c
+pass,pass     pr57568.c
+pass,pass     pr57829.c
+pass,pass     pr57860.c
+pass,pass     pr57861.c
+pass,pass     pr57875.c
+pass,pass     pr57876.c
+pass,pass     pr57877.c
+pass,pass     pr58209.c
+pass,pass     pr58277-1.c
+pass,pass     pr58277-2.c
+pass,pass     pr58364.c
+pass,pass     pr58365.c
+pass,pass     pr58385.c
+pass,pass     pr58387.c
+pass,pass     pr58419.c
+pass,pass     pr58431.c
+pass,pass     pr58564.c
+n/a           pr58570.c # needs an int of 32 bits
+reject,reject pr58574.c # no runtime function for an operation # no runtime function for an operation
+pass,pass     pr58640-2.c
+pass,pass     pr58640.c
+pass,pass     pr58662.c
+pass,pass     pr58726.c
+pass,pass     pr58831.c
+pass,pass     pr58943.c
+pass,pass     pr58984.c
+pass,pass     pr59014-2.c
+pass,pass     pr59014.c
+pass,pass     pr59101.c
+pass,pass     pr59221.c
+pass,pass     pr59229.c
+pass,pass     pr59358.c
+pass,pass     pr59387.c
+pass,pass     pr59388.c
+pass,pass     pr59413.c
+reject,reject pr59643.c # no runtime function for an operation # no runtime function for an operation
+pass,pass     pr59747.c
+n/a           pr60003.c # clang: incompatible pointer types passing 'unsigned long long (*)[5]' to parameter of type 'void 
+pass,pass     pr60017.c
+pass,pass     pr60062.c
+pass,pass     pr60072.c
+pass,pass     pr60454.c
+n/a           pr60822.c # needs an int of 32 bits
+pass,pass     pr60960.c
+pass,pass     pr61306-1.c
+pass,pass     pr61306-2.c
+pass,pass     pr61306-3.c
+pass,pass     pr61375.c
+pass,pass     pr61517.c
+pass,pass     pr61673.c
+pass,pass     pr61682.c
+pass,pass     pr61725.c
+pass,pass     pr62151.c
+pass,pass     pr63209.c
+pass,pass     pr63302.c
+pass,pass     pr63641.c
+pass,pass     pr63659.c
+pass,pass     pr63843.c
+pass,pass     pr64006.c
+n/a           pr64242.c # clang: __builtin_longjmp is not supported for the current target
+pass,pass     pr64255.c
+pass,pass     pr64260.c
+pass,pass     pr64682.c
+pass,pass     pr64718.c
+pass,pass     pr64756.c
+pass,pass     pr64957.c
+reject,reject pr64979.c # variable arguments # variable arguments
+pass,pass     pr65053-1.c
+pass,pass     pr65053-2.c
+pass,pass     pr65170.c
+pass,pass     pr65215-1.c
+pass,pass     pr65215-2.c
+pass,pass     pr65215-3.c
+pass,pass     pr65215-4.c
+pass,pass     pr65215-5.c
+pass,pass     pr65216.c
+pass,pass     pr65369.c
+pass,pass     pr65401.c
+pass,pass     pr65418-1.c
+pass,pass     pr65418-2.c
+pass,pass     pr65427.c
+reject,reject pr65648.c # a pointer for code outside the program # a pointer for code outside the program
+pass,pass     pr65956.c
+pass,pass     pr66187.c
+pass,pass     pr66233.c
+n/a           pr66556.c # needs an int of 32 bits
+pass,pass     pr66757.c
+pass,pass     pr66940.c
+pass,pass     pr67037.c
+pass,pass     pr67226.c
+pass,pass     pr67714.c
+n/a           pr67781.c # needs an int of 32 bits
+pass,pass     pr67929_1.c
+pass,pass     pr68143_1.c
+pass,pass     pr68185.c
+pass,pass     pr68249.c
+pass,pass     pr68250.c
+pass,pass     pr68321.c
+pass,pass     pr68328.c
+pass,pass     pr68376-1.c
+pass,pass     pr68376-2.c
+pass,pass     pr68381.c
+reject,reject pr68390.c # no runtime function for an operation # no runtime function for an operation
+pass,pass     pr68506.c
+pass,pass     pr68532.c
+pass,pass     pr68624.c
+n/a           pr68648.c # needs an int of 32 bits
+pass,pass     pr68841.c
+pass,pass     pr68911.c
+pass,pass     pr69097-1.c
+pass,pass     pr69097-2.c
+pass,pass     pr69320-1.c
+pass,pass     pr69320-2.c
+pass,pass     pr69320-3.c
+pass,pass     pr69320-4.c
+pass,pass     pr69403.c
+pass,pass     pr69447.c
+pass,pass     pr69691.c
+pass,pass     pr70005.c
+pass,pass     pr70127.c
+pass,pass     pr70222-1.c
+pass,pass     pr70222-2.c
+pass,pass     pr70429.c
+pass,pass     pr70460.c
+pass,pass     pr70566.c
+pass,pass     pr70586.c
+n/a           pr70602.c # needs an int of 32 bits
+pass,pass     pr70903.c
+pass,pass     pr71083.c
+pass,pass     pr71335.c
+n/a           pr71494.c # clang: function definition is not allowed here
+pass,pass     pr71550.c
+pass,pass     pr71554.c
+pass,pass     pr71626-1.c
+pass,pass     pr71626-2.c
+pass,pass     pr71631.c
+pass,pass     pr71700.c
+n/a           pr7284-1.c # needs an int of 32 bits
+pass,pass     pr77718.c
+pass,pass     pr77766.c
+pass,pass     pr77767.c
+n/a           pr78170.c # needs an int of 32 bits
+pass,pass     pr78378.c
+pass,pass     pr78436.c
+pass,pass     pr78438.c
+pass,pass     pr78477.c
+pass,pass     pr78559.c
+pass,pass     pr78586.c
+pass,pass     pr78617.c
+pass,pass     pr78622.c
+pass,pass     pr78675.c
+pass,pass     pr78720.c
+pass,pass     pr78726.c
+pass,pass     pr78791.c
+pass,pass     pr78856.c
+n/a,pass      pr79043.c # undefined behaviour: Memory access is out of bounds. Accessed size: 4, Address: 0 in the interpreter, with a 16-bit int; on this computer: exit code -6
+pass,pass     pr79121.c
+pass,pass     pr79286.c
+pass,pass     pr79327.c
+pass,pass     pr79354.c
+pass,pass     pr79388.c
+pass,pass     pr79450.c
+pass,pass     pr79737-1.c
+pass,pass     pr79737-2.c
+pass,pass     pr80153.c
+reject,reject pr80421.c # a pointer for code outside the program # a pointer for code outside the program
+pass,pass     pr80501.c
+n/a           pr80692.c # clang: GNU decimal type extension not supported
+pass,pass     pr81281.c
+pass,pass     pr81423.c
+pass,pass     pr81503.c
+pass,pass     pr81555.c
+pass,pass     pr81556.c
+pass,pass     pr81588.c
+pass,pass     pr81913.c
+pass,pass     pr82192.c
+n/a           pr82210.c # clang: fields must have a constant size: 'variable length array in structure' extension will neve
+pass,pass     pr82387.c
+pass,pass     pr82388.c
+pass,pass     pr82524.c
+pass,pass     pr82954.c
+pass,pass     pr83269.c
+pass,pass     pr83298.c
+pass,pass     pr83362.c
+pass,pass     pr83383.c
+pass,pass     pr83477.c
+pass,pass     pr84169.c
+pass,pass     pr84339.c
+pass,pass     pr84478.c
+n/a           pr84521.c # clang: __builtin_longjmp is not supported for the current target
+pass,pass     pr84524.c
+n/a           pr84748.c # needs __int128
+pass,pass     pr85095.c
+pass,pass     pr85156.c
+pass,pass     pr85169.c
+n/a           pr85331.c # needs a double of 64 bits
+pass,pass     pr85529-1.c
+pass,pass     pr85529-2.c
+pass,pass     pr85582-1.c
+pass,pass     pr85582-2.c
+pass,pass     pr85582-3.c
+pass,pass     pr85756.c
+pass,pass     pr86231.c
+pass,pass     pr86492.c
+reject,reject pr86528.c # a local of variable size # a local of variable size
+pass,pass     pr86659-1.c
+pass,pass     pr86659-2.c
+pass,pass     pr86714.c
+pass,pass     pr86844.c
+pass,pass     pr87053.c
+pass,pass     pr87290.c
+pass,pass     pr87623.c
+pass,pass     pr88693.c
+pass,pass     pr88714.c
+pass,pass     pr88739.c
+pass,reject   pr88904.c #  # a pointer for code outside the program
+n/a           pr89195.c # needs an int of 32 bits
+pass,pass     pr89369.c
+pass,pass     pr89434.c
+pass,pass     pr89634.c
+pass,pass     pr89826.c
+pass,pass     pr90025.c
+pass,pass     pr90311.c
+pass,pass     pr90348.c
+pass,pass     pr90949.c
+pass,pass     pr91137.c
+pass,pass     pr91450-1.c
+pass,pass     pr91450-2.c
+pass,pass     pr91597.c
+pass,pass     pr91632.c
+pass,pass     pr91635.c
+pass,pass     pr92140.c
+reject,reject pr92618.c # no runtime function for an operation # no runtime function for an operation
+n/a           pr92904.c # undefined behaviour: Mismatched byval attribute between callee and callsite. in the interpreter, with a 16-bit int
+n/a           pr93213.c # needs __int128
+pass,pass     pr93249.c
+pass,pass     pr93402.c
+reject,reject pr93434.c # no runtime function for an operation # no runtime function for an operation
+pass,pass     pr93494.c
+pass,pass     pr93582.c
+pass,pass     pr93744-1.c
+pass,pass     pr93744-2.c
+pass,pass     pr93744-3.c
+pass,pass     pr93908.c
+pass,pass     pr93945.c
+pass,pass     pr94130.c
+pass,pass     pr94134.c
+pass,pass     pr94412.c
+pass,pass     pr94524-1.c
+pass,pass     pr94524-2.c
+pass,pass     pr94567.c
+n/a           pr94591.c # clang: use of unknown builtin '__builtin_shuffle' [-Wimplicit-function-declaration]
+pass,pass     pr94724.c
+pass,pass     pr94734.c
+pass,pass     pr94809.c
+pass,pass     pr95731.c
+pass,pass     pr96549.c
+pass,pass     pr97073.c
+pass,pass     pr97325.c
+pass,pass     pr97386-1.c
+pass,pass     pr97386-2.c
+pass,pass     pr97404.c
+pass,pass     pr97421-1.c
+pass,pass     pr97421-2.c
+pass,pass     pr97421-3.c
+pass,pass     pr97695.c
+n/a           pr97764.c # needs an int of 32 bits
+pass,pass     pr97836.c
+pass,pass     pr97888-1.c
+pass,pass     pr97888-2.c
+n/a           pr98304-2.c # clang: pr98304-1.c' file not found
+n/a           pr98366.c # needs an int of 32 bits
+pass,pass     pr98474.c
+pass,pass     pr98681.c
+pass,pass     pr98727.c
+pass,pass     pr98736.c
+pass,pass     pr98853-1.c
+pass,pass     pr98853-2.c
+pass,pass     pr99079.c
+pass,pass     pr99751.c
+pass,pass     printf-1.c
+n/a           printf-2.c # needs files
+reject,reject printf-chk-1.c # variable arguments # variable arguments
+pass,pass     pta-field-1.c
+pass,pass     pta-field-2.c
+pass,pass     ptr-arith-1.c
+pass,pass     pure-1.c
+pass,pass     pushpop_macro.c
+reject,reject regstack-1.c # no runtime function for an operation # no runtime function for an operation
+pass,pass     restrict-1.c
+pass,pass     return-addr.c
+reject,reject scal-to-vec1.c # no runtime function for an operation # no runtime function for an operation
+pass,pass     scal-to-vec2.c
+reject,reject scal-to-vec3.c # no runtime function for an operation # no runtime function for an operation
+pass,pass     scope-1.c
+pass,pass     shiftdi-2.c
+n/a           shiftdi.c # needs an int of 32 bits
+pass,pass     shiftopt-1.c
+pass,pass     signed1bitfield-1.c
+pass,pass     simd-1.c
+pass,pass     simd-2.c
+pass,pass     simd-4.c
+pass,pass     simd-5.c
+pass,pass     simd-6.c
+pass,pass     ssad-run.c
+reject,reject stdarg-1.c # variable arguments # variable arguments
+reject,reject stdarg-2.c # variable arguments # variable arguments
+reject,reject stdarg-3.c # variable arguments # variable arguments
+reject,reject stdarg-4.c # variable arguments # variable arguments
+n/a           stkalign.c # assertion in the interpreter, with a 16-bit int
+pass,pass     strcmp-1.c
+pass,pass     strcpy-1.c
+pass,pass     strcpy-2.c
+pass,reject   strct-pack-1.c #  # no runtime function for an operation
+pass,pass     strct-pack-2.c
+pass,pass     strct-pack-3.c
+pass,pass     strct-pack-4.c
+n/a           strct-stdarg-1.c # undefined behaviour: Mismatched byval attribute between callee and callsite. in the interpreter, with a 16-bit int
+n/a           strct-varg-1.c # undefined behaviour: Mismatched byval attribute between callee and callsite. in the interpreter, with a 16-bit int
+pass,pass     string-opt-17.c
+pass,pass     string-opt-18.c
+pass,pass     string-opt-5.c
+pass,pass     strlen-1.c
+pass,pass     strlen-2.c
+pass,pass     strlen-3.c
+pass,pass     strlen-4.c
+pass,pass     strlen-5.c
+reject,reject strlen-6.c # a pointer into two memories # a pointer into two memories
+pass,pass     strlen-7.c
+pass,pass     strncmp-1.c
+pass,pass     struct-aliasing-1.c
+pass,pass     struct-cpy-1.c
+pass,pass     struct-ini-1.c
+pass,pass     struct-ini-2.c
+pass,pass     struct-ini-3.c
+pass,pass     struct-ini-4.c
+n/a           struct-ret-1.c # prints floating point
+pass,pass     struct-ret-2.c
+pass,pass     switch-1.c
+pass,pass     tstdi-1.c
+pass,pass     unroll-1.c
+pass,pass     usad-run.c
+n/a           user-printf.c # needs files
+n/a           usmul.c # needs an int of 32 bits
+reject,reject va-arg-1.c # variable arguments # variable arguments
+reject,reject va-arg-10.c # variable arguments # variable arguments
+reject,reject va-arg-11.c # variable arguments # variable arguments
+reject,reject va-arg-12.c # variable arguments # variable arguments
+reject,reject va-arg-13.c # variable arguments # variable arguments
+reject,reject va-arg-14.c # variable arguments # variable arguments
+reject,reject va-arg-15.c # variable arguments # variable arguments
+reject,reject va-arg-16.c # variable arguments # variable arguments
+reject,reject va-arg-17.c # variable arguments # variable arguments
+reject,reject va-arg-18.c # variable arguments # variable arguments
+reject,reject va-arg-19.c # variable arguments # variable arguments
+reject,reject va-arg-2.c # variable arguments # variable arguments
+reject,reject va-arg-20.c # variable arguments # variable arguments
+reject,reject va-arg-21.c # variable arguments # variable arguments
+n/a           va-arg-22.c # undefined behaviour: Mismatched byval attribute between callee and callsite. in the interpreter, with a 16-bit int
+reject,reject va-arg-23.c # variable arguments # variable arguments
+reject,reject va-arg-24.c # variable arguments # variable arguments
+reject,reject va-arg-26.c # variable arguments # variable arguments
+reject,reject va-arg-4.c # variable arguments # variable arguments
+reject,reject va-arg-5.c # variable arguments # variable arguments
+reject,reject va-arg-6.c # variable arguments # variable arguments
+reject,reject va-arg-7.c # variable arguments # variable arguments
+reject,reject va-arg-8.c # variable arguments # variable arguments
+reject,reject va-arg-9.c # variable arguments # variable arguments
+n/a           va-arg-pack-1.c # clang: use of unknown builtin '__builtin_va_arg_pack' [-Wimplicit-function-declaration]
+reject,reject va-arg-trap-1.c # variable arguments # variable arguments
+reject,reject vfprintf-1.c # variable arguments # variable arguments
+reject,reject vfprintf-chk-1.c # variable arguments # variable arguments
+reject,reject vla-dealloc-1.c # a local of variable size # a local of variable size
+reject,reject vprintf-1.c # variable arguments # variable arguments
+reject,reject vprintf-chk-1.c # variable arguments # variable arguments
+pass,pass     vrp-1.c
+pass,pass     vrp-2.c
+pass,pass     vrp-3.c
+pass,pass     vrp-4.c
+n/a           vrp-5.c # needs an int of 32 bits
+n/a           vrp-6.c # needs an int of 32 bits
+pass,pass     vrp-7.c
+pass,pass     wchar_t-1.c
+pass,pass     widechar-1.c
+pass,pass     widechar-2.c
+pass,pass     widechar-3.c
+pass,pass     zero-struct-1.c
+pass,pass     zero-struct-2.c
+pass,pass     zerolen-1.c
+n/a           zerolen-2.c # assertion in the interpreter, with a 16-bit int

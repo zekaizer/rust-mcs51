@@ -1,0 +1,324 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Luke Lee <zekaizer@gmail.com>
+Date: Sun, 27 Dec 2026 05:20:50 +0900
+Subject: [PATCH] MCS51: Count what the peepholes do
+
+`llc -stats` says how often each rule behind register allocation applies, so
+that a random test can show that it reaches all of them. No code changes.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ llvm/lib/Target/MCS51/MCS51DptrValues.cpp    |  7 +++
+ llvm/lib/Target/MCS51/MCS51Interrupt.cpp     |  6 +++
+ llvm/lib/Target/MCS51/MCS51TargetMachine.cpp | 55 ++++++++++++++++++++
+ 3 files changed, 68 insertions(+)
+
+diff --git a/llvm/lib/Target/MCS51/MCS51DptrValues.cpp b/llvm/lib/Target/MCS51/MCS51DptrValues.cpp
+index 13170e7b3..f57518f41 100644
+--- a/llvm/lib/Target/MCS51/MCS51DptrValues.cpp
++++ b/llvm/lib/Target/MCS51/MCS51DptrValues.cpp
+@@ -17,6 +17,7 @@
+ #include "MCS51TargetMachine.h"
+ #include "llvm/ADT/DenseMap.h"
+ #include "llvm/ADT/PostOrderIterator.h"
++#include "llvm/ADT/Statistic.h"
+ #include "llvm/CodeGen/MachineFunctionPass.h"
+ #include "llvm/CodeGen/MachineInstrBuilder.h"
+ #include "llvm/CodeGen/MachineRegisterInfo.h"
+@@ -26,6 +27,11 @@
+ 
+ using namespace llvm;
+ 
++#define DEBUG_TYPE "mcs51-peephole"
++
++STATISTIC(NumNearAddresses, "Number of addresses reached by INC DPTR");
++STATISTIC(NumSameAddresses, "Number of addresses that DPTR has already");
++
+ namespace {
+ /// What DPTR holds: nothing known, or a number or an address in an object.
+ struct DptrValue {
+@@ -156,6 +162,7 @@ private:
+       if (getLoadedConstant(MI) && Before.Known &&
+           Before.Global == Value.Global && Value.Offset >= Before.Offset &&
+           Value.Offset <= Before.Offset + 2) {
++        ++(Value.Offset == Before.Offset ? NumSameAddresses : NumNearAddresses);
+         for (int64_t I = Before.Offset; I != Value.Offset; ++I)
+           BuildMI(MBB, MI, MI.getDebugLoc(), TII->get(MCS51::INC_DPTR));
+         MI.eraseFromParent();
+diff --git a/llvm/lib/Target/MCS51/MCS51Interrupt.cpp b/llvm/lib/Target/MCS51/MCS51Interrupt.cpp
+index 1853e92ea..6ba2dcb0c 100644
+--- a/llvm/lib/Target/MCS51/MCS51Interrupt.cpp
++++ b/llvm/lib/Target/MCS51/MCS51Interrupt.cpp
+@@ -20,6 +20,7 @@
+ 
+ #include "MCS51.h"
+ #include "MCS51TargetMachine.h"
++#include "llvm/ADT/Statistic.h"
+ #include "llvm/ADT/StringExtras.h"
+ #include "llvm/ADT/StringMap.h"
+ #include "llvm/CodeGen/MachineFrameInfo.h"
+@@ -35,6 +36,10 @@
+ 
+ using namespace llvm;
+ 
++#define DEBUG_TYPE "mcs51-peephole"
++
++STATISTIC(NumSaves, "Number of registers saved by interrupt handlers");
++
+ static constexpr StringLiteral VectorPrefix = ".mcs51.vector.",
+                                TaskPrefix = ".mcs51.task.",
+                                CalleePrefix = ".mcs51.interrupt.";
+@@ -343,6 +348,7 @@ public:
+         }
+     if (!Returns || Saves.empty())
+       return false;
++    NumSaves += Saves.size();
+     MachineBasicBlock *Entry = &MF.front();
+     if (!Entry->pred_empty()) {
+       Entry = MF.CreateMachineBasicBlock();
+diff --git a/llvm/lib/Target/MCS51/MCS51TargetMachine.cpp b/llvm/lib/Target/MCS51/MCS51TargetMachine.cpp
+index 957ac0ac2..b5b04afa0 100644
+--- a/llvm/lib/Target/MCS51/MCS51TargetMachine.cpp
++++ b/llvm/lib/Target/MCS51/MCS51TargetMachine.cpp
+@@ -10,6 +10,7 @@
+ #include "llvm/ADT/SmallString.h"
+ #include "llvm/ADT/SmallPtrSet.h"
+ #include "llvm/ADT/SmallVector.h"
++#include "llvm/ADT/Statistic.h"
+ #include "llvm/BinaryFormat/ELF.h"
+ #include "llvm/CodeGen/LivePhysRegs.h"
+ #include "llvm/CodeGen/MachineFunction.h"
+@@ -46,6 +47,35 @@
+ 
+ using namespace llvm;
+ 
++#define DEBUG_TYPE "mcs51-peephole"
++
++// corpus/fuzz.py mir reports these, to show that its programs reach each of
++// the peepholes behind register allocation.
++STATISTIC(NumSpillCopies, "Number of spills of a reloaded value removed");
++STATISTIC(NumXorZero, "Number of XRL A,#0 removed");
++STATISTIC(NumClearA, "Number of MOV A,#0 turned into CLR A");
++STATISTIC(NumDeadConstants, "Number of dead constants in A removed");
++STATISTIC(NumDead, "Number of other dead instructions removed");
++STATISTIC(NumDelayedAdds, "Number of adds moved in front of a call");
++STATISTIC(NumShiftedBits, "Number of shifts of a bit into A.7 removed");
++STATISTIC(NumLimitTests, "Number of compares with a power of two");
++STATISTIC(NumBitTests, "Number of tests of a single bit");
++STATISTIC(NumSignFills, "Number of sign fills by rotation shortened");
++STATISTIC(NumStackSteps, "Number of stack addresses reached from another");
++STATISTIC(NumStackSums, "Number of sums for a stack address replaced");
++STATISTIC(NumRoundTrips, "Number of round trips of A through a register");
++STATISTIC(NumRoundTripsOverStep, "Number of round trips around INC/DEC Rn");
++STATISTIC(NumStepsInA, "Number of steps moved from a register to A");
++STATISTIC(NumPointersReused, "Number of addresses in R0/R1 used again");
++STATISTIC(NumMemorySteps, "Number of increments of a byte in memory");
++STATISTIC(NumDeadLoadsOfA, "Number of loads of A in front of MOV A,DPH");
++STATISTIC(NumRepeatedCopies, "Number of copies back to their source");
++STATISTIC(NumRegisterSteps, "Number of steps of a register without A");
++STATISTIC(NumConstantsInA, "Number of constants loaded into A directly");
++STATISTIC(NumCountedLoops, "Number of loops with DJNZ");
++STATISTIC(NumGroups, "Number of groups of equal constants");
++STATISTIC(NumIslands, "Number of branch islands shared");
++
+ static bool isMCS51DptrImmediateLoad(unsigned Opcode) {
+   return Opcode == MCS51::MOV_DPTR_IMM ||
+          Opcode == MCS51::MOV_DPTR_XDATA_IMM ||
+@@ -1044,6 +1074,7 @@ public:
+                 UsedAfter = true;
+         MachineInstr *Next = Store->getNextNode();
+         I = Next ? Next->getIterator() : MBB.end();
++        ++NumSpillCopies;
+         Store->eraseFromParent();
+         if (!UsedAfter)
+           Load->eraseFromParent();
+@@ -1090,6 +1121,7 @@ public:
+                          TII.get(Step > 0 ? MCS51::INC_RN : MCS51::DEC_RN), Reg)
+                      .addReg(Reg);
+         MI.eraseFromParent();
++        ++NumPointersReused;
+         Changed = true;
+         continue;
+       }
+@@ -1147,6 +1179,7 @@ public:
+             MI->getOperand(1).getImm() == 0) {
+           MRI.clearKillFlags(MCS51::A);
+           MI->eraseFromParent();
++          ++NumXorZero;
+           Changed = true;
+           continue;
+         }
+@@ -1156,18 +1189,21 @@ public:
+           BuildMI(*MI->getParent(), MI->getIterator(), MI->getDebugLoc(),
+                   TII->get(MCS51::CLR_A));
+           MI->eraseFromParent();
++          ++NumClearA;
+           Changed = true;
+           continue;
+         }
+         if (MI->getOpcode() == MCS51::MOV_A_IMM &&
+             MI->getOperand(0).isDead()) {
+           MI->eraseFromParent();
++          ++NumDeadConstants;
+           Changed = true;
+           continue;
+         }
+         if (!MI->isDead(MRI))
+           continue;
+         MI->eraseFromParent();
++        ++NumDead;
+         Changed = true;
+       }
+     for (MachineBasicBlock &MBB : MF) {
+@@ -1232,6 +1268,7 @@ public:
+             I->eraseFromParent();
+           Add->eraseFromParent();
+           Store->eraseFromParent();
++          ++NumDelayedAdds;
+           I = AfterStore;
+           Changed = true;
+         }
+@@ -1296,6 +1333,7 @@ public:
+               Subtract->getOperand(1).isImm() &&
+               Subtract->getOperand(1).getImm() == 0) {
+             CarryFromMSB->getOperand(0).setImm(0xE0 + 7 - ShiftCount);
++            ++NumShiftedBits;
+             for (MachineInstr *MI : ShiftSequence)
+               MI->eraseFromParent();
+             I = CarryFromMSB->getIterator();
+@@ -1348,6 +1386,7 @@ public:
+               ClearA->eraseFromParent();
+               Rotate->eraseFromParent();
+               Branch->eraseFromParent();
++              ++NumLimitTests;
+               I = AfterBranch ? AfterBranch->getIterator() : MBB.end();
+               Changed = true;
+               continue;
+@@ -1383,6 +1422,7 @@ public:
+               MachineInstr *AfterBranch = Branch->getNextNode();
+               And->eraseFromParent();
+               Branch->eraseFromParent();
++              ++NumBitTests;
+               I = AfterBranch ? AfterBranch->getIterator() : MBB.end();
+               Changed = true;
+               continue;
+@@ -1424,6 +1464,7 @@ public:
+                     TII->get(MCS51::SUBB_A_IMM), MCS51::A).addImm(0);
+             for (MachineInstr *MI : RotateSequence)
+               MI->eraseFromParent();
++            ++NumSignFills;
+             I = std::next(I);
+             Changed = true;
+             continue;
+@@ -1464,6 +1505,7 @@ public:
+                     .addReg(AddressReg);
+               while (I != Last)
+                 I = MBB.erase(I);
++              ++NumStackSteps;
+               CachedOffset = Target;
+               Changed = true;
+               continue;
+@@ -1514,6 +1556,7 @@ public:
+               AddressAdd->eraseFromParent();
+               AddressMove->eraseFromParent();
+               CachedOffset = NewOffset;
++              ++NumStackSums;
+               I = AfterAddress;
+               Changed = true;
+               continue;
+@@ -1546,6 +1589,7 @@ public:
+             AddressAdd->eraseFromParent();
+             AddressMove->eraseFromParent();
+             CachedOffset = NewOffset;
++            ++NumStackSums;
+             I = AfterAddress;
+             Changed = true;
+             continue;
+@@ -1604,6 +1648,7 @@ public:
+             Second->getOperand(0).isKill()) {
+           First->eraseFromParent();
+           Second->eraseFromParent();
++          ++NumRoundTrips;
+           Changed = true;
+           // Rescanning from the top of the block starts with no known
+           // R0/R1 values.
+@@ -1653,6 +1698,7 @@ public:
+             !Second->modifiesRegister(MCS51::A, TRI)) {
+           First->eraseFromParent();
+           Third->eraseFromParent();
++          ++NumRoundTripsOverStep;
+           I = Second;
+           Changed = true;
+           continue;
+@@ -1684,6 +1730,7 @@ public:
+           First->eraseFromParent();
+           Second->eraseFromParent();
+           Third->eraseFromParent();
++          ++NumStepsInA;
+           I = Next;
+           Changed = true;
+           continue;
+@@ -1798,6 +1845,7 @@ public:
+           Load->eraseFromParent();
+           Increment->eraseFromParent();
+           Store->eraseFromParent();
++          ++NumMemorySteps;
+           Changed = true;
+         }
+       }
+@@ -1819,6 +1867,7 @@ public:
+             !Move->memoperands_empty())
+           continue;
+         Move->eraseFromParent();
++        ++NumDeadLoadsOfA;
+         Changed = true;
+       }
+     }
+@@ -1927,6 +1976,7 @@ public:
+       Source->replaceSuccessor(Island, SharedIsland);
+       Island->removeSuccessor(Target);
+       Island->eraseFromParent();
++      ++NumIslands;
+       Changed = true;
+     }
+     return Changed;
+@@ -2035,6 +2085,7 @@ public:
+             // With the register dead afterwards, the store was only for MI.
+             if (Killed)
+               Prev->eraseFromParent();
++            ++NumRepeatedCopies;
+             Changed = true;
+             Prev = nullptr;
+             continue;
+@@ -2077,6 +2128,7 @@ public:
+             MI.eraseFromParent();
+             Prev->eraseFromParent();
+             Load->eraseFromParent();
++            ++NumRegisterSteps;
+             Changed = true;
+             Prev = nullptr;
+             continue;
+@@ -2092,6 +2144,7 @@ public:
+               .addImm(Prev->getOperand(1).getImm());
+           MI.eraseFromParent();
+           Prev->eraseFromParent();
++          ++NumConstantsInA;
+           Changed = true;
+           Prev = nullptr;
+           continue;
+@@ -2173,6 +2226,7 @@ public:
+       Term->eraseFromParent();
+       LoadA->eraseFromParent();
+       Step->eraseFromParent();
++      ++NumCountedLoops;
+       Changed = true;
+     }
+     for (MachineBasicBlock &MBB : MF) {
+@@ -2235,6 +2289,7 @@ public:
+                     Dst);
+           MI->eraseFromParent();
+         }
++        ++NumGroups;
+         Changed = true;
+         // I was erased with the group; resume after J, the instruction that
+         // ended the scan (J may be the block end, which must not be

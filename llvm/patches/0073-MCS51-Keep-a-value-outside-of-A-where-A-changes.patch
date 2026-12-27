@@ -1,0 +1,180 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Luke Lee <zekaizer@gmail.com>
+Date: Sat, 26 Dec 2026 21:05:09 +0900
+Subject: [PATCH] MCS51: Keep a value outside of A where A changes
+
+Not only constants stayed in the register class that has only A when one of
+their uses was not a copy to an R register: any value from A did, such as a
+quotient. A use behind a change of A then needed the value in A, where the
+other operand was, and register allocation failed.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ llvm/lib/Target/MCS51/MCS51TargetMachine.cpp  | 59 +++++++++++++------
+ llvm/test/CodeGen/8051/constant-keeps-a.ll    | 25 --------
+ .../CodeGen/8051/value-behind-change-of-a.ll  | 43 ++++++++++++++
+ 3 files changed, 85 insertions(+), 42 deletions(-)
+ create mode 100644 llvm/test/CodeGen/8051/value-behind-change-of-a.ll
+
+diff --git a/llvm/lib/Target/MCS51/MCS51TargetMachine.cpp b/llvm/lib/Target/MCS51/MCS51TargetMachine.cpp
+index 55200602a..200b7d6a6 100644
+--- a/llvm/lib/Target/MCS51/MCS51TargetMachine.cpp
++++ b/llvm/lib/Target/MCS51/MCS51TargetMachine.cpp
+@@ -899,6 +899,45 @@ class MCS51AccCopyHoisting final : public MachineFunctionPass {
+     return false;
+   }
+ 
++  /// A use of Value behind a change of A would need it in A again, where
++  /// another value can be live. Gives these uses an R register instead.
++  static bool keepOutsideAccumulator(Register Value, MachineInstr &Def,
++                                     MachineRegisterInfo &MRI) {
++    const TargetSubtargetInfo &STI = Def.getMF()->getSubtarget();
++    const TargetInstrInfo &TII = *STI.getInstrInfo();
++    SmallVector<MachineOperand *, 4> Late;
++    for (MachineOperand &MO : MRI.use_nodbg_operands(Value)) {
++      const MachineInstr &Use = *MO.getParent();
++      if ((Use.isCopy() || Use.isRegSequence()) &&
++          !isInAccumulator(Def, Use, MRI, *STI.getRegisterInfo()))
++        Late.push_back(&MO);
++    }
++    if (Late.empty())
++      return false;
++    if (Def.getOpcode() == MCS51::MOV_A_IMM) {
++      for (MachineOperand *MO : Late) {
++        MachineInstr &Use = *MO->getParent();
++        Register Constant = MRI.createVirtualRegister(&MCS51::MCS51GPR8RegClass);
++        BuildMI(*Use.getParent(), Use, Use.getDebugLoc(),
++                TII.get(MCS51::MOV_RN_IMM), Constant)
++            .addImm(Def.getOperand(1).getImm());
++        MO->setReg(Constant);
++      }
++    } else {
++      MachineBasicBlock &MBB = *Def.getParent();
++      Register Copy = MRI.createVirtualRegister(&MCS51::MCS51GPR8RegClass);
++      BuildMI(MBB,
++              Def.isPHI() ? MBB.getFirstNonPHI() : std::next(Def.getIterator()),
++              Def.getDebugLoc(), TII.get(TargetOpcode::COPY), Copy)
++          .addReg(Value);
++      for (MachineOperand *MO : Late)
++        MO->setReg(Copy);
++      MRI.clearKillFlags(Copy);
++    }
++    MRI.clearKillFlags(Value);
++    return true;
++  }
++
+ public:
+   static char ID;
+   MCS51AccCopyHoisting() : MachineFunctionPass(ID) {}
+@@ -927,26 +966,12 @@ public:
+         else
+           OnlyCopies = false;
+       }
+-      if (Copies.empty())
+-        continue;
+       if (!OnlyCopies) {
+-        if (Def->getOpcode() != MCS51::MOV_A_IMM)
+-          continue;
+-        // Where A holds a live value by now, the constant could not be loaded
+-        // again for a copy.
+-        const TargetSubtargetInfo &STI = MF.getSubtarget();
+-        for (MachineInstr *Copy : Copies) {
+-          if (isInAccumulator(*Def, *Copy, MRI, *STI.getRegisterInfo()))
+-            continue;
+-          BuildMI(*Copy->getParent(), Copy, Copy->getDebugLoc(),
+-                  STI.getInstrInfo()->get(MCS51::MOV_RN_IMM),
+-                  Copy->getOperand(0).getReg())
+-              .addImm(Def->getOperand(1).getImm());
+-          Copy->eraseFromParent();
+-          Changed = true;
+-        }
++        Changed |= keepOutsideAccumulator(AccValue, *Def, MRI);
+         continue;
+       }
++      if (Copies.empty())
++        continue;
+ 
+       // Keep the accumulator value live only until its first GPR snapshot,
+       // even when its original copies are in successor blocks. Later copies
+diff --git a/llvm/test/CodeGen/8051/constant-keeps-a.ll b/llvm/test/CodeGen/8051/constant-keeps-a.ll
+index e6cbc5c37..b32df9943 100644
+--- a/llvm/test/CodeGen/8051/constant-keeps-a.ll
++++ b/llvm/test/CodeGen/8051/constant-keeps-a.ll
+@@ -20,28 +20,3 @@ negative:
+   store volatile i8 2, ptr addrspace(7) inttoptr (i8 u0x8C to ptr addrspace(7))
+   ret void
+ }
+-
+-declare void @put(i8)
+-declare { i16, i1 } @llvm.smul.with.overflow.i16(i16, i16)
+-declare i32 @llvm.sshl.sat.i32(i32, i32)
+-
+-; The same constant is the argument of a call before that. It turns out to be
+-; one only after the call is lowered.
+-; CHECK-LABEL: argument_and_operand:
+-; CHECK: lcall put
+-; CHECK: lcall __mulsi3
+-; CHECK: anl a, #1
+-; CHECK-NEXT: mov r[[ZERO:[0-7]]], #0
+-; CHECK-NEXT: xch a, r[[ZERO]]
+-; CHECK: lcall put
+-define void @argument_and_operand(i16 %v) {
+-  %product = call { i16, i1 } @llvm.smul.with.overflow.i16(i16 %v, i16 %v)
+-  %overflow = extractvalue { i16, i1 } %product, 1
+-  %wide = sext i1 %overflow to i32
+-  %shifted = call i32 @llvm.sshl.sat.i32(i32 %wide, i32 16)
+-  %zero = trunc i32 %shifted to i8
+-  call void @put(i8 %zero)
+-  %byte = sext i1 %overflow to i8
+-  call void @put(i8 %byte)
+-  ret void
+-}
+diff --git a/llvm/test/CodeGen/8051/value-behind-change-of-a.ll b/llvm/test/CodeGen/8051/value-behind-change-of-a.ll
+new file mode 100644
+index 000000000..97f3401dc
+--- /dev/null
++++ b/llvm/test/CodeGen/8051/value-behind-change-of-a.ll
+@@ -0,0 +1,43 @@
++; A value comes from A and is an operand again after A has changed. A holds the
++; other operand there, so the value must be in another register by then.
++; RUN: llc -mtriple=mcs51 -verify-machineinstrs < %s | FileCheck %s
++
++declare i8 @llvm.ctpop.i8(i8)
++
++; CHECK-LABEL: quotient_and_parity:
++; CHECK: div ab
++; CHECK-NEXT: mov r[[QUOTIENT:[0-7]]], a
++; CHECK: anl a, #1
++; CHECK-NEXT: xrl a, r[[QUOTIENT]]
++define i8 @quotient_and_parity(i8 %v) {
++  %quotient = udiv i8 %v, 100
++  %ones = call i8 @llvm.ctpop.i8(i8 %quotient)
++  %parity = and i8 %ones, 1
++  %r = xor i8 %parity, %quotient
++  ret i8 %r
++}
++
++declare void @put(i8)
++declare { i16, i1 } @llvm.smul.with.overflow.i16(i16, i16)
++declare i32 @llvm.sshl.sat.i32(i32, i32)
++
++; A constant is loaded anew. This one is the argument of a call too: it turns out
++; to be a constant only after the call is lowered.
++; CHECK-LABEL: argument_and_operand:
++; CHECK: lcall put
++; CHECK: lcall __mulsi3
++; CHECK: anl a, #1
++; CHECK-NEXT: mov r[[ZERO:[0-7]]], #0
++; CHECK-NEXT: xch a, r[[ZERO]]
++; CHECK: lcall put
++define void @argument_and_operand(i16 %v) {
++  %product = call { i16, i1 } @llvm.smul.with.overflow.i16(i16 %v, i16 %v)
++  %overflow = extractvalue { i16, i1 } %product, 1
++  %wide = sext i1 %overflow to i32
++  %shifted = call i32 @llvm.sshl.sat.i32(i32 %wide, i32 16)
++  %zero = trunc i32 %shifted to i8
++  call void @put(i8 %zero)
++  %byte = sext i1 %overflow to i8
++  call void @put(i8 %byte)
++  ret void
++}

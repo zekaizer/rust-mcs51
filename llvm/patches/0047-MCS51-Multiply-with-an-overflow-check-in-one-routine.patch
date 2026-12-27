@@ -1,0 +1,405 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Luke Lee <zekaizer@gmail.com>
+Date: Sat, 26 Dec 2026 16:53:57 +0900
+Subject: [PATCH] MCS51: Multiply with an overflow check in one routine
+
+Rust checks every multiplication in a debug build, and checked_mul always. The
+default expansion of that for 4 bytes and more is several multiplications inline;
+for i128 it needs more stack than the 8051 has.
+
+__mcs51_mulo multiplies integers of 4, 8 or 16 bytes and returns the overflow in
+A. It is 123 bytes and shares its row loop with the plain multiplication and its
+handling of signs with the division. Bytes of a function that returns the product
+and the overflow of two i32: 503 signed, 288 unsigned, both 157 now; i64: 1214 and
+1041, now 294; i128: 4492 and 3460, now 574.
+
+A constant count or size is loaded in place. ctest: 21656 bytes as before.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ llvm/lib/Target/MCS51/MCS51ISelLowering.cpp |  49 +++++-
+ llvm/lib/Target/MCS51/mcs51-runtime.c       | 171 +++++++++++++++-----
+ llvm/test/CodeGen/8051/mul-overflow.ll      |  40 +++++
+ 3 files changed, 214 insertions(+), 46 deletions(-)
+ create mode 100644 llvm/test/CodeGen/8051/mul-overflow.ll
+
+diff --git a/llvm/lib/Target/MCS51/MCS51ISelLowering.cpp b/llvm/lib/Target/MCS51/MCS51ISelLowering.cpp
+index 1c4a39eee..c1d43685c 100644
+--- a/llvm/lib/Target/MCS51/MCS51ISelLowering.cpp
++++ b/llvm/lib/Target/MCS51/MCS51ISelLowering.cpp
+@@ -421,6 +421,8 @@ MCS51TargetLowering::MCS51TargetLowering(const TargetMachine &TM,
+     setOperationAction({ISD::MUL, ISD::UDIV, ISD::UREM, ISD::SDIV, ISD::SREM,
+                         ISD::SHL, ISD::SRL, ISD::SRA},
+                        VT, Custom);
++  for (MVT VT : {MVT::i32, MVT::i64, MVT::i128})
++    setOperationAction({ISD::UMULO, ISD::SMULO}, VT, Custom);
+   // Variable 32-bit shifts use the runtime helpers.
+   setOperationAction(ISD::SHL_PARTS, MVT::i16, Expand);
+   setOperationAction(ISD::SRA_PARTS, MVT::i16, Expand);
+@@ -578,21 +580,27 @@ static const char *getWideRoutine(unsigned Opcode, bool Is16) {
+     return Is16 ? "__mcs51_shr16" : "__mcs51_shr8";
+   case ISD::SRA:
+     return Is16 ? "__mcs51_sar16" : "__mcs51_sar8";
++  case ISD::UMULO:
++  case ISD::SMULO:
++    return "__mcs51_mulo";
+   }
+   llvm_unreachable("no MCS-51 routine for this operation");
+ }
+ 
+-// Call a routine of mcs51-runtime.c for an integer of 8 or 16 bytes. The
++// Call a routine of mcs51-runtime.c for an integer of 8 or 16 bytes, or for a
++// multiplication of 4 bytes or more that also returns in A if it overflows. The
+ // operands are pushed like stack arguments, the routine takes them off the
+ // stack and returns the result in IP0 upwards. These are not the functions of
+ // libgcc: a result of 16 bytes would need a pointer there, and compiler_builtins
+ // of Rust defines the names with a return convention of its own.
+-static SDValue lowerWideArithmetic(SDNode *N, SelectionDAG &DAG) {
++static void lowerWideArithmetic(SDNode *N, SmallVectorImpl<SDValue> &Results,
++                                SelectionDAG &DAG) {
+   SDLoc DL(N);
+   EVT VT = N->getValueType(0);
+   unsigned Words = VT.getSizeInBits() / 16;
+   bool IsShift = N->getOpcode() == ISD::SHL || N->getOpcode() == ISD::SRL ||
+                  N->getOpcode() == ISD::SRA;
++  bool IsMulO = N->getOpcode() == ISD::UMULO || N->getOpcode() == ISD::SMULO;
+   unsigned Popped = IsShift ? 2 * Words : 4 * Words;
+   SDValue Chain = DAG.getCALLSEQ_START(DAG.getEntryNode(), Popped, 0, DL);
+   for (unsigned Operand = IsShift ? 1 : 2; Operand-- != 0;)
+@@ -608,8 +616,17 @@ static SDValue lowerWideArithmetic(SDNode *N, SelectionDAG &DAG) {
+       DAG.getTargetExternalSymbol(getWideRoutine(N->getOpcode(), Words == 8),
+                                   MVT::i16),
+       DAG.getTargetConstant(Popped, DL, MVT::i16)};
+-  if (IsShift) {
+-    SDValue Count = DAG.getZExtOrTrunc(N->getOperand(1), DL, MVT::i8);
++  if (IsShift || IsMulO) {
++    unsigned Size = 2 * Words | (N->getOpcode() == ISD::SMULO ? 0x80 : 0);
++    SDValue Count = IsMulO
++                        ? DAG.getConstant(Size, DL, MVT::i8)
++                        : DAG.getZExtOrTrunc(N->getOperand(1), DL, MVT::i8);
++    // Load a constant in place, like a constant argument of a call.
++    if (auto *C = dyn_cast<ConstantSDNode>(Count))
++      Count = SDValue(DAG.getMachineNode(MCS51::MOV_IM_IMM, DL, MVT::i8,
++                                         DAG.getTargetConstant(
++                                             C->getZExtValue(), DL, MVT::i8)),
++                      0);
+     Chain = DAG.getCopyToReg(Chain, DL, MCS51::IM0, Count, SDValue());
+     Ops[0] = Chain;
+     Ops.append({DAG.getRegister(MCS51::IM0, MVT::i8), Chain.getValue(1)});
+@@ -617,14 +634,22 @@ static SDValue lowerWideArithmetic(SDNode *N, SelectionDAG &DAG) {
+   Chain = DAG.getNode(Words == 8 ? MCS51ISD::WIDE_CALL16 : MCS51ISD::WIDE_CALL8,
+                       DL, DAG.getVTList(MVT::Other, MVT::Glue), Ops);
+   Chain = DAG.getCALLSEQ_END(Chain, Popped, 0, Chain.getValue(1), DL);
++  SDValue Glue = Chain.getValue(1);
++  SDValue Overflow;
++  if (IsMulO) {
++    Overflow = DAG.getCopyFromReg(Chain, DL, MCS51::A, MVT::i8, Glue);
++    Chain = Overflow.getValue(1);
++    Glue = Overflow.getValue(2);
++  }
+   static constexpr MCRegister WordRegs[] = {
+       MCS51::IP0, MCS51::IP1, MCS51::IP2, MCS51::IP3,
+       MCS51::IP4, MCS51::IP5, MCS51::IP6, MCS51::IP7};
+   SmallVector<SDValue, 8> Parts;
+   for (unsigned Word = 0; Word != Words; ++Word) {
+-    SDValue Copy = DAG.getCopyFromReg(Chain, DL, WordRegs[Word], MVT::i16,
+-                                      Chain.getValue(Word ? 2 : 1));
++    SDValue Copy =
++        DAG.getCopyFromReg(Chain, DL, WordRegs[Word], MVT::i16, Glue);
+     Chain = Copy.getValue(1);
++    Glue = Copy.getValue(2);
+     Parts.push_back(Copy);
+   }
+   while (Parts.size() != 1) {
+@@ -635,7 +660,11 @@ static SDValue lowerWideArithmetic(SDNode *N, SelectionDAG &DAG) {
+                              Parts[2 * I + 1]);
+     Parts.truncate(Parts.size() / 2);
+   }
+-  return Parts[0];
++  Results.push_back(Parts[0]);
++  if (IsMulO)
++    Results.push_back(DAG.getSetCC(DL, N->getValueType(1), Overflow,
++                                   DAG.getConstant(0, DL, MVT::i8),
++                                   ISD::SETNE));
+ }
+ 
+ // Conversions of f32 to integers with a runtime function that only this backend
+@@ -723,13 +752,17 @@ void MCS51TargetLowering::ReplaceNodeResults(
+     }
+     return;
+   }
++  if (N->getOpcode() == ISD::UMULO || N->getOpcode() == ISD::SMULO) {
++    lowerWideArithmetic(N, Results, DAG);
++    return;
++  }
+   if (EVT VT = N->getValueType(0); VT == MVT::i64 || VT == MVT::i128) {
+     // The default expansion of a shift by whole bytes only moves them.
+     bool IsShift = N->getOpcode() == ISD::SHL || N->getOpcode() == ISD::SRL ||
+                    N->getOpcode() == ISD::SRA;
+     auto *Count = dyn_cast<ConstantSDNode>(N->getOperand(1));
+     if (!IsShift || !Count || Count->getZExtValue() % 8)
+-      Results.push_back(lowerWideArithmetic(N, DAG));
++      lowerWideArithmetic(N, Results, DAG);
+     return;
+   }
+   llvm_unreachable("unexpected MCS-51 operation with illegal result type");
+diff --git a/llvm/lib/Target/MCS51/mcs51-runtime.c b/llvm/lib/Target/MCS51/mcs51-runtime.c
+index ec8f0b6b2..1e92169bb 100644
+--- a/llvm/lib/Target/MCS51/mcs51-runtime.c
++++ b/llvm/lib/Target/MCS51/mcs51-runtime.c
+@@ -1427,6 +1427,7 @@ __modsi3:
+   dec r0
+   djnz r1, .Lwide_shift_left_byte
+   ret
++; Negates the N bytes at R0. The carry is set if they are zero.
+ .Lwide_negate:
+   mov r1, 48
+   setb c
+@@ -1439,6 +1440,43 @@ __modsi3:
+   djnz r1, .Lwide_negate_byte
+   ret
+ 
++; Takes N out of B, whose bits 6 and 7 are those of a division, and sets 50. 49 is
++; the address of the low byte of the first operand. Signed operands are replaced by
++; their absolute values, and F0 is the sign of the result.
++.section .text.__mcs51_wide_signs,"ax",@progbits
++.Lwide_signs:
++  mov a, 240
++  anl a, #31
++  mov 48, a
++  mov a, 49
++  clr c
++  subb a, 48
++  mov 50, a
++  clr 213
++  jnb 247, .Lwide_signs_done
++  mov r0, a
++  inc r0
++  mov a, @r0
++  jnb 231, .Lwide_signs_second
++  cpl 213
++  mov r0, 49
++  lcall .Lwide_negate
++.Lwide_signs_second:
++  mov a, 50
++  clr c
++  subb a, 48
++  inc a
++  mov r0, a
++  mov a, @r0
++  jnb 231, .Lwide_signs_done
++  jb 246, .Lwide_signs_negate
++  cpl 213
++.Lwide_signs_negate:
++  mov r0, 50
++  lcall .Lwide_negate
++.Lwide_signs_done:
++  ret
++
+ .section .text.__mcs51_wide_mul,"ax",@progbits
+ .globl __mcs51_mul8
+ .type __mcs51_mul8,@function
+@@ -1464,6 +1502,21 @@ __mcs51_mul16:
+   inc a
+   mov 49, a
+   mov 51, #1
++.Lwide_mul_next:
++  lcall .Lwide_mul_row
++  mov a, 51
++  xrl a, 48
++  jz .Lwide_mul_done
++  inc 51
++  inc 49
++  sjmp .Lwide_mul_next
++.Lwide_mul_done:
++  clr 213
++  mov r1, 49
++  ljmp .Lwide_result
++.size __mcs51_mul16, .-__mcs51_mul16
++
++.section .text.__mcs51_wide_mul_row,"ax",@progbits
+ .Lwide_mul_row:
+   mov r0, 49
+   mov r1, 50
+@@ -1488,17 +1541,88 @@ __mcs51_mul16:
+   dec r1
+   dec r0
+   djnz 55, .Lwide_mul_byte
+-  mov a, 51
+-  xrl a, 48
+-  jz .Lwide_mul_done
++  ret
++
++; Multiplies integers of 4, 8 or 16 bytes and returns in A whether the product does
++; not fit, zero if it does. 48 is the size, with bit 7 set for signed integers. 52
++; collects what is lost at the top: the carry out of each row, and the bytes of the
++; second factor that a row has no room for.
++.section .text.__mcs51_mulo,"ax",@progbits
++.globl __mcs51_mulo
++.type __mcs51_mulo,@function
++__mcs51_mulo:
++  pop 131
++  pop 130
++  mov 49, 129
++  mov 240, 48
++  push 240
++  lcall .Lwide_signs
++  mov 49, 50
++  inc 49
++  mov 51, #1
++  mov 52, #0
++.Lmulo_row:
++  lcall .Lwide_mul_row
++  mov a, 54
++  orl 52, a
++  mov a, 48
++  clr c
++  subb a, 51
++  jz .Lmulo_done
++  mov 240, a
++.Lmulo_rest:
++  mov a, 53
++  jz .Lmulo_rest_next
++  mov a, @r1
++  orl 52, a
++.Lmulo_rest_next:
++  dec r1
++  djnz 240, .Lmulo_rest
+   inc 51
+   inc 49
+-  sjmp .Lwide_mul_row
+-.Lwide_mul_done:
+-  clr 213
++  sjmp .Lmulo_row
++; The absolute value of the product may use the top bit only if the product is the
++; smallest negative number, whose top bit is set as well.
++.Lmulo_done:
++  pop 240
++  mov r0, 49
++  jnb 213, .Lmulo_sign
++  lcall .Lwide_negate
++  jc .Lmulo_return
++.Lmulo_sign:
++  jnb 247, .Lmulo_return
++  mov r0, 50
++  inc r0
++  mov a, @r0
++  jnb 213, .Lmulo_top
++  cpl a
++.Lmulo_top:
++  anl a, #128
++  orl 52, a
++.Lmulo_return:
++  mov r0, 50
+   mov r1, 49
+-  ljmp .Lwide_result
+-.size __mcs51_mul16, .-__mcs51_mul16
++  mov 240, 48
++.Lmulo_copy:
++  mov a, @r1
++  mov @r0, a
++  dec r0
++  dec r1
++  djnz 240, .Lmulo_copy
++  mov 129, 50
++  mov r1, 52
++  mov 240, 48
++  mov r0, #48
++.Lmulo_pop:
++  pop 224
++  mov @r0, a
++  inc r0
++  djnz 240, .Lmulo_pop
++  mov a, r1
++  push 130
++  push 131
++  ret
++.size __mcs51_mulo, .-__mcs51_mulo
+ 
+ ; Division. B holds N in its low bits, bit 6 asks for the remainder, bit 7 is set
+ ; for signed operands.
+@@ -1547,37 +1671,8 @@ __mcs51_mod16:
+ .Lwide_div:
+   pop 131
+   pop 130
+-  mov a, 240
+-  anl a, #31
+-  mov 48, a
+   mov 49, 129
+-  mov a, 129
+-  clr c
+-  subb a, 48
+-  mov 50, a
+-  clr 213
+-  jnb 247, .Lwide_div_unsigned
+-  mov r0, a
+-  inc r0
+-  mov a, @r0
+-  jnb 231, .Lwide_div_dividend
+-  cpl 213
+-  mov r0, 49
+-  lcall .Lwide_negate
+-.Lwide_div_dividend:
+-  mov a, 50
+-  clr c
+-  subb a, 48
+-  inc a
+-  mov r0, a
+-  mov a, @r0
+-  jnb 231, .Lwide_div_unsigned
+-  jb 246, .Lwide_div_divisor
+-  cpl 213
+-.Lwide_div_divisor:
+-  mov r0, 50
+-  lcall .Lwide_negate
+-.Lwide_div_unsigned:
++  lcall .Lwide_signs
+   mov r1, 48
+   clr a
+ .Lwide_div_clear:
+diff --git a/llvm/test/CodeGen/8051/mul-overflow.ll b/llvm/test/CodeGen/8051/mul-overflow.ll
+new file mode 100644
+index 000000000..ce48c42d0
+--- /dev/null
++++ b/llvm/test/CodeGen/8051/mul-overflow.ll
+@@ -0,0 +1,40 @@
++; RUN: llc -mtriple=mcs51 -O2 -verify-machineinstrs -o - %s | FileCheck %s
++; RUN: llc -mtriple=mcs51 -O0 -verify-machineinstrs -o - %s | FileCheck %s
++
++; A multiplication of 4 bytes or more that reports an overflow is one call. 48 is
++; the size, with bit 7 set for signed integers, and A says if it overflows.
++
++; CHECK-LABEL: u32:
++; CHECK: mov 48, #4
++; CHECK-NEXT: lcall __mcs51_mulo
++; CHECK-NOT: call __
++; CHECK: ret
++define i32 @u32(i32 %a, i32 %b, ptr addrspace(4) %p) {
++  %r = call {i32, i1} @llvm.umul.with.overflow.i32(i32 %a, i32 %b)
++  %v = extractvalue {i32, i1} %r, 0
++  %o = extractvalue {i32, i1} %r, 1
++  %b1 = zext i1 %o to i8
++  store i8 %b1, ptr addrspace(4) %p
++  ret i32 %v
++}
++
++; CHECK-LABEL: s64:
++; CHECK: mov 48, #-120
++; CHECK-NEXT: lcall __mcs51_mulo
++define i1 @s64(i64 %a, i64 %b) {
++  %r = call {i64, i1} @llvm.smul.with.overflow.i64(i64 %a, i64 %b)
++  %o = extractvalue {i64, i1} %r, 1
++  ret i1 %o
++}
++
++; CHECK-LABEL: u128:
++; CHECK: mov 48, #16
++; CHECK-NEXT: lcall __mcs51_mulo
++define i1 @u128(ptr addrspace(4) %p) {
++  %a = load i128, ptr addrspace(4) %p
++  %r = call {i128, i1} @llvm.umul.with.overflow.i128(i128 %a, i128 %a)
++  %v = extractvalue {i128, i1} %r, 0
++  %o = extractvalue {i128, i1} %r, 1
++  store i128 %v, ptr addrspace(4) %p
++  ret i1 %o
++}

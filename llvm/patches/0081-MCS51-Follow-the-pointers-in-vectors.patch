@@ -1,0 +1,107 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Luke Lee <zekaizer@gmail.com>
+Date: Sat, 26 Dec 2026 22:48:14 +0900
+Subject: [PATCH] MCS51: Follow the pointers in vectors
+
+A constant vector of pointers was a number to the pointer analysis, so what it
+pointed to counted as RAM, even constants. A vector of pointers from outside of
+the program did not count as pointers either.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ llvm/lib/Target/MCS51/MCS51PointsTo.cpp       | 11 +++++--
+ llvm/lib/Target/MCS51/MCS51PointsTo.h         |  1 +
+ .../test/CodeGen/8051/memory-model-vectors.ll | 29 +++++++++++++++++++
+ 3 files changed, 38 insertions(+), 3 deletions(-)
+ create mode 100644 llvm/test/CodeGen/8051/memory-model-vectors.ll
+
+diff --git a/llvm/lib/Target/MCS51/MCS51PointsTo.cpp b/llvm/lib/Target/MCS51/MCS51PointsTo.cpp
+index 9ec8e729e..10a22de63 100644
+--- a/llvm/lib/Target/MCS51/MCS51PointsTo.cpp
++++ b/llvm/lib/Target/MCS51/MCS51PointsTo.cpp
+@@ -267,6 +267,11 @@ PointerSet PointsTo::evaluate(const Constant *C, unsigned Leaf) {
+       Result.add(Id, Position());
+     return Result;
+   }
++  if (isa<ConstantVector>(C)) {
++    for (const Use &Element : C->operands())
++      Result.merge(evaluate(cast<Constant>(Element), 0));
++    return Result;
++  }
+   auto *CE = dyn_cast<ConstantExpr>(C);
+   if (!CE)
+     return Result;
+@@ -565,7 +570,7 @@ void PointsTo::load(const Value *V, const Value *Pointer) {
+     for (auto [Id, At] : Targets)
+       addTo(V, Leaf,
+             read(Id, At + Position{static_cast<int64_t>(L.second), 0},
+-                 DL.getTypeStoreSize(L.first), L.first->isPointerTy()));
++                 DL.getTypeStoreSize(L.first), L.first->isPtrOrPtrVectorTy()));
+ }
+ 
+ void PointsTo::copy(const Value *Dst, const Value *Src, const Value *Length) {
+@@ -593,7 +598,7 @@ void PointsTo::copy(const Value *Dst, const Value *Src, const Value *Length) {
+ void PointsTo::enter(const Function &F) {
+   for (const Argument &A : F.args())
+     for (auto [Leaf, L] : llvm::enumerate(leaves(A.getType())))
+-      if (L.first->isPointerTy()) {
++      if (L.first->isPtrOrPtrVectorTy()) {
+         addTo(&A, Leaf, EscapedPointers);
+         addTo(&A, Leaf, UnknownId);
+       }
+@@ -606,7 +611,7 @@ void PointsTo::leave(const CallBase &Call) {
+       Changed |= EscapedPointers.merge(get(A, Leaf), Position::any());
+   for (auto [Leaf, L] : llvm::enumerate(leaves(Call.getType()))) {
+     addTo(&Call, Leaf, EscapedPointers);
+-    if (L.first->isPointerTy())
++    if (L.first->isPtrOrPtrVectorTy())
+       addTo(&Call, Leaf, UnknownId);
+   }
+ }
+diff --git a/llvm/lib/Target/MCS51/MCS51PointsTo.h b/llvm/lib/Target/MCS51/MCS51PointsTo.h
+index 0bba93fb5..34d179c8c 100644
+--- a/llvm/lib/Target/MCS51/MCS51PointsTo.h
++++ b/llvm/lib/Target/MCS51/MCS51PointsTo.h
+@@ -94,6 +94,7 @@ public:
+ 
+   /// The elements of Ty with their offsets. A number of more than 16 bits
+   /// counts as its bytes: optimizers copy neighbouring pointers as one number.
++  /// A vector is one element, which can point to what its elements can.
+   ArrayRef<std::pair<Type *, uint64_t>> leaves(Type *Ty);
+   /// What element Leaf of V can point to.
+   const PointerSet &get(const Value *V, unsigned Leaf = 0);
+diff --git a/llvm/test/CodeGen/8051/memory-model-vectors.ll b/llvm/test/CodeGen/8051/memory-model-vectors.ll
+new file mode 100644
+index 000000000..9dd1ff4c3
+--- /dev/null
++++ b/llvm/test/CodeGen/8051/memory-model-vectors.ll
+@@ -0,0 +1,29 @@
++; RUN: llc -mtriple=mcs51 -mcs51-ram=xdata < %s | FileCheck %s
++; RUN: llc -mtriple=mcs51 -mcs51-ram=idata < %s | FileCheck %s
++
++@text = internal constant [4 x i8] c"\01\02\03\04"
++@table = internal constant <2 x ptr> <ptr @text, ptr getelementptr (i8, ptr @text, i16 2)>
++
++; A constant vector of pointers leads to the objects of all its elements.
++; CHECK-LABEL: element:
++; CHECK-NOT: movx a, @dptr
++; CHECK: movc a, @a+dptr
++; CHECK-NOT: movx a, @dptr
++; CHECK: ret
++define i8 @element(i16 %i) {
++  %p = extractelement <2 x ptr> <ptr @text, ptr getelementptr (i8, ptr @text, i16 2)>, i16 %i
++  %v = load i8, ptr %p
++  ret i8 %v
++}
++
++; CHECK-LABEL: loaded:
++; CHECK-NOT: movx a, @dptr
++; CHECK: movc a, @a+dptr
++; CHECK-NOT: movx a, @dptr
++; CHECK: ret
++define i8 @loaded(i16 %i) {
++  %all = load <2 x ptr>, ptr @table
++  %p = extractelement <2 x ptr> %all, i16 %i
++  %v = load i8, ptr %p
++  ret i8 %v
++}

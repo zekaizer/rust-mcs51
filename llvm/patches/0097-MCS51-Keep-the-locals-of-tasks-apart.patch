@@ -1,0 +1,642 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Luke Lee <zekaizer@gmail.com>
+Date: Sun, 27 Dec 2026 01:14:14 +0900
+Subject: [PATCH] MCS51: Keep the locals of tasks apart
+
+With -mcs51-ram=xdata a task and a function called by a foreign interrupt entry
+counted as parts of main, so their locals shared places with those of code that
+is active at the same time.
+
+Main, each interrupt and each task are contexts now. An interrupt can come at
+any instruction. Tasks change places only at a call with "mcs51-task-switch" and
+at that of a function that is neither in the program nor in the runtime library.
+What two contexts can be in at the same time has its locals on the hardware
+stack. A function that several tasks call, but in which none can wait, keeps its
+fixed place, behind those of all others.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ llvm/lib/Target/MCS51/MCS51AsmPrinter.cpp    |   8 +-
+ llvm/lib/Target/MCS51/MCS51Interrupt.cpp     |   8 +
+ llvm/lib/Target/MCS51/MCS51MemoryModel.cpp   | 159 +++++++++---
+ llvm/lib/Target/MCS51/MCS51PointsTo.cpp      |   9 +-
+ llvm/lib/Target/MCS51/MCS51PointsTo.h        |   2 +
+ llvm/lib/Target/MCS51/MCS51TargetMachine.h   |   6 +-
+ llvm/test/CodeGen/8051/memory-model-tasks.ll | 257 +++++++++++++++++++
+ 7 files changed, 410 insertions(+), 39 deletions(-)
+ create mode 100644 llvm/test/CodeGen/8051/memory-model-tasks.ll
+
+diff --git a/llvm/lib/Target/MCS51/MCS51AsmPrinter.cpp b/llvm/lib/Target/MCS51/MCS51AsmPrinter.cpp
+index d65a46c63..ff9e4bac6 100644
+--- a/llvm/lib/Target/MCS51/MCS51AsmPrinter.cpp
++++ b/llvm/lib/Target/MCS51/MCS51AsmPrinter.cpp
+@@ -808,11 +808,9 @@ private:
+     for (auto [Attr, Kind] : {std::pair(MCS51::TaskAttr, "task "),
+                               std::pair(MCS51::InterruptCalleeAttr,
+                                         "interrupt ")})
+-      for (StringRef Name :
+-           split(F.getFnAttribute(Attr).getValueAsString(), ','))
+-        if (!Name.empty())
+-          Emit(MCSymbolRefExpr::create(getSymbol(&F), OutContext),
+-               Kind + Name.str());
++      for (StringRef Name : MCS51::getContextNames(F, Attr))
++        Emit(MCSymbolRefExpr::create(getSymbol(&F), OutContext),
++             Kind + Name.str());
+     if (HasIndirectCall) {
+       const MCExpr *Jump = MCBinaryExpr::createAdd(
+           MCSymbolRefExpr::create(getIndirectCallThunkSymbol(F), OutContext),
+diff --git a/llvm/lib/Target/MCS51/MCS51Interrupt.cpp b/llvm/lib/Target/MCS51/MCS51Interrupt.cpp
+index 661fedb88..1853e92ea 100644
+--- a/llvm/lib/Target/MCS51/MCS51Interrupt.cpp
++++ b/llvm/lib/Target/MCS51/MCS51Interrupt.cpp
+@@ -39,6 +39,14 @@ static constexpr StringLiteral VectorPrefix = ".mcs51.vector.",
+                                TaskPrefix = ".mcs51.task.",
+                                CalleePrefix = ".mcs51.interrupt.";
+ 
++SmallVector<StringRef, 2> MCS51::getContextNames(const Function &F,
++                                                 StringRef Attr) {
++  SmallVector<StringRef, 2> Names;
++  F.getFnAttribute(Attr).getValueAsString().split(Names, ',', /*MaxSplit=*/-1,
++                                                  /*KeepEmpty=*/false);
++  return Names;
++}
++
+ bool MCS51::isContextEntry(const Function &F) {
+   return F.hasFnAttribute("interrupt") || F.hasFnAttribute(TaskAttr) ||
+          F.hasFnAttribute(InterruptCalleeAttr);
+diff --git a/llvm/lib/Target/MCS51/MCS51MemoryModel.cpp b/llvm/lib/Target/MCS51/MCS51MemoryModel.cpp
+index 241f080ba..81bf00874 100644
+--- a/llvm/lib/Target/MCS51/MCS51MemoryModel.cpp
++++ b/llvm/lib/Target/MCS51/MCS51MemoryModel.cpp
+@@ -35,6 +35,7 @@
+ #include "llvm/ADT/SetVector.h"
+ #include "llvm/ADT/SmallPtrSet.h"
+ #include "llvm/ADT/StringExtras.h"
++#include "llvm/ADT/StringSet.h"
+ #include "llvm/ADT/StringSwitch.h"
+ #include "llvm/Analysis/ConstantFolding.h"
+ #include "llvm/CodeGen/TargetPassConfig.h"
+@@ -108,6 +109,17 @@ class MemoryModel {
+   MapVector<const Function *, unsigned> Numbers;
+   SmallVector<SmallSetVector<unsigned, 8>, 0> Calls;
+   SmallVector<BitVector, 0> Reaches;
++  // What runs at the same time (docs/contexts.md): main with all that code
++  // outside the module calls, the tasks, and the interrupts. An interrupt can
++  // come at any instruction, tasks change places only at some calls.
++  struct Context {
++    std::string Name;
++    bool IsInterrupt;
++    BitVector Reached; // functions by their number
++  };
++  SmallVector<Context, 0> Contexts;
++  // Functions that can lead to a call where tasks change places.
++  BitVector Switching;
+   // Functions that can be active more than once, with the reason.
+   DenseMap<const Function *, std::string> Reentrant;
+ 
+@@ -137,7 +149,11 @@ private:
+   void usePlainPointers(SmallSetVector<Instruction *, 16> &OnStack);
+ 
+   // Which memory
++  bool isTaskSwitch(const CallBase &Call) const;
++  bool isCalledBack(const Function &F) const;
+   void buildCallGraph();
++  void findContexts();
++  SmallVector<const Context *, 4> contextsOf(unsigned N) const;
+   void findReentrant();
+   unsigned memoryOf(const GlobalVariable &GV) const;
+   unsigned memoryOf(const Object &O) const;
+@@ -384,6 +400,43 @@ void MemoryModel::castLocals() {
+ // Which memory a pointer means
+ //===----------------------------------------------------------------------===//
+ 
++// Whether Name is a function of the runtime library. Those without the prefix
++// are the ones in mcs51-runtime.c that programs can name.
++static bool isRuntimeFunction(StringRef Name) {
++  static const StringSet<> Names = {
++      "__addsf3", "__ashlsi3", "__ashrsi3", "__divhi3", "__divqi3", "__divsf3",
++      "__divsi3", "__eqsf2", "__floatdisf", "__floatsisf", "__floatundisf",
++      "__floatunsisf", "__gesf2", "__gtsf2", "__lesf2", "__lshrsi3", "__ltsf2",
++      "__modhi3", "__modqi3", "__modsi3", "__mulsf3", "__mulsi3", "__nesf2",
++      "__powisf2", "__subsf3", "__udivhi3", "__udivsi3", "__umodhi3",
++      "__umodsi3", "__unordsf2", "ceilf", "floorf", "fmaf", "fmaxf",
++      "fmaximum_numf", "fmaximumf", "fminf", "fminimum_numf", "fminimumf",
++      "fmodf", "memcmp", "memcpy", "memmove", "memset", "nearbyintf", "rintf",
++      "roundevenf", "roundf", "sqrtf", "strcat", "strcmp", "strcpy", "strlen",
++      "strncat", "strncmp", "strncpy", "truncf"};
++  return Name.starts_with("__mcs51_") ? Name != "__mcs51_task_switch"
++                                      : Names.contains(Name);
++}
++
++// Whether other tasks can run before Call returns.
++bool MemoryModel::isTaskSwitch(const CallBase &Call) const {
++  if (Call.hasFnAttr(TaskSwitchAttr))
++    return true;
++  if (Call.isInlineAsm() || !PT->leavesModule(Call))
++    return false;
++  const Function *Callee = Call.getCalledFunction();
++  return !Callee || !isRuntimeFunction(Callee->getName());
++}
++
++// Whether code outside the module that a function calls can call F. Startup
++// code calls main, and nothing else does.
++bool MemoryModel::isCalledBack(const Function &F) const {
++  if (F.hasFnAttribute("interrupt") || F.hasFnAttribute(TaskAttr))
++    return false;
++  return PT->hasEscaped(F) ||
++         (!F.hasLocalLinkage() && !isContextEntry(F) && F.getName() != "main");
++}
++
+ void MemoryModel::buildCallGraph() {
+   Numbers.clear();
+   for (const Function &F : M)
+@@ -391,6 +444,7 @@ void MemoryModel::buildCallGraph() {
+       Numbers.insert({&F, Numbers.size()});
+   unsigned N = Numbers.size();
+   Calls.assign(N, {});
++  Switching = BitVector(N);
+   SmallVector<unsigned, 8> Leaving;
+   for (auto [F, From] : Numbers)
+     for (const Instruction &I : instructions(*F)) {
+@@ -398,9 +452,15 @@ void MemoryModel::buildCallGraph() {
+       if (!Call)
+         continue;
+       for (const Function *Callee : PT->callees(*Call))
+-        if (auto It = Numbers.find(Callee); It != Numbers.end())
++        // A pointer to the first function of a task is only for its start.
++        if (auto It = Numbers.find(Callee);
++            It != Numbers.end() &&
++            (Call->getCalledFunction() || !Callee->hasFnAttribute(TaskAttr)))
+           Calls[From].insert(It->second);
+-      if (PT->leavesModule(*Call))
++      if (isTaskSwitch(*Call))
++        Switching.set(From);
++      // A switch goes on with another context.
++      if (PT->leavesModule(*Call) && !Call->hasFnAttr(TaskSwitchAttr))
+         Leaving.push_back(From);
+     }
+ 
+@@ -419,43 +479,68 @@ void MemoryModel::buildCallGraph() {
+   };
+   Close();
+   // Code outside the module can call back what it can name. It does not enter
+-  // a function again that is active already. Startup code calls main, and
+-  // nothing else does.
++  // a function again that is active already.
+   for (unsigned From : Leaving)
+     for (auto [F, To] : Numbers)
+-      if (To != From && !F->hasFnAttribute("interrupt") &&
+-          F->getName() != "main" && PT->canBeCalledFromOutside(*F) &&
+-          !Reaches[To].test(From) && Calls[From].insert(To))
++      if (To != From && isCalledBack(*F) && !Reaches[To].test(From) &&
++          Calls[From].insert(To))
+         Close();
++  BitVector Direct = Switching;
++  for (unsigned F = 0; F != N; ++F)
++    if (Reaches[F].anyCommon(Direct))
++      Switching.set(F);
++}
++
++void MemoryModel::findContexts() {
++  Contexts.assign(1, {"main", false, BitVector(Numbers.size())});
++  for (auto [F, N] : Numbers) {
++    auto Add = [&, N = N](BitVector &Reached) {
++      Reached.set(N);
++      Reached |= Reaches[N];
++    };
++    auto Begin = [&](const Twine &Name, bool IsInterrupt) {
++      Contexts.push_back({Name.str(), IsInterrupt, BitVector(Numbers.size())});
++      Add(Contexts.back().Reached);
++    };
++    if (F->hasFnAttribute("interrupt"))
++      Begin("interrupt '" + nameOf(F) + "'", true);
++    for (StringRef Name : getContextNames(*F, InterruptCalleeAttr))
++      Begin("interrupt '" + Name + "'", true);
++    for (StringRef Name : getContextNames(*F, TaskAttr))
++      Begin("task '" + Name + "'", false);
++    if (F->getName() == "main" || isCalledBack(*F))
++      Add(Contexts.front().Reached);
++  }
++}
++
++// The contexts that reach function N.
++SmallVector<const MemoryModel::Context *, 4>
++MemoryModel::contextsOf(unsigned N) const {
++  SmallVector<const Context *, 4> Result;
++  for (const Context &C : Contexts)
++    if (C.Reached.test(N))
++      Result.push_back(&C);
++  return Result;
+ }
+ 
+ void MemoryModel::findReentrant() {
+   Reentrant.clear();
+-  for (auto [F, N] : Numbers)
+-    if (Reaches[N].test(N))
++  for (auto [F, N] : Numbers) {
++    if (Reaches[N].test(N)) {
+       Reentrant[F] = "it can call itself";
+-  // Main and every interrupt can be active at the same time.
+-  DenseMap<const Function *, const Function *> Interrupts;
+-  BitVector FromMain(Numbers.size());
+-  for (auto [F, N] : Numbers)
+-    if (!F->hasFnAttribute("interrupt") && PT->canBeCalledFromOutside(*F)) {
+-      FromMain.set(N);
+-      FromMain |= Reaches[N];
+-    }
+-  for (auto [Handler, H] : Numbers) {
+-    if (!Handler->hasFnAttribute("interrupt"))
+       continue;
+-    for (auto [F, N] : Numbers) {
+-      if (N != H && !Reaches[H].test(N))
+-        continue;
+-      const Function *&Other = Interrupts[F];
+-      if (FromMain.test(N) || Other)
+-        Reentrant.try_emplace(
+-            F, "interrupt '" + nameOf(Handler) + "' and " +
+-                   (Other ? "interrupt '" + nameOf(Other) + "'" : "main") +
+-                   " both reach it");
+-      Other = Handler;
+     }
++    SmallVector<const Context *, 4> Who = contextsOf(N);
++    if (Who.size() < 2)
++      continue;
++    auto Interrupt = llvm::find_if(
++        reverse(Who), [](const Context *C) { return C->IsInterrupt; });
++    if (Interrupt != Who.rend())
++      Reentrant[F] =
++          (*Interrupt)->Name + " and " + Who.front()->Name + " both reach it";
++    else if (Switching.test(N))
++      Reentrant[F] = Who.back()->Name + " and " + Who.front()->Name +
++                     " can both wait in it";
+   }
+ }
+ 
+@@ -854,6 +939,9 @@ bool MemoryModel::copyFunction(Function &F, ArrayRef<unsigned> Arguments) {
+     if (!Copy) {
+       ValueToValueMapTy Map;
+       Copy = CloneFunction(&F, Map);
++      // Only F itself starts a context.
++      Copy->removeFnAttr(InterruptCalleeAttr);
++      Copy->removeFnAttr(TaskAttr);
+       Origins[Copy] = Number;
+       for (Instruction &I : instructions(*Copy))
+         if (auto *Call = dyn_cast<CallBase>(&I);
+@@ -1086,7 +1174,13 @@ void MemoryModel::placeLocals() {
+   // Interrupts can come at any time, so what they reach begins behind all that
+   // was placed before. The same holds for every function that code outside the
+   // module can call, as it is not known when it does.
+-  BitVector Placed(Frames.size());
++  // What several contexts reach comes last. If it has a place, these are tasks,
++  // and none waits in it. But while one runs it, the others wait anywhere, also
++  // in what does not call it.
++  BitVector Placed(Frames.size()), Shared(Frames.size());
++  for (unsigned N = 0; N != Frames.size(); ++N)
++    if (contextsOf(N).size() > 1)
++      Shared.set(N);
+   uint64_t End = 0;
+   for (auto [F, N] : Numbers) {
+     if (!PT->canBeCalledFromOutside(*F))
+@@ -1096,9 +1190,13 @@ void MemoryModel::placeLocals() {
+     Settle();
+     Placed.set(N);
+     Placed |= Reaches[N];
++    Placed.reset(Shared);
+     for (unsigned Other : Placed.set_bits())
+       End = std::max(End, Frames[Other].Start + Frames[Other].Size);
+   }
++  for (unsigned N : Shared.set_bits())
++    Frames[N].Start = alignTo(End, Frames[N].Alignment);
++  Settle();
+   // The rest is never called.
+   for (const Frame &Other : Frames)
+     End = std::max(End, Other.Start + Other.Size);
+@@ -1453,6 +1551,7 @@ void MemoryModel::run() {
+     PT = std::make_unique<PointsTo>(M);
+     Signatures.clear();
+     buildCallGraph();
++    findContexts();
+     findReentrant();
+     if (RAM == IData)
+       Reentrant.clear();
+diff --git a/llvm/lib/Target/MCS51/MCS51PointsTo.cpp b/llvm/lib/Target/MCS51/MCS51PointsTo.cpp
+index 1b49676c9..2fea657e2 100644
+--- a/llvm/lib/Target/MCS51/MCS51PointsTo.cpp
++++ b/llvm/lib/Target/MCS51/MCS51PointsTo.cpp
+@@ -8,6 +8,7 @@
+ 
+ #include "MCS51PointsTo.h"
+ #include "MCS51.h"
++#include "MCS51TargetMachine.h"
+ #include "llvm/ADT/SmallPtrSet.h"
+ #include "llvm/ADT/StringSwitch.h"
+ #include "llvm/Analysis/ValueTracking.h"
+@@ -243,9 +244,11 @@ ArrayRef<const Function *> PointsTo::callees(const CallBase &Call) const {
+ }
+ 
+ bool PointsTo::canBeCalledFromOutside(const Function &F) const {
+-  // Nothing in the module refers to an interrupt handler.
+-  return !F.hasLocalLinkage() || F.hasFnAttribute("interrupt") ||
+-         EscapedPointers.contains(Ids.lookup(&F) - 1);
++  return !F.hasLocalLinkage() || isContextEntry(F) || hasEscaped(F);
++}
++
++bool PointsTo::hasEscaped(const Function &F) const {
++  return EscapedPointers.contains(Ids.lookup(&F) - 1);
+ }
+ 
+ // Set after code that the analysis does not see had it.
+diff --git a/llvm/lib/Target/MCS51/MCS51PointsTo.h b/llvm/lib/Target/MCS51/MCS51PointsTo.h
+index 5d2f23f94..6c64f6308 100644
+--- a/llvm/lib/Target/MCS51/MCS51PointsTo.h
++++ b/llvm/lib/Target/MCS51/MCS51PointsTo.h
+@@ -116,6 +116,8 @@ public:
+   }
+   /// Whether code outside the module can call F.
+   bool canBeCalledFromOutside(const Function &F) const;
++  /// Whether code outside the module gets the address of F while running.
++  bool hasEscaped(const Function &F) const;
+ 
+   /// Visits the pointers that object Id holds, with their positions in it.
+   void forEachField(unsigned Id,
+diff --git a/llvm/lib/Target/MCS51/MCS51TargetMachine.h b/llvm/lib/Target/MCS51/MCS51TargetMachine.h
+index 3e9abefba..6f68bbd88 100644
+--- a/llvm/lib/Target/MCS51/MCS51TargetMachine.h
++++ b/llvm/lib/Target/MCS51/MCS51TargetMachine.h
+@@ -20,8 +20,12 @@ unsigned getPlainMemory();
+ /// values are the names of the contexts, separated by commas.
+ inline constexpr StringLiteral TaskAttr = "mcs51-task",
+                                InterruptCalleeAttr = "mcs51-interrupt-callee";
+-/// Whether F is one of these or an interrupt handler.
++/// The names in the value of one of these attributes.
++SmallVector<StringRef, 2> getContextNames(const Function &F, StringRef Attr);
++/// Whether F has one of them or is an interrupt handler.
+ bool isContextEntry(const Function &F);
++/// Attribute of a call during which other tasks run.
++inline constexpr StringLiteral TaskSwitchAttr = "mcs51-task-switch";
+ } // namespace MCS51
+ 
+ class MCS51TargetMachine final : public CodeGenTargetMachineImpl {
+diff --git a/llvm/test/CodeGen/8051/memory-model-tasks.ll b/llvm/test/CodeGen/8051/memory-model-tasks.ll
+new file mode 100644
+index 000000000..42c99f159
+--- /dev/null
++++ b/llvm/test/CodeGen/8051/memory-model-tasks.ll
+@@ -0,0 +1,257 @@
++; RUN: split-file %s %t
++; RUN: llc -mtriple=mcs51 -mcs51-ram=xdata < %t/places.ll | FileCheck %t/places.ll
++; RUN: llc -mtriple=mcs51 -mcs51-ram=xdata < %t/outside.ll | FileCheck %t/outside.ll
++; RUN: llc -mtriple=mcs51 -mcs51-ram=xdata < %t/interrupts.ll | FileCheck %t/interrupts.ll
++; RUN: llc -mtriple=mcs51 -mcs51-ram=xdata < %t/assembly.ll | FileCheck %t/assembly.ll
++; RUN: llc -mtriple=mcs51 -mcs51-ram=xdata < %t/pointer.ll | FileCheck %t/pointer.ll
++; RUN: not llc -mtriple=mcs51 -mcs51-ram=xdata %t/large.ll -o /dev/null 2>&1 | FileCheck %t/large.ll
++
++; Tasks change places only at the calls with "mcs51-task-switch" and at those of
++; functions that are neither in the program nor in the runtime library. What two
++; tasks can wait in at the same time has its locals on the hardware stack.
++
++;--- places.ll
++@t = internal constant ptr @first, section ".mcs51.task.a"
++@llvm.used = appending global [1 x ptr] [ptr @t], section "llvm.metadata"
++@port = external addrspace(4) global i8
++
++; Both call this, but nobody waits in it. The place is behind those of all in
++; which the other one can wait, not only behind those of its callers.
++; CHECK-LABEL: brief:
++; CHECK: xlo8(__mcs51_locals+25)
++; CHECK: ret
++define internal void @brief() noinline {
++  %l = alloca [2 x i8]
++  %i = load volatile i8, ptr addrspace(4) @port
++  %e = getelementptr i8, ptr %l, i8 %i
++  store volatile i8 3, ptr %e
++  ret void
++}
++
++define internal void @middle() noinline {
++  call void asm sideeffect "lcall swap", "~{a},~{memory}"() "mcs51-task-switch"
++  ret void
++}
++
++; Both wait below this.
++; CHECK-LABEL: shared:
++; CHECK-NOT: __mcs51_locals
++; CHECK: ret
++define internal void @shared() noinline {
++  %l = alloca [4 x i8]
++  %i = load volatile i8, ptr addrspace(4) @port
++  %e = getelementptr i8, ptr %l, i8 %i
++  store volatile i8 1, ptr %e
++  call void @middle()
++  %x = load volatile i8, ptr %e
++  store volatile i8 %x, ptr addrspace(4) @port
++  ret void
++}
++
++; CHECK-LABEL: first:
++; CHECK: xlo8(__mcs51_locals)
++define internal void @first(i8 %sp) {
++  %l = alloca [8 x i8]
++  %e = getelementptr i8, ptr %l, i8 %sp
++  store volatile i8 4, ptr %e
++  call void @brief()
++  call void @shared()
++  unreachable
++}
++
++; Only main waits here.
++; CHECK-LABEL: waits:
++; CHECK: xlo8(__mcs51_locals+9)
++; CHECK: ret
++define internal void @waits() noinline {
++  %l = alloca [16 x i8]
++  %i = load volatile i8, ptr addrspace(4) @port
++  %e = getelementptr i8, ptr %l, i8 %i
++  store volatile i8 2, ptr %e
++  call void @middle()
++  ret void
++}
++
++; CHECK-LABEL: main:
++; CHECK: #xdata16(__mcs51_locals+8)
++define void @main() {
++  %l = alloca [1 x i8]
++  store volatile i8 5, ptr %l
++  call void @waits()
++  call void @brief()
++  call void @shared()
++  ret void
++}
++
++; CHECK-LABEL: __mcs51_locals:
++; CHECK-NEXT: .zero 27
++
++;--- outside.ll
++@t = internal constant ptr @first, section ".mcs51.task.a"
++@llvm.used = appending global [1 x ptr] [ptr @t], section "llvm.metadata"
++@port = external addrspace(4) global i8
++@text = internal constant [3 x i8] c"ab\00"
++declare void @somewhere()
++declare i16 @strlen(ptr)
++
++; CHECK-LABEL: unknown:
++; CHECK-NOT: __mcs51_locals
++; CHECK: ret
++define internal void @unknown() noinline {
++  %l = alloca [4 x i8]
++  %i = load volatile i8, ptr addrspace(4) @port
++  %e = getelementptr i8, ptr %l, i8 %i
++  store volatile i8 1, ptr %e
++  call void @somewhere()
++  ret void
++}
++
++; CHECK-LABEL: library:
++; CHECK: __mcs51_locals
++; CHECK: ret
++define internal void @library() noinline {
++  %l = alloca [4 x i8]
++  %i = load volatile i8, ptr addrspace(4) @port
++  %e = getelementptr i8, ptr %l, i8 %i
++  store volatile i8 0, ptr %e
++  %n = call i16 @strlen(ptr %l)
++  %b = trunc i16 %n to i8
++  store volatile i8 %b, ptr addrspace(4) @port
++  ret void
++}
++
++define internal void @first() {
++  call void @unknown()
++  call void @library()
++  unreachable
++}
++define void @main() {
++  call void @unknown()
++  call void @library()
++  ret void
++}
++
++;--- interrupts.ll
++; An interrupt can come at any instruction, whoever enters its handler.
++@t = internal constant ptr @first, section ".mcs51.task.a"
++@h = internal constant ptr @on_rx, section ".mcs51.interrupt.rx"
++@llvm.used = appending global [2 x ptr] [ptr @t, ptr @h], section "llvm.metadata"
++@port = external addrspace(4) global i8
++
++; CHECK-LABEL: shared:
++; CHECK-NOT: __mcs51_locals
++; CHECK: ret
++define internal void @shared() noinline {
++  %l = alloca [4 x i8]
++  %i = load volatile i8, ptr addrspace(4) @port
++  %e = getelementptr i8, ptr %l, i8 %i
++  store volatile i8 1, ptr %e
++  ret void
++}
++
++; CHECK-LABEL: first:
++; CHECK: #xdata16(__mcs51_locals){{$}}
++define internal void @first() {
++  %l = alloca [1 x i8]
++  store volatile i8 5, ptr %l
++  call void @shared()
++  unreachable
++}
++; CHECK-LABEL: on_rx:
++; CHECK: #xdata16(__mcs51_locals+1)
++define void @on_rx() {
++  %l = alloca [1 x i8]
++  store volatile i8 5, ptr %l
++  call void @shared()
++  ret void
++}
++; CHECK-LABEL: main:
++; CHECK: #xdata16(__mcs51_locals+2)
++define void @main() {
++  %l = alloca [1 x i8]
++  store volatile i8 5, ptr %l
++  ret void
++}
++
++;--- assembly.ll
++; Assembly in a task or a handler does not call main, and a switch calls
++; nothing.
++@t = internal constant ptr @first, section ".mcs51.task.a"
++@v = internal constant ptr @tick, section ".mcs51.vector.1"
++@llvm.used = appending global [2 x ptr] [ptr @t, ptr @v], section "llvm.metadata"
++@port = external addrspace(4) global i8
++
++; CHECK-LABEL: main:
++; CHECK: __mcs51_locals
++define void @main() {
++  %l = alloca [4 x i8]
++  %i = load volatile i8, ptr addrspace(4) @port
++  %e = getelementptr i8, ptr %l, i8 %i
++  store volatile i8 1, ptr %e
++  call void asm sideeffect "lcall swap", "~{a},~{memory}"() "mcs51-task-switch"
++  ret void
++}
++define internal void @tick() {
++  call void asm sideeffect "clr 0xaf", "~{memory}"()
++  ret void
++}
++; CHECK-LABEL: first:
++; CHECK: __mcs51_locals
++define internal void @first() {
++  %l = alloca [4 x i8]
++  %i = load volatile i8, ptr addrspace(4) @port
++  %e = getelementptr i8, ptr %l, i8 %i
++  store volatile i8 1, ptr %e
++  call void asm sideeffect "clr 0xaf", "~{memory}"()
++  call void asm sideeffect "lcall swap", "~{a},~{memory}"() "mcs51-task-switch"
++  unreachable
++}
++;--- pointer.ll
++; Whoever has the address of the first function of a task begins the task with
++; it. A call through a pointer goes elsewhere.
++@t = internal constant ptr @first, section ".mcs51.task.a"
++@llvm.used = appending global [1 x ptr] [ptr @t], section "llvm.metadata"
++@port = external addrspace(4) global i8
++@table = internal global [2 x ptr] [ptr @first, ptr @other]
++
++; CHECK-LABEL: first:
++; CHECK: __mcs51_locals
++define internal void @first(i8 %sp) {
++  %l = alloca [4 x i8]
++  %e = getelementptr i8, ptr %l, i8 %sp
++  store volatile i8 1, ptr %e
++  call void asm sideeffect "lcall swap", "~{a},~{memory}"() "mcs51-task-switch"
++  unreachable
++}
++define internal void @other(i8 %x) {
++  store volatile i8 %x, ptr addrspace(4) @port
++  ret void
++}
++define void @main(i8 %n) {
++  %e = getelementptr [2 x ptr], ptr @table, i8 0, i8 %n
++  %f = load volatile ptr, ptr %e
++  call void %f(i8 1)
++  ret void
++}
++
++;--- large.ll
++; CHECK: error: in 'shared': local 'l' of 'shared' has 200 bytes; an object in internal RAM can have 128; 'shared' can be active more than once (task 'a' and main can both wait in it), so its locals have no fixed place in XDATA
++@t = internal constant ptr @first, section ".mcs51.task.a"
++@port = external addrspace(4) global i8
++@llvm.used = appending global [1 x ptr] [ptr @t], section "llvm.metadata"
++define internal void @shared() {
++  %l = alloca [200 x i8]
++  %i = load volatile i8, ptr addrspace(4) @port
++  %e = getelementptr i8, ptr %l, i8 %i
++  store volatile i8 1, ptr %e
++  call void asm sideeffect "lcall swap", "~{a},~{memory}"() "mcs51-task-switch"
++  ret void
++}
++define internal void @first() {
++  call void @shared()
++  unreachable
++}
++define void @main() {
++  call void @shared()
++  ret void
++}

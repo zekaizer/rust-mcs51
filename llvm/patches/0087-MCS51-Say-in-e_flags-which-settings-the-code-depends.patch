@@ -1,0 +1,710 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Luke Lee <zekaizer@gmail.com>
+Date: Sun, 27 Dec 2026 00:11:58 +0900
+Subject: [PATCH] MCS51: Say in e_flags which settings the code depends on
+
+Code for other values of -mcs51-ram, -mcs51-first-register or
+-mcs51-registers takes its arguments from other bytes, or reads another memory
+through the same pointer. The linker accepted such files without a message.
+
+e_flags now hold the version of the calling convention, the memory of a plain
+pointer, and the number and address of the imaginary registers. There is room
+for the memory model of SDCC. LLD compares every setting among the files that
+depend on it, and names the file that differs from the code of LTO.
+
+A setting of 0 stands for a file that does not depend on it: assembly, and the
+runtime library, which leaves the address to the linker and serves programs of
+both memories. The compiler writes the directive .mcs51_eflags, so that -S and
+the assembler give the same file as -c.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ lld/ELF/Arch/MCS51.cpp                        | 63 ++++++++++++++
+ lld/ELF/Config.h                              |  4 +-
+ lld/test/ELF/lto/mcs51-settings.ll            | 86 +++++++++++++++++++
+ lld/test/ELF/mcs51-e-flags.s                  | 40 +++++++++
+ llvm/include/llvm/BinaryFormat/ELF.h          | 27 ++++++
+ .../Target/MCS51/AsmParser/MCS51AsmParser.cpp | 24 ++++++
+ llvm/lib/Target/MCS51/MCS51AsmPrinter.cpp     | 21 +++++
+ .../Target/MCS51/MCTargetDesc/CMakeLists.txt  |  1 +
+ .../MCS51/MCTargetDesc/MCS51MCCodeEmitter.cpp | 10 +--
+ .../MCS51/MCTargetDesc/MCS51MCTargetDesc.cpp  | 16 ++++
+ .../MCS51/MCTargetDesc/MCS51MCTargetDesc.h    |  4 +
+ .../MCTargetDesc/MCS51TargetStreamer.cpp      | 46 ++++++++++
+ .../MCS51/MCTargetDesc/MCS51TargetStreamer.h  | 27 ++++++
+ llvm/lib/Target/MCS51/README.md               | 35 ++++++++
+ llvm/test/CodeGen/8051/e-flags.ll             | 45 ++++++++++
+ llvm/test/MC/MCS51/eflags.s                   | 22 +++++
+ 16 files changed, 461 insertions(+), 10 deletions(-)
+ create mode 100644 lld/test/ELF/lto/mcs51-settings.ll
+ create mode 100644 lld/test/ELF/mcs51-e-flags.s
+ create mode 100644 llvm/lib/Target/MCS51/MCTargetDesc/MCS51TargetStreamer.cpp
+ create mode 100644 llvm/lib/Target/MCS51/MCTargetDesc/MCS51TargetStreamer.h
+ create mode 100644 llvm/test/CodeGen/8051/e-flags.ll
+ create mode 100644 llvm/test/MC/MCS51/eflags.s
+
+diff --git a/lld/ELF/Arch/MCS51.cpp b/lld/ELF/Arch/MCS51.cpp
+index 5478f0a84..0468c7702 100644
+--- a/lld/ELF/Arch/MCS51.cpp
++++ b/lld/ELF/Arch/MCS51.cpp
+@@ -176,6 +176,7 @@ getSameBankTargetOfBankThunk(Ctx &ctx, const Symbol &sym, unsigned callerBank) {
+ class MCS51 final : public TargetInfo {
+ public:
+   MCS51(Ctx &ctx) : TargetInfo(ctx) { defaultImageBase = 0; }
++  uint32_t calcEFlags() const override;
+   RelExpr getRelExpr(RelType type, const Symbol &s,
+                      const uint8_t *loc) const override;
+   void finalizeRelocScan() override;
+@@ -227,6 +228,68 @@ static bool preservesDPTR(ArrayRef<uint8_t> Bytes) {
+ 
+ } // namespace
+ 
++// What the field `mask` of e_flags says.
++static std::string describeSetting(uint32_t mask, uint32_t value) {
++  switch (mask) {
++  case EF_MCS51_ABI:
++    return "version " + std::to_string(value) + " of the calling convention";
++  case EF_MCS51_RAM:
++    return value == EF_MCS51_RAM_IDATA ? "plain pointers into internal RAM"
++                                       : "plain pointers into XDATA";
++  case EF_MCS51_REGISTERS:
++    return std::to_string(value >> EF_MCS51_REGISTERS_SHIFT) +
++           " virtual registers";
++  case EF_MCS51_FIRST_REGISTER:
++    return "virtual registers at 0x" +
++           utohexstr(value >> EF_MCS51_FIRST_REGISTER_SHIFT, true, 2);
++  case EF_MCS51_SDCC_MODEL:
++    switch (value) {
++    case EF_MCS51_SDCC_SMALL:
++      return "the memory model small of SDCC";
++    case EF_MCS51_SDCC_MEDIUM:
++      return "the memory model medium of SDCC";
++    case EF_MCS51_SDCC_LARGE:
++      return "the memory model large of SDCC";
++    case EF_MCS51_SDCC_HUGE:
++      return "the memory model huge of SDCC";
++    default:
++      return "an unknown memory model of SDCC";
++    }
++  }
++  llvm_unreachable("not a field of e_flags");
++}
++
++// Files work together if each setting is the same in all that depend on it. LTO
++// has compiled the program, so its settings are right. Without LTO, those of
++// the first file count.
++uint32_t MCS51::calcEFlags() const {
++  SmallVector<const InputFile *, 0> files;
++  for (const std::unique_ptr<InputFile> &file : ctx.driver.ltoObjectFiles)
++    files.push_back(file.get());
++  const size_t numLTOFiles = files.size();
++  append_range(files, ctx.objectFiles);
++
++  uint32_t result = 0;
++  for (uint32_t mask : {EF_MCS51_ABI, EF_MCS51_RAM, EF_MCS51_REGISTERS,
++                        EF_MCS51_FIRST_REGISTER, EF_MCS51_SDCC_MODEL}) {
++    uint32_t want = 0;
++    std::string program;
++    for (auto [i, file] : enumerate(files)) {
++      const auto *obj = cast<ObjFile<object::ELF32LE>>(file);
++      uint32_t value = obj->getObj().getHeader().e_flags & mask;
++      if (!want && value) {
++        want = value;
++        program = i < numLTOFiles ? "the program" : toStr(ctx, file);
++      } else if (value && value != want) {
++        Err(ctx) << file << ": " << describeSetting(mask, value) << ", but "
++                 << program << " has " << describeSetting(mask, want);
++      }
++    }
++    result |= want;
++  }
++  return result;
++}
++
+ RelExpr MCS51::getRelExpr(RelType type, const Symbol &, const uint8_t *) const {
+   switch (type) {
+   case R_8051_NONE:
+diff --git a/lld/ELF/Config.h b/lld/ELF/Config.h
+index 1426aab12..d5ad1d491 100644
+--- a/lld/ELF/Config.h
++++ b/lld/ELF/Config.h
+@@ -229,9 +229,11 @@ private:
+   SmallVector<LoadJob, 0> loadJobs;
+ 
+   std::unique_ptr<BitcodeCompiler> lto;
+-  SmallVector<std::unique_ptr<InputFile>, 0> files, ltoObjectFiles;
++  SmallVector<std::unique_ptr<InputFile>, 0> files;
+ 
+ public:
++  // The files among ctx.objectFiles that LTO has made.
++  SmallVector<std::unique_ptr<InputFile>, 0> ltoObjectFiles;
+   // See InputFile::groupId.
+   uint32_t nextGroupId;
+   bool isInGroup;
+diff --git a/lld/test/ELF/lto/mcs51-settings.ll b/lld/test/ELF/lto/mcs51-settings.ll
+new file mode 100644
+index 000000000..570d9bdb4
+--- /dev/null
++++ b/lld/test/ELF/lto/mcs51-settings.ll
+@@ -0,0 +1,86 @@
++; Machine code that was compiled before the link has to agree with the settings
++; of the program: the place and number of the imaginary registers and the memory
++; that a plain pointer means.
++; RUN: rm -rf %t && split-file %s %t && cd %t
++; RUN: llvm-as main.ll -o main.bc
++; RUN: llc -filetype=obj -mcs51-ram=xdata -mcs51-first-register=0x30 -mcs51-registers=24 helper.ll -o same.o
++; RUN: llc -filetype=obj -mcs51-ram=xdata -mcs51-first-register=0x50 -mcs51-registers=24 helper.ll -o place.o
++; RUN: llc -filetype=obj -mcs51-ram=xdata -mcs51-first-register=0x30 -mcs51-registers=8 helper.ll -o number.o
++; RUN: llc -filetype=obj -mcs51-ram=idata -mcs51-first-register=0x30 -mcs51-registers=24 helper.ll -o ram.o
++; RUN: llc -filetype=obj -mcs51-ram=idata -mcs51-first-register=0x08 -mcs51-registers=16 helper.ll -o all.o
++; RUN: llc -filetype=obj -mcs51-relocatable-registers -mcs51-registers=24 library.ll -o library.o
++; RUN: llc -filetype=obj -mcs51-relocatable-registers -mcs51-registers=8 library.ll -o library-8.o
++; RUN: llc -filetype=obj helper.ll -o default.o
++; RUN: llvm-mc -triple=mcs51 -filetype=obj helper.s -o assembly.o
++
++; RUN: ld.lld @xdata main.bc same.o -o same
++; RUN: llvm-readelf -h same | FileCheck %s --check-prefix=SAME
++; SAME: Flags: 0x301811
++
++; RUN: not ld.lld @xdata main.bc place.o -o out 2>&1 | FileCheck %s --check-prefix=PLACE --implicit-check-not=error:
++; PLACE: error: place.o: virtual registers at 0x50, but the program has virtual registers at 0x30
++; RUN: not ld.lld @xdata main.bc number.o -o out 2>&1 | FileCheck %s --check-prefix=NUMBER --implicit-check-not=error:
++; NUMBER: error: number.o: 8 virtual registers, but the program has 24 virtual registers
++; RUN: not ld.lld @xdata main.bc ram.o -o out 2>&1 | FileCheck %s --check-prefix=RAM --implicit-check-not=error:
++; RAM: error: ram.o: plain pointers into internal RAM, but the program has plain pointers into XDATA
++
++;; The program is what LTO made, also if the object comes first.
++; RUN: not ld.lld @xdata all.o main.bc -o out 2>&1 | FileCheck %s --check-prefix=ALL --implicit-check-not=error:
++; ALL-DAG: error: all.o: plain pointers into internal RAM, but the program has plain pointers into XDATA
++; ALL-DAG: error: all.o: 16 virtual registers, but the program has 24 virtual registers
++; ALL-DAG: error: all.o: virtual registers at 0x08, but the program has virtual registers at 0x30
++
++;; Without -mcs51-ram, code uses MOVX for a plain pointer.
++; RUN: ld.lld @xdata main.bc default.o -o out
++; RUN: not ld.lld @idata main.bc default.o -o out 2>&1 | FileCheck %s --check-prefix=DEFAULT --implicit-check-not=error:
++; DEFAULT: error: default.o: plain pointers into XDATA, but the program has plain pointers into internal RAM
++
++;; The runtime library is for programs of either memory with their registers at
++;; any place. Only the number has to be the same.
++; RUN: ld.lld @xdata main.bc library.o -o out
++; RUN: ld.lld @idata --defsym=__mcs51_registers=0x50 -mllvm -mcs51-first-register=0x50 main.bc library.o -o out
++; RUN: llvm-readelf -h out | FileCheck %s --check-prefix=LIBRARY
++; LIBRARY: Flags: 0x501821
++; RUN: not ld.lld @xdata main.bc library-8.o -o out 2>&1 | FileCheck %s --check-prefix=NUMBER8 --implicit-check-not=error:
++; NUMBER8: error: library-8.o: 8 virtual registers, but the program has 24 virtual registers
++
++;; Assembly does not depend on them.
++; RUN: ld.lld @xdata main.bc assembly.o -o out
++; RUN: ld.lld @idata main.bc assembly.o -o out
++
++;; Only the members of an archive that are part of the program count.
++; RUN: rm -f lib.a && llvm-ar rcs lib.a place.o
++; RUN: ld.lld @xdata main.bc same.o lib.a -o out
++; RUN: not ld.lld @xdata main.bc lib.a -o out 2>&1 | FileCheck %s --check-prefix=MEMBER --implicit-check-not=error:
++; MEMBER: error: lib.a(place.o): virtual registers at 0x50, but the program has virtual registers at 0x30
++
++#--- xdata
++-m elf32-mcs51 -mllvm -mcs51-ram=xdata --defsym=__mcs51_registers=0x30
++#--- idata
++-m elf32-mcs51 -mllvm -mcs51-ram=idata
++#--- main.ll
++target datalayout = "e-p:16:8-p1:8:8-p2:8:8-p3:8:8-p4:16:8-p5:16:8-p6:8:8-p7:8:8-p8:32:8-A2-i1:8-i8:8-i16:8-i32:8-i64:8-f32:8-f64:8-n8:16"
++target triple = "mcs51"
++define void @_start() {
++  %r = call i16 @helper(i16 100, i16 7)
++  store volatile i16 %r, ptr addrspace(4) inttoptr (i16 1 to ptr addrspace(4))
++  ret void
++}
++declare i16 @helper(i16, i16)
++#--- helper.ll
++target triple = "mcs51"
++define i16 @helper(i16 %a, i16 %b) {
++  %r = add i16 %a, %b
++  ret i16 %r
++}
++#--- library.ll
++target triple = "mcs51"
++module asm ".globl __mcs51_registers"
++define i16 @helper(i16 %a, i16 %b) {
++  %r = add i16 %a, %b
++  ret i16 %r
++}
++#--- helper.s
++.globl helper
++helper:
++  ret
+diff --git a/lld/test/ELF/mcs51-e-flags.s b/lld/test/ELF/mcs51-e-flags.s
+new file mode 100644
+index 000000000..a46f98b4f
+--- /dev/null
++++ b/lld/test/ELF/mcs51-e-flags.s
+@@ -0,0 +1,40 @@
++# Without LTO, the first file that depends on a setting decides which value the
++# others must have. The output gets what all of them say together.
++# RUN: rm -rf %t && split-file %s %t && cd %t
++# RUN: llvm-mc -triple=mcs51 -filetype=obj none.s -o none.o
++# RUN: llvm-mc -triple=mcs51 -filetype=obj --defsym FLAGS=0x301811 flags.s -o xdata.o
++# RUN: llvm-mc -triple=mcs51 -filetype=obj --defsym FLAGS=0x81022 flags.s -o other.o
++# RUN: llvm-mc -triple=mcs51 -filetype=obj -mcs51-relocatable-registers --defsym FLAGS=0x1801 flags.s -o library.o
++# RUN: llvm-mc -triple=mcs51 -filetype=obj --defsym FLAGS=0x01000000 flags.s -o small.o
++# RUN: llvm-mc -triple=mcs51 -filetype=obj --defsym FLAGS=0x02000000 flags.s -o medium.o
++# RUN: llvm-mc -triple=mcs51 -filetype=obj --defsym FLAGS=0x03000000 flags.s -o large.o
++# RUN: llvm-mc -triple=mcs51 -filetype=obj --defsym FLAGS=0x04000000 flags.s -o huge.o
++# RUN: llvm-mc -triple=mcs51 -filetype=obj --defsym FLAGS=0x0f000000 flags.s -o unknown.o
++
++# RUN: ld.lld -m elf32-mcs51 -e 0 none.o none.o -o out
++# RUN: llvm-readelf -h out | FileCheck %s --check-prefix=NONE
++# NONE: Flags: 0x0
++
++# RUN: ld.lld -m elf32-mcs51 -e 0 none.o library.o small.o xdata.o xdata.o -o out
++# RUN: llvm-readelf -h out | FileCheck %s --check-prefix=ALL
++# RUN: ld.lld -m elf32-mcs51 -r none.o library.o small.o xdata.o -o all.o
++# RUN: llvm-readelf -h all.o | FileCheck %s --check-prefix=ALL
++# ALL: Flags: 0x1301811
++
++# RUN: not ld.lld -m elf32-mcs51 -e 0 none.o library.o xdata.o other.o -o out 2>&1 | FileCheck %s --check-prefix=OTHER --implicit-check-not=error:
++# OTHER:      error: other.o: version 2 of the calling convention, but library.o has version 1 of the calling convention
++# OTHER-NEXT: error: other.o: plain pointers into internal RAM, but xdata.o has plain pointers into XDATA
++# OTHER-NEXT: error: other.o: 16 virtual registers, but library.o has 24 virtual registers
++# OTHER-NEXT: error: other.o: virtual registers at 0x08, but xdata.o has virtual registers at 0x30
++
++# RUN: not ld.lld -m elf32-mcs51 -e 0 small.o xdata.o medium.o large.o huge.o unknown.o -o out 2>&1 | FileCheck %s --check-prefix=MODEL --implicit-check-not=error:
++# MODEL:      error: medium.o: the memory model medium of SDCC, but small.o has the memory model small of SDCC
++# MODEL-NEXT: error: large.o: the memory model large of SDCC, but small.o has the memory model small of SDCC
++# MODEL-NEXT: error: huge.o: the memory model huge of SDCC, but small.o has the memory model small of SDCC
++# MODEL-NEXT: error: unknown.o: an unknown memory model of SDCC, but small.o has the memory model small of SDCC
++
++#--- none.s
++  nop
++#--- flags.s
++.mcs51_eflags FLAGS
++  nop
+diff --git a/llvm/include/llvm/BinaryFormat/ELF.h b/llvm/include/llvm/BinaryFormat/ELF.h
+index a2dc77a5f..76f8a8c81 100644
+--- a/llvm/include/llvm/BinaryFormat/ELF.h
++++ b/llvm/include/llvm/BinaryFormat/ELF.h
+@@ -1037,6 +1037,33 @@ enum {
+ #include "ELFRelocs/MSP430.def"
+ };
+ 
++// MCS-51 specific e_flags: the settings that machine code depends on. A field
++// is 0 if the file does not depend on it, so assembly has 0 in all of them.
++enum : unsigned {
++  // Version of the calling convention.
++  EF_MCS51_ABI = 0x0000000f,
++  EF_MCS51_ABI_V1 = 0x00000001,
++
++  // The memory that a plain pointer (address space 0) means.
++  EF_MCS51_RAM = 0x000000f0,
++  EF_MCS51_RAM_XDATA = 0x00000010,
++  EF_MCS51_RAM_IDATA = 0x00000020,
++
++  // Number of imaginary registers, and the address of the first one. With a
++  // number, address 0 means that the linker decides (__mcs51_registers).
++  EF_MCS51_REGISTERS = 0x0000ff00,
++  EF_MCS51_REGISTERS_SHIFT = 8,
++  EF_MCS51_FIRST_REGISTER = 0x00ff0000,
++  EF_MCS51_FIRST_REGISTER_SHIFT = 16,
++
++  // Memory model of SDCC, for calls in its convention.
++  EF_MCS51_SDCC_MODEL = 0x0f000000,
++  EF_MCS51_SDCC_SMALL = 0x01000000,
++  EF_MCS51_SDCC_MEDIUM = 0x02000000,
++  EF_MCS51_SDCC_LARGE = 0x03000000,
++  EF_MCS51_SDCC_HUGE = 0x04000000,
++};
++
+ // ELF Relocation types for MCS-51
+ enum {
+ #include "ELFRelocs/MCS51.def"
+diff --git a/llvm/lib/Target/MCS51/AsmParser/MCS51AsmParser.cpp b/llvm/lib/Target/MCS51/AsmParser/MCS51AsmParser.cpp
+index 0c46bd139..bcce24aae 100644
+--- a/llvm/lib/Target/MCS51/AsmParser/MCS51AsmParser.cpp
++++ b/llvm/lib/Target/MCS51/AsmParser/MCS51AsmParser.cpp
+@@ -1,6 +1,8 @@
+ #include "MCTargetDesc/MCS51FixupKinds.h"
+ #include "MCTargetDesc/MCS51MCTargetDesc.h"
++#include "MCTargetDesc/MCS51TargetStreamer.h"
+ #include "TargetInfo/MCS51TargetInfo.h"
++#include "llvm/BinaryFormat/ELF.h"
+ #include "llvm/MC/MCAsmInfo.h"
+ #include "llvm/MC/MCContext.h"
+ #include "llvm/MC/MCExpr.h"
+@@ -247,6 +249,28 @@ class MCS51AsmParser final : public MCTargetAsmParser {
+     return false;
+   }
+ 
++  // .mcs51_eflags value: the settings that the code depends on.
++  ParseStatus parseDirective(AsmToken DirectiveID) override {
++    if (DirectiveID.getString() != ".mcs51_eflags")
++      return ParseStatus::NoMatch;
++    SMLoc Loc = Parser.getTok().getLoc();
++    int64_t Flags;
++    if (Parser.parseAbsoluteExpression(Flags))
++      return ParseStatus::Failure;
++    if (!isUInt<32>(Flags))
++      return Error(Loc, "e_flags have 32 bits");
++    if ((Flags & ELF::EF_MCS51_REGISTERS) &&
++        !(Flags & ELF::EF_MCS51_FIRST_REGISTER) && MCS51::getFirstRegister())
++      return Error(Loc, "code that leaves the place of its registers to the "
++                        "linker needs -mcs51-relocatable-registers");
++    if (Parser.parseEOL())
++      return ParseStatus::Failure;
++    static_cast<MCS51TargetStreamer &>(
++        *Parser.getStreamer().getTargetStreamer())
++        .emitEFlags(Flags);
++    return ParseStatus::Success;
++  }
++
+   bool matchAndEmitInstruction(SMLoc IDLoc, unsigned &, OperandVector &Operands,
+                                MCStreamer &Out, uint64_t &ErrorInfo,
+                                bool MatchingInlineAsm) override {
+diff --git a/llvm/lib/Target/MCS51/MCS51AsmPrinter.cpp b/llvm/lib/Target/MCS51/MCS51AsmPrinter.cpp
+index fbb84badf..3bd55f2b1 100644
+--- a/llvm/lib/Target/MCS51/MCS51AsmPrinter.cpp
++++ b/llvm/lib/Target/MCS51/MCS51AsmPrinter.cpp
+@@ -1,8 +1,10 @@
+ #include "MCS51.h"
+ #include "MCS51Banking.h"
+ #include "MCS51RegisterInfo.h"
++#include "MCS51TargetMachine.h"
+ #include "MCTargetDesc/MCS51InstPrinter.h"
+ #include "MCTargetDesc/MCS51MCTargetDesc.h"
++#include "MCTargetDesc/MCS51TargetStreamer.h"
+ #include "TargetInfo/MCS51TargetInfo.h"
+ #include "llvm/BinaryFormat/ELF.h"
+ #include "llvm/CodeGen/Analysis.h"
+@@ -103,6 +105,25 @@ public:
+     return false;
+   }
+ 
++  // e_flags hold the settings that the code depends on, for the linker.
++  void emitStartOfAsmFile(Module &M) override {
++    if (all_of(M, [](const Function &F) { return F.isDeclarationForLinker(); }))
++      return;
++    unsigned First = MCS51::getFirstRegister();
++    unsigned Flags =
++        ELF::EF_MCS51_ABI_V1 |
++        MCS51::getNumImaginaryRegisters() << ELF::EF_MCS51_REGISTERS_SHIFT |
++        First << ELF::EF_MCS51_FIRST_REGISTER_SHIFT;
++    if (MCS51::getPlainMemory() == MCS51::IData)
++      Flags |= ELF::EF_MCS51_RAM_IDATA;
++    // Without -mcs51-ram, a library for any place of the registers is also for
++    // any RAM. Other code reads a plain pointer with MOVX.
++    else if (MCS51::getPlainMemory() == MCS51::XData || First)
++      Flags |= ELF::EF_MCS51_RAM_XDATA;
++    static_cast<MCS51TargetStreamer *>(OutStreamer->getTargetStreamer())
++        ->emitEFlags(Flags);
++  }
++
+   void emitFunctionEntryLabel() override {
+     const Function &F = MF->getFunction();
+     if (F.hasFnAttribute("interrupt") &&
+diff --git a/llvm/lib/Target/MCS51/MCTargetDesc/CMakeLists.txt b/llvm/lib/Target/MCS51/MCTargetDesc/CMakeLists.txt
+index c01589c86..53f9f16c0 100644
+--- a/llvm/lib/Target/MCS51/MCTargetDesc/CMakeLists.txt
++++ b/llvm/lib/Target/MCS51/MCTargetDesc/CMakeLists.txt
+@@ -5,6 +5,7 @@ add_llvm_component_library(LLVMMCS51Desc
+   MCS51MCCodeEmitter.cpp
+   MCS51MCAsmInfo.cpp
+   MCS51MCTargetDesc.cpp
++  MCS51TargetStreamer.cpp
+   LINK_COMPONENTS MC MCS51Info Support
+   ADD_TO_COMPONENT MCS51
+ )
+diff --git a/llvm/lib/Target/MCS51/MCTargetDesc/MCS51MCCodeEmitter.cpp b/llvm/lib/Target/MCS51/MCTargetDesc/MCS51MCCodeEmitter.cpp
+index 6134c6ec8..13113b3fe 100644
+--- a/llvm/lib/Target/MCS51/MCTargetDesc/MCS51MCCodeEmitter.cpp
++++ b/llvm/lib/Target/MCS51/MCTargetDesc/MCS51MCCodeEmitter.cpp
+@@ -10,18 +10,10 @@
+ #include "llvm/MC/MCRegisterInfo.h"
+ #include "llvm/MC/MCSubtargetInfo.h"
+ #include "llvm/MC/MCSymbol.h"
+-#include "llvm/Support/CommandLine.h"
+ #include "llvm/Support/ErrorHandling.h"
+ 
+ using namespace llvm;
+ 
+-// For a library that serves programs with their registers at any place: every
+-// direct address from 48 to 71 stands for an imaginary register.
+-static cl::opt<bool> RelocatableRegisters(
+-    "mcs51-relocatable-registers",
+-    cl::desc("leave the place of the imaginary registers to the linker, as "
+-             "the symbol __mcs51_registers"));
+-
+ namespace {
+ class MCS51MCCodeEmitter final : public MCCodeEmitter {
+   const MCInstrInfo &MII;
+@@ -72,7 +64,7 @@ class MCS51MCCodeEmitter final : public MCCodeEmitter {
+                                  unsigned Value,
+                                  SmallVectorImpl<MCFixup> &Fixups,
+                                  const MCSubtargetInfo &STI) const {
+-    if (!RelocatableRegisters || Value < 48 || Value > 71)
++    if (MCS51::getFirstRegister() || Value < 48 || Value > 71)
+       return Value;
+     MCSymbol *First = Ctx.getOrCreateSymbol("__mcs51_registers");
+     // Only the parser and the streamer put symbols into the symbol table.
+diff --git a/llvm/lib/Target/MCS51/MCTargetDesc/MCS51MCTargetDesc.cpp b/llvm/lib/Target/MCS51/MCTargetDesc/MCS51MCTargetDesc.cpp
+index f73d61eae..5ef2bf24f 100644
+--- a/llvm/lib/Target/MCS51/MCTargetDesc/MCS51MCTargetDesc.cpp
++++ b/llvm/lib/Target/MCS51/MCTargetDesc/MCS51MCTargetDesc.cpp
+@@ -1,6 +1,7 @@
+ #include "MCS51MCTargetDesc.h"
+ #include "MCS51MCAsmInfo.h"
+ #include "MCS51InstPrinter.h"
++#include "MCS51TargetStreamer.h"
+ #include "TargetInfo/MCS51TargetInfo.h"
+ #include "llvm/MC/MCInstrInfo.h"
+ #include "llvm/MC/MCCodeEmitter.h"
+@@ -26,6 +27,17 @@ static cl::opt<unsigned> FirstRegister(
+     "mcs51-first-register", cl::init(48),
+     cl::desc("address of the bytes of internal RAM that serve as registers"));
+ 
++// For a library that serves programs with their registers at any place: every
++// direct address from 48 to 71 stands for an imaginary register.
++static cl::opt<bool> RelocatableRegisters(
++    "mcs51-relocatable-registers",
++    cl::desc("leave the place of the imaginary registers to the linker, as "
++             "the symbol __mcs51_registers"));
++
++unsigned MCS51::getFirstRegister() {
++  return RelocatableRegisters ? 0 : FirstRegister;
++}
++
+ unsigned MCS51::getDirectAddress(const MCRegisterInfo &MRI, MCRegister Reg) {
+   unsigned Address = MRI.getEncodingValue(Reg);
+   if (MRI.getRegClass(MCS51::MCS51Imag8RegClassID).contains(Reg))
+@@ -77,4 +89,8 @@ extern "C" LLVM_ABI LLVM_EXTERNAL_VISIBILITY void LLVMInitializeMCS51TargetMC()
+   TargetRegistry::RegisterMCCodeEmitter(T, createMCS51MCCodeEmitter);
+   TargetRegistry::RegisterMCAsmBackend(T, createMCS51MCAsmBackend);
+   TargetRegistry::RegisterELFStreamer(T, createMCS51ELFStreamer);
++  TargetRegistry::RegisterObjectTargetStreamer(
++      T, createMCS51ObjectTargetStreamer);
++  TargetRegistry::RegisterAsmTargetStreamer(T, createMCS51AsmTargetStreamer);
++  TargetRegistry::RegisterNullTargetStreamer(T, createMCS51NullTargetStreamer);
+ }
+diff --git a/llvm/lib/Target/MCS51/MCTargetDesc/MCS51MCTargetDesc.h b/llvm/lib/Target/MCS51/MCTargetDesc/MCS51MCTargetDesc.h
+index 58abea309..bdae0c658 100644
+--- a/llvm/lib/Target/MCS51/MCTargetDesc/MCS51MCTargetDesc.h
++++ b/llvm/lib/Target/MCS51/MCTargetDesc/MCS51MCTargetDesc.h
+@@ -27,6 +27,10 @@ namespace MCS51 {
+ /// The address of a byte register in internal RAM: R0 to R7 of bank 0, or an
+ /// imaginary register at the place that -mcs51-first-register gives it.
+ unsigned getDirectAddress(const MCRegisterInfo &MRI, MCRegister Reg);
++
++/// The address of the first imaginary register, or 0 if the linker decides,
++/// with the symbol __mcs51_registers.
++unsigned getFirstRegister();
+ } // namespace MCS51
+ 
+ MCInstrInfo *createMCS51MCInstrInfo();
+diff --git a/llvm/lib/Target/MCS51/MCTargetDesc/MCS51TargetStreamer.cpp b/llvm/lib/Target/MCS51/MCTargetDesc/MCS51TargetStreamer.cpp
+new file mode 100644
+index 000000000..2c2453b00
+--- /dev/null
++++ b/llvm/lib/Target/MCS51/MCTargetDesc/MCS51TargetStreamer.cpp
+@@ -0,0 +1,46 @@
++#include "MCS51TargetStreamer.h"
++#include "llvm/MC/MCELFObjectWriter.h"
++#include "llvm/MC/MCELFStreamer.h"
++#include "llvm/Support/Format.h"
++#include "llvm/Support/FormattedStream.h"
++
++using namespace llvm;
++
++namespace {
++class MCS51TargetELFStreamer final : public MCS51TargetStreamer {
++public:
++  using MCS51TargetStreamer::MCS51TargetStreamer;
++
++  void emitEFlags(unsigned Flags) override {
++    static_cast<MCELFStreamer &>(Streamer).getWriter().setELFHeaderEFlags(
++        Flags);
++  }
++};
++
++class MCS51TargetAsmStreamer final : public MCS51TargetStreamer {
++  formatted_raw_ostream &OS;
++
++public:
++  MCS51TargetAsmStreamer(MCStreamer &S, formatted_raw_ostream &OS)
++      : MCS51TargetStreamer(S), OS(OS) {}
++
++  void emitEFlags(unsigned Flags) override {
++    OS << "\t.mcs51_eflags\t" << format_hex(Flags, 0) << '\n';
++  }
++};
++} // namespace
++
++MCTargetStreamer *
++llvm::createMCS51ObjectTargetStreamer(MCStreamer &S, const MCSubtargetInfo &) {
++  return new MCS51TargetELFStreamer(S);
++}
++
++MCTargetStreamer *llvm::createMCS51AsmTargetStreamer(MCStreamer &S,
++                                                     formatted_raw_ostream &OS,
++                                                     MCInstPrinter *) {
++  return new MCS51TargetAsmStreamer(S, OS);
++}
++
++MCTargetStreamer *llvm::createMCS51NullTargetStreamer(MCStreamer &S) {
++  return new MCS51TargetStreamer(S);
++}
+diff --git a/llvm/lib/Target/MCS51/MCTargetDesc/MCS51TargetStreamer.h b/llvm/lib/Target/MCS51/MCTargetDesc/MCS51TargetStreamer.h
+new file mode 100644
+index 000000000..6a1416d28
+--- /dev/null
++++ b/llvm/lib/Target/MCS51/MCTargetDesc/MCS51TargetStreamer.h
+@@ -0,0 +1,27 @@
++#ifndef LLVM_LIB_TARGET_MCS51_MCTARGETDESC_MCS51TARGETSTREAMER_H
++#define LLVM_LIB_TARGET_MCS51_MCTARGETDESC_MCS51TARGETSTREAMER_H
++
++#include "llvm/MC/MCStreamer.h"
++
++namespace llvm {
++class MCInstPrinter;
++class MCSubtargetInfo;
++class formatted_raw_ostream;
++
++class MCS51TargetStreamer : public MCTargetStreamer {
++public:
++  MCS51TargetStreamer(MCStreamer &S) : MCTargetStreamer(S) {}
++
++  /// Sets the e_flags of the object, EF_MCS51_* of BinaryFormat/ELF.h.
++  virtual void emitEFlags(unsigned Flags) {}
++};
++
++MCTargetStreamer *createMCS51ObjectTargetStreamer(MCStreamer &S,
++                                                  const MCSubtargetInfo &STI);
++MCTargetStreamer *createMCS51AsmTargetStreamer(MCStreamer &S,
++                                               formatted_raw_ostream &OS,
++                                               MCInstPrinter *InstPrinter);
++MCTargetStreamer *createMCS51NullTargetStreamer(MCStreamer &S);
++} // namespace llvm
++
++#endif
+diff --git a/llvm/lib/Target/MCS51/README.md b/llvm/lib/Target/MCS51/README.md
+index 65623cabc..27d519955 100644
+--- a/llvm/lib/Target/MCS51/README.md
++++ b/llvm/lib/Target/MCS51/README.md
+@@ -136,6 +136,41 @@ Examples (bytes in memory order):
+ | `(u8 __generic *)(u8 __data *)0`               | `00 00 00 00` |
+ | `(u8 __generic *)(u8 __data *)0x30 + 3`        | `33 00 40 00` |
+ 
++# Settings in `e_flags`
++
++Files that were compiled with different values of `-mcs51-ram`,
++`-mcs51-first-register` or `-mcs51-registers` pass arguments in different
++places or use another memory for the same pointer. The ELF header says what the
++machine code of a file depends on (`EF_MCS51_*` in `BinaryFormat/ELF.h`):
++
++| Bits  | Setting                                             | Values           |
++|-------|-----------------------------------------------------|------------------|
++| 0-3   | version of the calling convention                   | 1                |
++| 4-7   | memory that a plain pointer means                   | 1 XDATA, 2 internal RAM |
++| 8-15  | number of imaginary registers                       | 8, 16, 24        |
++| 16-23 | address of the first one                            |                  |
++| 24-27 | memory model of SDCC, for calls in its convention; the code generator does not set it yet | 1 small, 2 medium, 3 large, 4 huge |
++| 28-31 | reserved                                            | 0                |
++
++A setting of 0 means that the file does not depend on it. LLD compares each
++setting for itself among the files that do, rejects a file that differs from the
++code of LTO (without LTO, from the first of these files), and gives the output
++the settings of all.
++
++* Assembly has 0. Assembly that takes arguments from imaginary registers can say
++  so with `.mcs51_eflags value`. The compiler writes this directive too, so that
++  `-S` and a later run of the assembler give the same file as `-c`. Otherwise
++  such code would count as independent of the settings.
++* `-mcs51-relocatable-registers` leaves the address at 0, because the linker
++  fills it in from the symbol `__mcs51_registers`. Without `-mcs51-ram` the
++  memory is 0 as well: such a library is for programs of either memory. Nothing
++  checks that it dereferences no plain pointer. `memcpy` and the other functions
++  for memory and strings in `mcs51-runtime.c` do, and are right only for XDATA.
++* Without `-mcs51-ram`, other code uses MOVX for a plain pointer, so the memory
++  is XDATA.
++* A file with nothing but variables has 0. LLD finds an access to a variable in
++  another memory by the relocation.
++
+ # Runtime simulator checks
+ 
+ `verify-div64-runtime.sh` builds the MCS-51 runtime and a flat test image,
+diff --git a/llvm/test/CodeGen/8051/e-flags.ll b/llvm/test/CodeGen/8051/e-flags.ll
+new file mode 100644
+index 000000000..360a39cae
+--- /dev/null
++++ b/llvm/test/CodeGen/8051/e-flags.ll
+@@ -0,0 +1,45 @@
++; e_flags hold the settings that machine code depends on, for the linker to
++; compare: version of the calling convention, the memory that a plain pointer
++; means, number and address of the imaginary registers.
++; RUN: rm -rf %t && split-file %s %t && cd %t
++; RUN: llc -filetype=obj function.ll -o - | llvm-readelf -h - | FileCheck %s --check-prefix=DEFAULT
++; DEFAULT: Flags: 0x301811
++; RUN: llc -filetype=obj -mcs51-ram=xdata function.ll -o - | llvm-readelf -h - | FileCheck %s --check-prefix=DEFAULT
++; RUN: llc -filetype=obj -mcs51-ram=idata -mcs51-first-register=8 -mcs51-registers=16 function.ll -o - | llvm-readelf -h - | FileCheck %s --check-prefix=IDATA
++; IDATA: Flags: 0x81021
++
++;; Assembly keeps them.
++; RUN: llc -mcs51-ram=idata -mcs51-first-register=8 -mcs51-registers=16 function.ll -o function.s
++; RUN: FileCheck %s --check-prefix=ASM < function.s
++; ASM: .mcs51_eflags 0x81021
++; RUN: llvm-mc -triple=mcs51 -filetype=obj function.s | llvm-readelf -h - | FileCheck %s --check-prefix=IDATA
++
++;; A library for any place of the registers, and for both memories.
++; RUN: llc -filetype=obj -mcs51-relocatable-registers -mcs51-registers=8 function.ll -o - | llvm-readelf -h - | FileCheck %s --check-prefix=LIBRARY
++; LIBRARY: Flags: 0x801
++; RUN: llc -filetype=obj -mcs51-relocatable-registers -mcs51-ram=idata function.ll -o - | llvm-readelf -h - | FileCheck %s --check-prefix=LIBRARY-IDATA
++; LIBRARY-IDATA: Flags: 0x1821
++
++;; Neither variables nor assembly depend on the settings.
++; RUN: llc -filetype=obj -mcs51-ram=idata variable.ll -o - | llvm-readelf -h - | FileCheck %s --check-prefix=NONE
++; RUN: llc -filetype=obj assembly.ll -o - | llvm-readelf -h - | FileCheck %s --check-prefix=NONE
++; RUN: llc assembly.ll -o - | FileCheck %s --check-prefix=NONE-ASM
++; NONE: Flags: 0x0
++; NONE-ASM-NOT: eflags
++
++#--- function.ll
++target triple = "mcs51"
++module asm ".globl __mcs51_registers"
++define i16 @f(i16 %a, i16 %b) {
++  %r = add i16 %a, %b
++  ret i16 %r
++}
++#--- variable.ll
++target triple = "mcs51"
++@x = global i8 1
++@y = external global i8
++declare void @g()
++#--- assembly.ll
++target triple = "mcs51"
++module asm "f: ret"
++declare void @f()
+diff --git a/llvm/test/MC/MCS51/eflags.s b/llvm/test/MC/MCS51/eflags.s
+new file mode 100644
+index 000000000..9b124b63b
+--- /dev/null
++++ b/llvm/test/MC/MCS51/eflags.s
+@@ -0,0 +1,22 @@
++; RUN: llvm-mc -triple=mcs51 -filetype=obj --defsym FLAGS=0x301811 %s | llvm-readelf -h - | FileCheck %s
++; RUN: llvm-mc -triple=mcs51 --defsym FLAGS=0x301811 %s | FileCheck %s --check-prefix=ASM
++; RUN: llvm-mc -triple=mcs51 -filetype=null --defsym FLAGS=0x301811 %s
++; RUN: llvm-mc -triple=mcs51 -filetype=obj -mcs51-relocatable-registers --defsym FLAGS=0x1801 %s | llvm-readelf -h - | FileCheck %s --check-prefix=LIBRARY
++; RUN: not llvm-mc -triple=mcs51 -filetype=obj --defsym FLAGS=0x1801 %s -o /dev/null 2>&1 | FileCheck %s --check-prefix=PLACE
++; RUN: not llvm-mc -triple=mcs51 -filetype=obj --defsym FLAGS=0x100000000 %s -o /dev/null 2>&1 | FileCheck %s --check-prefix=WIDE
++; RUN: not llvm-mc -triple=mcs51 -filetype=obj --defsym FLAGS=-1 %s -o /dev/null 2>&1 | FileCheck %s --check-prefix=WIDE
++; RUN: not llvm-mc -triple=mcs51 -filetype=obj --defsym FLAGS=1 --defsym MORE=1 %s -o /dev/null 2>&1 | FileCheck %s --check-prefix=MORE
++
++; CHECK: Flags: 0x301811
++; ASM: .mcs51_eflags 0x301811
++; LIBRARY: Flags: 0x1801
++; PLACE: :[[@LINE+3]]:15: error: code that leaves the place of its registers to the linker needs -mcs51-relocatable-registers
++; WIDE: :[[@LINE+2]]:15: error: e_flags have 32 bits
++
++.mcs51_eflags FLAGS
++.ifdef MORE
++; MORE: :[[@LINE+1]]:17: error: expected newline
++.mcs51_eflags 1 2
++; MORE: :[[@LINE+1]]:14: error: unknown token in expression
++.mcs51_eflags
++.endif

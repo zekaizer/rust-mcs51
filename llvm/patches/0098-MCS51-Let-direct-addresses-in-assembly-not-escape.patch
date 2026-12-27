@@ -1,0 +1,204 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Luke Lee <zekaizer@gmail.com>
+Date: Sun, 27 Dec 2026 01:28:08 +0900
+Subject: [PATCH] MCS51: Let direct addresses in assembly not escape
+
+The memory model took every operand of inline assembly for an address that the
+assembly keeps. After "mov $0, a" with a variable in internal RAM, each pointer
+that came from assembly could mean that variable, so a program that starts a
+task or uses a direct address could not pass a pointer to black_box.
+
+An operand that is a whole operand of instructions with direct addresses only
+says which byte they access. Its address stays where it is, what the variable
+holds is known to the assembly as before.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ llvm/lib/Target/MCS51/MCS51PointsTo.cpp       | 64 ++++++++++++++--
+ .../CodeGen/8051/memory-model-assembly.ll     | 76 +++++++++++++++++++
+ 2 files changed, 135 insertions(+), 5 deletions(-)
+ create mode 100644 llvm/test/CodeGen/8051/memory-model-assembly.ll
+
+diff --git a/llvm/lib/Target/MCS51/MCS51PointsTo.cpp b/llvm/lib/Target/MCS51/MCS51PointsTo.cpp
+index 2fea657e2..e2e8673c1 100644
+--- a/llvm/lib/Target/MCS51/MCS51PointsTo.cpp
++++ b/llvm/lib/Target/MCS51/MCS51PointsTo.cpp
+@@ -10,10 +10,13 @@
+ #include "MCS51.h"
+ #include "MCS51TargetMachine.h"
+ #include "llvm/ADT/SmallPtrSet.h"
++#include "llvm/ADT/StringExtras.h"
++#include "llvm/ADT/StringSet.h"
+ #include "llvm/ADT/StringSwitch.h"
+ #include "llvm/Analysis/ValueTracking.h"
+ #include "llvm/CodeGen/Analysis.h"
+ #include "llvm/IR/Constants.h"
++#include "llvm/IR/InlineAsm.h"
+ #include "llvm/IR/InstIterator.h"
+ #include "llvm/IR/Instructions.h"
+ #include "llvm/IR/IntrinsicInst.h"
+@@ -208,13 +211,14 @@ PointsTo::PointsTo(const Module &M) : M(M), DL(M.getDataLayout()) {
+   do {
+     do {
+       Changed = false;
+-      for (unsigned Id = 1; Id != Objects.size(); ++Id)
+-        if (EscapedPointers.contains(Id)) {
++      for (unsigned Id = 1; Id != Objects.size(); ++Id) {
++        if (EscapedPointers.contains(Id))
+           Changed |= Escaped.insert(Id).second;
++        if (Escaped.contains(Id))
+           for (const Field &F : Contents[Id])
+             Changed |=
+                 EscapedPointers.merge(fromOutside(F.Set), Position::any());
+-        }
++      }
+       for (const Function &F : M) {
+         if (canBeCalledFromOutside(F))
+           enter(F);
+@@ -621,12 +625,62 @@ void PointsTo::enter(const Function &F) {
+       }
+ }
+ 
++// Whether operand Number of an inline assembly is a direct address in every
++// instruction that has it. Such an instruction accesses the byte there, and
++// neither a register nor memory gets the address.
++static bool isDirectAddress(StringRef Assembly, unsigned Number) {
++  static const StringSet<> Instructions = {
++      "add",  "addc", "anl", "cjne", "dec",  "djnz", "inc",
++      "mov",  "orl",  "pop", "push", "subb", "xch",  "xrl"};
++  std::string Name = "$" + utostr(Number), InBraces = "${" + utostr(Number);
++  auto Mentions = [&](StringRef Text) {
++    return Text.contains(Name) || Text.contains(InBraces);
++  };
++  return llvm::all_of(split(Assembly, '\n'), [&](StringRef Line) {
++    if (!Mentions(Line))
++      return true;
++    auto [Instruction, Operands] = getToken(Line);
++    return Instructions.contains(Instruction.lower()) &&
++           llvm::all_of(split(Operands, ','), [&](StringRef Operand) {
++             Operand = Operand.trim();
++             return !Mentions(Operand) || Operand == Name ||
++                    Operand == InBraces + "}";
++           });
++  });
++}
++
++// The arguments of Call that only become direct addresses.
++static SmallPtrSet<const Use *, 4> getDirectAddresses(const CallBase &Call) {
++  SmallPtrSet<const Use *, 4> Result;
++  auto *Asm = dyn_cast<InlineAsm>(Call.getCalledOperand());
++  if (!Asm || llvm::none_of(Call.args(), [](const Use &A) {
++        return isa<Constant>(A) && A->getType()->isPointerTy();
++      }))
++    return Result;
++  const Use *Next = Call.arg_begin();
++  for (auto [Number, Operand] : llvm::enumerate(Asm->ParseConstraints())) {
++    if (!Operand.hasArg())
++      continue;
++    const Use *Actual = Next++;
++    if (Operand.Codes == InlineAsm::ConstraintCodeVector{"i"} &&
++        isDirectAddress(Asm->getAsmString(), Number))
++      Result.insert(Actual);
++  }
++  return Result;
++}
++
+ void PointsTo::leave(const CallBase &Call) {
+   External.insert(&Call);
++  SmallPtrSet<const Use *, 4> Direct = getDirectAddresses(Call);
+   for (const Use &A : Call.args())
+     for (unsigned Leaf = 0; Leaf != leaves(A->getType()).size(); ++Leaf)
+-      Changed |=
+-          EscapedPointers.merge(fromOutside(get(A, Leaf)), Position::any());
++      if (Direct.contains(&A))
++        // What the object holds leaves, but not its address.
++        for (auto [Id, At] : get(A, Leaf))
++          Changed |= Escaped.insert(Id).second;
++      else
++        Changed |=
++            EscapedPointers.merge(fromOutside(get(A, Leaf)), Position::any());
+   for (auto [Leaf, L] : llvm::enumerate(leaves(Call.getType()))) {
+     addTo(&Call, Leaf, EscapedPointers);
+     if (L.first->isPtrOrPtrVectorTy())
+diff --git a/llvm/test/CodeGen/8051/memory-model-assembly.ll b/llvm/test/CodeGen/8051/memory-model-assembly.ll
+new file mode 100644
+index 000000000..7eb170679
+--- /dev/null
++++ b/llvm/test/CodeGen/8051/memory-model-assembly.ll
+@@ -0,0 +1,76 @@
++; RUN: split-file %s %t
++; RUN: llc -mtriple=mcs51 -mcs51-ram=xdata < %t/direct.ll | FileCheck %t/direct.ll
++; RUN: not llc -mtriple=mcs51 -mcs51-ram=xdata %t/taken.ll -o /dev/null 2>&1 | FileCheck %t/taken.ll
++; RUN: not llc -mtriple=mcs51 -mcs51-ram=xdata %t/register.ll -o /dev/null 2>&1 | FileCheck %t/register.ll
++; RUN: not llc -mtriple=mcs51 -mcs51-ram=xdata %t/behind.ll -o /dev/null 2>&1 | FileCheck %t/behind.ll
++
++; Assembly can keep the address of an object, and any pointer that comes from
++; assembly can be that. An instruction with a direct address only accesses the
++; object there.
++
++;--- direct.ll
++@slot = internal global i8 0, section ".mcs51.data1.bss"
++@out = global i8 0
++
++; CHECK-LABEL: main:
++; CHECK: mov a, slot
++; CHECK: mov slot, a
++; CHECK: movx a, @dptr
++define void @main() {
++  %l = alloca ptr
++  store ptr @out, ptr %l
++  %v = call i8 asm sideeffect "mov a, $1", "={a},i"(ptr addrspace(2) addrspacecast (ptr @slot to ptr addrspace(2)))
++  call void asm sideeffect "inc a\0A  mov ${0}, a", "i,{a}"(ptr addrspace(2) addrspacecast (ptr @slot to ptr addrspace(2)), i8 %v)
++  call void asm sideeffect "", "r,~{memory}"(ptr %l)
++  %p = load ptr, ptr %l
++  %x = load volatile i8, ptr %p
++  store volatile i8 %x, ptr @out
++  ret void
++}
++
++;--- taken.ll
++; CHECK: error: in 'main': a plain pointer can mean {{.*}}static 'slot' in internal RAM
++@slot = internal global i8 0, section ".mcs51.data1.bss"
++@out = global i8 0
++define void @main() {
++  %l = alloca ptr
++  store ptr @out, ptr %l
++  call void asm sideeffect "mov $0, a\0Amov r0, #$0", "i,~{r0}"(ptr addrspace(2) addrspacecast (ptr @slot to ptr addrspace(2)))
++  call void asm sideeffect "", "r,~{memory}"(ptr %l)
++  %p = load ptr, ptr %l
++  %x = load volatile i8, ptr %p
++  store volatile i8 %x, ptr @out
++  ret void
++}
++
++;--- register.ll
++; CHECK: error: in 'main': a plain pointer can mean {{.*}}static 'slot' in internal RAM
++@slot = internal global i8 0, section ".mcs51.data1.bss"
++@out = global i8 0
++define void @main() {
++  %l = alloca ptr
++  store ptr @out, ptr %l
++  call void asm sideeffect "mov b, $0", "{a},~{b}"(ptr addrspace(2) addrspacecast (ptr @slot to ptr addrspace(2)))
++  call void asm sideeffect "", "r,~{memory}"(ptr %l)
++  %p = load ptr, ptr %l
++  %x = load volatile i8, ptr %p
++  store volatile i8 %x, ptr @out
++  ret void
++}
++
++;--- behind.ll
++; What the object holds is known to the assembly all the same.
++; CHECK: error: in 'main': a plain pointer can mean {{.*}}constant 'table' {{.*}}in CODE
++@table = internal constant [3 x i8] c"abc"
++@slot = internal global ptr @table, section ".mcs51.data1.init"
++@out = global i8 0
++define void @main() {
++  %l = alloca ptr
++  store ptr @out, ptr %l
++  %v = call i8 asm sideeffect "mov a, $1", "={a},i"(ptr addrspace(2) addrspacecast (ptr @slot to ptr addrspace(2)))
++  call void asm sideeffect "", "r,~{memory}"(ptr %l)
++  %p = load ptr, ptr %l
++  %x = load volatile i8, ptr %p
++  store volatile i8 %x, ptr @out
++  ret void
++}

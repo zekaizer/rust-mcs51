@@ -1,0 +1,223 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Luke Lee <zekaizer@gmail.com>
+Date: Sat, 26 Dec 2026 20:20:24 +0900
+Subject: [PATCH] MCS51: Let -mcs51-registers limit the imaginary registers
+
+24 of the 128 or 256 bytes of internal RAM are much for a small program.
+With 8 there are only those that pass arguments, with 16 half of those that
+a callee keeps; the register allocator does not get the rest.
+
+The runtime library passes the operands and results of 128-bit arithmetic
+in 16 of them, so with 8 such an operation is an error. The names of
+missing registers are unknown in inline assembly: as a clobber, one would
+have saved and restored a byte that belongs to a variable.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ llvm/lib/Target/MCS51/MCS51FrameLowering.cpp  |  7 +--
+ llvm/lib/Target/MCS51/MCS51ISelLowering.cpp   | 17 ++++++-
+ llvm/lib/Target/MCS51/MCS51RegisterInfo.cpp   | 17 +++++++
+ llvm/lib/Target/MCS51/MCS51RegisterInfo.h     |  5 +++
+ .../8051/imaginary-registers-asm-operand.ll   | 11 +++++
+ .../CodeGen/8051/imaginary-registers-i128.ll  | 13 ++++++
+ llvm/test/CodeGen/8051/imaginary-registers.ll | 44 +++++++++++++++++++
+ 7 files changed, 110 insertions(+), 4 deletions(-)
+ create mode 100644 llvm/test/CodeGen/8051/imaginary-registers-asm-operand.ll
+ create mode 100644 llvm/test/CodeGen/8051/imaginary-registers-i128.ll
+ create mode 100644 llvm/test/CodeGen/8051/imaginary-registers.ll
+
+diff --git a/llvm/lib/Target/MCS51/MCS51FrameLowering.cpp b/llvm/lib/Target/MCS51/MCS51FrameLowering.cpp
+index f8cef77c5..64821d314 100644
+--- a/llvm/lib/Target/MCS51/MCS51FrameLowering.cpp
++++ b/llvm/lib/Target/MCS51/MCS51FrameLowering.cpp
+@@ -244,10 +244,11 @@ static void emitStackAdjustment(MachineBasicBlock &MBB,
+ // the linker names their region.
+ static uint64_t getStackRoom(const MachineFunction &MF) {
+   const Module &M = *MF.getFunction().getParent();
++  unsigned Registers = MCS51::getNumImaginaryRegisters();
+   uint64_t End = MCS51::getDirectAddress(
+-                     *MF.getSubtarget().getRegisterInfo(), MCS51::IM23) +
+-                 1;
+-  uint64_t Used = 8 + 24; // R0 to R7 and the imaginary registers.
++                     *MF.getSubtarget().getRegisterInfo(), MCS51::IM0) +
++                 Registers;
++  uint64_t Used = 8 + Registers; // R0 to R7 and the imaginary registers.
+   for (const GlobalVariable &GV : M.globals())
+     if (!GV.isDeclaration() && (GV.getAddressSpace() == MCS51::Data ||
+                                 GV.getAddressSpace() == MCS51::IData))
+diff --git a/llvm/lib/Target/MCS51/MCS51ISelLowering.cpp b/llvm/lib/Target/MCS51/MCS51ISelLowering.cpp
+index 435450051..b535a0856 100644
+--- a/llvm/lib/Target/MCS51/MCS51ISelLowering.cpp
++++ b/llvm/lib/Target/MCS51/MCS51ISelLowering.cpp
+@@ -488,7 +488,16 @@ MCS51TargetLowering::getRegForInlineAsmConstraint(
+       break;
+     }
+   }
+-  return TargetLowering::getRegForInlineAsmConstraint(TRI, Constraint, VT);
++  auto Found =
++      TargetLowering::getRegForInlineAsmConstraint(TRI, Constraint, VT);
++  // An imaginary register that the program does not have is a variable's byte.
++  // As a clobber it means nothing, as an operand it is an error.
++  unsigned Missing = MCS51::getNumImaginaryRegisters();
++  if (Found.first >= MCS51::IM0 + Missing && Found.first <= MCS51::IM23)
++    return {0, nullptr};
++  if (Found.first >= MCS51::IP0 + Missing / 2 && Found.first <= MCS51::IP11)
++    return {0, nullptr};
++  return Found;
+ }
+ 
+ TargetLowering::ConstraintType
+@@ -602,6 +611,12 @@ static void lowerWideArithmetic(SDNode *N, SmallVectorImpl<SDValue> &Results,
+                  N->getOpcode() == ISD::SRA;
+   bool IsMulO = N->getOpcode() == ISD::UMULO || N->getOpcode() == ISD::SMULO;
+   unsigned Popped = IsShift ? 2 * Words : 4 * Words;
++  if (2 * Words > MCS51::getNumImaginaryRegisters())
++    report_fatal_error("'" + DAG.getMachineFunction().getName() +
++                           "': multiplication, division and shifts of 128-bit "
++                           "integers need 16 virtual registers, not " +
++                           Twine(MCS51::getNumImaginaryRegisters()),
++                       /*gen_crash_diag=*/false);
+   SDValue Chain = DAG.getCALLSEQ_START(DAG.getEntryNode(), Popped, 0, DL);
+   for (unsigned Operand = IsShift ? 1 : 2; Operand-- != 0;)
+     for (unsigned Word = Words; Word-- != 0;) {
+diff --git a/llvm/lib/Target/MCS51/MCS51RegisterInfo.cpp b/llvm/lib/Target/MCS51/MCS51RegisterInfo.cpp
+index 512a6c1d3..76153e1ad 100644
+--- a/llvm/lib/Target/MCS51/MCS51RegisterInfo.cpp
++++ b/llvm/lib/Target/MCS51/MCS51RegisterInfo.cpp
+@@ -7,10 +7,23 @@
+ #include "llvm/CodeGen/MachineInstrBuilder.h"
+ #include "llvm/CodeGen/TargetInstrInfo.h"
+ #include "llvm/CodeGen/TargetOpcodes.h"
++#include "llvm/Support/CommandLine.h"
+ #include "llvm/Support/ErrorHandling.h"
+ 
+ using namespace llvm;
+ 
++static cl::opt<unsigned> ImaginaryRegisters(
++    "mcs51-registers", cl::init(24),
++    cl::desc("bytes of internal RAM that serve as registers: 8, 16 or 24"));
++
++unsigned MCS51::getNumImaginaryRegisters() {
++  if (ImaginaryRegisters != 8 && ImaginaryRegisters != 16 &&
++      ImaginaryRegisters != 24)
++    report_fatal_error("-mcs51-registers must be 8, 16 or 24",
++                       /*gen_crash_diag=*/false);
++  return ImaginaryRegisters;
++}
++
+ #define GET_REGINFO_TARGET_DESC
+ #include "MCS51GenRegisterInfo.inc"
+ 
+@@ -39,6 +52,10 @@ BitVector MCS51RegisterInfo::getReservedRegs(const MachineFunction &MF) const {
+   // DPTR is only ever used inside one expansion; word values live in the
+   // imaginary pairs.
+   Reserved.set(MCS51::DPTR);
++  for (unsigned I = MCS51::getNumImaginaryRegisters(); I != 24; ++I) {
++    Reserved.set(MCS51::IM0 + I);
++    Reserved.set(MCS51::IP0 + I / 2);
++  }
+   return Reserved;
+ }
+ 
+diff --git a/llvm/lib/Target/MCS51/MCS51RegisterInfo.h b/llvm/lib/Target/MCS51/MCS51RegisterInfo.h
+index ebecc37b0..eb0b2e347 100644
+--- a/llvm/lib/Target/MCS51/MCS51RegisterInfo.h
++++ b/llvm/lib/Target/MCS51/MCS51RegisterInfo.h
+@@ -9,6 +9,11 @@
+ 
+ namespace llvm {
+ 
++namespace MCS51 {
++/// IM0 to IM7 and those of IM8 to IM23 that the program may use.
++unsigned getNumImaginaryRegisters();
++} // namespace MCS51
++
+ class MCS51RegisterInfo final : public MCS51GenRegisterInfo {
+ public:
+   MCS51RegisterInfo();
+diff --git a/llvm/test/CodeGen/8051/imaginary-registers-asm-operand.ll b/llvm/test/CodeGen/8051/imaginary-registers-asm-operand.ll
+new file mode 100644
+index 000000000..f9955abe6
+--- /dev/null
++++ b/llvm/test/CodeGen/8051/imaginary-registers-asm-operand.ll
+@@ -0,0 +1,11 @@
++; RUN: llc -mtriple=mcs51 -mcs51-registers=16 < %s | FileCheck %s
++; RUN: not llc -mtriple=mcs51 -mcs51-registers=8 -o /dev/null < %s 2>&1 | FileCheck %s --check-prefix=FEW
++
++; Inline assembly cannot have an operand in a register that is not there.
++
++; CHECK: nop
++; FEW: error: could not allocate output register for constraint '{ip5}'
++define i16 @f(i16 %a) {
++  %r = call i16 asm "nop", "={ip5},0"(i16 %a)
++  ret i16 %r
++}
+diff --git a/llvm/test/CodeGen/8051/imaginary-registers-i128.ll b/llvm/test/CodeGen/8051/imaginary-registers-i128.ll
+new file mode 100644
+index 000000000..179a0dc1a
+--- /dev/null
++++ b/llvm/test/CodeGen/8051/imaginary-registers-i128.ll
+@@ -0,0 +1,13 @@
++; RUN: llc -mtriple=mcs51 -mcs51-registers=16 < %s | FileCheck %s
++; RUN: not llc -mtriple=mcs51 -mcs51-registers=8 < %s 2>&1 | FileCheck %s --check-prefix=FEW
++
++; The runtime library returns 16 bytes in as many imaginary registers.
++
++; CHECK: lcall __mcs51_
++; FEW: LLVM ERROR: 'product': multiplication, division and shifts of 128-bit integers need 16 virtual registers, not 8
++define void @product(ptr addrspace(4) %p) {
++  %a = load i128, ptr addrspace(4) %p
++  %b = mul i128 %a, %a
++  store i128 %b, ptr addrspace(4) %p
++  ret void
++}
+diff --git a/llvm/test/CodeGen/8051/imaginary-registers.ll b/llvm/test/CodeGen/8051/imaginary-registers.ll
+new file mode 100644
+index 000000000..6f2d8b375
+--- /dev/null
++++ b/llvm/test/CodeGen/8051/imaginary-registers.ll
+@@ -0,0 +1,44 @@
++; RUN: llc -mtriple=mcs51 < %s | FileCheck %s --check-prefixes=CHECK,ALL24
++; RUN: llc -mtriple=mcs51 -mcs51-registers=16 < %s | FileCheck %s --check-prefixes=CHECK,ONLY16 --implicit-check-not='{{(mov|push|pop) (6[4-9]|7[01])}}'
++; RUN: llc -mtriple=mcs51 -mcs51-registers=8 < %s | FileCheck %s --check-prefixes=CHECK,ONLY8 --implicit-check-not='{{(mov|push|pop) (5[6-9]|6[0-9]|7[01])}}'
++; RUN: not llc -mtriple=mcs51 -mcs51-registers=12 < %s 2>&1 | FileCheck %s --check-prefix=NUMBER
++
++; -mcs51-registers says how many bytes of internal RAM serve as registers.
++
++; NUMBER: LLVM ERROR: -mcs51-registers must be 8, 16 or 24
++
++declare void @g()
++
++; Words that are live across a call are in registers that a callee keeps, or on
++; the stack if there are none.
++; CHECK-LABEL: keep:
++; ALL24: lcall __mcs51_save_im6
++; ONLY16: lcall __mcs51_save_im6
++; ONLY8-NOT: __mcs51_save_im
++; ONLY8: mov @r1, 48
++; ONLY8: lcall g
++define i16 @keep(i16 %a, i16 %b, i16 %c, i16 %d) {
++  call void @g()
++  %e = xor i16 %a, %b
++  %f = xor i16 %c, %d
++  %h = mul i16 %e, %f
++  %i = add i16 %h, %a
++  %j = mul i16 %i, %b
++  %k = add i16 %j, %c
++  %l = mul i16 %k, %d
++  ret i16 %l
++}
++
++; What inline assembly says about registers that are not there does not reach
++; the bytes that would be theirs.
++; CHECK-LABEL: clobber:
++; ALL24: push 71
++; ONLY16: push 56
++; ONLY16-NOT: push
++; ONLY8-NOT: push
++; ONLY8-NOT: __mcs51_save_im
++; CHECK: nop
++define void @clobber() {
++  call void asm sideeffect "nop", "~{im8},~{im16},~{im17},~{im23}"()
++  ret void
++}

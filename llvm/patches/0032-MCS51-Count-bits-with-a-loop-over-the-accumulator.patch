@@ -1,0 +1,233 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Luke Lee <zekaizer@gmail.com>
+Date: Sat, 26 Dec 2026 15:12:56 +0900
+Subject: [PATCH] MCS51: Count bits with a loop over the accumulator
+
+CTLZ, CTTZ and CTPOP could not be selected. The generic expansion would take
+masks, shifts and a multiply; a rotate loop takes 9 to 18 bytes. The zero
+counts shift a set carry in, so they end and give the width for zero as well.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ llvm/lib/Target/MCS51/MCS51AsmPrinter.cpp | 83 +++++++++++++++++++++++
+ llvm/lib/Target/MCS51/MCS51InstrInfo.td   | 26 +++++++
+ llvm/test/CodeGen/8051/bit-count.ll       | 68 +++++++++++++++++++
+ 3 files changed, 177 insertions(+)
+ create mode 100644 llvm/test/CodeGen/8051/bit-count.ll
+
+diff --git a/llvm/lib/Target/MCS51/MCS51AsmPrinter.cpp b/llvm/lib/Target/MCS51/MCS51AsmPrinter.cpp
+index 46c7d3321..0ebe56b16 100644
+--- a/llvm/lib/Target/MCS51/MCS51AsmPrinter.cpp
++++ b/llvm/lib/Target/MCS51/MCS51AsmPrinter.cpp
+@@ -226,6 +226,81 @@ public:
+     OutStreamer->switchSection(SavedSection);
+   }
+ 
++  void emitBitCount(const MachineInstr &MI) {
++    const TargetRegisterInfo &TRI = *MF->getSubtarget().getRegisterInfo();
++    unsigned Opcode = MI.getOpcode();
++    bool IsWord = Opcode == MCS51::CTLZ16 || Opcode == MCS51::CTTZ16 ||
++                  Opcode == MCS51::CTPOP16;
++    bool IsPopulation = Opcode == MCS51::CTPOP8 || Opcode == MCS51::CTPOP16;
++    bool IsLeft = Opcode == MCS51::CTLZ8 || Opcode == MCS51::CTLZ16;
++    MCOperand A = MCOperand::createReg(MCS51::A);
++    MCOperand Count = MCOperand::createReg(MI.getOperand(0).getReg());
++    Register Src = MI.getOperand(1).getReg();
++
++    auto Emit = [&](unsigned Op, ArrayRef<MCOperand> Operands) {
++      MCInst Inst;
++      Inst.setOpcode(Op);
++      for (const MCOperand &Operand : Operands)
++        Inst.addOperand(Operand);
++      EmitToStreamer(*OutStreamer, Inst);
++    };
++    auto Direct = [&](Register Reg) {
++      return MCOperand::createImm(Reg == MCS51::DPL   ? 0x82
++                                  : Reg == MCS51::DPH ? 0x83
++                                                      : TRI.getEncodingValue(Reg));
++    };
++    auto SetCount = [&](unsigned Value) {
++      Emit(MCS51::MOV_RN_IMM, {Count, MCOperand::createImm(Value)});
++    };
++    auto Branch = [&](unsigned Op, MCSymbol *Target) {
++      Emit(Op, {MCOperand::createExpr(
++                   MCSymbolRefExpr::create(Target, OutContext))});
++    };
++    MCSymbol *Loop = OutContext.createTempSymbol("mcs51_count_loop", true);
++    MCSymbol *Skip = OutContext.createTempSymbol("mcs51_count_skip", true);
++
++    if (IsPopulation) {
++      SetCount(0);
++      if (IsWord) {
++        Emit(MCS51::MOV_DIRECT_DIRECT,
++             {MCOperand::createImm(0xF0),
++              Direct(TRI.getSubReg(Src, MCS51::sub_hi))});
++        Src = TRI.getSubReg(Src, MCS51::sub_lo);
++      }
++      Emit(MCS51::MOV_A_DIRECT, {A, Direct(Src)});
++      OutStreamer->emitLabel(Loop);
++      Emit(MCS51::CLR_C, {});
++      Emit(MCS51::RLC_A, {});
++      Branch(MCS51::JNC, Skip);
++      Emit(MCS51::INC_RN, {Count, Count});
++      OutStreamer->emitLabel(Skip);
++      Branch(MCS51::JNZ, Loop);
++      if (IsWord) {
++        // A is zero here, so the second byte leaves zero in B and ends this.
++        Emit(MCS51::XCH_A_DIRECT, {A, MCOperand::createImm(0xF0)});
++        Branch(MCS51::JNZ, Loop);
++      }
++      return;
++    }
++    SetCount(255);
++    if (IsWord) {
++      Emit(MCS51::MOV_A_DIRECT,
++           {A, Direct(TRI.getSubReg(Src, IsLeft ? MCS51::sub_hi
++                                                : MCS51::sub_lo))});
++      Branch(MCS51::JNZ, Skip);
++      SetCount(7);
++      Src = TRI.getSubReg(Src, IsLeft ? MCS51::sub_lo : MCS51::sub_hi);
++    }
++    Emit(MCS51::MOV_A_DIRECT, {A, Direct(Src)});
++    if (IsWord)
++      OutStreamer->emitLabel(Skip);
++    Emit(MCS51::SETB_C, {});
++    OutStreamer->emitLabel(Loop);
++    Emit(MCS51::INC_RN, {Count, Count});
++    Emit(IsLeft ? MCS51::RLC_A : MCS51::RRC_A, {});
++    Branch(MCS51::JNC, Loop);
++  }
++
+   // Set when a callee-saved restore routine was reached with LJMP, so that the
+   // RET that follows it is not emitted.
+   bool SkipNextReturn = false;
+@@ -346,6 +421,14 @@ public:
+             MCOperand::createExpr(MCSymbolRefExpr::create(Loop, OutContext))});
+       return;
+     }
++    case MCS51::CTLZ8:
++    case MCS51::CTTZ8:
++    case MCS51::CTPOP8:
++    case MCS51::CTLZ16:
++    case MCS51::CTTZ16:
++    case MCS51::CTPOP16:
++      emitBitCount(*MI);
++      return;
+     default:
+       break;
+     }
+diff --git a/llvm/lib/Target/MCS51/MCS51InstrInfo.td b/llvm/lib/Target/MCS51/MCS51InstrInfo.td
+index fbc3d94b0..ff3f2d39a 100644
+--- a/llvm/lib/Target/MCS51/MCS51InstrInfo.td
++++ b/llvm/lib/Target/MCS51/MCS51InstrInfo.td
+@@ -1997,6 +1997,27 @@ def SRL8_LOOP : MCS51ShiftLoop8<8>;
+ def SRA8_LOOP : MCS51ShiftLoop8<9>;
+ }
+ 
++// Bit counts of a byte or a word, expanded by the AsmPrinter. The rotates of
++// the zero counts start with the carry set, so the loop also ends for zero.
++let isPseudo = 1, isCodeGenOnly = 1, hasSideEffects = 0, Defs = [A, C] in {
++class MCS51BitCount<RegisterClass RC, int size, dag Count> : Instruction {
++  let Namespace = "MCS51";
++  let OutOperandList = (outs MCS51GPR8:$dst);
++  let InOperandList = (ins RC:$src);
++  let AsmString = "";
++  let Size = size;
++  let Constraints = "@earlyclobber $dst";
++  let Pattern = [(set MCS51GPR8:$dst, Count)];
++}
++def CTLZ8 : MCS51BitCount<MCS51Byte, 9, (ctlz MCS51Byte:$src)>;
++def CTTZ8 : MCS51BitCount<MCS51Byte, 9, (cttz MCS51Byte:$src)>;
++def CTPOP8 : MCS51BitCount<MCS51Byte, 11, (ctpop MCS51Byte:$src)>;
++def CTLZ16 : MCS51BitCount<MCS51GPR16, 15, (trunc (ctlz MCS51GPR16:$src))>;
++def CTTZ16 : MCS51BitCount<MCS51GPR16, 15, (trunc (cttz MCS51GPR16:$src))>;
++let Defs = [A, B, C] in
++def CTPOP16 : MCS51BitCount<MCS51GPR16, 18, (trunc (ctpop MCS51GPR16:$src))>;
++}
++
+ def ADDDPTR16ri : Instruction {
+   let Namespace = "MCS51";
+   let OutOperandList = (outs MCS51GPR16:$dst);
+@@ -3245,3 +3266,8 @@ def TRUNC16TO8 : Instruction {
+   let hasSideEffects = 1;
+   let Pattern = [(set MCS51GPR8:$dst, (trunc MCS51GPR16:$src))];
+ }
++
++def : Pat<(i16 (ctlz MCS51GPR16:$src)), (ZEXT8TO16 (CTLZ16 MCS51GPR16:$src))>;
++def : Pat<(i16 (cttz MCS51GPR16:$src)), (ZEXT8TO16 (CTTZ16 MCS51GPR16:$src))>;
++def : Pat<(i16 (ctpop MCS51GPR16:$src)),
++          (ZEXT8TO16 (CTPOP16 MCS51GPR16:$src))>;
+diff --git a/llvm/test/CodeGen/8051/bit-count.ll b/llvm/test/CodeGen/8051/bit-count.ll
+new file mode 100644
+index 000000000..0af099836
+--- /dev/null
++++ b/llvm/test/CodeGen/8051/bit-count.ll
+@@ -0,0 +1,68 @@
++; RUN: llc -mtriple=mcs51 -O2 -verify-machineinstrs -o - %s | FileCheck %s
++; RUN: llc -mtriple=mcs51 -O0 -verify-machineinstrs -filetype=null %s
++
++; The carry that is shifted in ends the loop after eight steps when the byte is zero.
++; CHECK-LABEL: ctlz8:
++; CHECK: mov [[N:r[0-7]]], #255
++; CHECK: setb c
++; CHECK-NEXT: [[L:.*]]:
++; CHECK-NEXT: inc [[N]]
++; CHECK-NEXT: rlc a
++; CHECK-NEXT: jnc [[L]]
++; CHECK: mov a, [[N]]
++; CHECK-NEXT: ret
++define i8 @ctlz8(i8 %x) {
++  %r = call i8 @llvm.ctlz.i8(i8 %x, i1 false)
++  ret i8 %r
++}
++
++; CHECK-LABEL: cttz16:
++; CHECK: mov [[N:r[0-7]]], #255
++; CHECK-NEXT: mov a, 48
++; CHECK-NEXT: jnz [[S:.*]]
++; CHECK-NEXT: mov [[N]], #7
++; CHECK-NEXT: mov a, 49
++; CHECK-NEXT: [[S]]:
++; CHECK-NEXT: setb c
++; CHECK-NEXT: [[L:.*]]:
++; CHECK-NEXT: inc [[N]]
++; CHECK-NEXT: rrc a
++; CHECK-NEXT: jnc [[L]]
++define i8 @cttz16(i16 %x) {
++  %r = call i16 @llvm.cttz.i16(i16 %x, i1 false)
++  %t = trunc i16 %r to i8
++  ret i8 %t
++}
++
++; CHECK-LABEL: ctpop16:
++; CHECK: mov [[N:r[0-7]]], #0
++; CHECK-NEXT: mov 240, 49
++; CHECK-NEXT: mov a, 48
++; CHECK-NEXT: [[L:.*]]:
++; CHECK-NEXT: clr c
++; CHECK-NEXT: rlc a
++; CHECK-NEXT: jnc [[S:.*]]
++; CHECK-NEXT: inc [[N]]
++; CHECK-NEXT: [[S]]:
++; CHECK-NEXT: jnz [[L]]
++; CHECK-NEXT: xch a, 240
++; CHECK-NEXT: jnz [[L]]
++define i16 @ctpop16(i16 %x) {
++  %r = call i16 @llvm.ctpop.i16(i16 %x)
++  ret i16 %r
++}
++
++define i8 @cttz8(i8 %x) {
++  %r = call i8 @llvm.cttz.i8(i8 %x, i1 true)
++  ret i8 %r
++}
++
++define i8 @ctpop8(i8 %x) {
++  %r = call i8 @llvm.ctpop.i8(i8 %x)
++  ret i8 %r
++}
++
++define i32 @ctlz32(i32 %x) {
++  %r = call i32 @llvm.ctlz.i32(i32 %x, i1 false)
++  ret i32 %r
++}

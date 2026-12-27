@@ -1,0 +1,165 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Luke Lee <zekaizer@gmail.com>
+Date: Sat, 26 Dec 2026 19:54:44 +0900
+Subject: [PATCH] MCS51: Mark the functions whose address is taken
+
+The machine code of a linked program does not show where a call through a
+pointer goes, but whoever computes the depth of the stack has to know. The
+linker sees each use of an address, also from assembly, so it can tell which
+functions a pointer can hold: those with a relocation that is no call or jump.
+
+A local symbol of a type of its own marks each of them. The image is the same.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ lld/ELF/Arch/MCS51.cpp             | 43 ++++++++++++++++++++++++--
+ lld/test/ELF/mcs51-address-taken.s | 48 ++++++++++++++++++++++++++++++
+ 2 files changed, 88 insertions(+), 3 deletions(-)
+ create mode 100644 lld/test/ELF/mcs51-address-taken.s
+
+diff --git a/lld/ELF/Arch/MCS51.cpp b/lld/ELF/Arch/MCS51.cpp
+index fc05fa029..f9ee7f1ec 100644
+--- a/lld/ELF/Arch/MCS51.cpp
++++ b/lld/ELF/Arch/MCS51.cpp
+@@ -12,9 +12,11 @@
+ #include "OutputSections.h"
+ #include "SymbolTable.h"
+ #include "Symbols.h"
++#include "SyntheticSections.h"
+ #include "Target.h"
+ #include "llvm/ADT/DenseSet.h"
+ #include "llvm/ADT/MapVector.h"
++#include "llvm/ADT/SetVector.h"
+ #include "llvm/ADT/SmallVector.h"
+ #include "llvm/BinaryFormat/ELF.h"
+ #include "llvm/Support/Endian.h"
+@@ -184,6 +186,11 @@ public:
+   void relocate(uint8_t *loc, const Relocation &rel,
+                 uint64_t val) const override;
+   void relocateAlloc(InputSection &sec, uint8_t *buf) const override;
++
++private:
++  void markAddressTaken();
++  // The symbols that markAddressTaken made.
++  SmallVector<Defined *, 0> addressTaken;
+ };
+ } // namespace
+ 
+@@ -257,11 +264,38 @@ RelExpr MCS51::getRelExpr(RelType type, const Symbol &, const uint8_t *) const {
+   }
+ }
+ 
++// The machine code does not show where a call through a pointer goes, and the
++// depth of the stack depends on it. Mark each function whose address something
++// else than a call or jump uses with a local symbol. The type of the symbol is
++// the first one for the use of a processor, so that nobody takes it for the
++// name of the function.
++void MCS51::markAddressTaken() {
++  SetVector<std::pair<InputSection *, uint64_t>> places;
++  for (ELFFileBase *file : ctx.objectFiles)
++    for (InputSectionBase *sec : file->getSections()) {
++      if (!sec || !sec->isLive() || !(sec->flags & SHF_ALLOC))
++        continue;
++      for (const Relocation &r : sec->relocs()) {
++        auto *sym = dyn_cast_or_null<Defined>(r.sym);
++        auto *target =
++            sym ? dyn_cast_or_null<InputSection>(sym->section) : nullptr;
++        if (target && (target->flags & SHF_EXECINSTR) &&
++            r.type != R_8051_16_BE && r.type != R_8051_11 &&
++            r.type != R_8051_PCREL8 && r.type != R_8051_RELAX)
++          places.insert({target, sym->value + r.addend});
++      }
++    }
++  for (auto [sec, offset] : places)
++    addressTaken.push_back(addSyntheticLocal(
++        ctx, "__mcs51_address_taken", STT_LOPROC, offset, /*size=*/0, *sec));
++}
++
+ // An undefined weak symbol is 0, which is the reset vector. Going there is
+ // right only behind a test of the address, so there must be a use of the
+ // address besides the calls and jumps.
+ void MCS51::finalizeRelocScan() {
+-  DenseSet<const Symbol *> addressTaken;
++  markAddressTaken();
++  DenseSet<const Symbol *> tested;
+   MapVector<const Symbol *, std::pair<InputSectionBase *, uint64_t>> branches;
+   for (ELFFileBase *file : ctx.objectFiles)
+     for (InputSectionBase *sec : file->getSections()) {
+@@ -274,11 +308,11 @@ void MCS51::finalizeRelocScan() {
+             r.type == R_8051_PCREL8)
+           branches.insert({r.sym, {sec, r.offset}});
+         else if (r.type != R_8051_RELAX)
+-          addressTaken.insert(r.sym);
++          tested.insert(r.sym);
+       }
+     }
+   for (auto &[sym, place] : branches)
+-    if (!addressTaken.contains(sym))
++    if (!tested.contains(sym))
+       Err(ctx) << "undefined symbol: " << sym << "\n>>> referenced by "
+                << place.first->getObjMsg(place.second)
+                << "\n>>> the symbol is weak, but nothing tests its address "
+@@ -369,6 +403,9 @@ bool MCS51::relaxOnce(int Pass) const {
+               Sec->relaxAux->anchors.push_back({D->value + D->size, D, true});
+             }
+           }
++        for (Defined *D : addressTaken)
++          if (D->section == Sec)
++            Sec->relaxAux->anchors.push_back({D->value, D, false});
+         llvm::sort(Sec->relaxAux->anchors,
+                    [](const SymbolAnchor &A, const SymbolAnchor &B) {
+                      return std::make_pair(A.offset, A.end) <
+diff --git a/lld/test/ELF/mcs51-address-taken.s b/lld/test/ELF/mcs51-address-taken.s
+new file mode 100644
+index 000000000..7ef51bf53
+--- /dev/null
++++ b/lld/test/ELF/mcs51-address-taken.s
+@@ -0,0 +1,48 @@
++# A call through a pointer can reach each function whose address something else
++# than a call or jump uses. The linker marks these with local symbols of a type
++# of their own, whatever made the object, and moves them when it makes code shorter.
++# RUN: rm -rf %t && split-file %s %t && cd %t
++# RUN: llvm-mc -triple=mcs51 -mattr=+relax -filetype=obj a.s -o a.o
++# RUN: ld.lld -m elf32-mcs51 -T script.ld --gc-sections a.o -o out
++# RUN: llvm-readelf -sW out | FileCheck %s --implicit-check-not=__mcs51_address_taken
++
++# CHECK-DAG: 0000000c 0 <processor specific>: 13 LOCAL DEFAULT {{.*}} __mcs51_address_taken
++# CHECK-DAG: 00000012 0 NOTYPE LOCAL DEFAULT {{.*}} hidden
++# CHECK-DAG: 00000012 0 <processor specific>: 13 LOCAL DEFAULT {{.*}} __mcs51_address_taken
++
++#--- script.ld
++SECTIONS {
++  .text 0 : { *(.text) *(.text.*) }
++  .rodata : { *(.rodata) }
++  .bss 0x100 : { *(.bss) }
++}
++
++#--- a.s
++.globl _start
++_start:
++  lcall called
++  ljmp jumped
++  sjmp jumped
++  mov dptr, #constant
++.section .text.f,"ax",@progbits
++called:             ; 0b
++jumped:
++  ret
++in_code:            ; 0c, from a table
++  ret
++  mov dptr, #data
++  mov dptr, #data + 1 ; becomes inc dptr, two bytes shorter
++  ret
++hidden:             ; 12, twice, from two instructions
++  mov r0, #hidden
++  mov r1, #hidden
++  ret
++.section .rodata,"a",@progbits
++constant:
++  .short in_code
++  .short constant
++.section .bss,"aw",@nobits
++data:
++  .space 2
++.section .text.dead,"ax",@progbits
++  mov dptr, #called

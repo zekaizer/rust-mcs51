@@ -1,0 +1,349 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Luke Lee <zekaizer@gmail.com>
+Date: Sat, 26 Dec 2026 23:22:06 +0900
+Subject: [PATCH] MCS51: Compile callees before their callers
+
+An interrupt handler saves only what the functions it calls change, as far as
+they were compiled before it. Where the module defined a function after one
+that calls it, and for every panic function of core, the handler saved
+everything that a call may change: 15 to 17 registers in place of 6 to 14.
+
+The pass manager can visit the functions along the call graph, so the order
+of the module does not matter any more. Recursion, calls through pointers and
+calls of other modules still count as changing everything. That order leaves
+out what nothing refers to, therefore handlers go to llvm.compiler.used.
+
+Interprocedural register allocation would do more, but it changes nothing
+here: a call has fixed definitions besides its register mask.
+
+The linker does not shorten calls, so the new order alone changes no size.
+Open RTL8188EUS firmware, before and after: 16063, 12667 and 15682 bytes.
+Corpus: 1431985 -> 1431803 bytes, no image grows.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ llvm/lib/Target/MCS51/MCS51Interrupt.cpp      |   9 +-
+ llvm/lib/Target/MCS51/MCS51TargetMachine.cpp  |   5 +-
+ llvm/test/CodeGen/8051/interrupt-callees.ll   | 187 ++++++++++++++++++
+ llvm/test/CodeGen/8051/interrupt-vector.ll    |   6 +-
+ .../CodeGen/8051/memory-model-interrupt.ll    |   6 +-
+ .../CodeGen/8051/xdata-i32-compare-outline.c  |   6 +-
+ .../CodeGen/8051/xdata-i32-sentinel-compare.c |   6 +-
+ 7 files changed, 207 insertions(+), 18 deletions(-)
+ create mode 100644 llvm/test/CodeGen/8051/interrupt-callees.ll
+
+diff --git a/llvm/lib/Target/MCS51/MCS51Interrupt.cpp b/llvm/lib/Target/MCS51/MCS51Interrupt.cpp
+index 84954a9e7..a2736cd7e 100644
+--- a/llvm/lib/Target/MCS51/MCS51Interrupt.cpp
++++ b/llvm/lib/Target/MCS51/MCS51Interrupt.cpp
+@@ -77,12 +77,10 @@ public:
+         IRBuilder<> B(BasicBlock::Create(M.getContext(), "", Entry));
+         B.CreateCall(Handler)->setCallingConv(Handler->getCallingConv());
+         B.CreateRetVoid();
+-      } else {
+-        // Compiled last, it knows what the functions it calls change.
+-        M.getFunctionList().splice(M.end(), M.getFunctionList(),
+-                                   Handler->getIterator());
+       }
+       Entry->addFnAttr("interrupt", Number);
++      // Only what the call graph reaches is compiled, and nothing calls it.
++      appendToCompilerUsed(M, Entry);
+       // Another object may name the constant to get this one linked.
+       if (!GV.hasLocalLinkage())
+         GlobalAlias::create(GV.getLinkage(), "", Entry)->takeName(&GV);
+@@ -101,7 +99,8 @@ using RegisterBytes = std::bitset<256>;
+ /// branches changes any more: the frame code and the last peepholes use
+ /// registers that no earlier pass knows of.
+ class MCS51InterruptSaves final : public MachineFunctionPass {
+-  // What the functions compiled so far change for their caller.
++  // What the functions compiled so far change for their caller. Callees come
++  // first, so a call without an entry is a recursion or leaves the module.
+   DenseMap<const Function *, RegisterBytes> Known;
+ 
+   static void add(RegisterBytes &Bytes, MCRegister Reg,
+diff --git a/llvm/lib/Target/MCS51/MCS51TargetMachine.cpp b/llvm/lib/Target/MCS51/MCS51TargetMachine.cpp
+index 94bf8c0fa..349a75a88 100644
+--- a/llvm/lib/Target/MCS51/MCS51TargetMachine.cpp
++++ b/llvm/lib/Target/MCS51/MCS51TargetMachine.cpp
+@@ -2959,7 +2959,10 @@ namespace {
+ class MCS51PassConfig final : public TargetPassConfig {
+ public:
+   MCS51PassConfig(MCS51TargetMachine &TM, PassManagerBase &PM)
+-      : TargetPassConfig(TM, PM) {}
++      : TargetPassConfig(TM, PM) {
++    // MCS51InterruptSaves needs the callees of a handler before the handler.
++    setRequiresCodeGenSCCOrder();
++  }
+ 
+   MCS51TargetMachine &getMCS51TargetMachine() const {
+     return getTM<MCS51TargetMachine>();
+diff --git a/llvm/test/CodeGen/8051/interrupt-callees.ll b/llvm/test/CodeGen/8051/interrupt-callees.ll
+new file mode 100644
+index 000000000..175217a4f
+--- /dev/null
++++ b/llvm/test/CodeGen/8051/interrupt-callees.ll
+@@ -0,0 +1,187 @@
++; RUN: llc -mtriple=mcs51 -verify-machineinstrs -o %t.s %s
++; RUN: FileCheck %s < %t.s
++; RUN: FileCheck %s --check-prefix=VECTOR < %t.s
++; RUN: llc -mtriple=mcs51 -O0 -verify-machineinstrs -o - %s | FileCheck %s --check-prefix=VECTOR
++; RUN: llc -mtriple=mcs51 -mcs51-ram=xdata -verify-machineinstrs -o - %s | FileCheck %s
++; RUN: llc -mtriple=mcs51 -mcs51-ram=idata -verify-machineinstrs -o - %s | FileCheck %s
++
++; A function is compiled after the functions it calls, wherever the module
++; defines them, so an interrupt handler knows what they change.
++
++@flag = addrspace(4) global i8 0
++@v7 = internal constant ptr @local, section ".mcs51.vector.7"
++@llvm.compiler.used = appending global [1 x ptr] [ptr @v7], section "llvm.metadata"
++
++; CHECK-LABEL: nested:
++; CHECK-NEXT: ; %bb.0:
++; CHECK-NEXT: push 224
++; CHECK-NEXT: push 130
++; CHECK-NEXT: push 131
++; CHECK-NEXT: lcall outer
++; CHECK-NEXT: pop 131
++; CHECK-NEXT: pop 130
++; CHECK-NEXT: pop 224
++; CHECK-NEXT: reti
++define void @nested() "interrupt"="0" {
++  call void @outer()
++  ret void
++}
++
++; A function that never returns, such as a panic, adds nothing but what it
++; writes itself.
++; CHECK-LABEL: checked:
++; CHECK-NEXT: ; %bb.0:
++; CHECK-NEXT: push 224
++; CHECK-NEXT: push 130
++; CHECK-NEXT: push 131
++; CHECK-NEXT: mov dptr,
++define void @checked() "interrupt"="1" {
++  %v = load volatile i8, ptr addrspace(4) @flag
++  %c = icmp eq i8 %v, 0
++  br i1 %c, label %good, label %bad
++good:
++  ret void
++bad:
++  call void @stop()
++  unreachable
++}
++
++; A function that comes back to itself, directly or through others, a function
++; behind a pointer and one of another module can change everything.
++; CHECK-LABEL: recursive:
++; CHECK-NEXT: ; %bb.0:
++; CHECK-NEXT: push 208
++; CHECK: push 48
++; CHECK: push 55
++; CHECK-NEXT: push 0
++; CHECK-NEXT: push 1
++; CHECK-NEXT: lcall even
++define void @recursive() "interrupt"="2" {
++  call void @even()
++  ret void
++}
++
++; CHECK-LABEL: self:
++; CHECK-NEXT: ; %bb.0:
++; CHECK-NEXT: push 208
++; CHECK: push 48
++; CHECK: push 55
++; CHECK-NEXT: push 0
++; CHECK-NEXT: push 1
++; CHECK-NEXT: lcall again
++define void @self() "interrupt"="3" {
++  call void @again()
++  ret void
++}
++
++; CHECK-LABEL: pointer:
++; CHECK-NEXT: ; %bb.0:
++; CHECK-NEXT: push 208
++; CHECK: push 48
++; CHECK: push 55
++; CHECK-NEXT: push 0
++; CHECK-NEXT: push 1
++; CHECK-NEXT: lcall through
++define void @pointer() "interrupt"="4" {
++  call void @through()
++  ret void
++}
++
++; CHECK-LABEL: outside:
++; CHECK-NEXT: ; %bb.0:
++; CHECK-NEXT: push 208
++; CHECK: push 48
++; CHECK: push 55
++; CHECK-NEXT: push 0
++; CHECK-NEXT: push 1
++; CHECK-NEXT: lcall calls_unknown
++define void @outside() "interrupt"="5" {
++  call void @calls_unknown()
++  ret void
++}
++
++; The linker may take another definition.
++; CHECK-LABEL: replaceable:
++; CHECK-NEXT: ; %bb.0:
++; CHECK-NEXT: push 208
++; CHECK: push 48
++; CHECK: push 55
++; CHECK-NEXT: push 0
++; CHECK-NEXT: push 1
++; CHECK-NEXT: lcall maybe
++define void @replaceable() "interrupt"="6" {
++  call void @maybe()
++  ret void
++}
++
++; Nothing but the vector uses this handler.
++; VECTOR-LABEL: local:
++; VECTOR: lcall outer
++; VECTOR: reti
++; VECTOR: .section .mcs51.vector.7,"axR",@progbits
++; VECTOR-NEXT: ljmp local
++define internal void @local() {
++  call void @outer()
++  ret void
++}
++
++define internal void @outer() noinline {
++  call void @inner()
++  ret void
++}
++define internal void @inner() noinline {
++  store volatile i8 7, ptr addrspace(4) @flag
++  ret void
++}
++
++define internal void @stop() noinline noreturn nounwind {
++  store volatile i8 9, ptr addrspace(4) @flag
++  br label %loop
++loop:
++  br label %loop
++}
++
++define internal void @even() noinline {
++  %v = load volatile i8, ptr addrspace(4) @flag
++  %c = icmp eq i8 %v, 0
++  br i1 %c, label %end, label %more
++more:
++  call void @odd()
++  br label %end
++end:
++  ret void
++}
++define internal void @odd() noinline {
++  store volatile i8 0, ptr addrspace(4) @flag
++  call void @even()
++  ret void
++}
++
++define internal void @again() noinline {
++  %v = load volatile i8, ptr addrspace(4) @flag
++  %c = icmp eq i8 %v, 0
++  br i1 %c, label %end, label %more
++more:
++  call void @again()
++  br label %end
++end:
++  ret void
++}
++
++@target = addrspace(4) global ptr @inner
++define internal void @through() noinline {
++  %f = load volatile ptr, ptr addrspace(4) @target
++  call void %f()
++  ret void
++}
++
++declare void @unknown()
++define internal void @calls_unknown() noinline {
++  call void @unknown()
++  ret void
++}
++
++define weak void @maybe() noinline {
++  store volatile i8 1, ptr addrspace(4) @flag
++  ret void
++}
+diff --git a/llvm/test/CodeGen/8051/interrupt-vector.ll b/llvm/test/CodeGen/8051/interrupt-vector.ll
+index 4b54fe89b..e4dad1404 100644
+--- a/llvm/test/CodeGen/8051/interrupt-vector.ll
++++ b/llvm/test/CodeGen/8051/interrupt-vector.ll
+@@ -25,14 +25,14 @@ define internal void @shared() {
+ }
+ declare void @elsewhere()
+ 
+-; CHECK-LABEL: shared:
+-; CHECK: {{^}} ret{{$}}
+-
+ ; CHECK-LABEL: only:
+ ; CHECK: reti
+ ; CHECK: .section .mcs51.vector.0,"axR",@progbits
+ ; CHECK-NEXT: ljmp only
+ 
++; CHECK-LABEL: shared:
++; CHECK: {{^}} ret{{$}}
++
+ ; CHECK-LABEL: __mcs51_interrupt_1:
+ ; CHECK: lcall shared
+ ; CHECK: reti
+diff --git a/llvm/test/CodeGen/8051/memory-model-interrupt.ll b/llvm/test/CodeGen/8051/memory-model-interrupt.ll
+index d5eaff7e6..b79305a1b 100644
+--- a/llvm/test/CodeGen/8051/memory-model-interrupt.ll
++++ b/llvm/test/CodeGen/8051/memory-model-interrupt.ll
+@@ -7,11 +7,11 @@
+ @llvm.used = appending global [1 x ptr] [ptr @vector], section "llvm.metadata"
+ @port = external addrspace(4) global i8
+ 
+-; CHECK-LABEL: main:
+-; CHECK: xlo8(__mcs51_locals)
+ ; CHECK-LABEL: tick:
+-; CHECK: xlo8(__mcs51_locals+{{[1-9]}})
++; CHECK: xlo8(__mcs51_locals)
+ ; CHECK: reti
++; CHECK-LABEL: main:
++; CHECK: xlo8(__mcs51_locals+{{[1-9]}})
+ define internal void @tick() {
+   %a = alloca [3 x i8], align 1, addrspace(2)
+   %p = addrspacecast ptr addrspace(2) %a to ptr
+diff --git a/llvm/test/CodeGen/8051/xdata-i32-compare-outline.c b/llvm/test/CodeGen/8051/xdata-i32-compare-outline.c
+index 18d6c6285..ce9854e00 100644
+--- a/llvm/test/CodeGen/8051/xdata-i32-compare-outline.c
++++ b/llvm/test/CodeGen/8051/xdata-i32-compare-outline.c
+@@ -14,8 +14,8 @@ void main(void) {
+ 
+ // Wide volatile XDATA comparisons use shared target helpers so the caller
+ // does not keep all operand bytes live across the branch and XDATA accesses.
+-// CHECK-LABEL: main:
+-// CHECK: lcall __mcs51_xdata_ult32
+-// CHECK: .Lfunc_end
+ // CHECK-LABEL: __mcs51_xdata_ult32:
+ // CHECK: movx a, @dptr
++// CHECK: .Lfunc_end
++// CHECK-LABEL: main:
++// CHECK: lcall __mcs51_xdata_ult32
+diff --git a/llvm/test/CodeGen/8051/xdata-i32-sentinel-compare.c b/llvm/test/CodeGen/8051/xdata-i32-sentinel-compare.c
+index c39f5837e..e4b74a4de 100644
+--- a/llvm/test/CodeGen/8051/xdata-i32-sentinel-compare.c
++++ b/llvm/test/CodeGen/8051/xdata-i32-sentinel-compare.c
+@@ -15,12 +15,12 @@ void main(void) {
+ 
+ // Keep the sentinel short circuit in a helper: stored_counter must not be
+ // read when incoming_counter is UINT32_MAX.
+-// CHECK-LABEL: main:
+-// CHECK: lcall __mcs51_xdata_ult32_or_max
+-// CHECK: .Lfunc_end
+ // CHECK-LABEL: __mcs51_xdata_ult32_or_max:
+ // CHECK: movx a, @dptr
+ // CHECK: xrl a, #255
+ // CHECK: jz
+ // CHECK: mov 130, 50
+ // CHECK: movx a, @dptr
++// CHECK: .Lfunc_end
++// CHECK-LABEL: main:
++// CHECK: lcall __mcs51_xdata_ult32_or_max

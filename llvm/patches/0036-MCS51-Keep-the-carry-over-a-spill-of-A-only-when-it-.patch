@@ -1,0 +1,54 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Luke Lee <zekaizer@gmail.com>
+Date: Sat, 26 Dec 2026 15:37:09 +0900
+Subject: [PATCH] MCS51: Keep the carry over a spill of A only when it is live
+
+Forming the address of a spill slot of A pushed and popped PSW in every case.
+With an undefined carry that is a use of an undefined register, which the
+machine verifier rejects, and four needless bytes.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ llvm/lib/Target/MCS51/MCS51RegisterInfo.cpp | 19 ++++++++++++-------
+ 1 file changed, 12 insertions(+), 7 deletions(-)
+
+diff --git a/llvm/lib/Target/MCS51/MCS51RegisterInfo.cpp b/llvm/lib/Target/MCS51/MCS51RegisterInfo.cpp
+index 5098b6c9e..512a6c1d3 100644
+--- a/llvm/lib/Target/MCS51/MCS51RegisterInfo.cpp
++++ b/llvm/lib/Target/MCS51/MCS51RegisterInfo.cpp
+@@ -276,6 +276,8 @@ bool MCS51RegisterInfo::eliminateFrameIndex(MachineBasicBlock::iterator MI,
+     if (MI->getOpcode() == MCS51::SPILL_LOAD_A8) {
+       if (Offset >= -4 && Offset <= 4) {
+         EmitDirectStackAddress(Offset);
++      } else if (!IsLiveAfter(MCS51::C)) {
++        EmitAddressAtOffset(Offset);
+       } else {
+         BuildMI(MBB, I, DL, TII.get(MCS51::PUSH_PSW))
+           .addReg(MCS51::C, RegState::Implicit);
+@@ -365,16 +367,19 @@ bool MCS51RegisterInfo::eliminateFrameIndex(MachineBasicBlock::iterator MI,
+       if (Offset >= -6 && Offset <= 6) {
+         EmitDirectStackAddress(Offset);
+       } else {
+-        // Save A and PSW while forming the address so the spill preserves
+-        // both the accumulator value and live condition flags.
++        // Save A and a live C while forming the address so the spill preserves
++        // both the accumulator value and the condition.
++        bool PreserveC = IsLiveAfter(MCS51::C);
+         BuildMI(MBB, I, DL, TII.get(MCS51::PUSH_DIRECT))
+           .addImm(0xE0)
+           .addReg(MCS51::A, RegState::Implicit);
+-        BuildMI(MBB, I, DL, TII.get(MCS51::PUSH_PSW))
+-          .addReg(MCS51::C, RegState::Implicit);
+-        EmitAddressAtOffset(OffsetAfterPush(2));
+-        BuildMI(MBB, I, DL, TII.get(MCS51::POP_PSW))
+-          .addReg(MCS51::C, RegState::ImplicitDefine);
++        if (PreserveC)
++          BuildMI(MBB, I, DL, TII.get(MCS51::PUSH_PSW))
++            .addReg(MCS51::C, RegState::Implicit);
++        EmitAddressAtOffset(OffsetAfterPush(PreserveC ? 2 : 1));
++        if (PreserveC)
++          BuildMI(MBB, I, DL, TII.get(MCS51::POP_PSW))
++            .addReg(MCS51::C, RegState::ImplicitDefine);
+         BuildMI(MBB, I, DL, TII.get(MCS51::POP_DIRECT))
+           .addImm(0xE0)
+           .addReg(MCS51::A, RegState::ImplicitDefine);

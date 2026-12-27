@@ -1,0 +1,98 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Luke Lee <zekaizer@gmail.com>
+Date: Sun, 27 Dec 2026 09:36:40 +0900
+Subject: [PATCH] MCS51: Let a function choose between two arguments on the
+ stack
+
+The DAG combiner turns a choice of two loads into a load from the address that
+is chosen. The address of an argument on the stack had 16 bits and named no
+memory, unlike that of a local or of a variadic argument, and
+
+  if a { i } else { j }
+
+with the arguments i and j on the stack stopped the compiler: "Cannot select:
+i16 = FrameIndex". Arguments are now read through a pointer into IDATA. A load
+of one argument still becomes LOAD_FRAME8.
+
+No function changes in 2422 modules of the corpus, of the generators, of
+gcc-torture and c-testsuite, and in the reference firmware.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ llvm/lib/Target/MCS51/MCS51ISelDAGToDAG.cpp   |  7 ++++-
+ llvm/lib/Target/MCS51/MCS51ISelLowering.cpp   |  9 ++++---
+ .../CodeGen/8051/choose-stack-argument.ll     | 27 +++++++++++++++++++
+ 3 files changed, 39 insertions(+), 4 deletions(-)
+ create mode 100644 llvm/test/CodeGen/8051/choose-stack-argument.ll
+
+diff --git a/llvm/lib/Target/MCS51/MCS51ISelDAGToDAG.cpp b/llvm/lib/Target/MCS51/MCS51ISelDAGToDAG.cpp
+index 255d6ba07..cca60a769 100644
+--- a/llvm/lib/Target/MCS51/MCS51ISelDAGToDAG.cpp
++++ b/llvm/lib/Target/MCS51/MCS51ISelDAGToDAG.cpp
+@@ -642,7 +642,12 @@ bool MCS51DAGToDAGISel::selectXDataMemory(SDNode *N) {
+       CurDAG->RemoveDeadNode(N);
+       return true;
+     }
+-    if (AS == MCS51::Default && LD->getMemoryVT() == MVT::i8 &&
++    // LowerFormalArguments reads the arguments through pointers into IDATA.
++    bool IsArgument = AS == MCS51::IData &&
++                      isa<FrameIndexSDNode>(LD->getBasePtr()) &&
++                      LD->getMemOperand()->getPseudoValue();
++    if ((AS == MCS51::Default || IsArgument) &&
++        LD->getMemoryVT() == MVT::i8 &&
+         getFrameAddress(LD->getBasePtr(), FI, Offset)) {
+       SDValue Ops[] = {
+           CurDAG->getTargetFrameIndex(FI, MVT::i16),
+diff --git a/llvm/lib/Target/MCS51/MCS51ISelLowering.cpp b/llvm/lib/Target/MCS51/MCS51ISelLowering.cpp
+index b6c267632..22e3b0fa1 100644
+--- a/llvm/lib/Target/MCS51/MCS51ISelLowering.cpp
++++ b/llvm/lib/Target/MCS51/MCS51ISelLowering.cpp
+@@ -1617,9 +1617,12 @@ SDValue MCS51TargetLowering::LowerFormalArguments(
+       MachineFrameInfo &MFI = MF.getFrameInfo();
+       auto LoadByte = [&](int64_t SPOffset) {
+         int FI = MFI.CreateFixedObject(1, SPOffset, /*IsImmutable=*/true);
+-        SDValue Ptr = DAG.getFrameIndex(FI, MVT::i16);
+-        SDValue Load = DAG.getLoad(MVT::i8, DL, Chain, Ptr,
+-                                   MachinePointerInfo::getFixedStack(MF, FI));
++        // A pointer into internal RAM: the DAG combiner can load from an address
++        // that it chooses among several of these.
++        SDValue Ptr = DAG.getFrameIndex(FI, MVT::i8);
++        MachinePointerInfo Info = MachinePointerInfo::getFixedStack(MF, FI);
++        Info.AddrSpace = MCS51::IData;
++        SDValue Load = DAG.getLoad(MVT::i8, DL, Chain, Ptr, Info);
+         Chain = Load.getValue(1);
+         return Load;
+       };
+diff --git a/llvm/test/CodeGen/8051/choose-stack-argument.ll b/llvm/test/CodeGen/8051/choose-stack-argument.ll
+new file mode 100644
+index 000000000..e0c0d1343
+--- /dev/null
++++ b/llvm/test/CodeGen/8051/choose-stack-argument.ll
+@@ -0,0 +1,27 @@
++; RUN: llc -mtriple=mcs51 -O2 -mcs51-ram=xdata -verify-machineinstrs -o - %s | FileCheck %s
++; RUN: llc -mtriple=mcs51 -O2 -mcs51-ram=idata -verify-machineinstrs -o - %s | FileCheck %s
++
++; A choice of two arguments on the stack can become one load from an address
++; that is chosen. The stack is in internal RAM.
++
++define i8 @choose(i8 %a, i8 %b, i8 %c, i8 %d, i8 %e, i8 %f, i8 %g, i8 %h, i8 %i, i8 %j) {
++; CHECK-LABEL: choose:
++; CHECK-NOT: movx
++; CHECK: mov a, @r{{[01]}}
++; CHECK-NOT: movx
++; CHECK: ret
++  %z = icmp eq i8 %a, 0
++  %r = select i1 %z, i8 %j, i8 %i
++  ret i8 %r
++}
++
++define i16 @choose_word(i8 %a, i16 %b, i16 %c, i16 %d, i16 %e, i16 %f, i16 %g, i16 %h) {
++; CHECK-LABEL: choose_word:
++; CHECK-NOT: movx
++; CHECK: mov a, @r{{[01]}}
++; CHECK-NOT: movx
++; CHECK: ret
++  %z = icmp eq i8 %a, 0
++  %r = select i1 %z, i16 %h, i16 %g
++  ret i16 %r
++}

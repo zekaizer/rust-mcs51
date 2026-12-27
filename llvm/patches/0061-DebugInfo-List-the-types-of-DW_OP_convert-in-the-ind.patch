@@ -1,0 +1,74 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Luke Lee <zekaizer@gmail.com>
+Date: Sat, 26 Dec 2026 18:58:44 +0900
+Subject: [PATCH] [DebugInfo] List the types of DW_OP_convert in the index of
+ names
+
+The base types that an expression converts to have a name, but were not in
+.debug_names, and llvm-dwarfdump --verify rejects such a file. rustc writes
+these expressions for programs without optimization.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ .../CodeGen/AsmPrinter/DwarfCompileUnit.cpp   |  8 +++--
+ llvm/test/CodeGen/8051/debug-info-convert.ll  | 32 +++++++++++++++++++
+ 2 files changed, 37 insertions(+), 3 deletions(-)
+ create mode 100644 llvm/test/CodeGen/8051/debug-info-convert.ll
+
+diff --git a/llvm/lib/CodeGen/AsmPrinter/DwarfCompileUnit.cpp b/llvm/lib/CodeGen/AsmPrinter/DwarfCompileUnit.cpp
+index d336e60b4..06924bd2f 100644
+--- a/llvm/lib/CodeGen/AsmPrinter/DwarfCompileUnit.cpp
++++ b/llvm/lib/CodeGen/AsmPrinter/DwarfCompileUnit.cpp
+@@ -1905,9 +1905,11 @@ void DwarfCompileUnit::createBaseTypeDIEs() {
+     DIE &Die = getUnitDie().addChildFront(
+       DIE::get(DIEValueAllocator, dwarf::DW_TAG_base_type));
+     SmallString<32> Str;
+-    addString(Die, dwarf::DW_AT_name,
+-              Twine(dwarf::AttributeEncodingString(Btr.Encoding) +
+-                    "_" + Twine(Btr.BitSize)).toStringRef(Str));
++    StringRef Name = Twine(dwarf::AttributeEncodingString(Btr.Encoding) + "_" +
++                           Twine(Btr.BitSize))
++                         .toStringRef(Str);
++    addString(Die, dwarf::DW_AT_name, Name);
++    DD->addAccelType(*this, getCUNode()->getNameTableKind(), Name, Die, 0);
+     addUInt(Die, dwarf::DW_AT_encoding, dwarf::DW_FORM_data1, Btr.Encoding);
+     // Round up to smallest number of bytes that contains this number of bits.
+     // ExprRefedBaseTypes is populated with types referenced by
+diff --git a/llvm/test/CodeGen/8051/debug-info-convert.ll b/llvm/test/CodeGen/8051/debug-info-convert.ll
+new file mode 100644
+index 000000000..058979fe5
+--- /dev/null
++++ b/llvm/test/CodeGen/8051/debug-info-convert.ll
+@@ -0,0 +1,32 @@
++; RUN: llc -mtriple=mcs51 -filetype=obj < %s -o %t
++; RUN: llvm-dwarfdump --debug-names %t | FileCheck %s
++; RUN: llvm-dwarfdump --verify %t
++
++; The types that DW_OP_convert refers to have names, so the index of names has
++; to list them.
++
++; CHECK-DAG: String: {{.*}} "DW_ATE_unsigned_8"
++; CHECK-DAG: String: {{.*}} "DW_ATE_unsigned_16"
++
++target triple = "mcs51"
++
++define i16 @widen(i8 %x) !dbg !5 {
++    #dbg_value(i8 %x, !9, !DIExpression(DW_OP_LLVM_convert, 8, DW_ATE_unsigned, DW_OP_LLVM_convert, 16, DW_ATE_unsigned, DW_OP_stack_value), !10)
++  %w = zext i8 %x to i16, !dbg !10
++  ret i16 %w, !dbg !10
++}
++
++!llvm.dbg.cu = !{!0}
++!llvm.module.flags = !{!2, !3}
++
++!0 = distinct !DICompileUnit(language: DW_LANG_Rust, file: !1, producer: "test", isOptimized: true, runtimeVersion: 0, emissionKind: FullDebug)
++!1 = !DIFile(filename: "test.rs", directory: "/")
++!2 = !{i32 2, !"Dwarf Version", i32 5}
++!3 = !{i32 2, !"Debug Info Version", i32 3}
++!4 = !DIBasicType(name: "u16", size: 16, encoding: DW_ATE_unsigned)
++!5 = distinct !DISubprogram(name: "widen", scope: !1, file: !1, line: 1, type: !6, unit: !0, spFlags: DISPFlagDefinition, retainedNodes: !8)
++!6 = !DISubroutineType(types: !7)
++!7 = !{!4}
++!8 = !{!9}
++!9 = !DILocalVariable(name: "w", scope: !5, file: !1, line: 1, type: !4)
++!10 = !DILocation(line: 1, scope: !5)

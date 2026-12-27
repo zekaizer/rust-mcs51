@@ -1,0 +1,152 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Luke Lee <zekaizer@gmail.com>
+Date: Sun, 27 Dec 2026 10:13:17 +0900
+Subject: [PATCH] MCS51: Drop the special cases for constants selected into A
+
+No constant is in a virtual register of A any more, so there is none to take
+out of it again. No program changes.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ llvm/lib/Target/MCS51/MCS51AddressFolding.cpp | 16 +-----
+ llvm/lib/Target/MCS51/MCS51TargetMachine.cpp  | 51 +++++--------------
+ .../8051/address-halves-in-registers.mir      | 10 ++--
+ 3 files changed, 19 insertions(+), 58 deletions(-)
+
+diff --git a/llvm/lib/Target/MCS51/MCS51AddressFolding.cpp b/llvm/lib/Target/MCS51/MCS51AddressFolding.cpp
+index 5c534dcf6..63329c2a6 100644
+--- a/llvm/lib/Target/MCS51/MCS51AddressFolding.cpp
++++ b/llvm/lib/Target/MCS51/MCS51AddressFolding.cpp
+@@ -709,25 +709,13 @@ private:
+     });
+   }
+ 
+-  /// Whether \p Use copies a byte to a virtual register of R0 to R7.
+-  bool isCopyToR(const MachineInstr &Use) const {
+-    return Use.isCopy() && Use.getOperand(0).getReg().isVirtual() &&
+-           MCS51::MCS51GPR8RegClass.hasSubClassEq(
+-               MRI->getRegClass(Use.getOperand(0).getReg()));
+-  }
+-
+-  /// Whether \p MI defines a virtual register that can only become \p Reg. A
+-  /// constant that is only copied to registers of R0 to R7 does not:
+-  /// MCS51AccCopyHoisting loads it there without the accumulator.
++  /// Whether \p MI defines a virtual register that can only become \p Reg.
+   bool definesVirtual(const MachineInstr &MI, MCRegister Reg) const {
+     auto IsOnly = [&](const TargetRegisterClass *RC) {
+       return RC->getNumRegs() == 1 && RC->contains(Reg);
+     };
+     return any_of(MI.all_defs(), [&](const MachineOperand &MO) {
+-      return MO.getReg().isVirtual() && IsOnly(MRI->getRegClass(MO.getReg())) &&
+-             !(MI.getOpcode() == MCS51::MOV_A_IMM &&
+-               all_of(MRI->use_nodbg_instructions(MO.getReg()),
+-                      [&](const MachineInstr &Use) { return isCopyToR(Use); }));
++      return MO.getReg().isVirtual() && IsOnly(MRI->getRegClass(MO.getReg()));
+     });
+   }
+ 
+diff --git a/llvm/lib/Target/MCS51/MCS51TargetMachine.cpp b/llvm/lib/Target/MCS51/MCS51TargetMachine.cpp
+index 0ff7637b6..698abb595 100644
+--- a/llvm/lib/Target/MCS51/MCS51TargetMachine.cpp
++++ b/llvm/lib/Target/MCS51/MCS51TargetMachine.cpp
+@@ -946,26 +946,15 @@ class MCS51AccCopyHoisting final : public MachineFunctionPass {
+     }
+     if (Late.empty())
+       return false;
+-    if (Def.getOpcode() == MCS51::MOV_A_IMM) {
+-      for (MachineOperand *MO : Late) {
+-        MachineInstr &Use = *MO->getParent();
+-        Register Constant = MRI.createVirtualRegister(&MCS51::MCS51GPR8RegClass);
+-        BuildMI(*Use.getParent(), Use, Use.getDebugLoc(),
+-                TII.get(MCS51::MOV_RN_IMM), Constant)
+-            .addImm(Def.getOperand(1).getImm());
+-        MO->setReg(Constant);
+-      }
+-    } else {
+-      MachineBasicBlock &MBB = *Def.getParent();
+-      Register Copy = MRI.createVirtualRegister(&MCS51::MCS51GPR8RegClass);
+-      BuildMI(MBB,
+-              Def.isPHI() ? MBB.getFirstNonPHI() : std::next(Def.getIterator()),
+-              Def.getDebugLoc(), TII.get(TargetOpcode::COPY), Copy)
+-          .addReg(Value);
+-      for (MachineOperand *MO : Late)
+-        MO->setReg(Copy);
+-      MRI.clearKillFlags(Copy);
+-    }
++    MachineBasicBlock &MBB = *Def.getParent();
++    Register Copy = MRI.createVirtualRegister(&MCS51::MCS51GPR8RegClass);
++    BuildMI(MBB,
++            Def.isPHI() ? MBB.getFirstNonPHI() : std::next(Def.getIterator()),
++            Def.getDebugLoc(), TII.get(TargetOpcode::COPY), Copy)
++        .addReg(Value);
++    for (MachineOperand *MO : Late)
++      MO->setReg(Copy);
++    MRI.clearKillFlags(Copy);
+     MRI.clearKillFlags(Value);
+     return true;
+   }
+@@ -1010,27 +999,13 @@ public:
+       // read the saved GPR value instead.
+       MachineInstr *Snapshot = Copies.front();
+       Register SnapshotReg = Snapshot->getOperand(0).getReg();
+-      if (Def->getOpcode() == MCS51::MOV_A_IMM) {
+-        const TargetInstrInfo *TII = MF.getSubtarget().getInstrInfo();
+-        BuildMI(MBB, std::next(Def->getIterator()), Def->getDebugLoc(),
+-                TII->get(MCS51::MOV_RN_IMM), SnapshotReg)
+-            .addImm(Def->getOperand(1).getImm());
+-        Snapshot->eraseFromParent();
+-      } else {
+-        MachineBasicBlock::iterator InsertPt =
+-            Def->isPHI() ? MBB.getFirstNonPHI()
+-                         : std::next(Def->getIterator());
+-        MBB.splice(InsertPt, Snapshot->getParent(), Snapshot->getIterator());
+-        Snapshot->getOperand(1).setIsKill(true);
+-      }
++      MachineBasicBlock::iterator InsertPt =
++          Def->isPHI() ? MBB.getFirstNonPHI() : std::next(Def->getIterator());
++      MBB.splice(InsertPt, Snapshot->getParent(), Snapshot->getIterator());
++      Snapshot->getOperand(1).setIsKill(true);
+       for (unsigned I = 1; I < Copies.size(); ++I)
+         Copies[I]->getOperand(1).setReg(SnapshotReg);
+       MRI.clearKillFlags(SnapshotReg);
+-      // The constant is not in A any more, which can hold a live value here.
+-      if (Def->getOpcode() == MCS51::MOV_A_IMM) {
+-        MRI.markUsesInDebugValueAsUndef(AccValue);
+-        Def->eraseFromParent();
+-      }
+       Changed = true;
+     }
+     return Changed;
+diff --git a/llvm/test/CodeGen/8051/address-halves-in-registers.mir b/llvm/test/CodeGen/8051/address-halves-in-registers.mir
+index d03b11386..6c8981f28 100644
+--- a/llvm/test/CodeGen/8051/address-halves-in-registers.mir
++++ b/llvm/test/CodeGen/8051/address-halves-in-registers.mir
+@@ -53,15 +53,14 @@ body: |
+     RET
+ ...
+ 
+-# The byte to store stays in the accumulator, so the constant must not take it
+-# on its way to a register.
+-# CHECK-LABEL: constant_from_accumulator:
++# The byte to store stays in the accumulator, so the constant must not take it.
++# CHECK-LABEL: constant_beside_accumulator:
+ # CHECK: mov 131, a
+ # CHECK-NEXT: mov [[HALF:r[0-7]]], #5
+ # CHECK-NEXT: mov 130, [[HALF]]
+ # CHECK-NEXT: movx @dptr, a
+ ---
+-name: constant_from_accumulator
++name: constant_beside_accumulator
+ tracksRegLiveness: true
+ isSSA: true
+ body: |
+@@ -72,8 +71,7 @@ body: |
+     MOV_A_RN %0, implicit-def $a
+     XRL_A_RN %1, implicit-def $a, implicit $a
+     %3:mcs51imag8 = COPY $a
+-    %2:mcs51areg = MOV_A_IMM 5
+-    %4:mcs51gpr8 = COPY %2
++    %4:mcs51gpr8 = MOV_RN_IMM 5
+     %5:mcs51gpr16 = REG_SEQUENCE %4, %subreg.sub_lo, %3, %subreg.sub_hi
+     $dptr = COPY %5
+     $a = COPY %3

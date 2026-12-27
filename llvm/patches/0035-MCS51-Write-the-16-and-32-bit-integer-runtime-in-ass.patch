@@ -1,0 +1,641 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Luke Lee <zekaizer@gmail.com>
+Date: Sat, 26 Dec 2026 15:34:56 +0900
+Subject: [PATCH] MCS51: Write the 16- and 32-bit integer runtime in assembly
+
+Compiled from C, the four divisions of a size took 533 and 1724 bytes and the
+32-bit product 340. By hand they take 115, 168 and 45, and at most
+five bytes of return addresses and signs.
+
+With such a product a call is also the best code for a product of two words:
+19 bytes instead of 224 inline. So __mulsi3 is an ordinary runtime function and
+the special case for operands of 16 bits goes.
+
+The host test of the C versions goes with them; corpus/cases/ops of the
+toolchain runs the routines on the simulator.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ llvm/include/llvm/IR/RuntimeLibcalls.td       |   4 +-
+ llvm/lib/Target/MCS51/MCS51ISelLowering.cpp   |  29 --
+ llvm/lib/Target/MCS51/mcs51-runtime.c         | 394 ++++++++++++------
+ llvm/test/CodeGen/8051/mul-i32-libcall.c      |   7 +-
+ .../8051/runtime-division-correctness.c       | 103 -----
+ 5 files changed, 262 insertions(+), 275 deletions(-)
+ delete mode 100644 llvm/test/CodeGen/8051/runtime-division-correctness.c
+
+diff --git a/llvm/include/llvm/IR/RuntimeLibcalls.td b/llvm/include/llvm/IR/RuntimeLibcalls.td
+index 68344bd24..d8519410a 100644
+--- a/llvm/include/llvm/IR/RuntimeLibcalls.td
++++ b/llvm/include/llvm/IR/RuntimeLibcalls.td
+@@ -2570,7 +2570,7 @@ def AVRSystemLibrary
+ 
+                // Modulus rtlib functions (not supported), use divmod functions
+                // instead
+-               __modqi3, __modhi3, __modsi3, __umodqi3, __umodhi3, __umodsi3,
++               __modqi3, __modhi3, __modsi3, __umodqi3, __umodhi3, __umodsi3, __mulsi3,
+ 
+                // Standard f64 names are replaced
+                sin, cos, sinf, cosf),
+@@ -2596,7 +2596,7 @@ def MCS51SystemLibrary
+           (add memcpy, memmove, memset,
+                __divqi3, __modqi3,
+                __divhi3, __modhi3, __udivhi3, __umodhi3,
+-               __divsi3, __modsi3, __udivsi3, __umodsi3,
++               __divsi3, __modsi3, __udivsi3, __umodsi3, __mulsi3,
+                __ashlsi3, __lshrsi3, __ashrsi3,
+                __addsf3, __subsf3, __mulsf3, __divsf3,
+                __eqsf2, __nesf2, __ltsf2, __lesf2, __gesf2, __gtsf2,
+diff --git a/llvm/lib/Target/MCS51/MCS51ISelLowering.cpp b/llvm/lib/Target/MCS51/MCS51ISelLowering.cpp
+index 02a2dd4a0..5eb6fc1d9 100644
+--- a/llvm/lib/Target/MCS51/MCS51ISelLowering.cpp
++++ b/llvm/lib/Target/MCS51/MCS51ISelLowering.cpp
+@@ -414,7 +414,6 @@ MCS51TargetLowering::MCS51TargetLowering(const TargetMachine &TM,
+   setOperationAction(ISD::BR_JT, MVT::Other, Expand);
+   setOperationAction(ISD::TRAP, MVT::Other, Legal);
+   setOperationAction(ISD::MUL, MVT::i16, Custom);
+-  setOperationAction(ISD::MUL, MVT::i32, Custom);
+   // Variable 32-bit shifts use the runtime helpers.
+   setOperationAction(ISD::SHL_PARTS, MVT::i16, Expand);
+   setOperationAction(ISD::SRA_PARTS, MVT::i16, Expand);
+@@ -557,34 +556,6 @@ void MCS51TargetLowering::ReplaceNodeResults(
+       Results.append({Split.getValue(0), Split.getValue(1)});
+     return;
+   }
+-  // A 32-bit multiply is a call to the runtime; expanding it inline costs
+-  // hundreds of bytes at every use.
+-  if (N->getOpcode() == ISD::MUL && N->getValueType(0) == MVT::i32) {
+-    SDLoc DL(N);
+-    // A product of two values that fit in 16 bits is cheaper inline; the
+-    // default expansion handles it.
+-    bool Narrow = true;
+-    for (SDValue Op : N->ops())
+-      Narrow &= DAG.computeKnownBits(Op).countMinLeadingZeros() >= 16;
+-    if (Narrow)
+-      return;
+-    TargetLowering::ArgListTy Args;
+-    for (SDValue Op : N->ops()) {
+-      TargetLowering::ArgListEntry Entry(
+-          Op, Op.getValueType().getTypeForEVT(*DAG.getContext()));
+-      Args.push_back(Entry);
+-    }
+-    TargetLowering::CallLoweringInfo CLI(DAG);
+-    CLI.setDebugLoc(DL)
+-        .setChain(DAG.getEntryNode())
+-        .setLibCallee(CallingConv::C,
+-                      Type::getInt32Ty(*DAG.getContext()),
+-                      DAG.getExternalSymbol("__mulsi3", MVT::i16),
+-                      std::move(Args))
+-        .setNoReturn(false);
+-    Results.push_back(LowerCallTo(CLI).first);
+-    return;
+-  }
+   if ((N->getOpcode() == ISD::ADD || N->getOpcode() == ISD::SUB) &&
+       N->getValueType(0) == MVT::i32) {
+     SDLoc DL(N);
+diff --git a/llvm/lib/Target/MCS51/mcs51-runtime.c b/llvm/lib/Target/MCS51/mcs51-runtime.c
+index 8f81cabfb..0e3293715 100644
+--- a/llvm/lib/Target/MCS51/mcs51-runtime.c
++++ b/llvm/lib/Target/MCS51/mcs51-runtime.c
+@@ -1688,28 +1688,266 @@ __modqi3:
+   mov a, 240
+   ret
+ .size __modqi3, .-__modqi3
++
++; uint16_t __udivhi3(uint16_t, uint16_t). Leaves the remainder in R1 and B.
++.section .text.__udivhi3,"ax",@progbits
++.globl __udivhi3
++.type __udivhi3,@function
++__udivhi3:
++  mov r0, #16
++  clr a
++  mov r1, a
++  mov 240, a
++.Ludivhi3_bit:
++  clr c
++  mov a, 48
++  rlc a
++  mov 48, a
++  mov a, 49
++  rlc a
++  mov 49, a
++  mov a, r1
++  rlc a
++  mov r1, a
++  mov a, 240
++  rlc a
++  mov 240, a
++  jc .Ludivhi3_fits
++  mov a, r1
++  subb a, 50
++  mov a, 240
++  subb a, 51
++  jc .Ludivhi3_next
++.Ludivhi3_fits:
++  clr c
++  mov a, r1
++  subb a, 50
++  mov r1, a
++  mov a, 240
++  subb a, 51
++  mov 240, a
++  inc 48
++.Ludivhi3_next:
++  djnz r0, .Ludivhi3_bit
++  ret
++.size __udivhi3, .-__udivhi3
++
++.section .text.__umodhi3,"ax",@progbits
++.globl __umodhi3
++.type __umodhi3,@function
++__umodhi3:
++  lcall __udivhi3
++  mov 48, r1
++  mov 49, 240
++  ret
++.size __umodhi3, .-__umodhi3
++
++.section .text.__divhi3,"ax",@progbits
++.globl __divhi3
++.type __divhi3,@function
++__divhi3:
++  mov a, 49
++  xrl a, 51
++  push 224
++  lcall .Labs_words
++  lcall __udivhi3
++.Lsign_word:
++  pop 224
++  jnb 231, .Lpositive_word
++.Lnegate_word:
++  mov r0, #48
++.Lnegate_word_at_r0:
++  clr c
++  clr a
++  subb a, @r0
++  mov @r0, a
++  inc r0
++  clr a
++  subb a, @r0
++  mov @r0, a
++.Lpositive_word:
++  ret
++.Labs_words:
++  mov a, 51
++  jnb 231, .Labs_word
++  mov r0, #50
++  lcall .Lnegate_word_at_r0
++.Labs_word:
++  mov a, 49
++  jb 231, .Lnegate_word
++  ret
++.globl __modhi3
++.type __modhi3,@function
++__modhi3:
++  push 49
++  lcall .Labs_words
++  lcall __umodhi3
++  sjmp .Lsign_word
++.size __modhi3, .-__modhi3
++
++; uint32_t __mulsi3(uint32_t, uint32_t). The bytes of the product replace those
++; of the first factor from the top down: R0 points to the product, R1 to the
++; second factor, DPL holds the byte of the first factor and DPH the carry.
++.section .text.__mulsi3,"ax",@progbits
++.globl __mulsi3
++.type __mulsi3,@function
++__mulsi3:
++  mov r0, #51
++.Lmulsi3_row:
++  mov r1, #52
++  mov 130, @r0
++  mov @r0, #0
++  mov 131, #0
++.Lmulsi3_byte:
++  mov a, @r1
++  mov 240, 130
++  mul ab
++  add a, @r0
++  xch a, 240
++  addc a, #0
++  xch a, 240
++  add a, 131
++  mov @r0, a
++  clr a
++  addc a, 240
++  mov 131, a
++  inc r1
++  inc r0
++  cjne r0, #52, .Lmulsi3_byte
++  mov a, #103
++  clr c
++  subb a, r1
++  mov r0, a
++  cjne r0, #47, .Lmulsi3_row
++  ret
++.size __mulsi3, .-__mulsi3
++
++; uint32_t __udivsi3(uint32_t, uint32_t). Leaves the remainder in R1, B, DPL and
++; DPH.
++.section .text.__udivsi3,"ax",@progbits
++.globl __udivsi3
++.type __udivsi3,@function
++__udivsi3:
++  mov r0, #32
++  clr a
++  mov r1, a
++  mov 240, a
++  mov 130, a
++  mov 131, a
++.Ludivsi3_bit:
++  clr c
++  mov a, 48
++  rlc a
++  mov 48, a
++  mov a, 49
++  rlc a
++  mov 49, a
++  mov a, 50
++  rlc a
++  mov 50, a
++  mov a, 51
++  rlc a
++  mov 51, a
++  mov a, r1
++  rlc a
++  mov r1, a
++  mov a, 240
++  rlc a
++  mov 240, a
++  mov a, 130
++  rlc a
++  mov 130, a
++  mov a, 131
++  rlc a
++  mov 131, a
++  jc .Ludivsi3_fits
++  mov a, r1
++  subb a, 52
++  mov a, 240
++  subb a, 53
++  mov a, 130
++  subb a, 54
++  mov a, 131
++  subb a, 55
++  jc .Ludivsi3_next
++.Ludivsi3_fits:
++  clr c
++  mov a, r1
++  subb a, 52
++  mov r1, a
++  mov a, 240
++  subb a, 53
++  mov 240, a
++  mov a, 130
++  subb a, 54
++  mov 130, a
++  mov a, 131
++  subb a, 55
++  mov 131, a
++  inc 48
++.Ludivsi3_next:
++  djnz r0, .Ludivsi3_bit
++  ret
++.size __udivsi3, .-__udivsi3
++
++.section .text.__umodsi3,"ax",@progbits
++.globl __umodsi3
++.type __umodsi3,@function
++__umodsi3:
++  lcall __udivsi3
++  mov 48, r1
++  mov 49, 240
++  mov 50, 130
++  mov 51, 131
++  ret
++.size __umodsi3, .-__umodsi3
++
++.section .text.__divsi3,"ax",@progbits
++.globl __divsi3
++.type __divsi3,@function
++__divsi3:
++  mov a, 51
++  xrl a, 55
++  push 224
++  lcall .Labs_longs
++  lcall __udivsi3
++.Lsign_long:
++  pop 224
++  jnb 231, .Lpositive_long
++.Lnegate_long:
++  mov r0, #48
++.Lnegate_long_at_r0:
++  mov r1, #4
++  setb c
++.Lnegate_long_byte:
++  mov a, @r0
++  cpl a
++  addc a, #0
++  mov @r0, a
++  inc r0
++  djnz r1, .Lnegate_long_byte
++.Lpositive_long:
++  ret
++.Labs_longs:
++  mov a, 55
++  jnb 231, .Labs_long
++  mov r0, #52
++  lcall .Lnegate_long_at_r0
++.Labs_long:
++  mov a, 51
++  jb 231, .Lnegate_long
++  ret
++.globl __modsi3
++.type __modsi3,@function
++__modsi3:
++  push 51
++  lcall .Labs_longs
++  lcall __umodsi3
++  sjmp .Lsign_long
++.size __modsi3, .-__modsi3
+ )");
+ #endif
+ 
+-/* 32-bit multiply, called instead of expanding four word multiplies at every
+-   use. Written over byte products so it needs no multiply of its own. */
+-uint32_t __mulsi3(uint32_t LHS, uint32_t RHS) {
+-  union {
+-    uint32_t Value;
+-    uint8_t Bytes[4];
+-  } Left = {.Value = LHS}, Right = {.Value = RHS}, Product = {.Value = 0};
+-  for (unsigned I = 0; I != 4; ++I) {
+-    uint16_t Carry = 0;
+-    for (unsigned J = 0; J != 4 - I; ++J) {
+-      uint16_t Partial = (uint16_t)Left.Bytes[I] * Right.Bytes[J];
+-      uint16_t Sum = Partial + Product.Bytes[I + J] + Carry;
+-      Product.Bytes[I + J] = (uint8_t)Sum;
+-      Carry = Sum >> 8;
+-    }
+-  }
+-  return Product.Value;
+-}
+-
+ uint64_t __muldi3(uint64_t LHS, uint64_t RHS) {
+   Word64Bytes Left = {.Value = LHS};
+   Word64Bytes Right = {.Value = RHS};
+@@ -1933,124 +2171,6 @@ int64_t __moddi3(int64_t Numerator, int64_t Denominator) {
+   return (int64_t)Remainder;
+ }
+ 
+-static __attribute__((noinline)) uint32_t
+-udivmod16(uint16_t Numerator, uint16_t Denominator) {
+-  uint16_t Quotient = 0;
+-  uint16_t Rest = 0;
+-
+-  for (unsigned I = 0; I != 16; ++I) {
+-    unsigned RemainderCarry = Rest >> 15;
+-    unsigned InputBit = Numerator >> 15;
+-    Numerator <<= 1;
+-    Rest = (uint16_t)((Rest << 1) | InputBit);
+-    if (RemainderCarry || Rest >= Denominator) {
+-      Rest -= Denominator;
+-      Numerator |= 1;
+-    }
+-  }
+-
+-  return ((uint32_t)Rest << 16) | Numerator;
+-}
+-
+-uint16_t __udivhi3(uint16_t Numerator, uint16_t Denominator) {
+-  return (uint16_t)udivmod16(Numerator, Denominator);
+-}
+-
+-uint16_t __umodhi3(uint16_t Numerator, uint16_t Denominator) {
+-  return (uint16_t)(udivmod16(Numerator, Denominator) >> 16);
+-}
+-
+-int16_t __divhi3(int16_t Numerator, int16_t Denominator) {
+-  uint16_t UnsignedNumerator = (uint16_t)Numerator;
+-  uint16_t UnsignedDenominator = (uint16_t)Denominator;
+-  unsigned Negative = (Numerator < 0) ^ (Denominator < 0);
+-
+-  if (Numerator < 0)
+-    UnsignedNumerator = (uint16_t)(0 - UnsignedNumerator);
+-  if (Denominator < 0)
+-    UnsignedDenominator = (uint16_t)(0 - UnsignedDenominator);
+-  uint16_t Quotient = (uint16_t)udivmod16(UnsignedNumerator,
+-                                          UnsignedDenominator);
+-  return Negative ? (int16_t)(0 - Quotient) : (int16_t)Quotient;
+-}
+-
+-int16_t __modhi3(int16_t Numerator, int16_t Denominator) {
+-  uint16_t UnsignedNumerator = (uint16_t)Numerator;
+-  uint16_t UnsignedDenominator = (uint16_t)Denominator;
+-
+-  if (Numerator < 0)
+-    UnsignedNumerator = (uint16_t)(0 - UnsignedNumerator);
+-  if (Denominator < 0)
+-    UnsignedDenominator = (uint16_t)(0 - UnsignedDenominator);
+-  uint16_t Remainder = (uint16_t)(udivmod16(UnsignedNumerator,
+-                                             UnsignedDenominator) >> 16);
+-  return Numerator < 0 ? (int16_t)(0 - Remainder) : (int16_t)Remainder;
+-}
+-
+-// Return the quotient or the remainder. A remainder out-pointer would name a
+-// caller stack local, which a plain (XDATA) pointer cannot address.
+-static inline __attribute__((always_inline)) uint32_t
+-udivmod32(uint32_t Numerator, uint32_t Denominator, unsigned ReturnRemainder) {
+-  uint32_t Quotient = 0;
+-  uint32_t Rest = 0;
+-  uint16_t DenominatorHigh = (uint16_t)(Denominator >> 16);
+-  uint16_t DenominatorLow = (uint16_t)Denominator;
+-
+-  for (unsigned I = 0; I != 32; ++I) {
+-    unsigned RemainderCarry = Rest >> 31;
+-    unsigned InputBit = Numerator >> 31;
+-    Numerator <<= 1;
+-    Rest = (Rest << 1) | InputBit;
+-    uint16_t RestHigh = (uint16_t)(Rest >> 16);
+-    uint16_t RestLow = (uint16_t)Rest;
+-    if (RemainderCarry || RestHigh > DenominatorHigh ||
+-        (RestHigh == DenominatorHigh && RestLow >= DenominatorLow)) {
+-      Rest -= Denominator;
+-      Numerator |= 1;
+-    }
+-  }
+-
+-  return ReturnRemainder ? Rest : Numerator;
+-}
+-
+-uint32_t __udivsi3(uint32_t Numerator, uint32_t Denominator) {
+-  return udivmod32(Numerator, Denominator, 0);
+-}
+-
+-uint32_t __umodsi3(uint32_t Numerator, uint32_t Denominator) {
+-  return udivmod32(Numerator, Denominator, 1);
+-}
+-
+-int32_t __divsi3(int32_t Numerator, int32_t Denominator) {
+-  uint32_t UnsignedNumerator = (uint32_t)Numerator;
+-  uint32_t UnsignedDenominator = (uint32_t)Denominator;
+-  unsigned NumeratorNegative = UnsignedNumerator >> 31;
+-  unsigned DenominatorNegative = UnsignedDenominator >> 31;
+-  if (NumeratorNegative)
+-    UnsignedNumerator = 0 - UnsignedNumerator;
+-  if (DenominatorNegative)
+-    UnsignedDenominator = 0 - UnsignedDenominator;
+-  uint32_t Quotient = udivmod32(UnsignedNumerator, UnsignedDenominator, 0);
+-  if (NumeratorNegative ^ DenominatorNegative)
+-    Quotient = 0 - Quotient;
+-  return (int32_t)Quotient;
+-}
+-
+-int32_t __modsi3(int32_t Numerator, int32_t Denominator) {
+-  uint32_t UnsignedNumerator = (uint32_t)Numerator;
+-  uint32_t UnsignedDenominator = (uint32_t)Denominator;
+-  unsigned NumeratorNegative = UnsignedNumerator >> 31;
+-  unsigned DenominatorNegative = UnsignedDenominator >> 31;
+-  if (NumeratorNegative)
+-    UnsignedNumerator = 0 - UnsignedNumerator;
+-  if (DenominatorNegative)
+-    UnsignedDenominator = 0 - UnsignedDenominator;
+-  uint32_t Remainder = udivmod32(UnsignedNumerator, UnsignedDenominator, 1);
+-  if (NumeratorNegative)
+-    Remainder = 0 - Remainder;
+-  return (int32_t)Remainder;
+-}
+-
+ void *memcpy(void *Destination, const void *Source, uint16_t Count) {
+   uint8_t *D = (uint8_t *)Destination;
+   const uint8_t *S = (const uint8_t *)Source;
+diff --git a/llvm/test/CodeGen/8051/mul-i32-libcall.c b/llvm/test/CodeGen/8051/mul-i32-libcall.c
+index e1b95f33b..79c4dda5e 100644
+--- a/llvm/test/CodeGen/8051/mul-i32-libcall.c
++++ b/llvm/test/CodeGen/8051/mul-i32-libcall.c
+@@ -1,8 +1,8 @@
+ // RUN: clang -target mcs51 -Oz -S %s -o - | FileCheck %s
+ // RUN: clang -target mcs51 -Oz -mllvm -verify-machineinstrs -S %s -o /dev/null
+ 
+-// A general 32-bit multiply calls the runtime; a product of two values that
+-// fit in 16 bits stays inline (byte products).
++// A 32-bit multiply calls the runtime, a product of two words as well: the byte
++// products and carries take ten times the code of the call.
+ unsigned long general(unsigned long a, unsigned long b) { return a * b; }
+ unsigned long narrow(unsigned short a, unsigned short b) {
+   return (unsigned long)a * b;
+@@ -11,5 +11,4 @@ unsigned long narrow(unsigned short a, unsigned short b) {
+ // CHECK-LABEL: general:
+ // CHECK: lcall __mulsi3
+ // CHECK-LABEL: narrow:
+-// CHECK-NOT: lcall __mulsi3
+-// CHECK: mul ab
++// CHECK: lcall __mulsi3
+diff --git a/llvm/test/CodeGen/8051/runtime-division-correctness.c b/llvm/test/CodeGen/8051/runtime-division-correctness.c
+deleted file mode 100644
+index 435d42a6d..000000000
+--- a/llvm/test/CodeGen/8051/runtime-division-correctness.c
++++ /dev/null
+@@ -1,103 +0,0 @@
+-// RUN: cc -O2 -fno-builtin %s -o %t
+-// RUN: %t
+-
+-#include <stdint.h>
+-
+-#include "../../../lib/Target/MCS51/mcs51-runtime.c"
+-
+-static int check16(uint16_t Numerator, uint16_t Denominator) {
+-  return Denominator == 0 ||
+-         (__udivhi3(Numerator, Denominator) == Numerator / Denominator &&
+-          __umodhi3(Numerator, Denominator) == Numerator % Denominator);
+-}
+-
+-static int check32(uint32_t Numerator, uint32_t Denominator) {
+-  return Denominator == 0 ||
+-         (__udivsi3(Numerator, Denominator) == Numerator / Denominator &&
+-          __umodsi3(Numerator, Denominator) == Numerator % Denominator);
+-}
+-
+-static int check64(uint64_t Numerator, uint64_t Denominator) {
+-  return Denominator == 0 ||
+-         (__udivdi3(Numerator, Denominator) == Numerator / Denominator &&
+-          __umoddi3(Numerator, Denominator) == Numerator % Denominator);
+-}
+-
+-static int checkSigned16(int16_t Numerator, int16_t Denominator) {
+-  return Denominator == 0 ||
+-         (Numerator == INT16_MIN && Denominator == -1) ||
+-         (__divhi3(Numerator, Denominator) == Numerator / Denominator &&
+-          __modhi3(Numerator, Denominator) == Numerator % Denominator);
+-}
+-
+-static int checkSigned32(int32_t Numerator, int32_t Denominator) {
+-  return Denominator == 0 ||
+-         (Numerator == INT32_MIN && Denominator == -1) ||
+-         (__divsi3(Numerator, Denominator) == Numerator / Denominator &&
+-          __modsi3(Numerator, Denominator) == Numerator % Denominator);
+-}
+-
+-static int checkSigned64(int64_t Numerator, int64_t Denominator) {
+-  return Denominator == 0 ||
+-         (Numerator == INT64_MIN && Denominator == -1) ||
+-         (__divdi3(Numerator, Denominator) == Numerator / Denominator &&
+-          __moddi3(Numerator, Denominator) == Numerator % Denominator);
+-}
+-
+-int main(void) {
+-  static const uint16_t Values16[] = {0, 1, 2, 3, 0x7fff, 0x8000, 0xffff};
+-  static const uint32_t Values32[] = {
+-      0, 1, 2, 3, 0x7fffffff, 0x80000000, 0xffffffff, 0xaaaaaaaa};
+-  static const uint64_t Values64[] = {0,
+-                                      1,
+-                                      2,
+-                                      3,
+-                                      UINT64_C(0x7fffffffffffffff),
+-                                      UINT64_C(0x8000000000000000),
+-                                      UINT64_MAX,
+-                                      UINT64_C(0xaaaaaaaaaaaaaaaa)};
+-  static const int16_t SignedValues16[] = {0, 1, -1, 2, -2, INT16_MAX,
+-                                           INT16_MIN};
+-  static const int32_t SignedValues32[] = {0, 1, -1, 2, -2, INT32_MAX,
+-                                           INT32_MIN};
+-  static const int64_t SignedValues64[] = {0, 1, -1, 2, -2, INT64_MAX,
+-                                           INT64_MIN};
+-
+-  for (unsigned I = 0; I != sizeof(Values16) / sizeof(Values16[0]); ++I)
+-    for (unsigned J = 0; J != sizeof(Values16) / sizeof(Values16[0]); ++J)
+-      if (!check16(Values16[I], Values16[J]))
+-        return 1;
+-
+-  for (unsigned I = 0; I != sizeof(Values32) / sizeof(Values32[0]); ++I)
+-    for (unsigned J = 0; J != sizeof(Values32) / sizeof(Values32[0]); ++J)
+-      if (!check32(Values32[I], Values32[J]))
+-        return 2;
+-
+-  for (unsigned I = 0; I != sizeof(Values64) / sizeof(Values64[0]); ++I)
+-    for (unsigned J = 0; J != sizeof(Values64) / sizeof(Values64[0]); ++J)
+-      if (!check64(Values64[I], Values64[J]))
+-        return 3;
+-
+-  for (unsigned I = 0;
+-       I != sizeof(SignedValues16) / sizeof(SignedValues16[0]); ++I)
+-    for (unsigned J = 0;
+-         J != sizeof(SignedValues16) / sizeof(SignedValues16[0]); ++J)
+-      if (!checkSigned16(SignedValues16[I], SignedValues16[J]))
+-        return 4;
+-
+-  for (unsigned I = 0;
+-       I != sizeof(SignedValues32) / sizeof(SignedValues32[0]); ++I)
+-    for (unsigned J = 0;
+-         J != sizeof(SignedValues32) / sizeof(SignedValues32[0]); ++J)
+-      if (!checkSigned32(SignedValues32[I], SignedValues32[J]))
+-        return 5;
+-
+-  for (unsigned I = 0;
+-       I != sizeof(SignedValues64) / sizeof(SignedValues64[0]); ++I)
+-    for (unsigned J = 0;
+-         J != sizeof(SignedValues64) / sizeof(SignedValues64[0]); ++J)
+-      if (!checkSigned64(SignedValues64[I], SignedValues64[J]))
+-        return 6;
+-
+-  return 0;
+-}

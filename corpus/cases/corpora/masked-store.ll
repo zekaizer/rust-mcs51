@@ -1,0 +1,13 @@
+; RUN: => 01 07 03 04
+; llvm.masked.store had the same cause as masked-load.ll: it wrote to XDATA, although the local is in internal RAM.
+target datalayout = "e-p:16:8-p1:8:8-p2:8:8-p3:8:8-p4:16:8-p5:16:8-p6:8:8-p7:8:8-p8:32:8-A2-i1:8-i8:8-i16:8-i32:8-i64:8-f32:8-f64:8-n8:16"
+target triple = "mcs51"
+declare void @llvm.masked.store.v4i8.p0(<4 x i8>, ptr, <4 x i1>)
+define void @run_tests() {
+  %a = alloca <4 x i8>
+  store volatile <4 x i8> splat (i8 7), ptr %a
+  call void @llvm.masked.store.v4i8.p0(<4 x i8> <i8 1, i8 2, i8 3, i8 4>, ptr align 1 %a, <4 x i1> <i1 1, i1 0, i1 1, i1 1>)
+  %v = load volatile <4 x i8>, ptr %a
+  store <4 x i8> %v, ptr addrspace(4) inttoptr (i16 31744 to ptr addrspace(4))
+  ret void
+}

@@ -1,0 +1,137 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Luke Lee <zekaizer@gmail.com>
+Date: Sun, 27 Dec 2026 05:48:03 +0900
+Subject: [PATCH] MCS51: Look for later reads of A in one place
+
+The limit test, the bit test and the increment in memory each followed A into
+the successors by hand. isLiveAfter does the same and also sees a read behind
+the first block, a read of A as a direct address and a return.
+
+53 of the functions in 2425 modules get shorter, by 75 bytes: more bits are
+tested with JB and JNB. The reference firmware (column A) goes from 15131 to
+15127 bytes, reduced 11922 and reduced+wake 14732 stay.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ llvm/lib/Target/MCS51/MCS51TargetMachine.cpp  | 66 ++-----------------
+ .../CodeGen/8051/conditional-constant-store.c |  2 +-
+ 2 files changed, 5 insertions(+), 63 deletions(-)
+
+diff --git a/llvm/lib/Target/MCS51/MCS51TargetMachine.cpp b/llvm/lib/Target/MCS51/MCS51TargetMachine.cpp
+index 6628f1766..71a9b32e5 100644
+--- a/llvm/lib/Target/MCS51/MCS51TargetMachine.cpp
++++ b/llvm/lib/Target/MCS51/MCS51TargetMachine.cpp
+@@ -1294,25 +1294,6 @@ public:
+       std::optional<int> R1StackOffset;
+       auto I = MBB.begin();
+       while (I != MBB.end()) {
+-        auto ADeadOnSuccessors = [&]() {
+-          bool Dead = !MBB.succ_empty();
+-          for (MachineBasicBlock *Succ : MBB.successors()) {
+-            bool Redefined = false;
+-            for (MachineInstr &SuccMI : *Succ) {
+-              if (SuccMI.isPHI())
+-                continue;
+-              if (SuccMI.readsRegister(MCS51::A, TRI))
+-                break;
+-              if (SuccMI.modifiesRegister(MCS51::A, TRI)) {
+-                Redefined = true;
+-                break;
+-              }
+-            }
+-            Dead &= Redefined;
+-          }
+-          return Dead;
+-        };
+-
+         // Moving a selected bit into A.7 with repeated CLR C / RLC A pairs
+         // is unnecessary when the shifted accumulator is cleared immediately
+         // afterward. Read the original bit directly from the bit-addressable
+@@ -1361,8 +1342,7 @@ public:
+         // just a test of the high n bits. Avoid SUBB/CLR/RLC when only the
+         // branch result is live; explicitly clear carry to preserve RLC's
+         // final carry value.
+-        if (!HasObservablePSWAccess && I->getOpcode() == MCS51::MOV_A_RN &&
+-            ADeadOnSuccessors()) {
++        if (!HasObservablePSWAccess && I->getOpcode() == MCS51::MOV_A_RN) {
+           MachineInstr *ClearCarry = I->getNextNode();
+           MachineInstr *Subtract = ClearCarry ? ClearCarry->getNextNode()
+                                                : nullptr;
+@@ -1381,7 +1361,7 @@ public:
+               Branch->getOperand(0).isMBB()) {
+             unsigned Limit = Subtract->getOperand(1).getImm() & 0xff;
+             bool IsPowerOfTwo = Limit && !(Limit & (Limit - 1));
+-            if (IsPowerOfTwo && Limit < 0x100) {
++            if (IsPowerOfTwo && !isLiveAfter(*Branch, MCS51::A)) {
+               unsigned Mask = (0x100 - Limit) & 0xff;
+               unsigned TargetOpcode = Branch->getOpcode() == MCS51::JNZ
+                                           ? MCS51::JZ
+@@ -1422,7 +1402,7 @@ public:
+               Branch->getOperand(0).isMBB()) {
+             unsigned Mask = And->getOperand(1).getImm() & 0xff;
+             bool IsSingleBit = Mask && !(Mask & (Mask - 1));
+-            if (IsSingleBit && ADeadOnSuccessors()) {
++            if (IsSingleBit && !isLiveAfter(*Branch, MCS51::A)) {
+               unsigned Bit = 0;
+               while ((Mask >> Bit) != 1)
+                 ++Bit;
+@@ -1763,45 +1743,7 @@ public:
+                Load->hasOrderedMemoryRef()))
+             continue;
+ 
+-          bool AccumulatorDead = true;
+-          for (MachineInstr *Next = Store->getNextNode(); Next;
+-               Next = Next->getNextNode()) {
+-            if (Next->readsRegister(MCS51::A, TRI)) {
+-              AccumulatorDead = false;
+-              break;
+-            }
+-            if (Next->modifiesRegister(MCS51::A, TRI))
+-              break;
+-          }
+-          if (!AccumulatorDead)
+-            continue;
+-          for (const MachineBasicBlock::RegisterMaskPair &LiveOut :
+-               MBB.liveouts()) {
+-            if (!TRI->regsOverlap(MCS51::A, LiveOut.PhysReg))
+-              continue;
+-            for (MachineBasicBlock *Succ : MBB.successors()) {
+-              bool RedefinedBeforeUse = false;
+-              for (MachineInstr &SuccMI : *Succ) {
+-                if (SuccMI.isDebugInstr())
+-                  continue;
+-                if (SuccMI.readsRegister(MCS51::A, TRI))
+-                  break;
+-                if (SuccMI.modifiesRegister(MCS51::A, TRI)) {
+-                  RedefinedBeforeUse = true;
+-                  break;
+-                }
+-                if (SuccMI.isTerminator())
+-                  break;
+-              }
+-              if (!RedefinedBeforeUse) {
+-                AccumulatorDead = false;
+-                break;
+-              }
+-            }
+-            if (!AccumulatorDead)
+-              break;
+-          }
+-          if (!AccumulatorDead)
++          if (isLiveAfter(*Store, MCS51::A))
+             continue;
+ 
+           MachineInstrBuilder DirectIncrement =
+diff --git a/llvm/test/CodeGen/8051/conditional-constant-store.c b/llvm/test/CodeGen/8051/conditional-constant-store.c
+index 3218d4587..8f79c0d7c 100644
+--- a/llvm/test/CodeGen/8051/conditional-constant-store.c
++++ b/llvm/test/CodeGen/8051/conditional-constant-store.c
+@@ -29,7 +29,7 @@ void main(void) { result = choose_result(selector); }
+ // CHECK-NOT: mov a, #2
+ // CHECK: mov r{{[0-7]}}, #3
+ // CHECK-NOT: mov a, #3
+-// CHECK: subb a, #4
++// CHECK: anl a, #252
+ // CHECK: mov r{{[0-7]}}, #1
+ // CHECK-NOT: mov a, #1
+ // CHECK: mov dptr, #xdata16(result)

@@ -1,0 +1,192 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Luke Lee <zekaizer@gmail.com>
+Date: Sat, 26 Dec 2026 19:54:45 +0900
+Subject: [PATCH] MCS51: Record the signatures of functions and indirect calls
+
+A program can take the address of many functions, but a call through a pointer
+reaches only those with its signature. Without the signatures, whoever follows
+the machine code has to assume that it reaches all of them.
+
+.mcs51.calls holds the signature of each function and those of the calls behind
+each indirect call thunk. It is linked to the section of the function, so it
+goes away with it, and it is not part of the image.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ llvm/lib/Target/MCS51/MCS51AsmPrinter.cpp | 79 +++++++++++++++++++++++
+ llvm/test/CodeGen/8051/call-signatures.ll | 44 +++++++++++++
+ 2 files changed, 123 insertions(+)
+ create mode 100644 llvm/test/CodeGen/8051/call-signatures.ll
+
+diff --git a/llvm/lib/Target/MCS51/MCS51AsmPrinter.cpp b/llvm/lib/Target/MCS51/MCS51AsmPrinter.cpp
+index 941df0885..3733b4a1c 100644
+--- a/llvm/lib/Target/MCS51/MCS51AsmPrinter.cpp
++++ b/llvm/lib/Target/MCS51/MCS51AsmPrinter.cpp
+@@ -4,8 +4,10 @@
+ #include "MCTargetDesc/MCS51MCTargetDesc.h"
+ #include "TargetInfo/MCS51TargetInfo.h"
+ #include "llvm/BinaryFormat/ELF.h"
++#include "llvm/CodeGen/Analysis.h"
+ #include "llvm/CodeGen/AsmPrinter.h"
+ #include "llvm/CodeGen/MachineFrameInfo.h"
++#include "llvm/CodeGen/TargetLowering.h"
+ #include "llvm/CodeGen/TargetRegisterInfo.h"
+ #include "llvm/CodeGen/TargetSubtargetInfo.h"
+ #include "llvm/CodeGen/MachineInstr.h"
+@@ -16,15 +18,19 @@
+ #include "llvm/MC/MCStreamer.h"
+ #include "llvm/MC/TargetRegistry.h"
+ #include "llvm/IR/Constants.h"
++#include "llvm/IR/InstIterator.h"
+ #include "llvm/IR/Module.h"
++#include "llvm/IR/PatternMatch.h"
+ #include "llvm/Pass.h"
+ #include "llvm/Support/Compiler.h"
+ #include "llvm/Support/ErrorHandling.h"
+ #include "llvm/ADT/SmallString.h"
++#include "llvm/ADT/StringExtras.h"
+ #include "llvm/ADT/StringSet.h"
+ #include "llvm/Support/raw_ostream.h"
+ #include "llvm/Target/TargetMachine.h"
+ #include <initializer_list>
++#include <set>
+ #include "llvm/Support/Casting.h"
+ 
+ using namespace llvm;
+@@ -168,6 +174,7 @@ public:
+       OutStreamer->emitLabel(getIndirectCallThunkSymbol(F));
+       emitIndirectCallThunk();
+     }
++    emitSignatures(HasIndirectCall);
+ 
+     if (TM.getTargetCPU().equals_insensitive("cc2530"))
+       emitExternalBankCallThunks();
+@@ -712,6 +719,78 @@ private:
+     emitThunkInstruction(MCS51::JMP_ADPTR, {});
+   }
+ 
++  /// The types in registers and on the stack. A pointer is the integer that it
++  /// is there, because passes that merge equal functions take it for that too.
++  std::string getSignature(const FunctionType &Type) {
++    std::string Signature;
++    raw_string_ostream OS(Signature);
++    auto Print = [&](llvm::Type *T, ListSeparator &Separator) {
++      SmallVector<EVT, 4> Parts;
++      ComputeValueVTs(*MF->getSubtarget().getTargetLowering(), getDataLayout(),
++                      T, Parts);
++      for (EVT Part : Parts)
++        OS << Separator << Part.getEVTString();
++    };
++    ListSeparator Results(","), Arguments(",");
++    if (Type.getReturnType()->isVoidTy())
++      OS << "void";
++    Print(Type.getReturnType(), Results);
++    OS << '(';
++    for (llvm::Type *Parameter : Type.params())
++      Print(Parameter, Arguments);
++    if (Type.isVarArg())
++      OS << Arguments << "...";
++    OS << ')';
++    return Signature;
++  }
++
++  /// Describes this function to a tool that follows the machine code: its
++  /// signature, and those of the functions that it calls through a pointer,
++  /// with the address of the JMP in its indirect call thunk. Each record is an
++  /// address and a string. The section is not part of the image.
++  void emitSignatures(bool HasIndirectCall) {
++    const Function &F = MF->getFunction();
++    const auto &Code = static_cast<const MCSectionELF &>(*MF->getSection());
++    unsigned Flags = ELF::SHF_LINK_ORDER;
++    StringRef Group;
++    if (const MCSymbol *Symbol = Code.getGroup()) {
++      Group = Symbol->getName();
++      Flags |= ELF::SHF_GROUP;
++    }
++    MCSection *SavedSection = OutStreamer->getCurrentSectionOnly();
++    OutStreamer->switchSection(OutContext.getELFSection(
++        ".mcs51.calls", ELF::SHT_PROGBITS, Flags, 0, Group, /*IsComdat=*/true,
++        Code.getUniqueID(),
++        static_cast<const MCSymbolELF *>(Code.getBeginSymbol())));
++
++    auto Emit = [&](const MCExpr *Address, std::string Text) {
++      OutStreamer->emitValue(Address, 2);
++      Text.push_back('\0');
++      OutStreamer->emitBytes(Text);
++    };
++    Emit(MCSymbolRefExpr::create(getSymbol(&F), OutContext),
++         "function " + getSignature(*F.getFunctionType()));
++    if (HasIndirectCall) {
++      const MCExpr *Jump = MCBinaryExpr::createAdd(
++          MCSymbolRefExpr::create(getIndirectCallThunkSymbol(F), OutContext),
++          MCConstantExpr::create(/*size of CLR A*/ 1, OutContext), OutContext);
++      std::set<std::string> Signatures;
++      for (const Instruction &I : instructions(F)) {
++        auto *Call = dyn_cast<CallBase>(&I);
++        // An LCALL with the address of a symbol or a number shows its target.
++        if (!Call || isa<GlobalValue, InlineAsm>(Call->getCalledOperand()) ||
++            PatternMatch::match(
++                Call->getCalledOperand(),
++                PatternMatch::m_IntToPtr(PatternMatch::m_ConstantInt())))
++          continue;
++        Signatures.insert(getSignature(*Call->getFunctionType()));
++      }
++      for (const std::string &Signature : Signatures)
++        Emit(Jump, "call " + Signature);
++    }
++    OutStreamer->switchSection(SavedSection);
++  }
++
+   void emitBankThunkInstruction(unsigned Opcode,
+                                ArrayRef<int64_t> Immediates) {
+     MCInst Inst;
+diff --git a/llvm/test/CodeGen/8051/call-signatures.ll b/llvm/test/CodeGen/8051/call-signatures.ll
+new file mode 100644
+index 000000000..df4b138b5
+--- /dev/null
++++ b/llvm/test/CodeGen/8051/call-signatures.ll
+@@ -0,0 +1,44 @@
++; .mcs51.calls says what the machine code does not show: the signature of each
++; function, and that of each call through a pointer. A pointer counts as the
++; integer that it is in a register.
++; RUN: llc -mtriple=mcs51 -function-sections < %s | FileCheck %s
++; RUN: llc -mtriple=mcs51 -function-sections -filetype=obj < %s | \
++; RUN:   llvm-readelf -S -x .mcs51.calls - | FileCheck %s --check-prefix=ELF
++
++target triple = "mcs51"
++
++@pointer = global ptr null
++
++; CHECK: .section .mcs51.calls,"o",@progbits,.text.callee
++; CHECK-NEXT: .short callee
++; CHECK-NEXT: .asciz "function i16(i16,i8,f32)"
++define i16 @callee(ptr %a, i8 %b, float %c) {
++  ret i16 1
++}
++
++; Calls with one signature make one record, and those with a known target none.
++; CHECK: .Lcaller.mcs51.icall:
++; CHECK-NEXT: clr a
++; CHECK-NEXT: jmp @a+dptr
++; CHECK: .section .mcs51.calls,"o",@progbits,.text.caller
++; CHECK-NEXT: .short caller
++; CHECK-NEXT: .asciz "function void()"
++; CHECK-NEXT: .short .Lcaller.mcs51.icall+1
++; CHECK-NEXT: .asciz "call i16(i16,i8,f32)"
++; CHECK-NEXT: .short .Lcaller.mcs51.icall+1
++; CHECK-NEXT: .asciz "call i8,i32(i16,...)"
++; CHECK-NOT: .asciz
++define void @caller() {
++  %f = load volatile ptr, ptr @pointer
++  %1 = call i16 %f(ptr null, i8 1, float 1.0)
++  %2 = call i16 %f(ptr null, i8 2, float 2.0)
++  %g = load volatile ptr, ptr @pointer
++  %3 = call { i8, i32 } (ptr, ...) %g(ptr null, i8 3)
++  call i16 @callee(ptr null, i8 1, float 1.0)
++  call i64 inttoptr (i16 4660 to ptr)()
++  ret void
++}
++
++; The section is not part of the image and goes away with the function.
++; ELF: .mcs51.calls PROGBITS 00000000 {{.*}} 00 L
++; ELF: function i16

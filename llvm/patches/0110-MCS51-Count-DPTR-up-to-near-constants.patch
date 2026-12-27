@@ -1,0 +1,713 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Luke Lee <zekaizer@gmail.com>
+Date: Sun, 27 Dec 2026 03:24:10 +0900
+Subject: [PATCH] MCS51: Count DPTR up to near constants
+
+MOV DPTR,#imm16 takes three bytes and INC DPTR one. The peephole pass counted
+only to the next byte of the same variable in the same block. A new pass
+behind it follows the constant in DPTR through the function, numbers as well
+as addresses in a variable: it removes a load of what DPTR already holds and
+counts up to an address that is at most two above.
+
+The test of the branch islands reads two variables by turns now, since the
+padding of equal reads got shorter.
+
+Reference firmware, before and after: 16045 -> 15722, 12652 -> 12363 and
+15661 -> 15318 bytes. Objects of the corpus: 1187976 -> 1182905 bytes, none
+grows.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ llvm/lib/Target/MCS51/CMakeLists.txt          |   1 +
+ llvm/lib/Target/MCS51/MCS51DptrValues.cpp     | 194 ++++++++++++++++++
+ llvm/lib/Target/MCS51/MCS51TargetMachine.cpp  |  69 +------
+ llvm/lib/Target/MCS51/MCS51TargetMachine.h    |   1 +
+ .../CodeGen/8051/branch-island-sharing.ll     | 115 ++++++-----
+ llvm/test/CodeGen/8051/dptr-known-value.ll    | 113 ++++++++++
+ llvm/test/CodeGen/8051/volatile-order.ll      |  16 +-
+ 7 files changed, 377 insertions(+), 132 deletions(-)
+ create mode 100644 llvm/lib/Target/MCS51/MCS51DptrValues.cpp
+ create mode 100644 llvm/test/CodeGen/8051/dptr-known-value.ll
+
+diff --git a/llvm/lib/Target/MCS51/CMakeLists.txt b/llvm/lib/Target/MCS51/CMakeLists.txt
+index f10f18dbc..dd33fc66d 100644
+--- a/llvm/lib/Target/MCS51/CMakeLists.txt
++++ b/llvm/lib/Target/MCS51/CMakeLists.txt
+@@ -31,6 +31,7 @@ add_llvm_target(MCS51CodeGen
+   MCS51AlignLocals.cpp
+   MCS51AsmOperands.cpp
+   MCS51AsmPrinter.cpp
++  MCS51DptrValues.cpp
+   MCS51FrameLowering.cpp
+   MCS51CodeConstantEscape.cpp
+   MCS51GenericPointerLowering.cpp
+diff --git a/llvm/lib/Target/MCS51/MCS51DptrValues.cpp b/llvm/lib/Target/MCS51/MCS51DptrValues.cpp
+new file mode 100644
+index 000000000..13170e7b3
+--- /dev/null
++++ b/llvm/lib/Target/MCS51/MCS51DptrValues.cpp
+@@ -0,0 +1,194 @@
++//===- MCS51DptrValues.cpp - Count DPTR up to near addresses -------------===//
++//
++// Part of the LLVM Project, under the Apache License v2.0 with LLVM Exceptions.
++// See https://llvm.org/LICENSE.txt for license information.
++// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
++//
++//===----------------------------------------------------------------------===//
++//
++// MOV DPTR,#imm16 takes three bytes and INC DPTR one. This pass follows the
++// constant in DPTR through the function and removes the loads of the same
++// constant, and counts up to one that is at most two above.
++//
++//===----------------------------------------------------------------------===//
++
++#include "MCS51.h"
++#include "MCS51InstrInfo.h"
++#include "MCS51TargetMachine.h"
++#include "llvm/ADT/DenseMap.h"
++#include "llvm/ADT/PostOrderIterator.h"
++#include "llvm/CodeGen/MachineFunctionPass.h"
++#include "llvm/CodeGen/MachineInstrBuilder.h"
++#include "llvm/CodeGen/MachineRegisterInfo.h"
++#include "llvm/CodeGen/TargetInstrInfo.h"
++#include "llvm/CodeGen/TargetSubtargetInfo.h"
++#include "llvm/IR/GlobalValue.h"
++
++using namespace llvm;
++
++namespace {
++/// What DPTR holds: nothing known, or a number or an address in an object.
++struct DptrValue {
++  bool Known = false;
++  const GlobalValue *Global = nullptr;
++  int64_t Offset = 0;
++
++  bool operator==(const DptrValue &Other) const {
++    return Known == Other.Known &&
++           (!Known || (Global == Other.Global && Offset == Other.Offset));
++  }
++};
++
++class MCS51DptrValues final : public MachineFunctionPass {
++  const TargetInstrInfo *TII = nullptr;
++  const TargetRegisterInfo *TRI = nullptr;
++  /// The values at the ends of the blocks that were reached.
++  DenseMap<const MachineBasicBlock *, DptrValue> AtEnd;
++
++public:
++  static char ID;
++  MCS51DptrValues() : MachineFunctionPass(ID) {}
++  StringRef getPassName() const override { return "MCS-51 DPTR values"; }
++
++  MachineFunctionProperties getRequiredProperties() const override {
++    return MachineFunctionProperties().setNoVRegs();
++  }
++
++  bool runOnMachineFunction(MachineFunction &MF) override {
++    TII = MF.getSubtarget().getInstrInfo();
++    TRI = MF.getSubtarget().getRegisterInfo();
++    AtEnd.clear();
++    ReversePostOrderTraversal<MachineFunction *> Order(&MF);
++    for (bool Changed = true; Changed;) {
++      Changed = false;
++      for (const MachineBasicBlock *MBB : Order) {
++        DptrValue Value = getValueAtStart(*MBB);
++        for (const MachineInstr &MI : *MBB)
++          step(MI, Value);
++        auto [It, New] = AtEnd.try_emplace(MBB, Value);
++        Changed |= New || !(It->second == Value);
++        It->second = Value;
++      }
++    }
++    bool Changed = false;
++    for (MachineBasicBlock *MBB : Order)
++      Changed |= shortenLoads(*MBB);
++    if (Changed)
++      for (MCRegister Reg : {MCS51::DPTR, MCS51::DPL, MCS51::DPH})
++        MF.getRegInfo().clearKillFlags(Reg);
++    return Changed;
++  }
++
++private:
++  DptrValue getValueAtStart(const MachineBasicBlock &MBB) const {
++    if (MBB.isEntryBlock() || MBB.hasAddressTaken())
++      return {};
++    // A way that is not computed yet does not count: the value of a loop is
++    // assumed to be the one that it is entered with until the way back
++    // disagrees.
++    DptrValue Value;
++    bool First = true;
++    for (const MachineBasicBlock *Predecessor : MBB.predecessors()) {
++      auto It = AtEnd.find(Predecessor);
++      if (It == AtEnd.end())
++        continue;
++      if (!First && !(It->second == Value))
++        return {};
++      Value = It->second;
++      First = false;
++    }
++    return Value;
++  }
++
++  /// The constant that \p MI loads into DPTR, or null.
++  static const MachineOperand *getLoadedConstant(const MachineInstr &MI) {
++    switch (MI.getOpcode()) {
++    case MCS51::MOV_DPTR_IMM:
++    case MCS51::MOV_DPTR_XDATA_IMM:
++    case MCS51::MOV_DPTR_CODE_IMM: {
++      const MachineOperand &Constant = MI.getOperand(1);
++      return Constant.isImm() || Constant.isGlobal() ? &Constant : nullptr;
++    }
++    default:
++      return nullptr;
++    }
++  }
++
++  static DptrValue getValue(const MachineOperand &Constant) {
++    if (Constant.isImm())
++      return {true, nullptr, Constant.getImm() & 0xffff};
++    return {true, Constant.getGlobal(), Constant.getOffset()};
++  }
++
++  /// Whether \p MI writes to a direct address that is a number and not DPL or
++  /// DPH. Such instructions are described as writes of DPTR all the same.
++  static bool writesOtherByte(const MachineInstr &MI) {
++    switch (MI.getOpcode()) {
++    case MCS51::MOV_DIRECT_A:
++    case MCS51::MOV_DIRECT_RN:
++    case MCS51::MOV_DIRECT_IM:
++    case MCS51::MOV_DIRECT_IMM: {
++      const MachineOperand &Address = MI.getOperand(0);
++      return Address.isImm() && (Address.getImm() & 0xfe) != 0x82;
++    }
++    default:
++      return false;
++    }
++  }
++
++  void step(const MachineInstr &MI, DptrValue &Value) const {
++    if (const MachineOperand *Constant = getLoadedConstant(MI))
++      Value = getValue(*Constant);
++    else if (MI.getOpcode() == MCS51::INC_DPTR)
++      ++Value.Offset;
++    else if (MI.isCall() || MI.isInlineAsm() ||
++             (MI.modifiesRegister(MCS51::DPTR, TRI) && !writesOtherByte(MI)))
++      Value = {};
++  }
++
++  bool shortenLoads(MachineBasicBlock &MBB) {
++    DptrValue Value = getValueAtStart(MBB);
++    bool Changed = false, FromStart = true;
++    for (MachineInstr &MI : make_early_inc_range(MBB)) {
++      DptrValue Before = Value;
++      step(MI, Value);
++      bool Reuses = false;
++      if (getLoadedConstant(MI) && Before.Known &&
++          Before.Global == Value.Global && Value.Offset >= Before.Offset &&
++          Value.Offset <= Before.Offset + 2) {
++        for (int64_t I = Before.Offset; I != Value.Offset; ++I)
++          BuildMI(MBB, MI, MI.getDebugLoc(), TII->get(MCS51::INC_DPTR));
++        MI.eraseFromParent();
++        Reuses = Changed = true;
++      }
++      if (FromStart && Reuses)
++        addLiveIn(MBB);
++      FromStart &= !Reuses && Before == Value;
++    }
++    return Changed;
++  }
++
++  /// Makes DPTR live from where it is written to the start of \p MBB.
++  void addLiveIn(MachineBasicBlock &MBB) const {
++    SmallVector<MachineBasicBlock *, 8> Work{&MBB};
++    while (!Work.empty()) {
++      MachineBasicBlock *Block = Work.pop_back_val();
++      if (Block->isLiveIn(MCS51::DPTR))
++        continue;
++      Block->addLiveIn(MCS51::DPTR);
++      for (MachineBasicBlock *Predecessor : Block->predecessors())
++        if (none_of(*Predecessor, [&](const MachineInstr &MI) {
++              return MI.modifiesRegister(MCS51::DPTR, TRI) &&
++                     !writesOtherByte(MI);
++            }))
++          Work.push_back(Predecessor);
++    }
++  }
++};
++} // namespace
++
++char MCS51DptrValues::ID = 0;
++
++FunctionPass *llvm::createMCS51DptrValuesPass() {
++  return new MCS51DptrValues();
++}
+diff --git a/llvm/lib/Target/MCS51/MCS51TargetMachine.cpp b/llvm/lib/Target/MCS51/MCS51TargetMachine.cpp
+index e82e3bd8a..377332616 100644
+--- a/llvm/lib/Target/MCS51/MCS51TargetMachine.cpp
++++ b/llvm/lib/Target/MCS51/MCS51TargetMachine.cpp
+@@ -1270,8 +1270,6 @@ public:
+     for (MachineBasicBlock &MBB : MF) {
+       std::optional<int> R0StackOffset;
+       std::optional<int> R1StackOffset;
+-      const GlobalValue *DPTRGlobal = nullptr;
+-      int64_t DPTRGlobalOffset = 0;
+       auto I = MBB.begin();
+       while (I != MBB.end()) {
+         MachineInstr *CopySPToA = &*I;
+@@ -1573,34 +1571,6 @@ public:
+           }
+         }
+ 
+-        // Keep DPTR live across nearby accesses to consecutive bytes of the
+-        // same global. Re-loading a 16-bit XDATA address costs three bytes;
+-        // incrementing DPTR costs one and leaves A and the flags untouched.
+-        if (isMCS51DptrImmediateLoad(I->getOpcode()) &&
+-            I->getNumOperands() > 1 && I->getOperand(1).isGlobal()) {
+-          const MachineOperand &Address = I->getOperand(1);
+-          const GlobalValue *Global = Address.getGlobal();
+-          int64_t Offset = Address.getOffset();
+-          if (DPTRGlobal == Global && Offset == DPTRGlobalOffset + 1) {
+-            BuildMI(MBB, I, I->getDebugLoc(), TII->get(MCS51::INC_DPTR));
+-            I = MBB.erase(I);
+-            DPTRGlobalOffset = Offset;
+-            Changed = true;
+-            continue;
+-          }
+-          DPTRGlobal = Global;
+-          DPTRGlobalOffset = Offset;
+-          ++I;
+-          continue;
+-        }
+-        if (I->getOpcode() == MCS51::INC_DPTR && DPTRGlobal) {
+-          ++DPTRGlobalOffset;
+-          ++I;
+-          continue;
+-        }
+-        if (I->modifiesRegister(MCS51::DPTR, TRI))
+-          DPTRGlobal = nullptr;
+-
+         // After saving a masked operand, keep it in A and commute the add
+         // instead of reloading the running sum into A.
+         if (I->getOpcode() == MCS51::ANL_A_RN) {
+@@ -1851,10 +1821,9 @@ public:
+           Second->eraseFromParent();
+           Changed = true;
+           // Rescanning from the top of the block starts with no known
+-          // R0/R1 values and no tracked DPTR global.
++          // R0/R1 values.
+           R0StackOffset.reset();
+           R1StackOffset.reset();
+-          DPTRGlobal = nullptr;
+           I = MBB.begin();
+           continue;
+         }
+@@ -2084,41 +2053,6 @@ public:
+         }
+       }
+ 
+-    // Re-run the consecutive-global-address fold after removing dead DPL/DPH
+-    // writes; they otherwise hide sequential XDATA stores from the earlier
+-    // DPTR address tracking pass.
+-    for (MachineBasicBlock &MBB : MF) {
+-      const GlobalValue *KnownGlobal = nullptr;
+-      int64_t KnownOffset = 0;
+-      for (auto I = MBB.begin(); I != MBB.end();) {
+-        if (isMCS51DptrImmediateLoad(I->getOpcode()) &&
+-            I->getNumOperands() > 1 && I->getOperand(1).isGlobal()) {
+-          const MachineOperand &Address = I->getOperand(1);
+-          const GlobalValue *Global = Address.getGlobal();
+-          int64_t Offset = Address.getOffset();
+-          if (KnownGlobal == Global && Offset == KnownOffset + 1) {
+-            BuildMI(MBB, I, I->getDebugLoc(), TII->get(MCS51::INC_DPTR));
+-            I = MBB.erase(I);
+-            KnownOffset = Offset;
+-            Changed = true;
+-            continue;
+-          }
+-          KnownGlobal = Global;
+-          KnownOffset = Offset;
+-          ++I;
+-          continue;
+-        }
+-        if (I->getOpcode() == MCS51::INC_DPTR && KnownGlobal) {
+-          ++KnownOffset;
+-          ++I;
+-          continue;
+-        }
+-        if (I->modifiesRegister(MCS51::DPTR, TRI))
+-          KnownGlobal = nullptr;
+-        ++I;
+-      }
+-    }
+-
+     // The folds above free R0 from bytes that only pass through it.
+     for (MachineBasicBlock &MBB : MF)
+       for (Register Reg : {MCS51::R0, MCS51::R1})
+@@ -3049,6 +2983,7 @@ public:
+ 
+   void addPreEmitPass() override {
+     addPass(new MCS51PostRAPeephole());
++    addPass(createMCS51DptrValuesPass());
+     addPass(new MCS51ConstantByteGrouping());
+     addPass(createMCS51InterruptSavesPass());
+     addPass(&BranchRelaxationPassID);
+diff --git a/llvm/lib/Target/MCS51/MCS51TargetMachine.h b/llvm/lib/Target/MCS51/MCS51TargetMachine.h
+index 6a048aa24..832f7488b 100644
+--- a/llvm/lib/Target/MCS51/MCS51TargetMachine.h
++++ b/llvm/lib/Target/MCS51/MCS51TargetMachine.h
+@@ -69,6 +69,7 @@ private:
+ FunctionPass *createMCS51ISelDag(MCS51TargetMachine &TM, CodeGenOptLevel OL);
+ FunctionPass *createMCS51AlignLocalsPass();
+ FunctionPass *createMCS51AsmOperandsPass();
++FunctionPass *createMCS51DptrValuesPass();
+ FunctionPass *createMCS51GenericPointerLoweringPass();
+ FunctionPass *createMCS51StackAddressLoweringPass();
+ FunctionPass *createMCS51ClassicStackEscapeDiagnosticPass(bool HasAlias);
+diff --git a/llvm/test/CodeGen/8051/branch-island-sharing.ll b/llvm/test/CodeGen/8051/branch-island-sharing.ll
+index 5bbd81715..168557617 100644
+--- a/llvm/test/CodeGen/8051/branch-island-sharing.ll
++++ b/llvm/test/CodeGen/8051/branch-island-sharing.ll
+@@ -6,6 +6,7 @@ target triple = "mcs51"
+ 
+ @flags = addrspace(4) global [6 x i8] zeroinitializer
+ @padding = addrspace(4) global i8 0
++@filling = addrspace(4) global i8 0
+ 
+ define i8 @branch_islands() {
+ entry:
+@@ -39,63 +40,63 @@ check5:
+   br i1 %c5, label %failure, label %padding
+ 
+ padding:
+-  %p0 = load volatile i8, ptr addrspace(4) @padding, align 1
++  %p0 = load volatile i8, ptr addrspace(4) @filling, align 1
+   %p1 = load volatile i8, ptr addrspace(4) @padding, align 1
+-  %p2 = load volatile i8, ptr addrspace(4) @padding, align 1
++  %p2 = load volatile i8, ptr addrspace(4) @filling, align 1
+   %p3 = load volatile i8, ptr addrspace(4) @padding, align 1
+-  %p4 = load volatile i8, ptr addrspace(4) @padding, align 1
++  %p4 = load volatile i8, ptr addrspace(4) @filling, align 1
+   %p5 = load volatile i8, ptr addrspace(4) @padding, align 1
+-  %p6 = load volatile i8, ptr addrspace(4) @padding, align 1
++  %p6 = load volatile i8, ptr addrspace(4) @filling, align 1
+   %p7 = load volatile i8, ptr addrspace(4) @padding, align 1
+-  %p8 = load volatile i8, ptr addrspace(4) @padding, align 1
++  %p8 = load volatile i8, ptr addrspace(4) @filling, align 1
+   %p9 = load volatile i8, ptr addrspace(4) @padding, align 1
+-  %p10 = load volatile i8, ptr addrspace(4) @padding, align 1
++  %p10 = load volatile i8, ptr addrspace(4) @filling, align 1
+   %p11 = load volatile i8, ptr addrspace(4) @padding, align 1
+-  %p12 = load volatile i8, ptr addrspace(4) @padding, align 1
++  %p12 = load volatile i8, ptr addrspace(4) @filling, align 1
+   %p13 = load volatile i8, ptr addrspace(4) @padding, align 1
+-  %p14 = load volatile i8, ptr addrspace(4) @padding, align 1
++  %p14 = load volatile i8, ptr addrspace(4) @filling, align 1
+   %p15 = load volatile i8, ptr addrspace(4) @padding, align 1
+-  %p16 = load volatile i8, ptr addrspace(4) @padding, align 1
++  %p16 = load volatile i8, ptr addrspace(4) @filling, align 1
+   %p17 = load volatile i8, ptr addrspace(4) @padding, align 1
+-  %p18 = load volatile i8, ptr addrspace(4) @padding, align 1
++  %p18 = load volatile i8, ptr addrspace(4) @filling, align 1
+   %p19 = load volatile i8, ptr addrspace(4) @padding, align 1
+-  %p20 = load volatile i8, ptr addrspace(4) @padding, align 1
++  %p20 = load volatile i8, ptr addrspace(4) @filling, align 1
+   %p21 = load volatile i8, ptr addrspace(4) @padding, align 1
+-  %p22 = load volatile i8, ptr addrspace(4) @padding, align 1
++  %p22 = load volatile i8, ptr addrspace(4) @filling, align 1
+   %p23 = load volatile i8, ptr addrspace(4) @padding, align 1
+-  %p24 = load volatile i8, ptr addrspace(4) @padding, align 1
++  %p24 = load volatile i8, ptr addrspace(4) @filling, align 1
+   %p25 = load volatile i8, ptr addrspace(4) @padding, align 1
+-  %p26 = load volatile i8, ptr addrspace(4) @padding, align 1
++  %p26 = load volatile i8, ptr addrspace(4) @filling, align 1
+   %p27 = load volatile i8, ptr addrspace(4) @padding, align 1
+-  %p28 = load volatile i8, ptr addrspace(4) @padding, align 1
++  %p28 = load volatile i8, ptr addrspace(4) @filling, align 1
+   %p29 = load volatile i8, ptr addrspace(4) @padding, align 1
+-  %p30 = load volatile i8, ptr addrspace(4) @padding, align 1
++  %p30 = load volatile i8, ptr addrspace(4) @filling, align 1
+   %p31 = load volatile i8, ptr addrspace(4) @padding, align 1
+-  %p32 = load volatile i8, ptr addrspace(4) @padding, align 1
++  %p32 = load volatile i8, ptr addrspace(4) @filling, align 1
+   %p33 = load volatile i8, ptr addrspace(4) @padding, align 1
+-  %p34 = load volatile i8, ptr addrspace(4) @padding, align 1
++  %p34 = load volatile i8, ptr addrspace(4) @filling, align 1
+   %p35 = load volatile i8, ptr addrspace(4) @padding, align 1
+-  %p36 = load volatile i8, ptr addrspace(4) @padding, align 1
++  %p36 = load volatile i8, ptr addrspace(4) @filling, align 1
+   %p37 = load volatile i8, ptr addrspace(4) @padding, align 1
+-  %p38 = load volatile i8, ptr addrspace(4) @padding, align 1
++  %p38 = load volatile i8, ptr addrspace(4) @filling, align 1
+   %p39 = load volatile i8, ptr addrspace(4) @padding, align 1
+-  %p40 = load volatile i8, ptr addrspace(4) @padding, align 1
++  %p40 = load volatile i8, ptr addrspace(4) @filling, align 1
+   %p41 = load volatile i8, ptr addrspace(4) @padding, align 1
+-  %p42 = load volatile i8, ptr addrspace(4) @padding, align 1
++  %p42 = load volatile i8, ptr addrspace(4) @filling, align 1
+   %p43 = load volatile i8, ptr addrspace(4) @padding, align 1
+-  %p44 = load volatile i8, ptr addrspace(4) @padding, align 1
++  %p44 = load volatile i8, ptr addrspace(4) @filling, align 1
+   %p45 = load volatile i8, ptr addrspace(4) @padding, align 1
+-  %p46 = load volatile i8, ptr addrspace(4) @padding, align 1
++  %p46 = load volatile i8, ptr addrspace(4) @filling, align 1
+   %p47 = load volatile i8, ptr addrspace(4) @padding, align 1
+-  %p48 = load volatile i8, ptr addrspace(4) @padding, align 1
++  %p48 = load volatile i8, ptr addrspace(4) @filling, align 1
+   %p49 = load volatile i8, ptr addrspace(4) @padding, align 1
+-  %p50 = load volatile i8, ptr addrspace(4) @padding, align 1
++  %p50 = load volatile i8, ptr addrspace(4) @filling, align 1
+   %p51 = load volatile i8, ptr addrspace(4) @padding, align 1
+-  %p52 = load volatile i8, ptr addrspace(4) @padding, align 1
++  %p52 = load volatile i8, ptr addrspace(4) @filling, align 1
+   %p53 = load volatile i8, ptr addrspace(4) @padding, align 1
+-  %p54 = load volatile i8, ptr addrspace(4) @padding, align 1
++  %p54 = load volatile i8, ptr addrspace(4) @filling, align 1
+   %p55 = load volatile i8, ptr addrspace(4) @padding, align 1
+-  %p56 = load volatile i8, ptr addrspace(4) @padding, align 1
++  %p56 = load volatile i8, ptr addrspace(4) @filling, align 1
+   br label %success
+ 
+ success:
+@@ -129,61 +130,61 @@ check1:
+ 
+ padding:
+   %p0 = load volatile i8, ptr addrspace(4) @padding, align 1
+-  %p1 = load volatile i8, ptr addrspace(4) @padding, align 1
++  %p1 = load volatile i8, ptr addrspace(4) @filling, align 1
+   %p2 = load volatile i8, ptr addrspace(4) @padding, align 1
+-  %p3 = load volatile i8, ptr addrspace(4) @padding, align 1
++  %p3 = load volatile i8, ptr addrspace(4) @filling, align 1
+   %p4 = load volatile i8, ptr addrspace(4) @padding, align 1
+-  %p5 = load volatile i8, ptr addrspace(4) @padding, align 1
++  %p5 = load volatile i8, ptr addrspace(4) @filling, align 1
+   %p6 = load volatile i8, ptr addrspace(4) @padding, align 1
+-  %p7 = load volatile i8, ptr addrspace(4) @padding, align 1
++  %p7 = load volatile i8, ptr addrspace(4) @filling, align 1
+   %p8 = load volatile i8, ptr addrspace(4) @padding, align 1
+-  %p9 = load volatile i8, ptr addrspace(4) @padding, align 1
++  %p9 = load volatile i8, ptr addrspace(4) @filling, align 1
+   %p10 = load volatile i8, ptr addrspace(4) @padding, align 1
+-  %p11 = load volatile i8, ptr addrspace(4) @padding, align 1
++  %p11 = load volatile i8, ptr addrspace(4) @filling, align 1
+   %p12 = load volatile i8, ptr addrspace(4) @padding, align 1
+-  %p13 = load volatile i8, ptr addrspace(4) @padding, align 1
++  %p13 = load volatile i8, ptr addrspace(4) @filling, align 1
+   %p14 = load volatile i8, ptr addrspace(4) @padding, align 1
+-  %p15 = load volatile i8, ptr addrspace(4) @padding, align 1
++  %p15 = load volatile i8, ptr addrspace(4) @filling, align 1
+   %p16 = load volatile i8, ptr addrspace(4) @padding, align 1
+-  %p17 = load volatile i8, ptr addrspace(4) @padding, align 1
++  %p17 = load volatile i8, ptr addrspace(4) @filling, align 1
+   %p18 = load volatile i8, ptr addrspace(4) @padding, align 1
+-  %p19 = load volatile i8, ptr addrspace(4) @padding, align 1
++  %p19 = load volatile i8, ptr addrspace(4) @filling, align 1
+   %p20 = load volatile i8, ptr addrspace(4) @padding, align 1
+-  %p21 = load volatile i8, ptr addrspace(4) @padding, align 1
++  %p21 = load volatile i8, ptr addrspace(4) @filling, align 1
+   %p22 = load volatile i8, ptr addrspace(4) @padding, align 1
+-  %p23 = load volatile i8, ptr addrspace(4) @padding, align 1
++  %p23 = load volatile i8, ptr addrspace(4) @filling, align 1
+   %p24 = load volatile i8, ptr addrspace(4) @padding, align 1
+-  %p25 = load volatile i8, ptr addrspace(4) @padding, align 1
++  %p25 = load volatile i8, ptr addrspace(4) @filling, align 1
+   %p26 = load volatile i8, ptr addrspace(4) @padding, align 1
+-  %p27 = load volatile i8, ptr addrspace(4) @padding, align 1
++  %p27 = load volatile i8, ptr addrspace(4) @filling, align 1
+   %p28 = load volatile i8, ptr addrspace(4) @padding, align 1
+-  %p29 = load volatile i8, ptr addrspace(4) @padding, align 1
++  %p29 = load volatile i8, ptr addrspace(4) @filling, align 1
+   %p30 = load volatile i8, ptr addrspace(4) @padding, align 1
+-  %p31 = load volatile i8, ptr addrspace(4) @padding, align 1
++  %p31 = load volatile i8, ptr addrspace(4) @filling, align 1
+   %p32 = load volatile i8, ptr addrspace(4) @padding, align 1
+-  %p33 = load volatile i8, ptr addrspace(4) @padding, align 1
++  %p33 = load volatile i8, ptr addrspace(4) @filling, align 1
+   %p34 = load volatile i8, ptr addrspace(4) @padding, align 1
+-  %p35 = load volatile i8, ptr addrspace(4) @padding, align 1
++  %p35 = load volatile i8, ptr addrspace(4) @filling, align 1
+   %p36 = load volatile i8, ptr addrspace(4) @padding, align 1
+-  %p37 = load volatile i8, ptr addrspace(4) @padding, align 1
++  %p37 = load volatile i8, ptr addrspace(4) @filling, align 1
+   %p38 = load volatile i8, ptr addrspace(4) @padding, align 1
+-  %p39 = load volatile i8, ptr addrspace(4) @padding, align 1
++  %p39 = load volatile i8, ptr addrspace(4) @filling, align 1
+   %p40 = load volatile i8, ptr addrspace(4) @padding, align 1
+-  %p41 = load volatile i8, ptr addrspace(4) @padding, align 1
++  %p41 = load volatile i8, ptr addrspace(4) @filling, align 1
+   %p42 = load volatile i8, ptr addrspace(4) @padding, align 1
+-  %p43 = load volatile i8, ptr addrspace(4) @padding, align 1
++  %p43 = load volatile i8, ptr addrspace(4) @filling, align 1
+   %p44 = load volatile i8, ptr addrspace(4) @padding, align 1
+-  %p45 = load volatile i8, ptr addrspace(4) @padding, align 1
++  %p45 = load volatile i8, ptr addrspace(4) @filling, align 1
+   %p46 = load volatile i8, ptr addrspace(4) @padding, align 1
+-  %p47 = load volatile i8, ptr addrspace(4) @padding, align 1
++  %p47 = load volatile i8, ptr addrspace(4) @filling, align 1
+   %p48 = load volatile i8, ptr addrspace(4) @padding, align 1
+-  %p49 = load volatile i8, ptr addrspace(4) @padding, align 1
++  %p49 = load volatile i8, ptr addrspace(4) @filling, align 1
+   %p50 = load volatile i8, ptr addrspace(4) @padding, align 1
+-  %p51 = load volatile i8, ptr addrspace(4) @padding, align 1
++  %p51 = load volatile i8, ptr addrspace(4) @filling, align 1
+   %p52 = load volatile i8, ptr addrspace(4) @padding, align 1
+-  %p53 = load volatile i8, ptr addrspace(4) @padding, align 1
++  %p53 = load volatile i8, ptr addrspace(4) @filling, align 1
+   %p54 = load volatile i8, ptr addrspace(4) @padding, align 1
+-  %p55 = load volatile i8, ptr addrspace(4) @padding, align 1
++  %p55 = load volatile i8, ptr addrspace(4) @filling, align 1
+   %p56 = load volatile i8, ptr addrspace(4) @padding, align 1
+   br label %success
+ 
+diff --git a/llvm/test/CodeGen/8051/dptr-known-value.ll b/llvm/test/CodeGen/8051/dptr-known-value.ll
+new file mode 100644
+index 000000000..72496c2b8
+--- /dev/null
++++ b/llvm/test/CodeGen/8051/dptr-known-value.ll
+@@ -0,0 +1,113 @@
++; RUN: llc -mtriple=mcs51 -O2 -mcs51-ram=xdata -verify-machineinstrs -o - %s | FileCheck %s
++
++; INC DPTR takes one byte and MOV DPTR,#imm16 three, so an address that is at
++; most two above the one that DPTR holds is counted up to.
++
++@object = external addrspace(4) global [8 x i8]
++
++define void @neighbours() {
++; CHECK-LABEL: neighbours:
++; CHECK: mov dptr, #xdata16(1280)
++; CHECK-NEXT: movx a, @dptr
++; CHECK-NEXT: inc dptr
++; CHECK-NEXT: movx a, @dptr
++; CHECK-NEXT: inc dptr
++; CHECK-NEXT: inc dptr
++; CHECK-NEXT: movx a, @dptr
++; CHECK-NEXT: mov dptr, #xdata16(1286)
++; CHECK-NEXT: movx a, @dptr
++; CHECK-NEXT: movx a, @dptr
++; CHECK-NEXT: mov dptr, #xdata16(1285)
++; CHECK-NEXT: movx a, @dptr
++; CHECK-NEXT: ret
++  %v1 = load volatile i8, ptr addrspace(4) inttoptr (i16 1280 to ptr addrspace(4))
++  %v2 = load volatile i8, ptr addrspace(4) inttoptr (i16 1281 to ptr addrspace(4))
++  %v3 = load volatile i8, ptr addrspace(4) inttoptr (i16 1283 to ptr addrspace(4))
++  %v4 = load volatile i8, ptr addrspace(4) inttoptr (i16 1286 to ptr addrspace(4))
++  %v5 = load volatile i8, ptr addrspace(4) inttoptr (i16 1286 to ptr addrspace(4))
++  %v6 = load volatile i8, ptr addrspace(4) inttoptr (i16 1285 to ptr addrspace(4))
++  ret void
++}
++
++define void @object_bytes() {
++; CHECK-LABEL: object_bytes:
++; CHECK: mov dptr, #xdata16(object+1)
++; CHECK-NEXT: movx a, @dptr
++; CHECK-NEXT: inc dptr
++; CHECK-NEXT: inc dptr
++; CHECK-NEXT: movx a, @dptr
++; CHECK-NEXT: ret
++  %v7 = load volatile i8, ptr addrspace(4) getelementptr (i8, ptr addrspace(4) @object, i16 1)
++  %v8 = load volatile i8, ptr addrspace(4) getelementptr (i8, ptr addrspace(4) @object, i16 3)
++  ret void
++}
++
++; Both ways into the second access leave the first address in DPTR.
++define void @join(i8 %v) {
++; CHECK-LABEL: join:
++; CHECK: mov dptr, #xdata16(1280)
++; CHECK-NEXT: movx a, @dptr
++; CHECK-NEXT: anl a, #1
++; CHECK-NEXT: jz [[SKIP:.LBB[0-9_]+]]
++; CHECK: movx @dptr, a
++; CHECK: [[SKIP]]:
++; CHECK-NEXT: inc dptr
++; CHECK-NEXT: movx a, @dptr
++  %status = load volatile i8, ptr addrspace(4) inttoptr (i16 1280 to ptr addrspace(4))
++  %bit = and i8 %status, 1
++  %set = icmp ne i8 %bit, 0
++  br i1 %set, label %clear, label %skip
++clear:
++  store volatile i8 %v, ptr addrspace(4) inttoptr (i16 1280 to ptr addrspace(4))
++  br label %skip
++skip:
++  %other = load volatile i8, ptr addrspace(4) inttoptr (i16 1281 to ptr addrspace(4))
++  store volatile i8 %other, ptr addrspace(3) inttoptr (i8 48 to ptr addrspace(3))
++  ret void
++}
++
++; The loop comes back with another address than it is entered with.
++define void @loop() {
++; CHECK-LABEL: loop:
++; CHECK: mov dptr, #xdata16(1280)
++; CHECK-NEXT: movx a, @dptr
++; CHECK: [[LOOP:.LBB[0-9_]+]]:
++; CHECK: mov dptr, #xdata16(1281)
++; CHECK-NEXT: movx a, @dptr
++; CHECK: inc dptr
++; CHECK-NEXT: movx a, @dptr
++; CHECK: jnz [[LOOP]]
++  %first = load volatile i8, ptr addrspace(4) inttoptr (i16 1280 to ptr addrspace(4))
++  br label %again
++again:
++  %a = load volatile i8, ptr addrspace(4) inttoptr (i16 1281 to ptr addrspace(4))
++  %b = load volatile i8, ptr addrspace(4) inttoptr (i16 1282 to ptr addrspace(4))
++  %more = icmp ne i8 %b, 0
++  br i1 %more, label %again, label %done
++done:
++  ret void
++}
++
++declare void @other()
++
++define void @call(i8 %v) {
++; CHECK-LABEL: call:
++; CHECK: mov dptr, #xdata16(1280)
++; CHECK: lcall other
++; CHECK: mov dptr, #xdata16(1281)
++  store volatile i8 %v, ptr addrspace(4) inttoptr (i16 1280 to ptr addrspace(4))
++  call void @other()
++  store volatile i8 0, ptr addrspace(4) inttoptr (i16 1281 to ptr addrspace(4))
++  ret void
++}
++
++define void @assembly(i8 %v) {
++; CHECK-LABEL: assembly:
++; CHECK: mov dptr, #xdata16(1280)
++; CHECK: nop
++; CHECK: mov dptr, #xdata16(1281)
++  store volatile i8 %v, ptr addrspace(4) inttoptr (i16 1280 to ptr addrspace(4))
++  call void asm sideeffect "nop", "~{dptr}"()
++  store volatile i8 0, ptr addrspace(4) inttoptr (i16 1281 to ptr addrspace(4))
++  ret void
++}
+diff --git a/llvm/test/CodeGen/8051/volatile-order.ll b/llvm/test/CodeGen/8051/volatile-order.ll
+index db9580b02..29f46b8b6 100644
+--- a/llvm/test/CodeGen/8051/volatile-order.ll
++++ b/llvm/test/CodeGen/8051/volatile-order.ll
+@@ -53,21 +53,21 @@ define void @store_float(float %v) {
+ }
+ 
+ ; CHECK-LABEL: store64:
+-; CHECK: mov 48, #0
++; CHECK: mov {{48, #0|dptr, #-32768}}{{$}}
+ ; CHECK: movx @dptr, a
+-; CHECK: mov 48, #1
++; CHECK: {{mov 48, #1|inc dptr}}{{$}}
+ ; CHECK: movx @dptr, a
+-; CHECK: mov 48, #2
++; CHECK: {{mov 48, #2|inc dptr}}{{$}}
+ ; CHECK: movx @dptr, a
+-; CHECK: mov 48, #3
++; CHECK: {{mov 48, #3|inc dptr}}{{$}}
+ ; CHECK: movx @dptr, a
+-; CHECK: mov 48, #4
++; CHECK: {{mov 48, #4|inc dptr}}{{$}}
+ ; CHECK: movx @dptr, a
+-; CHECK: mov 48, #5
++; CHECK: {{mov 48, #5|inc dptr}}{{$}}
+ ; CHECK: movx @dptr, a
+-; CHECK: mov 48, #6
++; CHECK: {{mov 48, #6|inc dptr}}{{$}}
+ ; CHECK: movx @dptr, a
+-; CHECK: mov 48, #7
++; CHECK: {{mov 48, #7|inc dptr}}{{$}}
+ ; CHECK: movx @dptr, a
+ ; CHECK-NOT: movx
+ ; CHECK: ret

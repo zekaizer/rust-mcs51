@@ -1,0 +1,84 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Luke Lee <zekaizer@gmail.com>
+Date: Sun, 27 Dec 2026 06:46:21 +0900
+Subject: [PATCH] MCS51: Leave an address where it is if a constant is in
+ between
+
+The computation of an address that moves behind another use of DPTR takes
+everything between its halves along. A copy to a virtual register stopped it, a
+MOV_A_IMM that defines one did not, and could end up behind its use. The
+allocator aborts then, or a later pass loads the constant again in time.
+
+Seen in machine code only: no function changes in 2425 modules of the corpus,
+of the generators, of gcc-torture and c-testsuite, and in the reference
+firmware.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ llvm/lib/Target/MCS51/MCS51AddressFolding.cpp |  4 +-
+ .../address-computation-with-constant.mir     | 41 +++++++++++++++++++
+ 2 files changed, 44 insertions(+), 1 deletion(-)
+ create mode 100644 llvm/test/CodeGen/8051/address-computation-with-constant.mir
+
+diff --git a/llvm/lib/Target/MCS51/MCS51AddressFolding.cpp b/llvm/lib/Target/MCS51/MCS51AddressFolding.cpp
+index 55ec813a6..3092f3ca8 100644
+--- a/llvm/lib/Target/MCS51/MCS51AddressFolding.cpp
++++ b/llvm/lib/Target/MCS51/MCS51AddressFolding.cpp
+@@ -780,7 +780,9 @@ private:
+         return false;
+       if (is_contained(Bytes, &*First))
+         ++Seen;
+-      else if (First->isCopy() && First->getOperand(0).getReg().isVirtual())
++      else if (any_of(First->all_defs(), [](const MachineOperand &MO) {
++                 return MO.getReg().isVirtual();
++               }))
+         return false;
+       for (const MachineOperand &MO : First->all_defs())
+         if (MO.getReg().isPhysical()) {
+diff --git a/llvm/test/CodeGen/8051/address-computation-with-constant.mir b/llvm/test/CodeGen/8051/address-computation-with-constant.mir
+new file mode 100644
+index 000000000..a773ee109
+--- /dev/null
++++ b/llvm/test/CodeGen/8051/address-computation-with-constant.mir
+@@ -0,0 +1,41 @@
++# RUN: llc -mtriple=mcs51 -O2 -mcs51-ram=xdata -verify-machineinstrs \
++# RUN:   -start-after=finalize-isel -o - %s | FileCheck %s
++
++# The computation of an address moves behind the store to 1280, which needs
++# DPTR. The constant between its halves has a use in front of that and must not
++# move with them.
++
++# CHECK-LABEL: constant_between_halves:
++# CHECK: mov {{r[0-7]|a}}, #7
++# CHECK: mov @r0, a
++# CHECK: movx @dptr, a
++# CHECK: movx @dptr, a
++---
++name: constant_between_halves
++tracksRegLiveness: true
++isSSA: true
++body: |
++  bb.0:
++    liveins: $ip0, $r7
++    %0:mcs51gpr8 = COPY $r7
++    %1:mcs51gpr16 = COPY $ip0
++    MOV_A_RN %0, implicit-def $a
++    ADD_A_IM %1.sub_lo, implicit-def $a, implicit-def $c, implicit $a
++    %2:mcs51imag8 = COPY $a
++    %3:mcs51areg = MOV_A_IMM 7
++    MOV_A_RN %0, implicit-def $a
++    XRL_A_IM %1.sub_hi, implicit-def $a, implicit $a
++    %4:mcs51imag8 = COPY $a
++    %5:mcs51gpr16 = REG_SEQUENCE %2, %subreg.sub_lo, %4, %subreg.sub_hi
++    %6:mcs51gpr8 = COPY %3
++    $r0 = MOV_RN_IMM 64
++    MOV_A_RN %6, implicit-def $a
++    MOV_R0_IND_A implicit $a, implicit $r0
++    $dptr = MOV_DPTR_XDATA_IMM 1280
++    $a = MOV_A_IMM 5
++    MOVX_DPTRA implicit $a, implicit $dptr
++    $dptr = COPY %5
++    MOV_A_RN %6, implicit-def $a
++    MOVX_DPTRA implicit $a, implicit $dptr
++    RET
++...

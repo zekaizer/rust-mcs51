@@ -1,0 +1,395 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Luke Lee <zekaizer@gmail.com>
+Date: Sun, 27 Dec 2026 01:56:27 +0900
+Subject: [PATCH] MCS51: Compile C library functions in LTO for each memory
+
+LTO leaves a function with the name of one in the C library external, since
+a code generator may call it. The memory model makes copies for other
+memories only of functions whose callers it knows, so a strlen in bitcode
+could not take a constant in CODE from one caller and a pointer into RAM
+from another.
+
+The program gets an internal copy, which the memory model treats like any
+other function. The external one is for code outside the module, whose
+pointers mean the RAM of the option; the linker drops it if there is no
+such code. Without function sections it could not, so there is no copy then.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ lld/test/ELF/lto/mcs51-runtime-strings.ll     |  85 ++++++++++++++
+ .../Target/MCS51/MCS51LibraryFunctions.cpp    |  84 +++++++++++++-
+ llvm/lib/Target/MCS51/MCS51TargetMachine.cpp  |   2 +-
+ llvm/lib/Target/MCS51/MCS51TargetMachine.h    |   2 +-
+ .../8051/memory-model-library-strings.ll      | 109 ++++++++++++++++++
+ 5 files changed, 276 insertions(+), 6 deletions(-)
+ create mode 100644 lld/test/ELF/lto/mcs51-runtime-strings.ll
+ create mode 100644 llvm/test/CodeGen/8051/memory-model-library-strings.ll
+
+diff --git a/lld/test/ELF/lto/mcs51-runtime-strings.ll b/lld/test/ELF/lto/mcs51-runtime-strings.ll
+new file mode 100644
+index 000000000..05b14eddb
+--- /dev/null
++++ b/lld/test/ELF/lto/mcs51-runtime-strings.ll
+@@ -0,0 +1,85 @@
++; The runtime library has the string functions as bitcode, because they follow
++; plain pointers: LTO compiles them for the memories that the program passes.
++; memcpy, for which the code generator adds calls, stays machine code.
++; RUN: rm -rf %t && split-file %s %t && cd %t
++; RUN: llvm-as main.ll -o main.bc
++; RUN: llvm-as strings.ll -o strings.bc
++; RUN: llvm-mc -triple=mcs51 -filetype=obj memory.s -o memory.o
++; RUN: llvm-ar rcs runtime.a memory.o strings.bc
++
++; RUN: ld.lld -m elf32-mcs51 --gc-sections -T link.ld -mllvm -mcs51-ram=xdata main.bc runtime.a -o xdata
++; RUN: llvm-objdump -d xdata | FileCheck %s --check-prefixes=CHECK,XDATA --implicit-check-not='<strlen>:' --implicit-check-not='<strcpy' --implicit-check-not='lcall 0{{$}}'
++; RUN: ld.lld -m elf32-mcs51 --gc-sections -T link.ld -mllvm -mcs51-ram=idata main.bc runtime.a -o idata
++; RUN: llvm-objdump -d idata | FileCheck %s --check-prefixes=CHECK,IDATA --implicit-check-not='<strlen>:' --implicit-check-not='<strcpy' --implicit-check-not='lcall 0{{$}}'
++
++; CHECK-DAG: <strlen.program>:
++; CHECK-DAG: <strlen.program.{{[0-9]+}}>:
++; CHECK-DAG: movc a, @a+dptr
++; XDATA-DAG: movx a, @dptr
++; XDATA-DAG: <memcpy>:
++; IDATA-DAG: mov a, @r{{[01]}}
++; IDATA-DAG: <__mcs51_copy_2_2_8>:
++
++#--- link.ld
++SECTIONS {
++  .text 0x100 : { *(.text .text.* .mcs51.code.*) }
++  .iram 0x30 (NOLOAD) : { *(.mcs51.data2.*) }
++  .xdata 0x2000 (NOLOAD) : { *(.bss .bss.* .mcs51.xdata.*) }
++}
++#--- main.ll
++target datalayout = "e-p:16:8-p1:8:8-p2:8:8-p3:8:8-p4:16:8-p5:16:8-p6:8:8-p7:8:8-p8:32:8-A2-i1:8-i8:8-i16:8-i32:8-i64:8-f32:8-f64:8-n8:16"
++target triple = "mcs51"
++@text = internal constant [7 x i8] c"ab\00def\00"
++@line = internal global [40 x i8] zeroinitializer
++@copy = internal global [40 x i8] zeroinitializer
++declare i16 @strlen(ptr)
++declare void @llvm.memcpy.p0.p0.i16(ptr, ptr, i16, i1)
++@n = internal addrspace(4) global i16 0
++define void @_start() {
++  %i = load volatile i16, ptr addrspace(4) @n
++  %p = getelementptr i8, ptr @text, i16 %i
++  %a = call i16 @strlen(ptr %p)
++  store volatile i16 %a, ptr addrspace(4) @n
++  store volatile i8 1, ptr @line
++  %b = call i16 @strlen(ptr @line)
++  store volatile i16 %b, ptr addrspace(4) @n
++  call void @duplicate()
++  ret void
++}
++define internal void @duplicate() noinline {
++  call void @llvm.memcpy.p0.p0.i16(ptr @copy, ptr @line, i16 40, i1 false)
++  %c = load volatile i8, ptr @copy
++  ret void
++}
++#--- strings.ll
++target datalayout = "e-p:16:8-p1:8:8-p2:8:8-p3:8:8-p4:16:8-p5:16:8-p6:8:8-p7:8:8-p8:32:8-A2-i1:8-i8:8-i16:8-i32:8-i64:8-f32:8-f64:8-n8:16"
++target triple = "mcs51"
++define i16 @strlen(ptr %s) noinline "no-builtins" {
++  br label %loop
++loop:
++  %p = phi ptr [ %s, %0 ], [ %p1, %loop ]
++  %v = load i8, ptr %p
++  %p1 = getelementptr i8, ptr %p, i16 1
++  %c = icmp eq i8 %v, 0
++  br i1 %c, label %end, label %loop
++end:
++  %last = ptrtoint ptr %p to i16
++  %first = ptrtoint ptr %s to i16
++  %n = sub i16 %last, %first
++  ret i16 %n
++}
++define ptr @strcpy(ptr %to, ptr %from) noinline "no-builtins" {
++  %v = load i8, ptr %from
++  store i8 %v, ptr %to
++  ret ptr %to
++}
++#--- memory.s
++.section .text.memcpy,"ax",@progbits
++.globl memcpy
++memcpy:
++  ret
++.section .text.save,"ax",@progbits
++.globl __mcs51_save_r6, __mcs51_return_r6
++__mcs51_save_r6:
++__mcs51_return_r6:
++  ret
+diff --git a/llvm/lib/Target/MCS51/MCS51LibraryFunctions.cpp b/llvm/lib/Target/MCS51/MCS51LibraryFunctions.cpp
+index 9620673f0..afae7aa19 100644
+--- a/llvm/lib/Target/MCS51/MCS51LibraryFunctions.cpp
++++ b/llvm/lib/Target/MCS51/MCS51LibraryFunctions.cpp
+@@ -15,6 +15,12 @@
+ // makes the direct call. The memory model gives this function its memories, as
+ // it does for all others.
+ //
++// The string functions are part of LTO as bitcode. LTO leaves them external for
++// calls that a code generator may add, and the memory model copies a function for
++// another memory only if it knows all callers. So the program gets a copy of its
++// own. The external function is for code outside the module, whose pointers mean
++// the RAM of the option, and the linker drops it if there is no such code.
++//
+ //===----------------------------------------------------------------------===//
+ 
+ #include "MCS51.h"
+@@ -22,11 +28,15 @@
+ #include "MCS51TargetMachine.h"
+ #include "llvm/ADT/STLExtras.h"
+ #include "llvm/ADT/SmallVector.h"
++#include "llvm/Analysis/TargetLibraryInfo.h"
++#include "llvm/Analysis/ValueTracking.h"
+ #include "llvm/IR/IRBuilder.h"
++#include "llvm/IR/InstIterator.h"
+ #include "llvm/IR/InstrTypes.h"
+ #include "llvm/IR/Module.h"
+ #include "llvm/Pass.h"
+ #include "llvm/Target/TargetMachine.h"
++#include "llvm/Transforms/Utils/Cloning.h"
+ 
+ using namespace llvm;
+ 
+@@ -35,25 +45,91 @@ static bool isMemoryFunction(const Function &F) {
+                       F.getName());
+ }
+ 
++static bool isPlainPointer(const Value *V) {
++  return V->getType()->isPointerTy() &&
++         V->getType()->getPointerAddressSpace() == MCS51::Default;
++}
++
+ namespace {
+ class MCS51LibraryFunctions final : public ModulePass {
+ public:
+   static char ID;
+-  MCS51LibraryFunctions() : ModulePass(ID) {}
++  explicit MCS51LibraryFunctions(bool FunctionSections)
++      : ModulePass(ID), FunctionSections(FunctionSections) {}
+ 
+   StringRef getPassName() const override {
+     return "MCS-51 functions of the C library";
+   }
+ 
++  void getAnalysisUsage(AnalysisUsage &AU) const override {
++    AU.addRequired<TargetLibraryInfoWrapperPass>();
++  }
++
+   bool runOnModule(Module &M) override {
+     bool Changed = false;
++    SmallVector<GlobalValue *, 4> Kept;
++    collectUsedGlobalVariables(M, Kept, /*CompilerUsed=*/false);
++    collectUsedGlobalVariables(M, Kept, /*CompilerUsed=*/true);
++    SmallVector<Function *, 8> Defined;
+     for (Function &F : M)
+       if (isMemoryFunction(F))
+         Changed |= F.isDeclaration() && replaceAddress(F);
+-    return Changed;
++      else if (FunctionSections && !is_contained(Kept, &F) &&
++               isLibraryFunction(F))
++        Defined.push_back(&F);
++    copyForProgram(Defined);
++    for (Function *F : Defined)
++      useRAM(*F);
++    return Changed || !Defined.empty();
+   }
+ 
+ private:
++  // Whether the linker can drop a function that has a copy.
++  bool FunctionSections;
++
++  // A weak definition counts: any that replaces it does the same.
++  bool isLibraryFunction(const Function &F) {
++    LibFunc Known;
++    return !F.isDeclaration() && !F.hasLocalLinkage() &&
++           getAnalysis<TargetLibraryInfoWrapperPass>().getTLI(F).getLibFunc(
++               F, Known) &&
++           any_of(F.args(),
++                  [](const Argument &A) { return A.getType()->isPointerTy(); });
++  }
++
++  static void copyForProgram(ArrayRef<Function *> Defined) {
++    SmallVector<std::pair<Function *, Function *>, 8> Copies;
++    for (Function *F : Defined) {
++      if (F->use_empty())
++        continue;
++      ValueToValueMapTy Map;
++      Function *Copy = CloneFunction(F, Map);
++      Copy->setName(F->getName() + ".program");
++      Copy->setLinkage(GlobalValue::InternalLinkage);
++      Copies.push_back({F, Copy});
++    }
++    for (auto [F, Copy] : Copies)
++      F->replaceUsesWithIf(Copy, [&](const Use &U) {
++        auto *I = dyn_cast<Instruction>(U.getUser());
++        return !I || !is_contained(Defined, I->getFunction());
++      });
++  }
++
++  // Says at each access through an argument which memory it is, so that nothing
++  // the program does can change it.
++  static void useRAM(Function &F) {
++    auto *RAM = PointerType::get(F.getContext(), MCS51::getPlainMemory());
++    for (Instruction &I : instructions(F)) {
++      if (!isa<LoadInst, StoreInst>(I))
++        continue;
++      Use &Pointer = I.getOperandUse(isa<StoreInst>(I) ? 1 : 0);
++      SmallVector<const Value *, 4> Objects;
++      getUnderlyingObjects(Pointer, Objects, /*LI=*/nullptr, /*MaxLookup=*/0);
++      if (isPlainPointer(Pointer) && all_of(Objects, IsaPred<Argument>))
++        Pointer = IRBuilder<>(&I).CreateAddrSpaceCast(Pointer, RAM);
++    }
++  }
++
+   static bool replaceAddress(Function &F) {
+     auto IsAddress = [&](const Use &U) {
+       auto *Call = dyn_cast<CallBase>(U.getUser());
+@@ -90,6 +166,6 @@ private:
+ 
+ char MCS51LibraryFunctions::ID = 0;
+ 
+-ModulePass *llvm::createMCS51LibraryFunctionsPass() {
+-  return new MCS51LibraryFunctions();
++ModulePass *llvm::createMCS51LibraryFunctionsPass(bool FunctionSections) {
++  return new MCS51LibraryFunctions(FunctionSections);
+ }
+diff --git a/llvm/lib/Target/MCS51/MCS51TargetMachine.cpp b/llvm/lib/Target/MCS51/MCS51TargetMachine.cpp
+index c2a681fea..c007bbb49 100644
+--- a/llvm/lib/Target/MCS51/MCS51TargetMachine.cpp
++++ b/llvm/lib/Target/MCS51/MCS51TargetMachine.cpp
+@@ -2477,7 +2477,7 @@ public:
+       // Its loads and stores get their memory like all others.
+       addPass(createScalarizeMaskedMemIntrinLegacyPass());
+       addPass(createSROAPass());
+-      addPass(createMCS51LibraryFunctionsPass());
++      addPass(createMCS51LibraryFunctionsPass(TM->getFunctionSections()));
+       addPass(createMCS51MemoryModelPass());
+     } else {
+       addPass(createMCS51CodeConstantEscapePass());
+diff --git a/llvm/lib/Target/MCS51/MCS51TargetMachine.h b/llvm/lib/Target/MCS51/MCS51TargetMachine.h
+index 4e9865879..9a257c078 100644
+--- a/llvm/lib/Target/MCS51/MCS51TargetMachine.h
++++ b/llvm/lib/Target/MCS51/MCS51TargetMachine.h
+@@ -83,7 +83,7 @@ ModulePass *createMCS51OverlayPass();
+ ModulePass *createMCS51CodeConstantEscapePass();
+ ModulePass *createMCS51ContextsPass();
+ FunctionPass *createMCS51InterruptSavesPass();
+-ModulePass *createMCS51LibraryFunctionsPass();
++ModulePass *createMCS51LibraryFunctionsPass(bool FunctionSections);
+ ModulePass *createMCS51MemoryModelPass();
+ ModulePass *createMCS51SdccCallsPass();
+ void initializeMCS51AsmPrinterPass(PassRegistry &PR);
+diff --git a/llvm/test/CodeGen/8051/memory-model-library-strings.ll b/llvm/test/CodeGen/8051/memory-model-library-strings.ll
+new file mode 100644
+index 000000000..12721a689
+--- /dev/null
++++ b/llvm/test/CodeGen/8051/memory-model-library-strings.ll
+@@ -0,0 +1,109 @@
++; RUN: llc -mtriple=mcs51 -mcs51-ram=xdata -function-sections < %s | FileCheck %s --check-prefixes=CHECK,XDATA
++; RUN: llc -mtriple=mcs51 -mcs51-ram=idata -function-sections < %s | FileCheck %s --check-prefixes=CHECK,IDATA
++; RUN: not llc -mtriple=mcs51 -mcs51-ram=xdata -o /dev/null %s 2>&1 | FileCheck %s --check-prefix=WHOLE
++; RUN: not llc -mtriple=mcs51 -mcs51-ram=idata -o /dev/null %s 2>&1 | FileCheck %s --check-prefix=WHOLE
++
++; LTO leaves the functions of the C library external, because a code generator
++; could call them. That one is for the RAM of the option. The calls of the
++; program go to copies for the memories that they pass.
++
++@text = internal constant [7 x i8] c"abcdef\00"
++@line = internal global [7 x i8] zeroinitializer
++
++; CHECK-LABEL: strlen:
++; XDATA: movx a, @dptr
++; IDATA: mov a, @r{{[01]}}
++; CHECK: ret
++; CHECK: [[COPY:strlen.program.[0-9]+]]:
++; CHECK: movc a, @a+dptr
++; CHECK: ret
++; CHECK-LABEL: strlen.program:
++; XDATA: movx a, @dptr
++; IDATA: mov a, @r{{[01]}}
++; CHECK: ret
++define weak i16 @strlen(ptr %s) "no-builtins" {
++  br label %loop
++loop:
++  %p = phi ptr [ %s, %0 ], [ %p1, %loop ]
++  %v = load i8, ptr %p
++  %p1 = getelementptr i8, ptr %p, i16 1
++  %c = icmp eq i8 %v, 0
++  br i1 %c, label %end, label %loop
++end:
++  %last = ptrtoint ptr %p to i16
++  %first = ptrtoint ptr %s to i16
++  %n = sub i16 %last, %first
++  ret i16 %n
++}
++
++; CHECK-LABEL: lengths:
++; CHECK: lcall [[COPY]]
++; CHECK: lcall strlen.program{{$}}
++; CHECK: ret
++define i16 @lengths(i16 %i) {
++  %p = getelementptr i8, ptr @text, i16 %i
++  %q = getelementptr i8, ptr @line, i16 %i
++  %a = call i16 @strlen(ptr %p)
++  %b = call i16 @strlen(ptr %q)
++  %r = add i16 %a, %b
++  %slot = alloca i8
++  call void asm sideeffect "", "r"(ptr %slot)
++  %low = trunc i16 %a to i8
++  store volatile i8 %low, ptr addrspace(4) inttoptr (i16 31744 to ptr addrspace(4))
++  ret i16 %r
++}
++
++; Without a section of its own the function would stay in the image beside its
++; copies.
++; The external functions keep to the RAM of the option, although it looks as if
++; code outside had addresses in both memories: the memory model takes the length
++; of the text for its address.
++; CHECK-LABEL: strcat:
++; CHECK: lcall strlen{{$}}
++; XDATA: movx @dptr, a
++; IDATA: mov @r{{[01]}}, a
++; CHECK: ret
++define ptr @strcat(ptr %to, ptr %from) "no-builtins" {
++  %n = call i16 @strlen(ptr %to)
++  %end = getelementptr i8, ptr %to, i16 %n
++  br label %loop
++loop:
++  %p = phi ptr [ %from, %0 ], [ %p1, %loop ]
++  %q = phi ptr [ %end, %0 ], [ %q1, %loop ]
++  %v = load i8, ptr %p
++  store i8 %v, ptr %q
++  %p1 = getelementptr i8, ptr %p, i16 1
++  %q1 = getelementptr i8, ptr %q, i16 1
++  %c = icmp eq i8 %v, 0
++  br i1 %c, label %done, label %loop
++done:
++  ret ptr %to
++}
++
++; CHECK-LABEL: strcat.program:
++; CHECK: lcall strlen.program{{$}}
++; CHECK: movc a, @a+dptr
++; XDATA: movx @dptr, a
++; IDATA: mov @r{{[01]}}, a
++; CHECK: ret
++
++define void @append() {
++  call ptr @strcat(ptr @line, ptr @text)
++  ret void
++}
++
++; One that the program does not call gets no copy.
++; CHECK-LABEL: strcmp:
++; XDATA: movx a, @dptr
++; IDATA: mov a, @r{{[01]}}
++; CHECK: ret
++; CHECK-NOT: strcmp.program
++define i16 @strcmp(ptr %a, ptr %b) "no-builtins" {
++  %x = load i8, ptr %a
++  %y = load i8, ptr %b
++  %d = sub i8 %x, %y
++  %r = sext i8 %d to i16
++  ret i16 %r
++}
++
++; WHOLE: error: in 'strlen': a plain pointer can mean constant 'text' {{.*}} in CODE

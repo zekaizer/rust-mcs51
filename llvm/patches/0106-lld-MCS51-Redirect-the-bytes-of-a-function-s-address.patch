@@ -1,0 +1,140 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Luke Lee <zekaizer@gmail.com>
+Date: Sun, 27 Dec 2026 00:37:11 +0900
+Subject: [PATCH] [lld][MCS51] Redirect the bytes of a function's address to
+ its trampoline
+
+The address of a function in a bank is that of its trampoline, as the caller can
+be in another bank. That held for MOV DPTR,#f and for data, but not for #lo8(f)
+and #hi8(f), with which the compiler loads such an address into registers now.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ lld/ELF/Arch/MCS51.cpp                        |  4 +-
+ lld/test/ELF/mcs51-banked-function-address.s  | 47 +++++++++++++++++++
+ .../CodeGen/8051/function-address-bytes.ll    | 32 +++++++++++++
+ .../CodeGen/8051/imaginary-registers-icall.ll |  3 +-
+ 4 files changed, 83 insertions(+), 3 deletions(-)
+ create mode 100644 lld/test/ELF/mcs51-banked-function-address.s
+ create mode 100644 llvm/test/CodeGen/8051/function-address-bytes.ll
+
+diff --git a/lld/ELF/Arch/MCS51.cpp b/lld/ELF/Arch/MCS51.cpp
+index 2d5ae9b76..88f228294 100644
+--- a/lld/ELF/Arch/MCS51.cpp
++++ b/lld/ELF/Arch/MCS51.cpp
+@@ -794,7 +794,9 @@ void MCS51::relocateAlloc(InputSection &sec, uint8_t *buf) const {
+                         (sec.flags & SHF_EXECINSTR) && rel.offset > 0 &&
+                         sec.content()[rel.offset - 1] == 0x12;
+       bool isFunctionAddress =
+-          (rel.type == R_8051_16 || rel.type == R_8051_DPTR16) && !isLongCall;
++          (rel.type == R_8051_16 || rel.type == R_8051_DPTR16 ||
++           rel.type == R_8051_LO8 || rel.type == R_8051_HI8) &&
++          !isLongCall;
+       bool needsThunk =
+           targetBank && (targetBank != callerBank || isFunctionAddress);
+       if (needsThunk && !isBankThunk && !isAutoBankThunk) {
+diff --git a/lld/test/ELF/mcs51-banked-function-address.s b/lld/test/ELF/mcs51-banked-function-address.s
+new file mode 100644
+index 000000000..17d81ab82
+--- /dev/null
++++ b/lld/test/ELF/mcs51-banked-function-address.s
+@@ -0,0 +1,47 @@
++# RUN: llvm-mc -triple=mcs51 -filetype=obj %s -o %t.o
++# RUN: ld.lld -m elf32-mcs51 -T %S/../../../llvm/lib/Target/MCS51/cc2530.ld \
++# RUN:   -o %t.elf %t.o
++# RUN: llvm-objdump -d %t.elf | FileCheck %s
++
++# The address of a function in a bank is that of its trampoline, also in the
++# same bank and byte by byte: the caller can be in another one.
++.section .vectors,"ax"
++.globl reset
++reset:
++  lcall __mcs51_bankcall_taker
++  ret
++
++.section .bank1.text,"ax"
++.globl taker
++.type taker,@function
++taker:
++  mov dptr, #callee
++  mov 48, #lo8(callee)
++  mov 49, #hi8(callee)
++  ret
++.globl callee
++.type callee,@function
++callee:
++  ret
++
++.section .text.bankthunks.0,"ax"
++.globl __mcs51_bankcall_taker
++__mcs51_bankcall_taker:
++  push 159
++  mov 159, #1
++  lcall taker
++  pop 159
++  ret
++.globl __mcs51_bankcall_callee
++__mcs51_bankcall_callee:
++  push 159
++  mov 159, #1
++  lcall callee
++  pop 159
++  ret
++
++# CHECK:      0000[[#%.2x,HI:]][[#%.2x,LO:]] <__mcs51_bankcall_callee>:
++# CHECK:      <taker>:
++# CHECK-NEXT:   90 [[#HI]] [[#LO]] mov dptr,
++# CHECK-NEXT:   75 30 [[#LO]] mov 48,
++# CHECK-NEXT:   75 31 [[#HI]] mov 49,
+diff --git a/llvm/test/CodeGen/8051/function-address-bytes.ll b/llvm/test/CodeGen/8051/function-address-bytes.ll
+new file mode 100644
+index 000000000..465f8c9f3
+--- /dev/null
++++ b/llvm/test/CodeGen/8051/function-address-bytes.ll
+@@ -0,0 +1,32 @@
++; RUN: llc -mtriple=mcs51 -O2 -mcs51-ram=xdata -verify-machineinstrs -o - %s | FileCheck %s
++; RUN: llc -mtriple=mcs51 -O2 -mcs51-ram=xdata -mcs51-registers=8 -verify-machineinstrs -o - %s | FileCheck %s --check-prefix=FEW
++
++; The address of a function is loaded into a pair byte by byte, as that of a
++; variable is. The allocator can load it again between the load of DPTR and the
++; access, where the way through DPTR would lose the address of the access.
++
++declare void @callback()
++declare void @use(i16)
++
++; CHECK-LABEL: result:
++; CHECK:         mov 48, #lo8(callback)
++; CHECK-NEXT:    mov 49, #hi8(callback)
++; CHECK-NEXT:    ret
++define ptr @result() {
++  ret ptr @callback
++}
++
++; FEW-LABEL: twice:
++; FEW:         lcall use
++; FEW:         mov 131, {{[0-9]+}}
++; FEW-NOT:     dptr, #
++; FEW:         movx @dptr, a
++; FEW-NEXT:    inc dptr
++; FEW-NOT:     dptr, #
++; FEW:         movx @dptr, a
++define void @twice(ptr %p, ptr %q) {
++  store volatile ptr @callback, ptr %p
++  call void @use(i16 1)
++  store volatile ptr @callback, ptr %q
++  ret void
++}
+diff --git a/llvm/test/CodeGen/8051/imaginary-registers-icall.ll b/llvm/test/CodeGen/8051/imaginary-registers-icall.ll
+index 8c315b9b1..d8a4cc0c2 100644
+--- a/llvm/test/CodeGen/8051/imaginary-registers-icall.ll
++++ b/llvm/test/CodeGen/8051/imaginary-registers-icall.ll
+@@ -3,8 +3,7 @@
+ ; RUN: llc -mtriple=mcs51 < %s | FileCheck %s --check-prefix=MORE
+ 
+ ; With eight imaginary registers, four words as arguments leave none for the
+-; address of an indirect call. DPTR cannot hold it meanwhile: the address of a
+-; function goes through DPTR, too.
++; address of an indirect call. It waits on the stack.
+ 
+ declare i16 @seven()
+ 

@@ -1,0 +1,423 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Luke Lee <zekaizer@gmail.com>
+Date: Sat, 26 Dec 2026 15:21:41 +0900
+Subject: [PATCH] MCS51: Check overlaps in each memory
+
+CODE, XDATA, internal RAM and the bits all start at address 0, so every link
+needed --no-check-sections, which hid real overlaps too. Compare virtual
+addresses only within one memory. Load addresses are still compared across all
+sections, because the whole image is in CODE.
+
+A section belongs to the memory that its instructions access, which the names
+that the compiler gives tell; one without such a name is in the memory of its
+region. Putting a section in the wrong memory is an error too: a script that
+forgot .mcs51.data2.bss had it placed behind .bss in XDATA, and the program
+accessed whatever was in internal RAM at that address.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ lld/ELF/Arch/MCS51.cpp                        |  85 +++++++++++
+ lld/ELF/Target.h                              |   6 +
+ lld/ELF/Writer.cpp                            |  12 +-
+ lld/test/ELF/mcs51-address-space-overlap.s    |   2 +-
+ lld/test/ELF/mcs51-auto-bank-fill.s           |   2 +-
+ lld/test/ELF/mcs51-auto-bank-local-thunk.s    |   2 +-
+ lld/test/ELF/mcs51-auto-bank.s                |   2 +-
+ lld/test/ELF/mcs51-banked-short-call.s        |   2 +-
+ .../ELF/mcs51-external-bank-thunk-common.s    |   2 +-
+ lld/test/ELF/mcs51-memories.s                 | 134 ++++++++++++++++++
+ lld/test/ELF/mcs51-same-bank-thunk-bypass.s   |   2 +-
+ 11 files changed, 241 insertions(+), 10 deletions(-)
+ create mode 100644 lld/test/ELF/mcs51-memories.s
+
+diff --git a/lld/ELF/Arch/MCS51.cpp b/lld/ELF/Arch/MCS51.cpp
+index 35b441ff6..26d58b129 100644
+--- a/lld/ELF/Arch/MCS51.cpp
++++ b/lld/ELF/Arch/MCS51.cpp
+@@ -8,6 +8,7 @@
+ 
+ #include "InputFiles.h"
+ #include "InputSection.h"
++#include "LinkerScript.h"
+ #include "OutputSections.h"
+ #include "SymbolTable.h"
+ #include "Symbols.h"
+@@ -82,6 +83,33 @@ static MCS51AddressSpace getMCS51AccessSpace(RelType type) {
+   }
+ }
+ 
++// The memory that the instructions for an input section access, or "" when
++// neither its name nor its flags tell.
++static StringRef getMCS51Memory(const InputSectionBase &sec) {
++  StringRef name = sec.name;
++  if (name.starts_with(".mcs51.code.") || name == ".mcs51.code")
++    return "CODE";
++  if (name.starts_with(".mcs51.xdata") || name.starts_with(".mcs51.pdata"))
++    return "XDATA";
++  if (name.starts_with(".mcs51.data1") || name.starts_with(".mcs51.data2"))
++    return "internal RAM";
++  if (name.starts_with(".mcs51.bit"))
++    return "BIT";
++  if ((sec.flags & SHF_EXECINSTR) || !(sec.flags & SHF_WRITE))
++    return "CODE";
++  return "";
++}
++
++// The first input section of an output section that tells its memory.
++static const InputSection *getMCS51MemoryWitness(const OutputSection &osec) {
++  for (SectionCommand *cmd : osec.commands)
++    if (auto *isd = dyn_cast<InputSectionDescription>(cmd))
++      for (const InputSection *sec : isd->sections)
++        if (!getMCS51Memory(*sec).empty())
++          return sec;
++  return nullptr;
++}
++
+ // A call or function pointer to a declaration is emitted against a weak
+ // external bank-call trampoline because the callee's bank is unknown at
+ // compile time. If the callee was placed in common flash, return it so the
+@@ -149,6 +177,8 @@ public:
+   RelExpr getRelExpr(RelType type, const Symbol &s,
+                      const uint8_t *loc) const override;
+   void finalizeRelocScan() override;
++  StringRef getMemory(const OutputSection &osec) const override;
++  void checkMemories() const override;
+   bool relaxOnce(int pass) const override;
+   void finalizeRelax(int passes) const override;
+   void relocate(uint8_t *loc, const Relocation &rel,
+@@ -255,6 +285,61 @@ void MCS51::finalizeRelocScan() {
+                   "before the call";
+ }
+ 
++StringRef MCS51::getMemory(const OutputSection &osec) const {
++  static constexpr StringRef banks[] = {
++      "CODE",        "CODE bank 1", "CODE bank 2", "CODE bank 3",
++      "CODE bank 4", "CODE bank 5", "CODE bank 6", "CODE bank 7"};
++  if (!(osec.flags & SHF_ALLOC))
++    return "";
++  if (unsigned bank = getMCS51CodeBank(&osec))
++    return banks[bank];
++  if (const InputSection *sec = getMCS51MemoryWitness(osec))
++    return getMCS51Memory(*sec);
++  // Sections of one memory region are in the same memory.
++  if (osec.memRegion)
++    for (const OutputSection *other : ctx.outputSections)
++      if (other->memRegion == osec.memRegion)
++        if (const InputSection *sec = getMCS51MemoryWitness(*other))
++          return getMCS51Memory(*sec);
++  // As in getMCS51AddressSpace.
++  return osec.flags & SHF_WRITE ? "XDATA" : "CODE";
++}
++
++// The compiler chose the instructions for a variable by its memory. A script
++// that puts the variable elsewhere, or forgets it so that it lands behind an
++// unrelated section, makes them access something else.
++void MCS51::checkMemories() const {
++  DenseMap<const MemoryRegion *, const OutputSection *> regions;
++  for (const OutputSection *osec : ctx.outputSections) {
++    if (!(osec->flags & SHF_ALLOC) || !osec->size)
++      continue;
++    StringRef memory = getMemory(*osec);
++    bool mixed = false;
++    for (SectionCommand *cmd : osec->commands)
++      if (auto *isd = dyn_cast<InputSectionDescription>(cmd))
++        for (const InputSection *sec : isd->sections) {
++          StringRef want = getMCS51Memory(*sec);
++          if (mixed || !sec->getSize() || want.empty() ||
++              memory.starts_with(want))
++            continue;
++          Err(ctx) << sec << " is for " << want << ", but its output section "
++                   << osec->name << " is in " << memory;
++          mixed = true;
++        }
++    if (!osec->memRegion)
++      continue;
++    const OutputSection *first =
++        regions.try_emplace(osec->memRegion, osec).first->second;
++    // Banks of CODE share the region that is their window.
++    StringRef held = getMemory(*first);
++    if (held.substr(0, 4) != memory.substr(0, 4))
++      Err(ctx) << "section " << osec->name << " is in " << memory
++               << ", but memory region " << osec->memRegion->name
++               << ", where it was placed, holds " << first->name << " in "
++               << held;
++  }
++}
++
+ bool MCS51::relaxOnce(int Pass) const {
+   if (!ctx.arg.relax)
+     return false;
+diff --git a/lld/ELF/Target.h b/lld/ELF/Target.h
+index 07993a016..e3144fad2 100644
+--- a/lld/ELF/Target.h
++++ b/lld/ELF/Target.h
+@@ -105,6 +105,12 @@ public:
+   // (e.g. symbol table modifications).
+   virtual void finalizeRelocScan() {}
+ 
++  // The memory that an output section is in, for a target whose memories have
++  // addresses of their own. Sections overlap only within one memory.
++  virtual StringRef getMemory(const OutputSection &) const { return ""; }
++  // Called for an executable with final addresses, unless --no-check-sections.
++  virtual void checkMemories() const {}
++
+   virtual void relocate(uint8_t *loc, const Relocation &rel,
+                         uint64_t val) const = 0;
+   void relocateNoSym(uint8_t *loc, RelType type, uint64_t val) const {
+diff --git a/lld/ELF/Writer.cpp b/lld/ELF/Writer.cpp
+index 5e366c51b..2a0401ff4 100644
+--- a/lld/ELF/Writer.cpp
++++ b/lld/ELF/Writer.cpp
+@@ -25,6 +25,7 @@
+ #include "lld/Common/CommonLinkerContext.h"
+ #include "lld/Common/Filesystem.h"
+ #include "lld/Common/Strings.h"
++#include "llvm/ADT/MapVector.h"
+ #include "llvm/ADT/STLExtras.h"
+ #include "llvm/ADT/SmallPtrSet.h"
+ #include "llvm/ADT/StringMap.h"
+@@ -2733,11 +2734,16 @@ template <class ELFT> void Writer<ELFT>::checkSections() {
+   // Furthermore, we also need to skip SHF_TLS sections since these will be
+   // mapped to other addresses at runtime and can therefore have overlapping
+   // ranges in the file.
+-  std::vector<SectionOffset> vmas;
++  ctx.target->checkMemories();
++  MapVector<StringRef, std::vector<SectionOffset>> vmas;
+   for (OutputSection *sec : ctx.outputSections)
+     if (sec->size > 0 && (sec->flags & SHF_ALLOC) && !(sec->flags & SHF_TLS))
+-      vmas.push_back({sec, sec->addr});
+-  checkOverlap(ctx, "virtual address", vmas, true);
++      vmas[ctx.target->getMemory(*sec)].push_back({sec, sec->addr});
++  for (auto &[memory, sections] : vmas)
++    checkOverlap(ctx,
++                 memory.empty() ? "virtual address"
++                                : (memory + " address").str(),
++                 sections, true);
+ 
+   // Finally, check that the load addresses don't overlap. This will
+   // usually be the same as the virtual addresses but can be different
+diff --git a/lld/test/ELF/mcs51-address-space-overlap.s b/lld/test/ELF/mcs51-address-space-overlap.s
+index 42a902eba..be6b16542 100644
+--- a/lld/test/ELF/mcs51-address-space-overlap.s
++++ b/lld/test/ELF/mcs51-address-space-overlap.s
+@@ -1,6 +1,6 @@
+ # RUN: llvm-mc -triple=mcs51 -filetype=obj %s -o %t.o
+ # RUN: ld.lld -m elf32-mcs51 -T %S/mcs51-address-space-overlap.ld \
+-# RUN:   --no-check-sections %t.o -o %t
++# RUN:   %t.o -o %t
+ # RUN: llvm-readobj --sections --symbols %t | FileCheck %s --check-prefix=OVERLAP
+ 
+         .section .text.reset,"ax",@progbits
+diff --git a/lld/test/ELF/mcs51-auto-bank-fill.s b/lld/test/ELF/mcs51-auto-bank-fill.s
+index 219b6d77b..202217303 100644
+--- a/lld/test/ELF/mcs51-auto-bank-fill.s
++++ b/lld/test/ELF/mcs51-auto-bank-fill.s
+@@ -1,6 +1,6 @@
+ # RUN: llvm-mc -triple=mcs51 -filetype=obj %s -o %t.o
+ # RUN: ld.lld -m elf32-mcs51 -T %S/../../../llvm/lib/Target/MCS51/cc2530.ld \
+-# RUN:   --no-check-sections -o %t.elf %t.o
++# RUN:   -o %t.elf %t.o
+ # RUN: llvm-readobj --sections %t.elf | FileCheck %s
+ 
+ # A bank is filled before the next one is used: the 0x5000 and one 0x2000
+diff --git a/lld/test/ELF/mcs51-auto-bank-local-thunk.s b/lld/test/ELF/mcs51-auto-bank-local-thunk.s
+index c02fe7a19..226b23057 100644
+--- a/lld/test/ELF/mcs51-auto-bank-local-thunk.s
++++ b/lld/test/ELF/mcs51-auto-bank-local-thunk.s
+@@ -1,7 +1,7 @@
+ # RUN: llvm-mc -triple=mcs51 -filetype=obj %s -o %t.o
+ # RUN: llvm-readobj -r %t.o | FileCheck %s --check-prefix=REL
+ # RUN: ld.lld -m elf32-mcs51 -T %S/../../../llvm/lib/Target/MCS51/cc2530.ld \
+-# RUN:   --no-check-sections -o %t.elf %t.o
++# RUN:   -o %t.elf %t.o
+ # RUN: llvm-readobj --sections %t.elf | FileCheck %s --check-prefix=MAP
+ # RUN: llvm-objdump -d %t.elf | FileCheck %s
+ 
+diff --git a/lld/test/ELF/mcs51-auto-bank.s b/lld/test/ELF/mcs51-auto-bank.s
+index a174e90a3..32d2a0ab2 100644
+--- a/lld/test/ELF/mcs51-auto-bank.s
++++ b/lld/test/ELF/mcs51-auto-bank.s
+@@ -1,6 +1,6 @@
+ # RUN: llvm-mc -triple=mcs51 -filetype=obj %s -o %t.o
+ # RUN: ld.lld -m elf32-mcs51 -T %S/../../../llvm/lib/Target/MCS51/cc2530.ld \
+-# RUN:   --no-check-sections -o %t.elf %t.o
++# RUN:   -o %t.elf %t.o
+ # RUN: llvm-readobj --sections --symbols %t.elf | FileCheck %s
+ 
+ .section .vectors,"ax"
+diff --git a/lld/test/ELF/mcs51-banked-short-call.s b/lld/test/ELF/mcs51-banked-short-call.s
+index 94f9a474e..103a54025 100644
+--- a/lld/test/ELF/mcs51-banked-short-call.s
++++ b/lld/test/ELF/mcs51-banked-short-call.s
+@@ -1,6 +1,6 @@
+ # RUN: llvm-mc -triple=mcs51 -filetype=obj %s -o %t.o
+ # RUN: not ld.lld -m elf32-mcs51 -T %S/../../../llvm/lib/Target/MCS51/cc2530.ld \
+-# RUN:   --no-check-sections -o %t.elf %t.o 2>&1 | FileCheck %s
++# RUN:   -o %t.elf %t.o 2>&1 | FileCheck %s
+ 
+ .section .text.main,"ax"
+ .globl entry
+diff --git a/lld/test/ELF/mcs51-external-bank-thunk-common.s b/lld/test/ELF/mcs51-external-bank-thunk-common.s
+index 2e98ed0e2..cfc01aa23 100644
+--- a/lld/test/ELF/mcs51-external-bank-thunk-common.s
++++ b/lld/test/ELF/mcs51-external-bank-thunk-common.s
+@@ -1,6 +1,6 @@
+ # RUN: llvm-mc -triple=mcs51 -filetype=obj %s -o %t.o
+ # RUN: ld.lld -m elf32-mcs51 -T %S/../../../llvm/lib/Target/MCS51/cc2530.ld \
+-# RUN:   --no-check-sections -o %t.elf %t.o
++# RUN:   -o %t.elf %t.o
+ # RUN: llvm-objdump -d %t.elf | FileCheck %s
+ 
+ # A caller that only sees a declaration emits a weak external trampoline in
+diff --git a/lld/test/ELF/mcs51-memories.s b/lld/test/ELF/mcs51-memories.s
+new file mode 100644
+index 000000000..a5bbe2b23
+--- /dev/null
++++ b/lld/test/ELF/mcs51-memories.s
+@@ -0,0 +1,134 @@
++# CODE, XDATA, internal RAM and the bits have addresses of their own. Sections
++# in two of them may have the same addresses, sections in one of them may not.
++# RUN: rm -rf %t && split-file %s %t && cd %t
++# RUN: llvm-mc -triple=mcs51 -filetype=obj a.s -o a.o
++# RUN: ld.lld -m elf32-mcs51 -T ok.ld a.o -o ok
++# RUN: llvm-readelf -S ok | FileCheck %s --check-prefix=OK
++# OK: .text  PROGBITS 00000000
++# OK: .data  PROGBITS 00000000
++# OK: .iram  NOBITS   00000000
++# OK: .bits  NOBITS   00000000
++
++# RUN: ld.lld -m elf32-mcs51 -T ok.ld a.o -o ok --print-memory-usage | FileCheck %s --check-prefix=USAGE
++# USAGE:      CODE:          6 B
++# USAGE-NEXT: XRAM:          2 B
++# USAGE-NEXT: IRAM:          8 B
++# USAGE-NEXT: BITS:          1 B
++
++# RUN: not ld.lld -m elf32-mcs51 -T code.ld a.o -o out 2>&1 | FileCheck %s --check-prefix=TWICE --implicit-check-not=error:
++# TWICE: error: section .text CODE address range overlaps with .tables
++# TWICE-NEXT: >>> .text range is [0x0, 0x3]
++# TWICE-NEXT: >>> .tables range is [0x2, 0x3]
++# TWICE: error: section .text load address range overlaps with .tables
++
++# RUN: not ld.lld -m elf32-mcs51 -T xdata.ld a.o -o out 2>&1 | FileCheck %s --check-prefix=XDATA --implicit-check-not=error:
++# XDATA: error: section .data XDATA address range overlaps with .bss
++
++# RUN: not ld.lld -m elf32-mcs51 -T iram.ld a.o -o out 2>&1 | FileCheck %s --check-prefix=STACK --implicit-check-not=error:
++# STACK: error: section .iram internal RAM address range overlaps with .stack
++
++## Initial values are part of the image, which is in CODE.
++# RUN: not ld.lld -m elf32-mcs51 -T load.ld a.o -o out 2>&1 | FileCheck %s --check-prefix=LOAD --implicit-check-not=error:
++# LOAD: error: section .text load address range overlaps with .data
++
++## A section in the wrong memory: the instructions for it read another one.
++# RUN: not ld.lld -m elf32-mcs51 -T mixed.ld a.o -o out 2>&1 | FileCheck %s --check-prefix=MIXED --implicit-check-not=error:
++# MIXED: error: a.o:(.mcs51.data2.bss) is for internal RAM, but its output section .bss is in XDATA
++# RUN: not ld.lld -m elf32-mcs51 -T orphan.ld a.o -o out 2>&1 | FileCheck %s --check-prefix=ORPHAN --implicit-check-not=error:
++# ORPHAN: error: section .mcs51.data2.bss is in internal RAM, but memory region XRAM, where it was placed, holds .data in XDATA
++
++#--- a.s
++.text
++.globl _start
++_start:
++  ret
++  nop
++  nop
++  nop
++.section .mcs51.code.rodata,"a",@progbits
++.byte 1, 2
++.section .mcs51.xdata.init,"aw",@progbits
++.globl counter
++.type counter, @object
++counter:
++  .byte 3, 4
++.size counter, 2
++.section .bss,"aw",@nobits
++  .zero 3
++.section .mcs51.data2.bss,"aw",@nobits
++.globl fast
++.type fast, @object
++fast:
++  .zero 8
++.size fast, 8
++.section .mcs51.bit.bss,"aw",@nobits
++.globl flag
++.type flag, @object
++flag:
++  .zero 1
++.size flag, 1
++.section .stack,"aw",@nobits
++  .zero 4
++
++#--- regions
++MEMORY {
++  CODE (rx) : ORIGIN = 0, LENGTH = 0x1000
++  XRAM (rw) : ORIGIN = 0, LENGTH = 0x1000
++  IRAM (rw) : ORIGIN = 0, LENGTH = 0x100
++  BITS (rw) : ORIGIN = 0, LENGTH = 0x80
++}
++#--- ok.ld
++INCLUDE regions
++SECTIONS {
++  .text : { *(.text) } > CODE
++  .data : { __mcs51_data_start = .; *(.mcs51.xdata.init) __mcs51_data_end = .; } > XRAM AT> CODE
++  .iram (NOLOAD) : { *(.mcs51.data2.bss) } > IRAM
++  .bits (NOLOAD) : { *(.mcs51.bit.bss) } > BITS
++  /DISCARD/ : { *(.bss .stack .mcs51.code.rodata) }
++}
++__mcs51_data_load = LOADADDR(.data);
++#--- code.ld
++SECTIONS {
++  .text 0 : { *(.text) }
++  .tables 2 : { *(.mcs51.code.rodata) }
++  /DISCARD/ : { *(.bss .stack .mcs51.data2.bss .mcs51.xdata.init .mcs51.bit.bss) }
++}
++#--- xdata.ld
++SECTIONS {
++  .text 0 : { *(.text) }
++  .data 0 : AT(0x100) { __mcs51_data_start = .; *(.mcs51.xdata.init) __mcs51_data_end = .; }
++  .bss 1 : { *(.bss) }
++  /DISCARD/ : { *(.stack .mcs51.data2.bss .mcs51.code.rodata .mcs51.bit.bss) }
++}
++__mcs51_data_load = LOADADDR(.data);
++#--- iram.ld
++INCLUDE regions
++SECTIONS {
++  .text : { *(.text) } > CODE
++  .iram (NOLOAD) : { *(.mcs51.data2.bss) } > IRAM
++  .stack 4 (NOLOAD) : { *(.stack) } > IRAM
++  /DISCARD/ : { *(.bss .mcs51.xdata.init .mcs51.code.rodata .mcs51.bit.bss) }
++}
++#--- load.ld
++SECTIONS {
++  .text 0 : { *(.text) }
++  .data 0 : { __mcs51_data_start = .; *(.mcs51.xdata.init) __mcs51_data_end = .; }
++  /DISCARD/ : { *(.bss .stack .mcs51.data2.bss .mcs51.code.rodata .mcs51.bit.bss) }
++}
++__mcs51_data_load = LOADADDR(.data);
++#--- mixed.ld
++INCLUDE regions
++SECTIONS {
++  .text : { *(.text) } > CODE
++  .bss : { __mcs51_data_start = .; *(.mcs51.xdata.init) __mcs51_data_end = .; *(.bss .mcs51.data2.bss) } > XRAM AT> CODE
++  /DISCARD/ : { *(.stack .mcs51.code.rodata .mcs51.bit.bss) }
++}
++__mcs51_data_load = LOADADDR(.bss);
++#--- orphan.ld
++INCLUDE regions
++SECTIONS {
++  .text : { *(.text) } > CODE
++  .data : { __mcs51_data_start = .; *(.mcs51.xdata.init) __mcs51_data_end = .; } > XRAM AT> CODE
++  /DISCARD/ : { *(.bss .stack .mcs51.code.rodata .mcs51.bit.bss) }
++}
++__mcs51_data_load = LOADADDR(.data);
+diff --git a/lld/test/ELF/mcs51-same-bank-thunk-bypass.s b/lld/test/ELF/mcs51-same-bank-thunk-bypass.s
+index 1be40cee9..889b4d44e 100644
+--- a/lld/test/ELF/mcs51-same-bank-thunk-bypass.s
++++ b/lld/test/ELF/mcs51-same-bank-thunk-bypass.s
+@@ -1,6 +1,6 @@
+ # RUN: llvm-mc -triple=mcs51 -filetype=obj %s -o %t.o
+ # RUN: ld.lld -m elf32-mcs51 -T %S/../../../llvm/lib/Target/MCS51/cc2530.ld \
+-# RUN:   --no-check-sections -o %t.elf %t.o
++# RUN:   -o %t.elf %t.o
+ # RUN: llvm-objdump -d %t.elf | FileCheck %s
+ 
+ # A call or tail jump through a ".direct." trampoline from the callee's own

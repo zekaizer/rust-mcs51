@@ -1,0 +1,11 @@
+[package]
+name = "mcs51-whenever"
+version = "0.0.0"
+edition = "2024"
+publish = false
+
+[dependencies]
+mcs51-emu = { path = "../../../mcs51-emu" }
+
+# For the computer, unlike the programs beside it.
+[workspace]

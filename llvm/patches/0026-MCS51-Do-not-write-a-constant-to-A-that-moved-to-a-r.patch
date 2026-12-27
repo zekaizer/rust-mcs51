@@ -1,0 +1,73 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Luke Lee <zekaizer@gmail.com>
+Date: Sat, 26 Dec 2026 15:39:38 +0900
+Subject: [PATCH] MCS51: Do not write a constant to A that moved to a register
+
+When a constant in A was only copied to a register, the register got the
+constant and the instruction stayed with A as its result. CSE before it had
+already dropped a reload of A, so a signed compare after a store of the same
+value tested the constant: (i8)x > -1 was always false.
+
+Drop the instruction. ctest: 26185 -> 26174 bytes of code.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ llvm/lib/Target/MCS51/MCS51TargetMachine.cpp |  8 ++++---
+ llvm/test/CodeGen/8051/constant-keeps-a.ll   | 22 ++++++++++++++++++++
+ 2 files changed, 27 insertions(+), 3 deletions(-)
+ create mode 100644 llvm/test/CodeGen/8051/constant-keeps-a.ll
+
+diff --git a/llvm/lib/Target/MCS51/MCS51TargetMachine.cpp b/llvm/lib/Target/MCS51/MCS51TargetMachine.cpp
+index 58f49030e..f2c11fbde 100644
+--- a/llvm/lib/Target/MCS51/MCS51TargetMachine.cpp
++++ b/llvm/lib/Target/MCS51/MCS51TargetMachine.cpp
+@@ -916,9 +916,6 @@ public:
+                 TII->get(MCS51::MOV_RN_IMM), SnapshotReg)
+             .addImm(Def->getOperand(1).getImm());
+         Snapshot->eraseFromParent();
+-        for (MachineOperand &MO : Def->operands())
+-          if (MO.isReg() && MO.isDef() && MO.getReg() == AccValue)
+-            MO.setReg(MCS51::A);
+       } else {
+         MachineBasicBlock::iterator InsertPt =
+             Def->isPHI() ? MBB.getFirstNonPHI()
+@@ -929,6 +926,11 @@ public:
+       for (unsigned I = 1; I < Copies.size(); ++I)
+         Copies[I]->getOperand(1).setReg(SnapshotReg);
+       MRI.clearKillFlags(SnapshotReg);
++      // The constant is not in A any more, which can hold a live value here.
++      if (Def->getOpcode() == MCS51::MOV_A_IMM) {
++        MRI.markUsesInDebugValueAsUndef(AccValue);
++        Def->eraseFromParent();
++      }
+       Changed = true;
+     }
+     return Changed;
+diff --git a/llvm/test/CodeGen/8051/constant-keeps-a.ll b/llvm/test/CodeGen/8051/constant-keeps-a.ll
+new file mode 100644
+index 000000000..b32df9943
+--- /dev/null
++++ b/llvm/test/CodeGen/8051/constant-keeps-a.ll
+@@ -0,0 +1,22 @@
++; RUN: llc -mtriple=mcs51 -O2 -verify-machineinstrs < %s | FileCheck %s
++
++; The compare takes its value from A, where the store left it. The constant of
++; the compare must not be written to A in between.
++
++; CHECK-LABEL: store_and_test:
++; CHECK: mov a, r7
++; CHECK-NEXT: mov -103, a
++; CHECK-NOT: mov a, #-1
++; CHECK: xrl a, #128
++; CHECK: ret
++define void @store_and_test(i8 %x) {
++  store volatile i8 %x, ptr addrspace(7) inttoptr (i8 u0x99 to ptr addrspace(7))
++  %c = icmp sgt i8 %x, -1
++  br i1 %c, label %positive, label %negative
++positive:
++  store volatile i8 1, ptr addrspace(7) inttoptr (i8 u0x8C to ptr addrspace(7))
++  ret void
++negative:
++  store volatile i8 2, ptr addrspace(7) inttoptr (i8 u0x8C to ptr addrspace(7))
++  ret void
++}

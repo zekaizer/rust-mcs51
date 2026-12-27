@@ -1,0 +1,123 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Luke Lee <zekaizer@gmail.com>
+Date: Sat, 26 Dec 2026 15:39:36 +0900
+Subject: [PATCH] MCS51: Do not merge volatile accesses to a port into one
+ update
+
+A volatile read, a change and a volatile write of a special function register
+became CPL bit or INC direct. These read the latch of a port and not its pins,
+so the result differs from what the program asked for.
+
+Keep them for internal RAM, where both reads give the same value.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ llvm/lib/Target/MCS51/MCS51ISelDAGToDAG.cpp   |  5 +++
+ llvm/lib/Target/MCS51/MCS51TargetMachine.cpp  |  8 +++-
+ llvm/test/CodeGen/8051/bit-toggle.c           | 10 ++---
+ .../test/CodeGen/8051/volatile-port-update.ll | 40 +++++++++++++++++++
+ 4 files changed, 57 insertions(+), 6 deletions(-)
+ create mode 100644 llvm/test/CodeGen/8051/volatile-port-update.ll
+
+diff --git a/llvm/lib/Target/MCS51/MCS51ISelDAGToDAG.cpp b/llvm/lib/Target/MCS51/MCS51ISelDAGToDAG.cpp
+index c61dd9547..c7a7f7242 100644
+--- a/llvm/lib/Target/MCS51/MCS51ISelDAGToDAG.cpp
++++ b/llvm/lib/Target/MCS51/MCS51ISelDAGToDAG.cpp
+@@ -716,6 +716,11 @@ bool MCS51DAGToDAGISel::selectXDataMemory(SDNode *N) {
+         Addr = CurDAG->getTargetConstant(C->getZExtValue(), DL, MVT::i8);
+       else if (Addr.getOpcode() != ISD::TargetGlobalAddress)
+         Addr = SDValue();
++      // CPL reads the latch of a port, not its pins, so it cannot stand for a
++      // volatile read of a bit outside internal RAM.
++      auto *Constant = dyn_cast_or_null<ConstantSDNode>(Addr.getNode());
++      if (LD->isVolatile() && Constant && (Constant->getZExtValue() & 0x80))
++        Addr = SDValue();
+ 
+       if (Addr) {
+         SDValue Ops[] = {Addr, LD->getChain()};
+diff --git a/llvm/lib/Target/MCS51/MCS51TargetMachine.cpp b/llvm/lib/Target/MCS51/MCS51TargetMachine.cpp
+index 90515d2bd..1bf416a18 100644
+--- a/llvm/lib/Target/MCS51/MCS51TargetMachine.cpp
++++ b/llvm/lib/Target/MCS51/MCS51TargetMachine.cpp
+@@ -2025,7 +2025,13 @@ public:
+           default:
+             break;
+           }
+-          if (!ReplacementOpcode)
++          // INC reads the latch of a port, not its pins, so it cannot stand for
++          // a volatile read of a special function register.
++          if (!ReplacementOpcode ||
++              (ReplacementOpcode == MCS51::INC_DIRECT &&
++               Load->getOperand(1).isImm() &&
++               (Load->getOperand(1).getImm() & 0x80) &&
++               Load->hasOrderedMemoryRef()))
+             continue;
+ 
+           bool AccumulatorDead = true;
+diff --git a/llvm/test/CodeGen/8051/bit-toggle.c b/llvm/test/CodeGen/8051/bit-toggle.c
+index 583a1f453..1d48c083e 100644
+--- a/llvm/test/CodeGen/8051/bit-toggle.c
++++ b/llvm/test/CodeGen/8051/bit-toggle.c
+@@ -6,11 +6,11 @@
+ __attribute__((noinline)) void toggle_not(void) { P30 = !P30; }
+ __attribute__((noinline)) void toggle_xor(void) { P30 ^= 1; }
+ 
+-// Both compound XOR and logical not of a bit-addressed value are a CPL bit.
++// CPL reads the latch of the port, but a volatile read is a read of the pin.
+ // CHECK-LABEL: toggle_not:
+-// CHECK: cpl -80
+-// CHECK-NOT: mov c, -80
++// CHECK: mov c, -80
++// CHECK: mov -80, c
+ 
+ // CHECK-LABEL: toggle_xor:
+-// CHECK: cpl -80
+-// CHECK-NOT: mov c, -80
++// CHECK: mov c, -80
++// CHECK: mov -80, c
+diff --git a/llvm/test/CodeGen/8051/volatile-port-update.ll b/llvm/test/CodeGen/8051/volatile-port-update.ll
+new file mode 100644
+index 000000000..6ffa585fc
+--- /dev/null
++++ b/llvm/test/CodeGen/8051/volatile-port-update.ll
+@@ -0,0 +1,40 @@
++; RUN: llc -mtriple=mcs51 -O2 -verify-machineinstrs < %s | FileCheck %s
++
++; CPL and INC read the latch of a port, a plain read its pins. A volatile read
++; followed by a volatile write must stay two accesses.
++
++; CHECK-LABEL: port_bit:
++; CHECK: mov c, -80
++; CHECK: mov -80, c
++; CHECK: ret
++define void @port_bit() {
++  %v = load volatile i8, ptr addrspace(6) inttoptr (i8 u0xB0 to ptr addrspace(6)), !range !0
++  %n = xor i8 %v, 1
++  store volatile i8 %n, ptr addrspace(6) inttoptr (i8 u0xB0 to ptr addrspace(6))
++  ret void
++}
++
++; CHECK-LABEL: port_byte:
++; CHECK: mov a, -112
++; CHECK: inc a
++; CHECK: mov -112, a
++; CHECK: ret
++define void @port_byte() {
++  %v = load volatile i8, ptr addrspace(7) inttoptr (i8 u0x90 to ptr addrspace(7))
++  %n = add i8 %v, 1
++  store volatile i8 %n, ptr addrspace(7) inttoptr (i8 u0x90 to ptr addrspace(7))
++  ret void
++}
++
++; Internal RAM has no pins.
++; CHECK-LABEL: ram_byte:
++; CHECK: inc 48
++; CHECK: ret
++define void @ram_byte() {
++  %v = load volatile i8, ptr addrspace(1) inttoptr (i8 48 to ptr addrspace(1))
++  %n = add i8 %v, 1
++  store volatile i8 %n, ptr addrspace(1) inttoptr (i8 48 to ptr addrspace(1))
++  ret void
++}
++
++!0 = !{i8 0, i8 2}

@@ -1,0 +1,399 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Luke Lee <zekaizer@gmail.com>
+Date: Sun, 27 Dec 2026 05:50:31 +0900
+Subject: [PATCH] MCS51: Let C call each of several functions with the same
+ code
+
+rustc keeps one body and makes the other names aliases. C passes arguments in
+variables of the name that it calls, which an alias did not have: the link
+failed with "undefined symbol: _g_PARM_2". The alias also counted as a pointer
+to the function. It becomes a function of its own now that calls the shared
+body, so two contexts that call one name each use different variables.
+
+An address and a pointer of 16 bits are the same type for rustc, but a pointer
+has a byte for the memory in C. An alias with the other type, and a call with
+it, took that byte from what B happened to have, without a message.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ lld/ELF/MCS51Sdcc.cpp                     |  22 +++--
+ lld/test/ELF/lto/mcs51-sdcc-parameters.ll |  32 +++++++
+ llvm/lib/Target/MCS51/MCS51SdccCalls.cpp  |  75 +++++++++++++++-
+ llvm/lib/Target/MCS51/README.md           |   5 ++
+ llvm/test/CodeGen/8051/sdcc-aliases.ll    | 101 ++++++++++++++++++++++
+ 5 files changed, 226 insertions(+), 9 deletions(-)
+ create mode 100644 llvm/test/CodeGen/8051/sdcc-aliases.ll
+
+diff --git a/lld/ELF/MCS51Sdcc.cpp b/lld/ELF/MCS51Sdcc.cpp
+index 01e79da69..03eb07d08 100644
+--- a/lld/ELF/MCS51Sdcc.cpp
++++ b/lld/ELF/MCS51Sdcc.cpp
+@@ -45,18 +45,28 @@ public:
+       if (f.getCallingConv() != CallingConv::X86_StdCall ||
+           f.hasLocalLinkage() || !f.arg_size())
+         continue;
+-      if (StringRef place = getPlace(f); !place.empty()) {
++      if (StringRef place = getPlace(f, f.arg_size()); !place.empty()) {
+         f.addFnAttr("mcs51-sdcc-parameters", place);
+         changed = true;
+       }
+     }
++    for (GlobalAlias &a : m.aliases()) {
++      auto *f = dyn_cast_if_present<Function>(a.getAliaseeObject());
++      if (!f || f->getCallingConv() != CallingConv::X86_StdCall ||
++          a.hasLocalLinkage() || !f->arg_size())
++        continue;
++      if (StringRef place = getPlace(a, f->arg_size()); !place.empty()) {
++        f->addFnAttr(("mcs51-sdcc-parameters:" + a.getName()).str(), place);
++        changed = true;
++      }
++    }
+     return changed;
+   }
+ 
+ private:
+   // Symbols of the variables for the arguments of `f`, from object files. The
+   // caller defines them when the function is not in one.
+-  Symbol *findParameter(const Function &f, unsigned n) const {
++  Symbol *findParameter(const GlobalValue &f, unsigned n) const {
+     StringRef name = GlobalValue::dropLLVMManglingEscape(f.getName());
+     Symbol *sym =
+         ctx.symtab->find((name + "_PARM_" + Twine(n)).str());
+@@ -65,7 +75,7 @@ private:
+ 
+   // The memory where C expects variables that it does not define. Empty if no
+   // object file depends on a memory model.
+-  StringRef getPlaceInModel(const Function &f) const {
++  StringRef getPlaceInModel(const GlobalValue &f) const {
+     for (const ELFFileBase *file : ctx.objectFiles) {
+       const auto *obj = cast<ObjFile<object::ELF32LE>>(file);
+       switch (obj->getObj().getHeader().e_flags & ELF::EF_MCS51_SDCC_MODEL) {
+@@ -86,13 +96,13 @@ private:
+   }
+ 
+   // Empty if it does not matter, or the default of the code generator holds.
+-  StringRef getPlace(const Function &f) const {
++  StringRef getPlace(const GlobalValue &f, unsigned numArgs) const {
+     if (Symbol *first = findParameter(f, 1))
+       Err(ctx) << "the first argument of " << f.getName()
+                << " is a structure or a __bit in C: " << first->getName()
+                << " holds it";
+     StringRef place = "stack";
+-    for (unsigned n = 2; n <= f.arg_size(); ++n) {
++    for (unsigned n = 2; n <= numArgs; ++n) {
+       Symbol *sym = findParameter(f, n);
+       if (!sym)
+         continue;
+@@ -109,7 +119,7 @@ private:
+                  << " is in the section " << section << ", which only a "
+                  << "__bit or an unsupported memory model of C uses";
+     }
+-    return f.arg_size() > 1 ? place : "";
++    return numArgs > 1 ? place : "";
+   }
+ };
+ char MCS51SdccParameters::ID = 0;
+diff --git a/lld/test/ELF/lto/mcs51-sdcc-parameters.ll b/lld/test/ELF/lto/mcs51-sdcc-parameters.ll
+index bbd5d033c..ca0ad4d16 100644
+--- a/lld/test/ELF/lto/mcs51-sdcc-parameters.ll
++++ b/lld/test/ELF/lto/mcs51-sdcc-parameters.ll
+@@ -48,6 +48,19 @@
+ ; RUN: not ld.lld -m elf32-mcs51 -T script.ld calls.bc c.o caller.o model-medium.o -o called-medium 2>&1 | FileCheck %s --check-prefix=MEDIUM
+ ; MEDIUM: error: C calls _called with arguments in variables, and the memory model of model-medium.o has these in a memory that is not supported
+ 
++;; An alias is a function of its own for C, and the place depends on its name.
++; RUN: llvm-as alias.ll -o alias.bc
++; RUN: llvm-mc -triple=mcs51 -filetype=obj alias.s -o alias.o
++; RUN: ld.lld -m elf32-mcs51 -T script.ld alias.bc alias.o c.o -o alias
++; RUN: llvm-objdump -dt alias | FileCheck %s --check-prefix=ALIAS
++; ALIAS-NOT: _reentrant2_PARM
++; ALIAS-DAG: 0000004{{.*}} _called_PARM_2
++; ALIAS-DAG: 0000004{{.*}} _called2_PARM_2
++; ALIAS: <_called2>:
++; ALIAS-NOT: @r1
++; ALIAS: <_reentrant2>:
++; ALIAS: mov a, @r1
++
+ ;; No type of Rust stands for these.
+ ; RUN: llvm-as errors.ll -o errors.bc
+ ; RUN: llvm-mc -triple=mcs51 -filetype=obj errors.s -o errors.o
+@@ -78,6 +91,25 @@ define x86_stdcallcc i8 @_called(i8 %a, i8 %b) {
+   %r = xor i8 %a, %b
+   ret i8 %r
+ }
++;--- alias.ll
++target datalayout = "e-p:16:8-p1:8:8-p2:8:8-p3:8:8-p4:16:8-p5:16:8-p6:8:8-p7:8:8-p8:32:8-A2-i1:8-i8:8-i16:8-i32:8-i64:8-f32:8-f64:8-n8:16"
++target triple = "mcs51"
++@_called2 = unnamed_addr alias i8 (i8, i8), ptr @_called
++@_reentrant2 = unnamed_addr alias i8 (i8, i8), ptr @_called
++define x86_stdcallcc i8 @_called(i8 %a, i8 %b) unnamed_addr {
++  %r = xor i8 %a, %b
++  ret i8 %r
++}
++;--- alias.s
++.section .text.caller,"ax",@progbits
++.globl _start
++_start:
++  mov _called_PARM_2, #2
++  lcall _called
++  mov _called2_PARM_2, #2
++  lcall _called2
++  lcall _reentrant2
++  ret
+ ;--- c.s
+ .section .text.runtime,"ax",@progbits
+ .globl __mcs51_save_r6, __mcs51_return_r6
+diff --git a/llvm/lib/Target/MCS51/MCS51SdccCalls.cpp b/llvm/lib/Target/MCS51/MCS51SdccCalls.cpp
+index f05b3b85b..8930db070 100644
+--- a/llvm/lib/Target/MCS51/MCS51SdccCalls.cpp
++++ b/llvm/lib/Target/MCS51/MCS51SdccCalls.cpp
+@@ -18,6 +18,8 @@
+ // linker knows it from the variables that other objects define or use, and says
+ // it with the attribute "mcs51-sdcc-parameters": "stack", "data" or "xdata".
+ // Without the attribute the variables are where -mcs51-sdcc-model puts them.
++// An alias has no attributes: "mcs51-sdcc-parameters:NAME" of its function says
++// it.
+ //
+ //===----------------------------------------------------------------------===//
+ 
+@@ -66,11 +68,12 @@ SdccMarker MCS51::getSdccMarker(const CallBase &Call) {
+       .Default(SdccMarker::None);
+ }
+ 
++static constexpr StringLiteral ParametersName = "mcs51-sdcc-parameters";
++
+ // The memory of the arguments behind the first, IData for the stack.
+-static unsigned memoryOfParameters(const Function &F) {
++static unsigned memoryOfParameters(const GlobalValue &F, Attribute Known) {
+   if (F.hasLocalLinkage())
+     return IData;
+-  Attribute Known = F.getFnAttribute("mcs51-sdcc-parameters");
+   if (!Known.isValid())
+     return ParameterMemory;
+   return StringSwitch<unsigned>(Known.getValueAsString())
+@@ -79,6 +82,10 @@ static unsigned memoryOfParameters(const Function &F) {
+       .Case("xdata", XData);
+ }
+ 
++static unsigned memoryOfParameters(const Function &F) {
++  return memoryOfParameters(F, F.getFnAttribute(ParametersName));
++}
++
+ namespace {
+ class SdccCalls {
+   Module &M;
+@@ -114,6 +121,7 @@ private:
+   Value *load(IRBuilder<> &B, GlobalVariable *Parameter, Type *Ty,
+               bool NonNull);
+ 
++  void lowerAlias(GlobalAlias &A);
+   void makeNative(Function &F);
+   void separateUses(Function &F, bool HasVariables,
+                     SmallVectorImpl<Function *> &Functions,
+@@ -290,6 +298,57 @@ Value *SdccCalls::load(IRBuilder<> &B, GlobalVariable *Parameter, Type *Ty,
+   return join(B, {Address, Tag}, Ty, NonNull);
+ }
+ 
++// rustc joins functions with the same code and makes the names of all but one
++// aliases. Each name has arguments in variables of its own, and its type says
++// what is a pointer: for rustc an address is the same as one. If that matters,
++// the alias becomes a function that calls the other one.
++void SdccCalls::lowerAlias(GlobalAlias &A) {
++  auto *F = dyn_cast_if_present<Function>(A.getAliaseeObject());
++  auto *Type = dyn_cast<FunctionType>(A.getValueType());
++  if (!F || !Type || F->getCallingConv() != SDCC)
++    return;
++  FunctionType *Other = F->getFunctionType();
++  Attribute Known =
++      F->getFnAttribute((ParametersName + ":" + A.getName()).str());
++  bool HasVariables = Type->getNumParams() > 1 &&
++                      (memoryOfParameters(A, Known) != IData ||
++                       memoryOfParameters(*F) != IData);
++  if (Type == Other && !HasVariables)
++    return;
++  // rustc joins no others. A structure by value is an error of F already.
++  auto CanCast = [&](llvm::Type *From, llvm::Type *To) {
++    return getObstacle(From).empty() &&
++           (From == To || CastInst::isBitOrNoopPointerCastable(From, To, DL));
++  };
++  if (!CanCast(Other->getReturnType(), Type->getReturnType()) ||
++      !equal(Type->params(), Other->params(), CanCast))
++    return;
++
++  auto *New = Function::Create(Type, A.getLinkage(), "", &M);
++  New->setCallingConv(SDCC);
++  New->setVisibility(A.getVisibility());
++  New->setDSOLocal(A.isDSOLocal());
++  New->setUnnamedAddr(A.getUnnamedAddr());
++  AttrBuilder Attributes(C, F->getAttributes().getFnAttrs());
++  Attributes.removeAttribute(ParametersName);
++  if (Known.isValid())
++    Attributes.addAttribute(ParametersName, Known.getValueAsString());
++  New->addFnAttrs(Attributes);
++  IRBuilder<> B(BasicBlock::Create(C, "", New));
++  Values Arguments;
++  for (auto [Argument, To] : zip(New->args(), Other->params()))
++    Arguments.push_back(B.CreateBitOrPointerCast(&Argument, To));
++  CallInst *Call = B.CreateCall(F, Arguments);
++  Call->setCallingConv(SDCC);
++  if (Type->getReturnType()->isVoidTy())
++    B.CreateRetVoid();
++  else
++    B.CreateRet(B.CreateBitOrPointerCast(Call, Type->getReturnType()));
++  New->takeName(&A);
++  A.replaceAllUsesWith(New);
++  A.eraseFromParent();
++}
++
+ // No code outside of the program can call F, and nothing calls it through a
+ // pointer.
+ void SdccCalls::makeNative(Function &F) {
+@@ -487,6 +546,8 @@ void SdccCalls::lowerCall(CallBase &Call) {
+ }
+ 
+ bool SdccCalls::run() {
++  for (GlobalAlias &A : make_early_inc_range(M.aliases()))
++    lowerAlias(A);
+   SmallVector<Function *, 8> Functions;
+   for (Function &F : M)
+     if (F.getCallingConv() == SDCC)
+@@ -537,7 +598,15 @@ bool SdccCalls::run() {
+          llvm::any_of(F->args(), [](const Argument &A) {
+            return A.getType()->isPointerTy();
+          }));
+-    if (!HasVariables && !PassesPointer)
++    // The call of a function that was joined with F: with a pointer where F has
++    // an address, or the other way round.
++    bool HasOtherCalls =
++        !F->isDeclaration() && llvm::any_of(F->users(), [&](const User *U) {
++          auto *Call = dyn_cast<CallBase>(U);
++          return Call && Call->getCalledOperand() == F &&
++                 Call->getFunctionType() != F->getFunctionType();
++        });
++    if (!HasVariables && !PassesPointer && !HasOtherCalls)
+       continue;
+     std::string Name = F->getName().str();
+     SmallVector<GlobalValue *, 8> Kept;
+diff --git a/llvm/lib/Target/MCS51/README.md b/llvm/lib/Target/MCS51/README.md
+index 87b4a7487..b05430eb8 100644
+--- a/llvm/lib/Target/MCS51/README.md
++++ b/llvm/lib/Target/MCS51/README.md
+@@ -200,6 +200,11 @@ for each function in LTO, from the variables that object files define and use:
+   where the memory model in the `e_flags` of the objects has them.
+ - No object has it: the stack.
+ 
++Functions with the same code are one function in the IR, and the other names are
++aliases of it. For an alias the attribute `"mcs51-sdcc-parameters:NAME"` of the
++function tells. An alias with variables becomes a function that calls the other
++one, and so does one that has a pointer where the function has an address.
++
+ `_f_PARM_1` or one in a section for bits is an error: C passes a structure or a
+ `__bit` there. Without the attribute, as in llc, the variables are in the memory
+ of `-mcs51-sdcc-model=small|large`.
+diff --git a/llvm/test/CodeGen/8051/sdcc-aliases.ll b/llvm/test/CodeGen/8051/sdcc-aliases.ll
+new file mode 100644
+index 000000000..2893eb088
+--- /dev/null
++++ b/llvm/test/CodeGen/8051/sdcc-aliases.ll
+@@ -0,0 +1,101 @@
++; rustc keeps one of several functions with the same code, and the names of the
++; others become aliases. For C each is still a function of its own.
++; RUN: llc -mtriple=mcs51 -mcs51-ram=xdata -verify-machineinstrs < %s | FileCheck %s
++
++@_sum2 = unnamed_addr alias i8 (i8, i8), ptr @_sum
++@_sum3 = unnamed_addr alias i8 (i8, i8), ptr @_sum
++
++; They share the code, but not the variables for the arguments.
++; CHECK-LABEL: _sum.body:
++; CHECK-LABEL: _sum:
++; CHECK-NOT: _sum{{[23]}}
++; CHECK: _sum_PARM_2
++; CHECK: call _sum.body
++define x86_stdcallcc i8 @_sum(i8 %a, i8 %b) unnamed_addr {
++  %r = add i8 %a, %b
++  ret i8 %r
++}
++
++; A call in the program needs none of the variables.
++; CHECK-LABEL: calls:
++; CHECK-NOT: PARM
++; CHECK: _sum.body
++; CHECK-NOT: PARM
++; CHECK: _sum.body
++define i8 @calls(i8 %a, i8 %b) {
++  %r = call x86_stdcallcc i8 @_sum(i8 %a, i8 %b)
++  %s = call x86_stdcallcc i8 @_sum(i8 %r, i8 %b)
++  ret i8 %s
++}
++
++; With the arguments on the stack or in registers one entry does for both.
++@_pushed2 = unnamed_addr alias i8 (i8, i8), ptr @_pushed
++@_byte2 = unnamed_addr alias i8 (i8), ptr @_byte
++define x86_stdcallcc i8 @_pushed(i8 %a, i8 %b) unnamed_addr "mcs51-sdcc-parameters"="stack" "mcs51-sdcc-parameters:_pushed2"="stack" {
++  %r = sub i8 %a, %b
++  ret i8 %r
++}
++define x86_stdcallcc i8 @_byte(i8 %a) unnamed_addr {
++  %r = add i8 %a, 1
++  ret i8 %r
++}
++
++; An address and a pointer have the same type for rustc, but not for C.
++@_kept_pointer = unnamed_addr alias ptr (), ptr @_kept_address
++@_keep_address = unnamed_addr alias void (i16), ptr @_keep_pointer
++@kept = internal global i16 0
++; CHECK-LABEL: _kept_address:
++; CHECK-NOT: mov 240
++define x86_stdcallcc i16 @_kept_address() unnamed_addr {
++  %v = load volatile i16, ptr @kept
++  ret i16 %v
++}
++; CHECK-LABEL: _keep_pointer:
++; CHECK: 240
++define x86_stdcallcc void @_keep_pointer(ptr %p) unnamed_addr {
++  store volatile ptr %p, ptr @kept
++  ret void
++}
++; This call wants no byte for the memory.
++; CHECK-LABEL: calls_with_the_other_type:
++; CHECK-NOT: 240
++; CHECK: ret
++define void @calls_with_the_other_type() {
++  %p = call x86_stdcallcc ptr @_kept_address()
++  call x86_stdcallcc void @_keep_pointer(ptr %p)
++  ret void
++}
++
++; Variables where C has them for each name.
++@_in_xdata = unnamed_addr alias i8 (i8, i8), ptr @_in_data
++@_on_stack = unnamed_addr alias i8 (i8, i8), ptr @_in_data
++define x86_stdcallcc i8 @_in_data(i8 %a, i8 %b) unnamed_addr "mcs51-sdcc-parameters"="data" "mcs51-sdcc-parameters:_in_xdata"="xdata" "mcs51-sdcc-parameters:_on_stack"="stack" {
++  %r = xor i8 %a, %b
++  ret i8 %r
++}
++
++; CHECK-LABEL: _sum2:
++; CHECK-NOT: _sum_PARM
++; CHECK: _sum2_PARM_2
++; CHECK: call _sum.body
++; CHECK-LABEL: _sum3:
++; CHECK: _sum3_PARM_2
++; CHECK: call _sum.body
++; CHECK-LABEL: _kept_pointer:
++; CHECK: call _kept_address.body
++; CHECK: mov 240, #
++; CHECK-LABEL: _keep_address:
++; CHECK-NOT: 240
++; CHECK: call _keep_pointer.body
++; CHECK-LABEL: _in_xdata:
++; CHECK: xdata16(_in_xdata_PARM_2)
++; CHECK: call _in_data.body
++; CHECK-LABEL: _on_stack:
++; CHECK: mov a, @r1
++; CHECK: call _in_data.body
++; CHECK-NOT: _on_stack_PARM
++; CHECK-DAG: _sum_PARM_2:
++; CHECK-DAG: _sum2_PARM_2:
++; CHECK-DAG: _sum3_PARM_2:
++; CHECK-DAG: _pushed2 = _pushed
++; CHECK-DAG: _byte2 = _byte

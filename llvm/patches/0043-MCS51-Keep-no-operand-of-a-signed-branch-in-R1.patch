@@ -1,0 +1,90 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Luke Lee <zekaizer@gmail.com>
+Date: Sat, 26 Dec 2026 16:39:14 +0900
+Subject: [PATCH] MCS51: Keep no operand of a signed branch in R1
+
+A branch on a signed compare of bytes kept one operand in R1 while it loaded the
+other. If that one was spilled, the reload put its address into R1, and the
+branch compared with the address. Spill code owns R1; no other expansion in
+instruction selection uses it.
+
+The operand is in B now, like in the compare that gives a value. A constant
+needs no register: its sign bit is flipped by the compiler. The size of ctest
+stays at 22133 bytes.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ llvm/lib/Target/MCS51/MCS51ISelLowering.cpp   | 23 ++++++++++--------
+ llvm/test/CodeGen/8051/signed-branch-spill.ll | 24 +++++++++++++++++++
+ 2 files changed, 37 insertions(+), 10 deletions(-)
+ create mode 100644 llvm/test/CodeGen/8051/signed-branch-spill.ll
+
+diff --git a/llvm/lib/Target/MCS51/MCS51ISelLowering.cpp b/llvm/lib/Target/MCS51/MCS51ISelLowering.cpp
+index 25ba81731..38a58d6d2 100644
+--- a/llvm/lib/Target/MCS51/MCS51ISelLowering.cpp
++++ b/llvm/lib/Target/MCS51/MCS51ISelLowering.cpp
+@@ -4249,21 +4249,24 @@ MachineBasicBlock *MCS51TargetLowering::emitCustomInserter(
+                     MI.getOpcode() == MCS51::BR_SGE8rr;
+     if (!IsEqual && !IsNotEqual) {
+       if (IsSigned) {
+-        if (RHS.isImm())
+-          BuildMI(*MBB, MII, DL, TII.get(MCS51::MOV_A_IMM), MCS51::A)
+-              .addImm(RHS.getImm());
+-        else
++        // Flipping both sign bits turns signed order into unsigned order. The
++        // flipped operand waits in B: a spill may follow, and it uses R1.
++        if (!RHS.isImm()) {
+           BuildMI(*MBB, MII, DL, TII.get(MCS51::MOV_A_RN)).addReg(RHS.getReg());
+-        BuildMI(*MBB, MII, DL, TII.get(MCS51::XRL_A_IMM), MCS51::A)
+-            .addImm(0x80);
+-        BuildMI(*MBB, MII, DL, TII.get(MCS51::MOV_RN_A))
+-            .addReg(MCS51::R1, RegState::Define);
++          BuildMI(*MBB, MII, DL, TII.get(MCS51::XRL_A_IMM), MCS51::A)
++              .addImm(0x80);
++          BuildMI(*MBB, MII, DL, TII.get(MCS51::MOV_B_A));
++        }
+         BuildMI(*MBB, MII, DL, TII.get(MCS51::MOV_A_RN)).addReg(LHS);
+         BuildMI(*MBB, MII, DL, TII.get(MCS51::XRL_A_IMM), MCS51::A)
+             .addImm(0x80);
+         BuildMI(*MBB, MII, DL, TII.get(MCS51::CLR_C));
+-        BuildMI(*MBB, MII, DL, TII.get(MCS51::SUBB_A_RN))
+-            .addReg(MCS51::R1);
++        if (RHS.isImm())
++          BuildMI(*MBB, MII, DL, TII.get(MCS51::SUBB_A_IMM), MCS51::A)
++              .addImm((RHS.getImm() ^ 0x80) & 0xff);
++        else
++          BuildMI(*MBB, MII, DL, TII.get(MCS51::SUBB_A_DIRECT), MCS51::A)
++              .addImm(0xF0);
+         BuildMI(*MBB, MII, DL,
+                 TII.get(IsUnsignedLess ? MCS51::JC : MCS51::JNC))
+             .addMBB(Target);
+diff --git a/llvm/test/CodeGen/8051/signed-branch-spill.ll b/llvm/test/CodeGen/8051/signed-branch-spill.ll
+new file mode 100644
+index 000000000..11cc4ac82
+--- /dev/null
++++ b/llvm/test/CodeGen/8051/signed-branch-spill.ll
+@@ -0,0 +1,24 @@
++; RUN: llc -mtriple=mcs51 -O0 -verify-machineinstrs -o - %s | FileCheck %s
++; RUN: llc -mtriple=mcs51 -O2 -verify-machineinstrs -o - %s | FileCheck %s
++
++; Spill code between the two halves of a signed byte compare loads R1 with its
++; own address, so the compare must not keep an operand there.
++
++; CHECK-LABEL: branch_reg:
++; CHECK: xrl a, #128
++; CHECK-NEXT: mov 240, a
++; CHECK: xrl a, #128
++; CHECK: clr c
++; CHECK-NOT: r1
++; CHECK: subb a, 240
++define i8 @branch_reg(i8 %a, i8 %b, ptr addrspace(4) %p) {
++entry:
++  %c = icmp slt i8 %a, %b
++  br i1 %c, label %less, label %end
++less:
++  %v = load i8, ptr addrspace(4) %p
++  br label %end
++end:
++  %r = phi i8 [ %v, %less ], [ 7, %entry ]
++  ret i8 %r
++}

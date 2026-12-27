@@ -1,0 +1,181 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Luke Lee <zekaizer@gmail.com>
+Date: Sun, 27 Dec 2026 02:58:02 +0900
+Subject: [PATCH] MCS51: Reject numbers that do not fit an instruction
+
+The assembler took the low bits: "mov a, #0x1234" loaded 0x34, and "mov a,
+0x7c00", as from an "i" operand with an address in XDATA, read address 0.
+The linker checks symbols already. lo8() and hi8() take the bytes.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ .../Target/MCS51/AsmParser/MCS51AsmParser.cpp | 20 +++++++++
+ llvm/lib/Target/MCS51/MCS51InstrInfo.td       | 24 ++++++++---
+ llvm/test/MC/MCS51/number-range.s             | 41 +++++++++++++++++++
+ 3 files changed, 79 insertions(+), 6 deletions(-)
+ create mode 100644 llvm/test/MC/MCS51/number-range.s
+
+diff --git a/llvm/lib/Target/MCS51/AsmParser/MCS51AsmParser.cpp b/llvm/lib/Target/MCS51/AsmParser/MCS51AsmParser.cpp
+index bcce24aae..25f706be8 100644
+--- a/llvm/lib/Target/MCS51/AsmParser/MCS51AsmParser.cpp
++++ b/llvm/lib/Target/MCS51/AsmParser/MCS51AsmParser.cpp
+@@ -28,6 +28,12 @@ class MCS51Operand final : public MCParsedAsmOperand {
+   MCRegister Reg;
+   const MCExpr *Expr = nullptr;
+ 
++  // Signed or unsigned. ~0x80 is a byte as well.
++  template <unsigned Bits> bool fits() const {
++    int64_t Value;
++    return Expr && (!Expr->evaluateAsAbsolute(Value) || isInt<Bits + 1>(Value));
++  }
++
+ public:
+   // 1 for lo8(expr), 2 for hi8(expr): a byte of a symbol's address.
+   unsigned SymByte = 0;
+@@ -42,6 +48,8 @@ public:
+   bool isReg() const override { return Reg.isValid(); }
+   bool isImm() const override { return Expr != nullptr; }
+   bool isMem() const override { return false; }
++  bool isByte() const { return fits<8>(); }
++  bool isWord() const { return fits<16>(); }
+   MCRegister getReg() const override { return Reg; }
+   const MCExpr *getImm() const { return Expr; }
+   StringRef getToken() const { return Token; }
+@@ -277,6 +285,12 @@ class MCS51AsmParser final : public MCTargetAsmParser {
+     MCInst Inst;
+     auto Result = MatchInstructionImpl(Operands, Inst, ErrorInfo,
+                                        MatchingInlineAsm);
++    if ((Result == Match_InvalidByte || Result == Match_InvalidWord) &&
++        Operands[ErrorInfo]->isImm())
++      return Parser.Error(Operands[ErrorInfo]->getStartLoc(),
++                          Result == Match_InvalidByte
++                              ? "the number does not fit into 8 bits"
++                              : "the number does not fit into 16 bits");
+     if (Result != Match_Success)
+       return Parser.Error(IDLoc, "invalid 8051 instruction");
+     bool LoadsDPTR = Inst.getOpcode() == MCS51::MOV_DPTR_IMM;
+@@ -300,6 +314,12 @@ class MCS51AsmParser final : public MCTargetAsmParser {
+   }
+ 
+ public:
++  enum MatchResult {
++    Match_Dummy = FIRST_TARGET_MATCH_RESULT_TY,
++#define GET_OPERAND_DIAGNOSTIC_TYPES
++#include "MCS51GenAsmMatcher.inc"
++  };
++
+   MCS51AsmParser(const MCSubtargetInfo &STI, MCAsmParser &Parser,
+                  const MCInstrInfo &MII)
+       : MCTargetAsmParser(STI, MII), Parser(Parser) {
+diff --git a/llvm/lib/Target/MCS51/MCS51InstrInfo.td b/llvm/lib/Target/MCS51/MCS51InstrInfo.td
+index 106fdf4ed..d5078d529 100644
+--- a/llvm/lib/Target/MCS51/MCS51InstrInfo.td
++++ b/llvm/lib/Target/MCS51/MCS51InstrInfo.td
+@@ -554,9 +554,21 @@ def : Pat<(MCS51select16 MCS51GPR8:$cond, MCS51GPR16:$true,
+           (SELECT16 MCS51GPR8:$cond, MCS51GPR16:$true,
+                     MCS51GPR16:$false)>;
+ 
++// Numbers are checked, symbols when linking.
++def ByteAsmOperand : AsmOperandClass {
++  let Name = "Byte";
++  let RenderMethod = "addImmOperands";
++  let DiagnosticType = "InvalidByte";
++}
++def WordAsmOperand : AsmOperandClass {
++  let Name = "Word";
++  let RenderMethod = "addImmOperands";
++  let DiagnosticType = "InvalidWord";
++}
++
+ def MCS51Imm8 : Operand<i8>,
+                 ImmLeaf<i8, "return isUInt<8>(Imm) || isInt<8>(Imm);"> {
+-  let ParserMatchClass = ImmAsmOperand;
++  let ParserMatchClass = ByteAsmOperand;
+   let EncoderMethod = "getImm8OpValue";
+   let DecoderMethod = "DecodeImm8";
+ }
+@@ -613,18 +625,18 @@ def MCS51FrameIndex : Operand<i16>;
+ 
+ def MCS51Direct8 : Operand<i8>,
+                    ImmLeaf<i8, "return isUInt<8>(Imm) || isInt<8>(Imm);"> {
+-  let ParserMatchClass = ImmAsmOperand;
++  let ParserMatchClass = ByteAsmOperand;
+   let EncoderMethod = "getDirect8OpValue";
+   let DecoderMethod = "DecodeImm8";
+ }
+ 
+ def MCS51Addr16 : Operand<OtherVT> {
+-  let ParserMatchClass = ImmAsmOperand;
++  let ParserMatchClass = WordAsmOperand;
+   let EncoderMethod = "getImm16OpValue";
+ }
+ 
+ def MCS51Addr16BE : Operand<OtherVT> {
+-  let ParserMatchClass = ImmAsmOperand;
++  let ParserMatchClass = WordAsmOperand;
+   let EncoderMethod = "getImm16BEOpValue";
+   let DecoderMethod = "DecodeImm16BE";
+ }
+@@ -637,13 +649,13 @@ def MCS51Addr11 : Operand<OtherVT> {
+ 
+ def MCS51Imm16 : Operand<i16>,
+                  ImmLeaf<i16, "return isUInt<16>(Imm) || isInt<16>(Imm);"> {
+-  let ParserMatchClass = ImmAsmOperand;
++  let ParserMatchClass = WordAsmOperand;
+   let EncoderMethod = "getImm16OpValue";
+ }
+ 
+ def MCS51Imm16BE : Operand<i16>,
+                    ImmLeaf<i16, "return isUInt<16>(Imm) || isInt<16>(Imm);"> {
+-  let ParserMatchClass = ImmAsmOperand;
++  let ParserMatchClass = WordAsmOperand;
+   let EncoderMethod = "getImm16BEOpValue";
+   let DecoderMethod = "DecodeImm16BE";
+ }
+diff --git a/llvm/test/MC/MCS51/number-range.s b/llvm/test/MC/MCS51/number-range.s
+new file mode 100644
+index 000000000..9b820e47f
+--- /dev/null
++++ b/llvm/test/MC/MCS51/number-range.s
+@@ -0,0 +1,41 @@
++# RUN: split-file --leading-lines %s %t
++# RUN: llvm-mc -triple=mcs51 -filetype=obj -o - %t/fits.s | llvm-objdump -d --no-show-raw-insn - | FileCheck %s
++# RUN: not llvm-mc -triple=mcs51 -filetype=obj -o /dev/null %t/large.s 2>&1 | FileCheck %s --check-prefix=LARGE --implicit-check-not=error:
++
++# A number that does not fit is an error. Its low bits would be another number.
++
++#--- fits.s
++# CHECK: mov a, #255
++# CHECK: mov a, #128
++# CHECK: anl a, #127
++# CHECK: mov a, #52
++# CHECK: mov a, #18
++# CHECK: mov a, 255
++# CHECK: mov dptr, #65535
++# CHECK: mov dptr, #65535
++  .equ small, 128
++  mov a, #255
++  mov a, #small
++  anl a, #~0x80
++  mov a, #lo8(0x1234)
++  mov a, #hi8(0x1234)
++  mov a, 0xff
++  mov dptr, #0xffff
++  mov dptr, #-1
++
++#--- large.s
++  .equ big, 0x100
++# LARGE: [[#@LINE+1]]:{{[0-9]+}}: error: the number does not fit into 8 bits
++  mov a, #0x100
++# LARGE: [[#@LINE+1]]:{{[0-9]+}}: error: the number does not fit into 8 bits
++  mov a, #big
++# LARGE: [[#@LINE+1]]:{{[0-9]+}}: error: the number does not fit into 8 bits
++  mov a, #-257
++# LARGE: [[#@LINE+1]]:{{[0-9]+}}: error: the number does not fit into 8 bits
++  mov a, 0x7c00
++# LARGE: [[#@LINE+1]]:{{[0-9]+}}: error: the number does not fit into 8 bits
++  mov 0x100, #1
++# LARGE: [[#@LINE+1]]:{{[0-9]+}}: error: the number does not fit into 8 bits
++  setb 0x100
++# LARGE: [[#@LINE+1]]:{{[0-9]+}}: error: the number does not fit into 16 bits
++  mov dptr, #0x10000

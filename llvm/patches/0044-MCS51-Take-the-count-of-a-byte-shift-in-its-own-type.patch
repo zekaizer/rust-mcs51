@@ -1,0 +1,65 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Luke Lee <zekaizer@gmail.com>
+Date: Sat, 26 Dec 2026 16:39:14 +0900
+Subject: [PATCH] MCS51: Take the count of a byte shift in its own type
+
+The shifts that a funnel shift of less than 8 bits expands to count in i8. The
+combine gave this count to a node that takes i16: "invalid node: operand #2 must
+have type i16, but has type i8". There is a node for counts of i8; use it.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ llvm/lib/Target/MCS51/MCS51ISelLowering.cpp   | 13 +++++++++----
+ llvm/test/CodeGen/8051/funnel-shift-narrow.ll | 18 ++++++++++++++++++
+ 2 files changed, 27 insertions(+), 4 deletions(-)
+ create mode 100644 llvm/test/CodeGen/8051/funnel-shift-narrow.ll
+
+diff --git a/llvm/lib/Target/MCS51/MCS51ISelLowering.cpp b/llvm/lib/Target/MCS51/MCS51ISelLowering.cpp
+index 38a58d6d2..64c9978ce 100644
+--- a/llvm/lib/Target/MCS51/MCS51ISelLowering.cpp
++++ b/llvm/lib/Target/MCS51/MCS51ISelLowering.cpp
+@@ -2045,11 +2045,16 @@ SDValue MCS51TargetLowering::PerformDAGCombine(SDNode *N,
+   }
+   if ((N->getOpcode() == ISD::SHL || N->getOpcode() == ISD::SRL) &&
+       N->getValueType(0) == MVT::i8 &&
+-      !isa<ConstantSDNode>(N->getOperand(1)))
+-    return DCI.DAG.getNode(N->getOpcode() == ISD::SHL ? MCS51ISD::SHL8
+-                                                       : MCS51ISD::SRL8,
+-                           SDLoc(N), MVT::i8, N->getOperand(0),
++      !isa<ConstantSDNode>(N->getOperand(1))) {
++    // The expansion of a funnel shift counts in the type of the value.
++    bool IsLeft = N->getOpcode() == ISD::SHL;
++    unsigned Opcode =
++        N->getOperand(1).getValueType() == MVT::i8
++            ? (IsLeft ? MCS51ISD::SHL8_REG : MCS51ISD::SRL8_REG)
++            : (IsLeft ? MCS51ISD::SHL8 : MCS51ISD::SRL8);
++    return DCI.DAG.getNode(Opcode, SDLoc(N), MVT::i8, N->getOperand(0),
+                            N->getOperand(1));
++  }
+   if (N->getOpcode() == ISD::TRUNCATE &&
+       N->getValueType(0) == MVT::i8) {
+     SDValue Shift = N->getOperand(0);
+diff --git a/llvm/test/CodeGen/8051/funnel-shift-narrow.ll b/llvm/test/CodeGen/8051/funnel-shift-narrow.ll
+new file mode 100644
+index 000000000..01a4c651f
+--- /dev/null
++++ b/llvm/test/CodeGen/8051/funnel-shift-narrow.ll
+@@ -0,0 +1,18 @@
++; RUN: llc -mtriple=mcs51 -O2 -verify-machineinstrs -o - %s | FileCheck %s
++; RUN: llc -mtriple=mcs51 -O0 -verify-machineinstrs -o - %s | FileCheck %s
++
++; The shifts that a funnel shift of less than 8 bits becomes have an amount of i8.
++
++; CHECK-LABEL: left:
++; CHECK: djnz
++define i4 @left(i4 %a, i4 %b, i4 %n) {
++  %r = call i4 @llvm.fshl.i4(i4 %a, i4 %b, i4 %n)
++  ret i4 %r
++}
++
++; CHECK-LABEL: right:
++; CHECK: djnz
++define i5 @right(i5 %a, i5 %b, i5 %n) {
++  %r = call i5 @llvm.fshr.i5(i5 %a, i5 %b, i5 %n)
++  ret i5 %r
++}

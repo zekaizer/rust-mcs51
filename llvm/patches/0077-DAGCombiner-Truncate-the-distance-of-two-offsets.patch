@@ -1,0 +1,54 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Luke Lee <zekaizer@gmail.com>
+Date: Sat, 26 Dec 2026 21:20:55 +0900
+Subject: [PATCH] [DAGCombiner] Truncate the distance of two offsets
+
+A negative distance of two addresses in one object has 64 bits, more than the
+addresses of a 16-bit target.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ llvm/lib/CodeGen/SelectionDAG/DAGCombiner.cpp |  7 +++++--
+ llvm/test/CodeGen/8051/address-distance.ll    | 15 +++++++++++++++
+ 2 files changed, 20 insertions(+), 2 deletions(-)
+ create mode 100644 llvm/test/CodeGen/8051/address-distance.ll
+
+diff --git a/llvm/lib/CodeGen/SelectionDAG/DAGCombiner.cpp b/llvm/lib/CodeGen/SelectionDAG/DAGCombiner.cpp
+index 6cb73f3d1..e0ef2cc87 100644
+--- a/llvm/lib/CodeGen/SelectionDAG/DAGCombiner.cpp
++++ b/llvm/lib/CodeGen/SelectionDAG/DAGCombiner.cpp
+@@ -4570,8 +4570,11 @@ SDValue DAGCombiner::visitSUB(SDNode *N) {
+       // fold (sub Sym+c1, Sym+c2) -> c1-c2
+       if (GlobalAddressSDNode *GB = dyn_cast<GlobalAddressSDNode>(N1))
+         if (GA->getGlobal() == GB->getGlobal())
+-          return DAG.getConstant((uint64_t)GA->getOffset() - GB->getOffset(),
+-                                 DL, VT);
++          return DAG.getConstant(
++              APInt(VT.getScalarSizeInBits(),
++                    (uint64_t)GA->getOffset() - GB->getOffset(),
++                    /*isSigned=*/false, /*implicitTrunc=*/true),
++              DL, VT);
+     }
+ 
+   // sub X, (sextinreg Y i1) -> add X, (and Y 1)
+diff --git a/llvm/test/CodeGen/8051/address-distance.ll b/llvm/test/CodeGen/8051/address-distance.ll
+new file mode 100644
+index 000000000..b3c1e011e
+--- /dev/null
++++ b/llvm/test/CodeGen/8051/address-distance.ll
+@@ -0,0 +1,15 @@
++; RUN: llc -mtriple=mcs51 -mcs51-ram=xdata < %s | FileCheck %s
++
++; The distance of two addresses in one object can be negative. It has 16 bits.
++@object = global [8 x i8] zeroinitializer
++
++; CHECK-LABEL: back:
++; CHECK-DAG: mov {{[0-9]+}}, #253
++; CHECK-DAG: mov {{[0-9]+}}, #255
++; CHECK: ret
++define i16 @back() {
++  %p = ptrtoint ptr @object to i16
++  %q = ptrtoint ptr getelementptr (i8, ptr @object, i16 3) to i16
++  %d = sub i16 %p, %q
++  ret i16 %d
++}

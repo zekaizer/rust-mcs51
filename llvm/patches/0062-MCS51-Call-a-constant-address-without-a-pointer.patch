@@ -1,0 +1,64 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Luke Lee <zekaizer@gmail.com>
+Date: Sat, 26 Dec 2026 19:44:37 +0900
+Subject: [PATCH] MCS51: Call a constant address without a pointer
+
+A call of a function at a fixed address, such as one in the ROM of the chip,
+loaded the address through two virtual registers into DPTR and went through the
+routine for pointers: 15 bytes and more, where LCALL with the address takes 3.
+It also hid the target from everybody who reads the machine code.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ llvm/lib/Target/MCS51/MCS51ISelLowering.cpp     |  2 ++
+ llvm/lib/Target/MCS51/MCS51InstrInfo.td         |  1 +
+ llvm/test/CodeGen/8051/call-constant-address.ll | 15 +++++++++++++++
+ 3 files changed, 18 insertions(+)
+ create mode 100644 llvm/test/CodeGen/8051/call-constant-address.ll
+
+diff --git a/llvm/lib/Target/MCS51/MCS51ISelLowering.cpp b/llvm/lib/Target/MCS51/MCS51ISelLowering.cpp
+index 6e0d7973c..0fc3d8504 100644
+--- a/llvm/lib/Target/MCS51/MCS51ISelLowering.cpp
++++ b/llvm/lib/Target/MCS51/MCS51ISelLowering.cpp
+@@ -1695,6 +1695,8 @@ SDValue MCS51TargetLowering::LowerCall(
+     }
+   } else if (auto *ES = dyn_cast<ExternalSymbolSDNode>(Callee))
+     Callee = DAG.getTargetExternalSymbol(ES->getSymbol(), MVT::i16);
++  else if (auto *Address = dyn_cast<ConstantSDNode>(Callee))
++    Callee = DAG.getTargetConstant(Address->getZExtValue(), DL, MVT::i16);
+   else {
+     if (Callee.getValueType() != MVT::i16)
+       report_fatal_error("unsupported MCS-51 indirect call target type");
+diff --git a/llvm/lib/Target/MCS51/MCS51InstrInfo.td b/llvm/lib/Target/MCS51/MCS51InstrInfo.td
+index 4b35ed731..b8ff55682 100644
+--- a/llvm/lib/Target/MCS51/MCS51InstrInfo.td
++++ b/llvm/lib/Target/MCS51/MCS51InstrInfo.td
+@@ -1508,6 +1508,7 @@ def LCALL : MCS51Abs16Inst<0x12, "lcall", MCS51Imm16BE> {
+ 
+ def : Pat<(MCS51call (i16 texternalsym:$addr)),
+           (LCALL texternalsym:$addr)>;
++def : Pat<(MCS51call (i16 timm:$addr)), (LCALL timm:$addr)>;
+ 
+ class MCS51WideCall<SDPatternOperator Call> : Instruction {
+   let Namespace = "MCS51";
+diff --git a/llvm/test/CodeGen/8051/call-constant-address.ll b/llvm/test/CodeGen/8051/call-constant-address.ll
+new file mode 100644
+index 000000000..e0092d865
+--- /dev/null
++++ b/llvm/test/CodeGen/8051/call-constant-address.ll
+@@ -0,0 +1,15 @@
++; A function at a fixed address, such as one in the ROM of the chip, needs no
++; pointer: LCALL takes the address.
++; RUN: llc -mtriple=mcs51 -verify-machineinstrs < %s | FileCheck %s --implicit-check-not=icall
++; RUN: llc -mtriple=mcs51 -O0 -filetype=obj < %s | llvm-objdump -d - | FileCheck %s --check-prefix=DIS
++
++; CHECK-LABEL: call_rom:
++; CHECK: mov r7, #3
++; CHECK-NEXT: lcall 4660
++; CHECK: ret
++; DIS-LABEL: <call_rom>:
++; DIS: 12 12 34 lcall
++define i16 @call_rom() {
++  %r = call i16 inttoptr (i16 4660 to ptr)(i8 3)
++  ret i16 %r
++}

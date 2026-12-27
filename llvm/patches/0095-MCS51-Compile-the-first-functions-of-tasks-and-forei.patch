@@ -1,0 +1,515 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Luke Lee <zekaizer@gmail.com>
+Date: Sun, 27 Dec 2026 00:53:10 +0900
+Subject: [PATCH] MCS51: Compile the first functions of tasks and foreign
+ interrupt entries
+
+A constant with the address of a function in .mcs51.task.NAME or
+.mcs51.interrupt.NAME says that code outside the program enters the function in
+a context of its own. mcs51-ld refused the sections, and nothing kept a function
+that is only entered this way: code generation follows the calls.
+
+The constants leave the image. The function gets an attribute with the names,
+stays in the image with --gc-sections, and has a record "task NAME" or
+"interrupt NAME" in .mcs51.calls, so that the linker counts its stack.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ llvm/lib/Target/MCS51/MCS51AsmPrinter.cpp    |  14 +-
+ llvm/lib/Target/MCS51/MCS51Interrupt.cpp     | 200 ++++++++++++++-----
+ llvm/lib/Target/MCS51/MCS51TargetMachine.cpp |   4 +-
+ llvm/lib/Target/MCS51/MCS51TargetMachine.h   |  10 +-
+ llvm/test/CodeGen/8051/contexts.ll           | 156 +++++++++++++++
+ 5 files changed, 328 insertions(+), 56 deletions(-)
+ create mode 100644 llvm/test/CodeGen/8051/contexts.ll
+
+diff --git a/llvm/lib/Target/MCS51/MCS51AsmPrinter.cpp b/llvm/lib/Target/MCS51/MCS51AsmPrinter.cpp
+index 746e491a1..d65a46c63 100644
+--- a/llvm/lib/Target/MCS51/MCS51AsmPrinter.cpp
++++ b/llvm/lib/Target/MCS51/MCS51AsmPrinter.cpp
+@@ -779,8 +779,10 @@ private:
+ 
+   /// Describes this function to a tool that follows the machine code: its
+   /// signature, and those of the functions that it calls through a pointer,
+-  /// with the address of the JMP in its indirect call thunk. Each record is an
+-  /// address and a string. The section is not part of the image.
++  /// with the address of the JMP in its indirect call thunk. Another record names
++  /// each task that begins with this function, or the entry of an interrupt that
++  /// calls it. Each record is an address and a string. The section is not part of
++  /// the image.
+   void emitSignatures(bool HasIndirectCall) {
+     const Function &F = MF->getFunction();
+     const auto &Code = static_cast<const MCSectionELF &>(*MF->getSection());
+@@ -803,6 +805,14 @@ private:
+     };
+     Emit(MCSymbolRefExpr::create(getSymbol(&F), OutContext),
+          "function " + getSignature(*F.getFunctionType()));
++    for (auto [Attr, Kind] : {std::pair(MCS51::TaskAttr, "task "),
++                              std::pair(MCS51::InterruptCalleeAttr,
++                                        "interrupt ")})
++      for (StringRef Name :
++           split(F.getFnAttribute(Attr).getValueAsString(), ','))
++        if (!Name.empty())
++          Emit(MCSymbolRefExpr::create(getSymbol(&F), OutContext),
++               Kind + Name.str());
+     if (HasIndirectCall) {
+       const MCExpr *Jump = MCBinaryExpr::createAdd(
+           MCSymbolRefExpr::create(getIndirectCallThunkSymbol(F), OutContext),
+diff --git a/llvm/lib/Target/MCS51/MCS51Interrupt.cpp b/llvm/lib/Target/MCS51/MCS51Interrupt.cpp
+index a2736cd7e..661fedb88 100644
+--- a/llvm/lib/Target/MCS51/MCS51Interrupt.cpp
++++ b/llvm/lib/Target/MCS51/MCS51Interrupt.cpp
+@@ -1,4 +1,4 @@
+-//===-- MCS51Interrupt.cpp - MCS-51 interrupt handlers --------------------===//
++//===-- MCS51Interrupt.cpp - MCS-51 interrupt handlers and tasks ----------===//
+ //
+ // Part of the LLVM Project, under the Apache License v2.0 with LLVM Exceptions.
+ // See https://llvm.org/LICENSE.txt for license information.
+@@ -11,85 +11,183 @@
+ // A constant that holds the address of an ordinary function in the section
+ // .mcs51.vector.N asks for the same, for languages without the attribute.
+ //
++// Such a constant in .mcs51.task.NAME or .mcs51.interrupt.NAME names a function
++// that code outside the program enters in a context of its own: the first one of
++// a task, or one that an interrupt entry in assembly calls. It becomes an
++// attribute of the function, which stays an ordinary one.
++//
+ //===----------------------------------------------------------------------===//
+ 
+ #include "MCS51.h"
+ #include "MCS51TargetMachine.h"
++#include "llvm/ADT/StringExtras.h"
++#include "llvm/ADT/StringMap.h"
+ #include "llvm/CodeGen/MachineFrameInfo.h"
+ #include "llvm/CodeGen/MachineFunctionPass.h"
+ #include "llvm/CodeGen/MachineInstrBuilder.h"
++#include "llvm/CodeGen/TargetPassConfig.h"
++#include "llvm/Demangle/Demangle.h"
+ #include "llvm/IR/IRBuilder.h"
+ #include "llvm/IR/Module.h"
++#include "llvm/Target/TargetLoweringObjectFile.h"
+ #include "llvm/Transforms/Utils/ModuleUtils.h"
+ #include <bitset>
+ 
+ using namespace llvm;
+ 
++static constexpr StringLiteral VectorPrefix = ".mcs51.vector.",
++                               TaskPrefix = ".mcs51.task.",
++                               CalleePrefix = ".mcs51.interrupt.";
++
++bool MCS51::isContextEntry(const Function &F) {
++  return F.hasFnAttribute("interrupt") || F.hasFnAttribute(TaskAttr) ||
++         F.hasFnAttribute(InterruptCalleeAttr);
++}
++
+ namespace {
+-class MCS51InterruptVectors final : public ModulePass {
++class MCS51Contexts final : public ModulePass {
+ public:
+   static char ID;
+-  MCS51InterruptVectors() : ModulePass(ID) {}
+-  StringRef getPassName() const override { return "MCS-51 interrupt vectors"; }
++  MCS51Contexts() : ModulePass(ID) {}
++  StringRef getPassName() const override {
++    return "MCS-51 interrupt vectors and tasks";
++  }
+ 
+   bool runOnModule(Module &M) override {
+     // The loop replaces llvm.used and removes the constants.
+-    SmallVector<GlobalVariable *> Vectors;
++    SmallVector<GlobalVariable *> Entries;
+     for (GlobalVariable &GV : M.globals())
+-      if (GV.getSection().starts_with(".mcs51.vector.") && !GV.isDeclaration())
+-        Vectors.push_back(&GV);
+-    for (GlobalVariable *Vector : Vectors) {
+-      GlobalVariable &GV = *Vector;
+-      StringRef Number = GV.getSection().drop_front(strlen(".mcs51.vector."));
+-      Constant *Value = GV.getInitializer();
++      if (StringRef Section = GV.getSection();
++          !GV.isDeclaration() && (Section.starts_with(VectorPrefix) ||
++                                  Section.starts_with(TaskPrefix) ||
++                                  Section.starts_with(CalleePrefix)))
++        Entries.push_back(&GV);
++    StringMap<const Function *> Named;
++    for (GlobalVariable *GV : Entries) {
++      Constant *Value = GV->getInitializer();
+       while (Value->getType()->isAggregateType() &&
+              Value->getAggregateElement(0u) && !Value->getAggregateElement(1u))
+         Value = Value->getAggregateElement(0u);
+-      auto *Handler = dyn_cast<Function>(Value->stripPointerCastsAndAliases());
+-      if (!Handler || !Handler->getReturnType()->isVoidTy() ||
+-          Handler->arg_size() || Handler->isVarArg())
+-        report_fatal_error("'" + GV.getName() + "' in section " +
+-                               GV.getSection() +
+-                               " must hold the address of a function without "
+-                               "arguments and result",
+-                           /*gen_crash_diag=*/false);
++      auto *F = dyn_cast<Function>(Value->stripPointerCastsAndAliases());
++      StringRef Section = GV->getSection();
++      bool IsVector = Section.starts_with(VectorPrefix);
++      if (IsVector) {
++        checkHandler(*GV, F);
++      } else {
++        checkNamed(*GV, F);
++        auto [Known, New] = Named.try_emplace(Section, F);
++        if (!New)
++          report_fatal_error("the program has two functions in section " +
++                                 Section + ": '" +
++                                 demangle(Known->second->getName()) +
++                                 "' and '" + demangle(F->getName()) + "'",
++                             /*gen_crash_diag=*/false);
++      }
+ 
+-      removeFromUsedLists(M, [&](Constant *C) {
+-        return C->stripPointerCasts() == &GV;
+-      });
+-      GV.removeDeadConstantUsers();
+-      if (!GV.use_empty())
+-        report_fatal_error("'" + GV.getName() + "' in section " +
+-                               GV.getSection() + " is not data: the program "
+-                               "cannot use it",
+-                           /*gen_crash_diag=*/false);
+-      GV.setInitializer(nullptr);
++      removeFromUsedLists(
++          M, [&](Constant *C) { return C->stripPointerCasts() == GV; });
++      GV->removeDeadConstantUsers();
++      if (!GV->use_empty())
++        fail(*GV, " is not data: the program cannot use it");
++      GV->setInitializer(nullptr);
+       Value->removeDeadConstantUsers();
+ 
+-      // Nothing else can call a local function without other uses, so it becomes
+-      // the handler. Any other stays callable, and the handler calls it.
+-      Function *Entry = Handler;
+-      if (!Handler->hasLocalLinkage() || !Handler->use_empty()) {
+-        Entry = Function::Create(Handler->getFunctionType(),
+-                                 GlobalValue::InternalLinkage,
+-                                 "__mcs51_interrupt_" + Number, M);
+-        Entry->setAttributes(Handler->getAttributes());
+-        IRBuilder<> B(BasicBlock::Create(M.getContext(), "", Entry));
+-        B.CreateCall(Handler)->setCallingConv(Handler->getCallingConv());
+-        B.CreateRetVoid();
+-      }
+-      Entry->addFnAttr("interrupt", Number);
+-      // Only what the call graph reaches is compiled, and nothing calls it.
+-      appendToCompilerUsed(M, Entry);
++      Function *Entry = F;
++      if (IsVector)
++        Entry = makeHandler(*F, Section.drop_front(VectorPrefix.size()));
++      else
++        addName(*F, Section);
+       // Another object may name the constant to get this one linked.
+-      if (!GV.hasLocalLinkage())
+-        GlobalAlias::create(GV.getLinkage(), "", Entry)->takeName(&GV);
+-      GV.eraseFromParent();
++      if (!GV->hasLocalLinkage())
++        GlobalAlias::create(GV->getLinkage(), "", Entry)->takeName(GV);
++      GV->eraseFromParent();
++    }
++    if (!Named.empty())
++      // What llvm.used names was read before this pass.
++      getAnalysis<TargetPassConfig>()
++          .getTM<TargetMachine>()
++          .getObjFileLowering()
++          ->getModuleMetadata(M);
++    return !Entries.empty();
++  }
++
++  void getAnalysisUsage(AnalysisUsage &AU) const override {
++    AU.addRequired<TargetPassConfig>();
++  }
++
++private:
++  [[noreturn]] static void fail(const GlobalVariable &GV, const Twine &Why) {
++    report_fatal_error("'" + GV.getName() + "' in section " + GV.getSection() +
++                           Why,
++                       /*gen_crash_diag=*/false);
++  }
++
++  static void checkHandler(const GlobalVariable &GV, const Function *F) {
++    if (!F || !F->getReturnType()->isVoidTy() || F->arg_size() || F->isVarArg())
++      fail(GV,
++           " must hold the address of a function without arguments and result");
++  }
++
++  /// The kind of context that Section is for, as an attribute, and its name.
++  static std::pair<StringRef, StringRef> split(StringRef Section) {
++    if (Section.consume_front(TaskPrefix))
++      return {MCS51::TaskAttr, Section};
++    return {MCS51::InterruptCalleeAttr, Section.drop_front(CalleePrefix.size())};
++  }
++
++  static void checkNamed(const GlobalVariable &GV, const Function *F) {
++    auto [Kind, Name] = split(GV.getSection());
++    // It becomes a part of symbols.
++    if (Name.empty() ||
++        !all_of(Name, [](char C) { return isAlnum(C) || C == '_'; }))
++      fail(GV, ": a name has letters, digits and underscores");
++    if (!F || F->isDeclaration())
++      fail(GV, " must hold the address of a function of the program");
++    if (F->hasFnAttribute("interrupt"))
++      fail(GV, " must hold the address of a function that returns with RET");
++    bool TakesByte = F->arg_size() == 1 && !F->isVarArg() &&
++                     F->getArg(0)->getType()->isIntegerTy(8);
++    if (Kind == MCS51::TaskAttr &&
++        !(F->getReturnType()->isVoidTy() &&
++          (F->getFunctionType()->params().empty() || TakesByte)))
++      fail(GV, " must hold the address of a function that takes nothing or a "
++               "byte and has no result");
++  }
++
++  /// Makes Handler, or a new function that calls it, the handler of interrupt
++  /// Number.
++  static Function *makeHandler(Function &Handler, StringRef Number) {
++    Module &M = *Handler.getParent();
++    // Nothing else can call a local function without other uses, so it becomes
++    // the handler. Any other stays callable, and the handler calls it.
++    Function *Entry = &Handler;
++    if (!Handler.hasLocalLinkage() || !Handler.use_empty()) {
++      Entry = Function::Create(Handler.getFunctionType(),
++                               GlobalValue::InternalLinkage,
++                               "__mcs51_interrupt_" + Number, M);
++      Entry->setAttributes(Handler.getAttributes());
++      Entry->removeFnAttr(MCS51::TaskAttr);
++      Entry->removeFnAttr(MCS51::InterruptCalleeAttr);
++      IRBuilder<> B(BasicBlock::Create(M.getContext(), "", Entry));
++      B.CreateCall(&Handler)->setCallingConv(Handler.getCallingConv());
++      B.CreateRetVoid();
+     }
+-    return !Vectors.empty();
++    Entry->addFnAttr("interrupt", Number);
++    // Only what the call graph reaches is compiled, and nothing calls it.
++    appendToCompilerUsed(M, Entry);
++    return Entry;
++  }
++
++  static void addName(Function &F, StringRef Section) {
++    auto [Kind, Name] = split(Section);
++    StringRef Others = F.getFnAttribute(Kind).getValueAsString();
++    F.addFnAttr(Kind,
++                Others.empty() ? Name.str() : (Others + "," + Name).str());
++    // Nothing in the image has to refer to it. The linker keeps it as well.
++    appendToUsed(*F.getParent(), &F);
+   }
+ };
+-char MCS51InterruptVectors::ID = 0;
++char MCS51Contexts::ID = 0;
+ 
+ /// Direct addresses of registers: R0-R7 of bank 0, the imaginary registers and
+ /// the special function registers that hold compiler state.
+@@ -254,8 +352,8 @@ public:
+ char MCS51InterruptSaves::ID = 0;
+ } // namespace
+ 
+-ModulePass *llvm::createMCS51InterruptVectorsPass() {
+-  return new MCS51InterruptVectors();
++ModulePass *llvm::createMCS51ContextsPass() {
++  return new MCS51Contexts();
+ }
+ 
+ FunctionPass *llvm::createMCS51InterruptSavesPass() {
+diff --git a/llvm/lib/Target/MCS51/MCS51TargetMachine.cpp b/llvm/lib/Target/MCS51/MCS51TargetMachine.cpp
+index bb56fee6e..6e958eeb1 100644
+--- a/llvm/lib/Target/MCS51/MCS51TargetMachine.cpp
++++ b/llvm/lib/Target/MCS51/MCS51TargetMachine.cpp
+@@ -2980,8 +2980,8 @@ public:
+   }
+ 
+   void addIRPasses() override {
+-    // The places of locals depend on what is an interrupt handler.
+-    addPass(createMCS51InterruptVectorsPass());
++    // The places of locals depend on what runs at the same time.
++    addPass(createMCS51ContextsPass());
+     addPass(createAtomicExpandLegacyPass());
+     addPass(createIndirectBrExpandPass());
+     if (MCS51::getPlainMemory() != MCS51::Default) {
+diff --git a/llvm/lib/Target/MCS51/MCS51TargetMachine.h b/llvm/lib/Target/MCS51/MCS51TargetMachine.h
+index 9a7b62a91..3e9abefba 100644
+--- a/llvm/lib/Target/MCS51/MCS51TargetMachine.h
++++ b/llvm/lib/Target/MCS51/MCS51TargetMachine.h
+@@ -14,6 +14,14 @@ namespace MCS51 {
+ /// Default: the option is not given, and every function keeps to the rules of
+ /// classic C compilers for the 8051.
+ unsigned getPlainMemory();
++
++/// Attributes of functions that code outside the program enters in a context of
++/// its own: the first one of a task, and one that an interrupt entry calls. The
++/// values are the names of the contexts, separated by commas.
++inline constexpr StringLiteral TaskAttr = "mcs51-task",
++                               InterruptCalleeAttr = "mcs51-interrupt-callee";
++/// Whether F is one of these or an interrupt handler.
++bool isContextEntry(const Function &F);
+ } // namespace MCS51
+ 
+ class MCS51TargetMachine final : public CodeGenTargetMachineImpl {
+@@ -61,7 +69,7 @@ FunctionPass *createMCS51StackAddressLoweringPass();
+ FunctionPass *createMCS51ClassicStackEscapeDiagnosticPass(bool HasAlias);
+ ModulePass *createMCS51OverlayPass();
+ ModulePass *createMCS51CodeConstantEscapePass();
+-ModulePass *createMCS51InterruptVectorsPass();
++ModulePass *createMCS51ContextsPass();
+ FunctionPass *createMCS51InterruptSavesPass();
+ ModulePass *createMCS51MemoryModelPass();
+ void initializeMCS51AsmPrinterPass(PassRegistry &PR);
+diff --git a/llvm/test/CodeGen/8051/contexts.ll b/llvm/test/CodeGen/8051/contexts.ll
+new file mode 100644
+index 000000000..8ed97d5a1
+--- /dev/null
++++ b/llvm/test/CodeGen/8051/contexts.ll
+@@ -0,0 +1,156 @@
++; RUN: split-file %s %t
++; RUN: llc -mtriple=mcs51 -function-sections -verify-machineinstrs -o %t.s %t/good.ll
++; RUN: FileCheck %t/good.ll < %t.s
++; RUN: FileCheck %t/good.ll --check-prefix=NONE < %t.s
++; RUN: llc -mtriple=mcs51 -function-sections -mcs51-ram=xdata -o - %t/good.ll | FileCheck %t/good.ll
++; RUN: llc -mtriple=mcs51 -function-sections -mcs51-ram=idata -o - %t/good.ll | FileCheck %t/good.ll
++; RUN: llc -mtriple=mcs51 -function-sections -O0 -o - %t/good.ll | FileCheck %t/good.ll
++; RUN: llc -mtriple=mcs51 -o - %t/both.ll | FileCheck %t/both.ll
++; RUN: not llc -mtriple=mcs51 -o - %t/task-arguments.ll 2>&1 | FileCheck %s --check-prefix=ARGUMENTS
++; RUN: not llc -mtriple=mcs51 -o - %t/number.ll 2>&1 | FileCheck %s --check-prefix=NUMBER
++; RUN: not llc -mtriple=mcs51 -o - %t/declared.ll 2>&1 | FileCheck %s --check-prefix=DECLARED
++; RUN: not llc -mtriple=mcs51 -o - %t/dash.ll 2>&1 | FileCheck %s --check-prefix=DASH
++; RUN: not llc -mtriple=mcs51 -o - %t/empty.ll 2>&1 | FileCheck %s --check-prefix=EMPTY
++; RUN: not llc -mtriple=mcs51 -o - %t/twice.ll 2>&1 | FileCheck %s --check-prefix=TWICE
++; RUN: not llc -mtriple=mcs51 -o - %t/read.ll 2>&1 | FileCheck %s --check-prefix=READ
++
++; The address of a function in a section .mcs51.task.NAME or
++; .mcs51.interrupt.NAME makes it the start of a context: code that the compiler
++; does not see enters it there. The function stays an ordinary one, in the image
++; even if nothing calls it, and a record tells the linker.
++
++;--- good.ll
++@blink = internal constant <{ ptr }> <{ ptr @first }>, section ".mcs51.task.blink"
++@__mcs51_task_send_2 = constant ptr @second, section ".mcs51.task.send_2"
++@twin = internal constant ptr @second, section ".mcs51.task.twin"
++@rx = internal constant ptr @on_rx, section ".mcs51.interrupt.on_rx"
++; The names of tasks and of interrupts are apart.
++@same = internal constant ptr @on_tick, section ".mcs51.interrupt.blink"
++@llvm.used = appending global [5 x ptr] [ptr @blink, ptr @__mcs51_task_send_2, ptr @twin, ptr @rx, ptr @same], section "llvm.metadata"
++@flag = global i8 0
++
++define internal void @first(i8 %sp) noreturn {
++  store volatile i8 %sp, ptr @flag
++  br label %loop
++loop:
++  br label %loop
++}
++define void @second() noreturn {
++  br label %loop
++loop:
++  br label %loop
++}
++define internal i8 @on_rx(i8 %byte) {
++  store volatile i8 %byte, ptr @flag
++  ret i8 1
++}
++define void @on_tick() {
++  store volatile i8 1, ptr @flag
++  ret void
++}
++
++; CHECK: .section .text.first,"axR",@progbits
++; CHECK: first:
++; CHECK: .section .mcs51.calls,"o",@progbits,.text.first
++; CHECK-NEXT: .short first
++; CHECK-NEXT: .asciz "function void(i8)"
++; CHECK-NEXT: .short first
++; CHECK-NEXT: .asciz "task blink"
++; CHECK-NEXT: .section
++
++; CHECK: .section .text.second,"axR",@progbits
++; CHECK: .short second
++; CHECK-NEXT: .asciz "function void()"
++; CHECK-NEXT: .short second
++; CHECK-NEXT: .asciz "task send_2"
++; CHECK-NEXT: .short second
++; CHECK-NEXT: .asciz "task twin"
++; CHECK-NEXT: .section
++
++; CHECK: .section .text.on_rx,"axR",@progbits
++; CHECK: {{^}} ret{{$}}
++; CHECK: .short on_rx
++; CHECK-NEXT: .asciz "function i8(i8)"
++; CHECK-NEXT: .short on_rx
++; CHECK-NEXT: .asciz "interrupt on_rx"
++; CHECK-NEXT: .section
++
++; CHECK: .section .text.on_tick,"axR",@progbits
++; CHECK: {{^}} ret{{$}}
++; CHECK: .asciz "interrupt blink"
++
++; Another object can name the constant to get this one linked.
++; CHECK: .globl __mcs51_task_send_2
++; CHECK: __mcs51_task_send_2 = second
++
++; NONE-NOT: .mcs51.task.
++; NONE-NOT: .mcs51.interrupt.
++
++;--- both.ll
++; A handler ends with RETI, which nothing else can call.
++; CHECK-LABEL: wake:
++; CHECK: {{^}} ret{{$}}
++; CHECK: .asciz "interrupt wake"
++; CHECK-LABEL: __mcs51_interrupt_4:
++; CHECK: lcall wake
++; CHECK: reti
++@vector = internal constant ptr @wake, section ".mcs51.vector.4"
++@name = internal constant ptr @wake, section ".mcs51.interrupt.wake"
++@llvm.used = appending global [2 x ptr] [ptr @vector, ptr @name], section "llvm.metadata"
++@flag = global i8 0
++define internal void @wake() {
++  store volatile i8 1, ptr @flag
++  ret void
++}
++
++;--- task-arguments.ll
++@t = constant ptr @f, section ".mcs51.task.a"
++define void @f(i16 %x) {
++  ret void
++}
++; ARGUMENTS: 't' in section .mcs51.task.a must hold the address of a function that takes nothing or a byte and has no result
++
++;--- number.ll
++@t = constant i16 100, section ".mcs51.interrupt.a"
++; NUMBER: 't' in section .mcs51.interrupt.a must hold the address of a function of the program
++
++;--- declared.ll
++@t = constant ptr @f, section ".mcs51.task.a"
++declare void @f()
++; DECLARED: 't' in section .mcs51.task.a must hold the address of a function of the program
++
++;--- dash.ll
++@t = constant ptr @f, section ".mcs51.task.a-b"
++define void @f() {
++  ret void
++}
++; DASH: 't' in section .mcs51.task.a-b: a name has letters, digits and underscores
++
++;--- empty.ll
++@t = constant ptr @f, section ".mcs51.interrupt."
++define void @f() {
++  ret void
++}
++; EMPTY: 't' in section .mcs51.interrupt.: a name has letters, digits and underscores
++
++;--- twice.ll
++@t = internal constant ptr @f, section ".mcs51.task.a"
++@u = internal constant ptr @g, section ".mcs51.task.a"
++@llvm.used = appending global [2 x ptr] [ptr @t, ptr @u], section "llvm.metadata"
++define void @f() {
++  ret void
++}
++define void @g() {
++  ret void
++}
++; TWICE: the program has two functions in section .mcs51.task.a: 'f' and 'g'
++
++;--- read.ll
++@t = constant ptr @f, section ".mcs51.task.a"
++define void @f() {
++  ret void
++}
++define ptr @get() {
++  ret ptr @t
++}
++; READ: 't' in section .mcs51.task.a is not data: the program cannot use it

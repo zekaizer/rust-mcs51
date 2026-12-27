@@ -1,0 +1,407 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Luke Lee <zekaizer@gmail.com>
+Date: Sat, 26 Dec 2026 16:16:07 +0900
+Subject: [PATCH] MCS51: Reuse the address of a global in R0 after register
+ allocation
+
+Instruction selection stepped R0 from one global in internal RAM to the next by
+their offsets in the section, but compared offsets of different sections: a
+store to a zeroed global went to one with an initial value. Of 1000 random
+programs over such globals 407 went wrong. It also held R0 over other code
+before register allocation, which then ran out of registers.
+
+Do it late, in the peephole pass, where the content of R0 is known, and only
+for the same global.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ llvm/lib/Target/MCS51/MCS51ISelLowering.cpp   | 143 +++---------------
+ llvm/lib/Target/MCS51/MCS51TargetMachine.cpp  |  52 +++++++
+ .../CodeGen/8051/arithmetic-runtime-idata.c   |  14 +-
+ .../CodeGen/8051/idata-global-addresses.ll    |  48 ++++++
+ 4 files changed, 124 insertions(+), 133 deletions(-)
+ create mode 100644 llvm/test/CodeGen/8051/idata-global-addresses.ll
+
+diff --git a/llvm/lib/Target/MCS51/MCS51ISelLowering.cpp b/llvm/lib/Target/MCS51/MCS51ISelLowering.cpp
+index ad66fd602..fbbcfd84f 100644
+--- a/llvm/lib/Target/MCS51/MCS51ISelLowering.cpp
++++ b/llvm/lib/Target/MCS51/MCS51ISelLowering.cpp
+@@ -348,113 +348,6 @@ static bool containsFrameIndex(SDValue V) {
+   return false;
+ }
+ 
+-// IDATA/PDATA globals without explicit sections are emitted in module order
+-// into one target section. Use their section-relative offsets to reuse R0 only
+-// when both symbols are local to this object and their relative layout is known.
+-static bool getMCS51IndirectGlobalSectionOffset(const GlobalValue *Value,
+-                                               unsigned AddressSpace,
+-                                               int64_t Addend,
+-                                               int64_t &Offset) {
+-  const auto *Target = dyn_cast<GlobalVariable>(Value);
+-  if (!Target || Target->getAddressSpace() != AddressSpace ||
+-      (AddressSpace != MCS51::IData && AddressSpace != MCS51::PData) ||
+-      Target->hasSection() || Target->isDeclaration() ||
+-      Target->isConstant() || Target->isThreadLocal() ||
+-      Target->hasCommonLinkage() || !Target->isDSOLocal())
+-    return false;
+-
+-  const bool IsBSS = Target->getInitializer()->isNullValue();
+-  const Module &M = *Target->getParent();
+-  const DataLayout &DL = M.getDataLayout();
+-  uint64_t SectionOffset = 0;
+-  for (const GlobalVariable &GV : M.globals()) {
+-    if (GV.getAddressSpace() != AddressSpace || GV.hasSection() ||
+-        GV.isDeclaration() || GV.isConstant() || GV.isThreadLocal() ||
+-        GV.hasCommonLinkage() || !GV.hasInitializer() ||
+-        GV.getInitializer()->isNullValue() != IsBSS)
+-      continue;
+-
+-    Align Alignment = DL.getPreferredAlign(&GV);
+-    if (MaybeAlign ExplicitAlignment = GV.getAlign())
+-      Alignment = std::max(Alignment, *ExplicitAlignment);
+-    SectionOffset = alignTo(SectionOffset, Alignment);
+-    if (&GV == Target) {
+-      int64_t Result = static_cast<int64_t>(SectionOffset) + Addend;
+-      if (Result < 0)
+-        return false;
+-      Offset = Result;
+-      return true;
+-    }
+-
+-    TypeSize Size = DL.getTypeAllocSize(GV.getValueType());
+-    if (Size.isScalable())
+-      return false;
+-    SectionOffset += Size.getFixedValue();
+-  }
+-  return false;
+-}
+-
+-static void emitIndirectGlobalAddress(MachineBasicBlock &MBB,
+-                                      MachineBasicBlock::iterator InsertPt,
+-                                      const DebugLoc &DL,
+-                                      const TargetInstrInfo &TII,
+-                                      const TargetRegisterInfo *TRI,
+-                                      const MachineOperand &Address,
+-                                      unsigned AddressSpace) {
+-  int64_t TargetOffset;
+-  if (Address.isGlobal() &&
+-      getMCS51IndirectGlobalSectionOffset(Address.getGlobal(), AddressSpace,
+-                                          Address.getOffset(), TargetOffset)) {
+-    int64_t Delta = 0;
+-    bool Known = false;
+-    for (auto I = InsertPt; I != MBB.begin();) {
+-      --I;
+-      if (I->isDebugInstr())
+-        continue;
+-      if (!I->modifiesRegister(MCS51::R0, TRI))
+-        continue;
+-
+-      if ((I->getOpcode() == MCS51::INC_RN ||
+-           I->getOpcode() == MCS51::DEC_RN) &&
+-          I->getOperand(0).getReg() == MCS51::R0 &&
+-          I->getOperand(1).getReg() == MCS51::R0) {
+-        Delta += I->getOpcode() == MCS51::INC_RN ? 1 : -1;
+-        continue;
+-      }
+-
+-      if (I->getOpcode() == MCS51::MOV_RN_IMM &&
+-          I->getOperand(0).getReg() == MCS51::R0 &&
+-          I->getOperand(1).isGlobal()) {
+-        int64_t BaseOffset;
+-        if (getMCS51IndirectGlobalSectionOffset(
+-                I->getOperand(1).getGlobal(), AddressSpace,
+-                I->getOperand(1).getOffset(), BaseOffset)) {
+-          Known = true;
+-          Delta += BaseOffset;
+-        }
+-      }
+-      break;
+-    }
+-
+-    if (Known) {
+-      int64_t Difference = TargetOffset - Delta;
+-      if (Difference == 0)
+-        return;
+-      if (Difference == 1 || Difference == -1) {
+-        BuildMI(MBB, InsertPt, DL,
+-                TII.get(Difference > 0 ? MCS51::INC_RN : MCS51::DEC_RN))
+-            .addReg(MCS51::R0, RegState::Define)
+-            .addReg(MCS51::R0);
+-        return;
+-      }
+-    }
+-  }
+-
+-  BuildMI(MBB, InsertPt, DL, TII.get(MCS51::MOV_RN_IMM))
+-      .addReg(MCS51::R0, RegState::Define)
+-      .add(Address);
+-}
+-
+ MCS51TargetLowering::MCS51TargetLowering(const TargetMachine &TM,
+                                          const MCS51Subtarget &STI)
+     : TargetLowering(TM, STI), STI(STI) {
+@@ -2718,8 +2611,8 @@ MachineBasicBlock *MCS51TargetLowering::emitCustomInserter(
+   if (MI.getOpcode() == MCS51::LOADIDATA_GLOBAL8) {
+     Register Dst = MI.getOperand(0).getReg();
+     MachineMemOperand *MMO = MI.memoperands().front();
+-    emitIndirectGlobalAddress(*MBB, MII, DL, TII, STI.getRegisterInfo(),
+-                              MI.getOperand(1), MCS51::IData);
++    BuildMI(*MBB, MII, DL, TII.get(MCS51::MOV_RN_IMM), MCS51::R0)
++        .add(MI.getOperand(1));
+     BuildMI(*MBB, MII, DL, TII.get(MCS51::MOV_A_IND_RI))
+         .addReg(MCS51::R0)
+         .addMemOperand(MMO);
+@@ -2731,8 +2624,8 @@ MachineBasicBlock *MCS51TargetLowering::emitCustomInserter(
+   if (MI.getOpcode() == MCS51::LOADPDATA_GLOBAL8) {
+     Register Dst = MI.getOperand(0).getReg();
+     MachineMemOperand *MMO = MI.memoperands().front();
+-    emitIndirectGlobalAddress(*MBB, MII, DL, TII, STI.getRegisterInfo(),
+-                              MI.getOperand(1), MCS51::PData);
++    BuildMI(*MBB, MII, DL, TII.get(MCS51::MOV_RN_IMM), MCS51::R0)
++        .add(MI.getOperand(1));
+     BuildMI(*MBB, MII, DL, TII.get(MCS51::MOVX_A_IND_RI))
+         .addReg(MCS51::R0)
+         .addMemOperand(MMO);
+@@ -2749,8 +2642,8 @@ MachineBasicBlock *MCS51TargetLowering::emitCustomInserter(
+       Def->eraseFromParent();
+     else
+       BuildMI(*MBB, MII, DL, TII.get(MCS51::MOV_A_RN)).addReg(Src);
+-    emitIndirectGlobalAddress(*MBB, MII, DL, TII, STI.getRegisterInfo(),
+-                              MI.getOperand(0), MCS51::IData);
++    BuildMI(*MBB, MII, DL, TII.get(MCS51::MOV_RN_IMM), MCS51::R0)
++        .add(MI.getOperand(0));
+     BuildMI(*MBB, MII, DL, TII.get(MCS51::MOV_IND_RI_A))
+         .addReg(MCS51::R0)
+         .addMemOperand(MMO);
+@@ -2759,8 +2652,8 @@ MachineBasicBlock *MCS51TargetLowering::emitCustomInserter(
+   }
+   if (MI.getOpcode() == MCS51::STOREIDATA_GLOBAL8_IMM) {
+     MachineMemOperand *MMO = MI.memoperands().front();
+-    emitIndirectGlobalAddress(*MBB, MII, DL, TII, STI.getRegisterInfo(),
+-                              MI.getOperand(0), MCS51::IData);
++    BuildMI(*MBB, MII, DL, TII.get(MCS51::MOV_RN_IMM), MCS51::R0)
++        .add(MI.getOperand(0));
+     BuildMI(*MBB, MII, DL, TII.get(MCS51::MOV_R0_IND_IMM))
+         .add(MI.getOperand(1))
+         .addMemOperand(MMO);
+@@ -2775,8 +2668,8 @@ MachineBasicBlock *MCS51TargetLowering::emitCustomInserter(
+       Def->eraseFromParent();
+     else
+       BuildMI(*MBB, MII, DL, TII.get(MCS51::MOV_A_RN)).addReg(Src);
+-    emitIndirectGlobalAddress(*MBB, MII, DL, TII, STI.getRegisterInfo(),
+-                              MI.getOperand(0), MCS51::PData);
++    BuildMI(*MBB, MII, DL, TII.get(MCS51::MOV_RN_IMM), MCS51::R0)
++        .add(MI.getOperand(0));
+     BuildMI(*MBB, MII, DL, TII.get(MCS51::MOVX_IND_RI_A))
+         .addReg(MCS51::R0)
+         .addMemOperand(MMO);
+@@ -2790,8 +2683,8 @@ MachineBasicBlock *MCS51TargetLowering::emitCustomInserter(
+     MachineRegisterInfo &MRI = MF.getRegInfo();
+     MachineMemOperand *LowMMO = MF.getMachineMemOperand(MMO, 0, 1);
+     MachineMemOperand *HighMMO = MF.getMachineMemOperand(MMO, 1, 1);
+-    emitIndirectGlobalAddress(*MBB, MII, DL, TII, STI.getRegisterInfo(),
+-                              MI.getOperand(1), MCS51::PData);
++    BuildMI(*MBB, MII, DL, TII.get(MCS51::MOV_RN_IMM), MCS51::R0)
++        .add(MI.getOperand(1));
+     BuildMI(*MBB, MII, DL, TII.get(MCS51::MOVX_A_IND_RI))
+         .addReg(MCS51::R0)
+         .addMemOperand(LowMMO);
+@@ -2815,8 +2708,8 @@ MachineBasicBlock *MCS51TargetLowering::emitCustomInserter(
+     Register Src = MI.getOperand(1).getReg();
+     BuildMI(*MBB, MII, DL, TII.get(TargetOpcode::COPY), MCS51::A)
+         .addReg(Src, RegState{}, MCS51::sub_lo);
+-    emitIndirectGlobalAddress(*MBB, MII, DL, TII, STI.getRegisterInfo(),
+-                              MI.getOperand(0), MCS51::PData);
++    BuildMI(*MBB, MII, DL, TII.get(MCS51::MOV_RN_IMM), MCS51::R0)
++        .add(MI.getOperand(0));
+     BuildMI(*MBB, MII, DL, TII.get(MCS51::MOVX_IND_RI_A))
+         .addReg(MCS51::R0)
+         .addMemOperand(LowMMO);
+@@ -2838,8 +2731,8 @@ MachineBasicBlock *MCS51TargetLowering::emitCustomInserter(
+     MachineRegisterInfo &MRI = MF.getRegInfo();
+     MachineMemOperand *LowMMO = MF.getMachineMemOperand(MMO, 0, 1);
+     MachineMemOperand *HighMMO = MF.getMachineMemOperand(MMO, 1, 1);
+-    emitIndirectGlobalAddress(*MBB, MII, DL, TII, STI.getRegisterInfo(),
+-                              MI.getOperand(1), MCS51::IData);
++    BuildMI(*MBB, MII, DL, TII.get(MCS51::MOV_RN_IMM), MCS51::R0)
++        .add(MI.getOperand(1));
+     BuildMI(*MBB, MII, DL, TII.get(MCS51::MOV_A_IND_RI))
+         .addReg(MCS51::R0)
+         .addMemOperand(LowMMO);
+@@ -2863,8 +2756,8 @@ MachineBasicBlock *MCS51TargetLowering::emitCustomInserter(
+     Register Src = MI.getOperand(1).getReg();
+     BuildMI(*MBB, MII, DL, TII.get(TargetOpcode::COPY), MCS51::A)
+         .addReg(Src, RegState{}, MCS51::sub_lo);
+-    emitIndirectGlobalAddress(*MBB, MII, DL, TII, STI.getRegisterInfo(),
+-                              MI.getOperand(0), MCS51::IData);
++    BuildMI(*MBB, MII, DL, TII.get(MCS51::MOV_RN_IMM), MCS51::R0)
++        .add(MI.getOperand(0));
+     BuildMI(*MBB, MII, DL, TII.get(MCS51::MOV_IND_RI_A))
+         .addReg(MCS51::R0)
+         .addMemOperand(LowMMO);
+diff --git a/llvm/lib/Target/MCS51/MCS51TargetMachine.cpp b/llvm/lib/Target/MCS51/MCS51TargetMachine.cpp
+index f2c11fbde..6914f9e78 100644
+--- a/llvm/lib/Target/MCS51/MCS51TargetMachine.cpp
++++ b/llvm/lib/Target/MCS51/MCS51TargetMachine.cpp
+@@ -1002,6 +1002,53 @@ public:
+   static char ID;
+   MCS51PostRAPeephole() : MachineFunctionPass(ID) {}
+ 
++  /// Drops the load of an address that R0 or R1 still holds, and steps from an
++  /// address next to it.
++  static bool reuseAddresses(MachineBasicBlock &MBB, Register Reg,
++                             const TargetInstrInfo &TII,
++                             const TargetRegisterInfo &TRI) {
++    bool Changed = false;
++    const GlobalValue *Global = nullptr; // Reg holds Global + Offset.
++    int64_t Offset = 0;
++    MachineInstr *Last = nullptr; // The last instruction that wrote or read Reg.
++    for (MachineInstr &MI : make_early_inc_range(MBB)) {
++      unsigned Opcode = MI.getOpcode();
++      if (Opcode == MCS51::MOV_RN_IMM && MI.getOperand(0).getReg() == Reg &&
++          MI.getOperand(1).isGlobal() && !MI.getOperand(1).getTargetFlags()) {
++        const MachineOperand &Address = MI.getOperand(1);
++        int64_t Step = Address.getOffset() - Offset;
++        bool Near = Global == Address.getGlobal() && Step >= -1 && Step <= 1;
++        Global = Address.getGlobal();
++        Offset = Address.getOffset();
++        if (!Near) {
++          Last = &MI;
++          continue;
++        }
++        Last->clearRegisterKills(Reg, &TRI);
++        Last->clearRegisterDeads(Reg);
++        if (Step)
++          Last = BuildMI(MBB, MI, MI.getDebugLoc(),
++                         TII.get(Step > 0 ? MCS51::INC_RN : MCS51::DEC_RN), Reg)
++                     .addReg(Reg);
++        MI.eraseFromParent();
++        Changed = true;
++        continue;
++      }
++      if (MI.modifiesRegister(Reg, &TRI)) {
++        if (Opcode == MCS51::INC_RN)
++          ++Offset;
++        else if (Opcode == MCS51::DEC_RN)
++          --Offset;
++        else
++          Global = nullptr;
++        Last = &MI;
++      } else if (MI.readsRegister(Reg, &TRI)) {
++        Last = &MI;
++      }
++    }
++    return Changed;
++  }
++
+   bool runOnMachineFunction(MachineFunction &MF) override {
+     MCS51DebugInstrLift Lift(MF);
+     const TargetInstrInfo *TII = MF.getSubtarget().getInstrInfo();
+@@ -2003,6 +2050,11 @@ public:
+       }
+     }
+ 
++    // The folds above free R0 from bytes that only pass through it.
++    for (MachineBasicBlock &MBB : MF)
++      for (Register Reg : {MCS51::R0, MCS51::R1})
++        Changed |= reuseAddresses(MBB, Reg, *TII, *TRI);
++
+     // A volatile byte increment can use the native read/modify/write
+     // instruction when the accumulator result is dead. Keep both memory
+     // operands on the replacement so alias and volatile information survives.
+diff --git a/llvm/test/CodeGen/8051/arithmetic-runtime-idata.c b/llvm/test/CodeGen/8051/arithmetic-runtime-idata.c
+index 96745b647..03f7bdd4b 100644
+--- a/llvm/test/CodeGen/8051/arithmetic-runtime-idata.c
++++ b/llvm/test/CodeGen/8051/arithmetic-runtime-idata.c
+@@ -12,31 +12,29 @@ void main(void) {
+   result = (unsigned char)((a * 3u + b) ^ (a - b));
+ }
+ 
+-// Keep adjacent IDATA globals in one section and walk their addresses with R0.
+ // CHECK-LABEL: main:
+ // CHECK: mov r0, #a
+ // CHECK-NEXT: mov @r0, #17
+-// CHECK-NEXT: inc r0
++// CHECK-NEXT: mov r0, #b
+ // CHECK-NEXT: mov @r0, #9
+-// CHECK-NEXT: dec r0
++// CHECK-NEXT: mov r0, #a
+ // CHECK-NEXT: mov a, @r0
+ // CHECK-NEXT: mov 240, #3
+ // CHECK-NEXT: mul ab
+-// CHECK-NEXT: inc r0
++// CHECK-NEXT: mov r0, #b
+ // CHECK-NEXT: add a, @r0
+ // CHECK-NEXT: mov r2, a
+-// CHECK-NEXT: dec r0
++// CHECK-NEXT: mov r0, #a
+ // CHECK-NEXT: mov a, @r0
+-// CHECK-NEXT: inc r0
++// CHECK-NEXT: mov r0, #b
+ // CHECK-NEXT: clr c
+ // CHECK-NEXT: subb a, @r0
+ // CHECK-NEXT: xrl a, r2
+-// CHECK-NEXT: inc r0
++// CHECK-NEXT: mov r0, #result
+ // CHECK-NEXT: mov @r0, a
+ // CHECK-NEXT: pop 2
+ // CHECK-NEXT: ret
+ 
+-// The R0 increments rely on these same-section offsets.
+ // SYMBOL: Name: a
+ // SYMBOL: Value: 0x0
+ // SYMBOL: Size: 1
+diff --git a/llvm/test/CodeGen/8051/idata-global-addresses.ll b/llvm/test/CodeGen/8051/idata-global-addresses.ll
+new file mode 100644
+index 000000000..1d3226d69
+--- /dev/null
++++ b/llvm/test/CodeGen/8051/idata-global-addresses.ll
+@@ -0,0 +1,48 @@
++; RUN: llc -mtriple=mcs51 -O2 -verify-machineinstrs < %s | FileCheck %s
++
++; An address that is still in R0 serves the next access to the same global. It
++; says nothing about another one, and other pointers can have R0 in between.
++
++@valued = internal addrspace(2) global i8 2
++@zeroed = internal addrspace(2) global i8 0
++
++; The two are the first of different sections.
++; CHECK-LABEL: two_globals:
++; CHECK: mov r0, #valued
++; CHECK: mov a, @r0
++; CHECK: mov r0, #zeroed
++; CHECK: mov @r0, a
++; CHECK: ret
++define void @two_globals() {
++  %v = load volatile i8, ptr addrspace(2) @valued
++  store volatile i8 %v, ptr addrspace(2) @zeroed
++  ret void
++}
++
++; CHECK-LABEL: same_global:
++; CHECK: mov r0, #zeroed
++; CHECK-NEXT: mov @r0, #1
++; CHECK-NEXT: mov @r0, #2
++; CHECK: ret
++define void @same_global() {
++  store volatile i8 1, ptr addrspace(2) @zeroed
++  store volatile i8 2, ptr addrspace(2) @zeroed
++  ret void
++}
++
++; "ran out of registers", when the address of the global stayed in R0.
++; CHECK-LABEL: pointer_between:
++; CHECK: mov r0, #zeroed
++; CHECK-NEXT: mov @r0, #1
++; CHECK: mov a, @r0
++; CHECK: mov r0, #zeroed
++; CHECK-NEXT: mov @r0, #2
++; CHECK: ret
++define i16 @pointer_between(i8 %address) {
++  %p = inttoptr i8 %address to ptr addrspace(2)
++  store volatile i8 1, ptr addrspace(2) @zeroed
++  %q = getelementptr i8, ptr addrspace(2) %p, i8 2
++  %v = load volatile i16, ptr addrspace(2) %q
++  store volatile i8 2, ptr addrspace(2) @zeroed
++  ret i16 %v
++}

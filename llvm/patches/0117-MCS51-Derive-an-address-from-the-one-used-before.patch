@@ -1,0 +1,197 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Luke Lee <zekaizer@gmail.com>
+Date: Sun, 27 Dec 2026 03:58:43 +0900
+Subject: [PATCH] MCS51: Derive an address from the one used before
+
+Selection adds the index anew for each member of buf[i], and for each two
+bytes of a wider element, since every sum of an index and a constant is a
+node of its own. Before selection, compute an address that is one to six
+bytes above the one used before it, with the same index, from that one. Its
+accesses then count DPTR up, as they do for the bytes of a word.
+
+Reference firmware, before and after: 15133 -> 15131, 11924 -> 11922 and
+14756 -> 14732 bytes. Objects of the corpus: 1122303 -> 1121668 bytes; 8 of
+599 grow, by 60 bytes together, where the address stays in registers over a
+call.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ llvm/lib/Target/MCS51/MCS51ISelDAGToDAG.cpp | 72 +++++++++++++++++++++
+ llvm/test/CodeGen/8051/neighbour-address.ll | 64 ++++++++++++++++++
+ 2 files changed, 136 insertions(+)
+ create mode 100644 llvm/test/CodeGen/8051/neighbour-address.ll
+
+diff --git a/llvm/lib/Target/MCS51/MCS51ISelDAGToDAG.cpp b/llvm/lib/Target/MCS51/MCS51ISelDAGToDAG.cpp
+index 826f67c86..013e6c652 100644
+--- a/llvm/lib/Target/MCS51/MCS51ISelDAGToDAG.cpp
++++ b/llvm/lib/Target/MCS51/MCS51ISelDAGToDAG.cpp
+@@ -1,6 +1,8 @@
+ #include "MCS51TargetMachine.h"
+ #include "MCS51.h"
+ #include "MCTargetDesc/MCS51MCTargetDesc.h"
++#include "llvm/ADT/MapVector.h"
++#include "llvm/ADT/SmallPtrSet.h"
+ #include "llvm/ADT/SmallVector.h"
+ #include "llvm/CodeGen/SelectionDAGISel.h"
+ #include "llvm/CodeGen/SelectionDAGNodes.h"
+@@ -8,6 +10,7 @@
+ #include "llvm/ADT/Twine.h"
+ #include "llvm/IR/InlineAsm.h"
+ #include "llvm/Support/Casting.h"
++#include <tuple>
+ 
+ #define DEBUG_TYPE "mcs51-isel"
+ 
+@@ -183,6 +186,7 @@ public:
+   void SelectCode(SDNode *N);
+   bool CheckNodePredicate(SDValue Op, unsigned PredNo) const override;
+   bool selectXDataMemory(SDNode *N);
++  void PreprocessISelDAG() override;
+   bool SelectInlineAsmMemoryOperand(const SDValue &Op,
+                                     InlineAsm::ConstraintCode ConstraintCode,
+                                     std::vector<SDValue> &OutOps) override;
+@@ -461,6 +465,74 @@ public:
+   }
+ };
+ 
++// Computes an address that is a few bytes above the one that is used before it,
++// with the same index, from that one: its users then count DPTR up.
++void MCS51DAGToDAGISel::PreprocessISelDAG() {
++  if (OptLevel == CodeGenOptLevel::None)
++    return;
++  struct Address {
++    SDNode *Sum;
++    int64_t Offset;
++    unsigned FirstUse;
++  };
++  using Key = std::tuple<unsigned, SDNode *, unsigned, const GlobalValue *>;
++  MapVector<Key, SmallVector<Address, 4>> Groups;
++  for (SDNode &N : CurDAG->allnodes()) {
++    unsigned Opcode = N.getOpcode();
++    if (N.use_empty() || (Opcode != ISD::ADD &&
++                          Opcode != MCS51ISD::ADD_ZEXT8_16 &&
++                          Opcode != MCS51ISD::ADD_ZEXT8_IMM) ||
++        N.getValueType(0) != MVT::i16)
++      continue;
++    unsigned FirstUse = ~0u;
++    for (const SDNode *User : N.users())
++      FirstUse = std::min(FirstUse, User->getIROrder());
++    for (unsigned I = 0; I != 2; ++I) {
++      SDValue Base = N.getOperand(I), Index = N.getOperand(1 - I);
++      if (auto *GA = dyn_cast<GlobalAddressSDNode>(Base)) {
++        // MOVC adds the byte itself.
++        if (Opcode != ISD::ADD && GA->getAddressSpace() == MCS51::Code)
++          break;
++        Groups[{Opcode, Index.getNode(), Index.getResNo(), GA->getGlobal()}]
++            .push_back({&N, GA->getOffset(), FirstUse});
++      } else if (auto *C = dyn_cast<ConstantSDNode>(Base)) {
++        Groups[{Opcode, Index.getNode(), Index.getResNo(), nullptr}].push_back(
++            {&N, int64_t(C->getZExtValue()), FirstUse});
++      } else {
++        continue;
++      }
++      break;
++    }
++  }
++  // A replacement can make users equal, which deletes all but one.
++  SmallPtrSet<SDNode *, 8> Deleted;
++  SelectionDAG::DAGNodeDeletedListener Listener(
++      *CurDAG, [&](SDNode *N, SDNode *) { Deleted.insert(N); });
++  for (auto &[Common, Addresses] : Groups) {
++    llvm::sort(Addresses, [](const Address &A, const Address &B) {
++      return std::tie(A.FirstUse, A.Offset) < std::tie(B.FirstUse, B.Offset);
++    });
++    const Address *First = nullptr;
++    int64_t Previous = 0;
++    for (const Address &A : Addresses) {
++      if (Deleted.contains(A.Sum))
++        continue;
++      if (First && !Deleted.contains(First->Sum) && A.Offset > Previous &&
++          A.Offset <= Previous + 6) {
++        SDLoc DL(A.Sum);
++        SDValue Sum = CurDAG->getNode(
++            MCS51ISD::ADD16_IMM, DL, MVT::i16, SDValue(First->Sum, 0),
++            CurDAG->getConstant(A.Offset - First->Offset, DL, MVT::i16));
++        CurDAG->ReplaceAllUsesOfValueWith(SDValue(A.Sum, 0), Sum);
++      } else {
++        First = &A;
++      }
++      Previous = A.Offset;
++    }
++  }
++  CurDAG->RemoveDeadNodes();
++}
++
+ // Splits the address of a load from CODE into a base and the unsigned byte that
+ // MOVC A,@A+DPTR adds to it.
+ static bool splitCodeAddress(SelectionDAG &DAG, SDValue Address, SDValue &Base,
+diff --git a/llvm/test/CodeGen/8051/neighbour-address.ll b/llvm/test/CodeGen/8051/neighbour-address.ll
+new file mode 100644
+index 000000000..80f4745e1
+--- /dev/null
++++ b/llvm/test/CodeGen/8051/neighbour-address.ll
+@@ -0,0 +1,64 @@
++; RUN: llc -mtriple=mcs51 -O2 -mcs51-ram=xdata -verify-machineinstrs -o - %s | FileCheck %s
++
++; The members of one element are at small distances from each other, so DPTR
++; counts up to the later ones instead of the index being added again.
++
++@elements = external addrspace(4) global [20 x [5 x i8]]
++
++define i8 @two_members(i8 %i) {
++; CHECK-LABEL: two_members:
++; CHECK: mul ab
++; CHECK: add a, #xlo8(elements)
++; CHECK: movx a, @dptr
++; CHECK-NEXT: mov r0, a
++; CHECK-NEXT: inc dptr
++; CHECK-NEXT: inc dptr
++; CHECK-NEXT: inc dptr
++; CHECK-NEXT: movx a, @dptr
++; CHECK-NEXT: add a, r0
++; CHECK-NEXT: ret
++  %index = zext i8 %i to i16
++  %p = getelementptr [20 x [5 x i8]], ptr addrspace(4) @elements, i16 0, i16 %index, i16 0
++  %q = getelementptr [20 x [5 x i8]], ptr addrspace(4) @elements, i16 0, i16 %index, i16 3
++  %a = load volatile i8, ptr addrspace(4) %p
++  %b = load volatile i8, ptr addrspace(4) %q
++  %s = add i8 %a, %b
++  ret i8 %s
++}
++
++; A word index and a base that is a number.
++define i8 @two_registers(i16 %i) {
++; CHECK-LABEL: two_registers:
++; CHECK: mov 131, a
++; CHECK-NEXT: movx a, @dptr
++; CHECK-NEXT: mov r0, a
++; CHECK-NEXT: inc dptr
++; CHECK-NEXT: movx a, @dptr
++; CHECK-NEXT: add a, r0
++; CHECK-NEXT: ret
++  %a.address = add i16 %i, 1280
++  %b.address = add i16 %i, 1281
++  %p = inttoptr i16 %a.address to ptr addrspace(4)
++  %q = inttoptr i16 %b.address to ptr addrspace(4)
++  %a = load volatile i8, ptr addrspace(4) %p
++  %b = load volatile i8, ptr addrspace(4) %q
++  %s = add i8 %a, %b
++  ret i8 %s
++}
++
++; Members far apart have nothing to share.
++define i8 @far_members(i8 %i) {
++; CHECK-LABEL: far_members:
++; CHECK: add a, #xlo8(elements)
++; CHECK: movx a, @dptr
++; CHECK: add a, #xlo8(elements+30)
++; CHECK-NOT: inc dptr
++; CHECK: ret
++  %index = zext i8 %i to i16
++  %p = getelementptr i8, ptr addrspace(4) @elements, i16 %index
++  %q = getelementptr i8, ptr addrspace(4) %p, i16 30
++  %a = load volatile i8, ptr addrspace(4) %p
++  %b = load volatile i8, ptr addrspace(4) %q
++  %s = add i8 %a, %b
++  ret i8 %s
++}

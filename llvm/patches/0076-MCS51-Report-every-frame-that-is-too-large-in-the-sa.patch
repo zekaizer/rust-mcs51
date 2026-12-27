@@ -1,0 +1,86 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Luke Lee <zekaizer@gmail.com>
+Date: Sat, 26 Dec 2026 21:13:41 +0900
+Subject: [PATCH] MCS51: Report every frame that is too large in the same way
+
+A frame of more than 255 bytes asked for a bug report instead of naming the
+free bytes of internal RAM as a smaller one does.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ llvm/lib/Target/MCS51/MCS51FrameLowering.cpp | 14 +++++------
+ llvm/test/CodeGen/8051/idata-frame-size.ll   | 25 ++++++++++++++++++++
+ 2 files changed, 32 insertions(+), 7 deletions(-)
+
+diff --git a/llvm/lib/Target/MCS51/MCS51FrameLowering.cpp b/llvm/lib/Target/MCS51/MCS51FrameLowering.cpp
+index 64821d314..243cc1774 100644
+--- a/llvm/lib/Target/MCS51/MCS51FrameLowering.cpp
++++ b/llvm/lib/Target/MCS51/MCS51FrameLowering.cpp
+@@ -260,13 +260,6 @@ void MCS51FrameLowering::emitPrologue(MachineFunction &MF,
+                                      MachineBasicBlock &MBB) const {
+   const TargetInstrInfo &TII = *MF.getSubtarget().getInstrInfo();
+   uint64_t StackSize = MF.getFrameInfo().getStackSize();
+-  if (StackSize + MF.getFrameInfo().getCalleeSavedInfo().size() > 255)
+-    report_fatal_error(Twine("MCS-51 stack frame exceeds 255-byte stack address "
+-                             "space in '") +
+-                       MF.getName() + "': " + Twine(StackSize) +
+-                       " bytes of locals and " +
+-                       Twine(MF.getFrameInfo().getCalleeSavedInfo().size()) +
+-                       " saved registers");
+   constexpr unsigned ReturnAddress = 2;
+   uint64_t Saved = MF.getFrameInfo().getCalleeSavedInfo().size();
+   if (MCS51::getPlainMemory() != MCS51::Default)
+@@ -279,6 +272,13 @@ void MCS51FrameLowering::emitPrologue(MachineFunction &MF,
+                              " saved registers and a return address, but " +
+                              Twine(Room) + " bytes are free",
+                          /*gen_crash_diag=*/false);
++  if (StackSize + Saved > 255)
++    report_fatal_error("MCS-51 stack frame exceeds 255-byte stack address "
++                       "space in '" +
++                           MF.getName() + "': " + Twine(StackSize) +
++                           " bytes of locals and " + Twine(Saved) +
++                           " saved registers",
++                       /*gen_crash_diag=*/false);
+   // Frame-setup instructions load incoming stack arguments relative to the
+   // entry SP, so the frame is allocated after the last of them. Copies that
+   // the allocator placed ahead of some of them do not end the sequence.
+diff --git a/llvm/test/CodeGen/8051/idata-frame-size.ll b/llvm/test/CodeGen/8051/idata-frame-size.ll
+index ef940fa86..a235611d0 100644
+--- a/llvm/test/CodeGen/8051/idata-frame-size.ll
++++ b/llvm/test/CodeGen/8051/idata-frame-size.ll
+@@ -3,6 +3,8 @@
+ ; RUN: llc -mtriple=mcs51 -mcs51-ram=idata -o /dev/null %t/below.ll
+ ; RUN: not llc -mtriple=mcs51 -mcs51-ram=idata -o /dev/null %t/large.ll 2>&1 | FileCheck %t/large.ll
+ ; RUN: llc -mtriple=mcs51 -mcs51-ram=xdata -o /dev/null %t/large.ll
++; RUN: not llc -mtriple=mcs51 -mcs51-ram=idata -o /dev/null %t/huge.ll 2>&1 | FileCheck %t/huge.ll --implicit-check-not="bug report"
++; RUN: not llc -mtriple=mcs51 -o /dev/null %t/stack.ll 2>&1 | FileCheck %t/stack.ll --implicit-check-not="bug report"
+ 
+ ; The stack begins behind the virtual registers and the variables in internal
+ ; RAM, of which 40 bytes fit below the registers. A frame that is larger than
+@@ -41,3 +43,26 @@ define void @large() {
+   store volatile i8 1, ptr @variable
+   ret void
+ }
++
++;--- huge.ll
++; CHECK: the stack frame of 'huge' cannot fit in internal RAM: 300 bytes of locals, {{[0-9]+}} saved registers and a return address, but 184 bytes are free
++declare void @use(ptr, ptr, ptr)
++define void @huge() {
++  %a = alloca [100 x i8]
++  %b = alloca [100 x i8]
++  %c = alloca [100 x i8]
++  call void @use(ptr %a, ptr %b, ptr %c)
++  ret void
++}
++
++;--- stack.ll
++; CHECK: stack frame exceeds 255-byte stack address space in 'stack': 300 bytes of locals
++define void @stack() {
++  %a = alloca [100 x i8]
++  %b = alloca [100 x i8]
++  %c = alloca [100 x i8]
++  store volatile i8 1, ptr %a
++  store volatile i8 2, ptr %b
++  store volatile i8 3, ptr %c
++  ret void
++}

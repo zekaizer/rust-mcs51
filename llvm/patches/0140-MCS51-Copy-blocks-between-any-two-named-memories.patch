@@ -1,0 +1,740 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Luke Lee <zekaizer@gmail.com>
+Date: Sun, 27 Dec 2026 05:45:10 +0900
+Subject: [PATCH] MCS51: Copy blocks between any two named memories
+
+The memory model took the memory of a block operation only from plain pointers.
+Where one of two pointers named its memory, it took plain RAM for that one, so
+`*to = *from` with `__idata S *from` read XDATA. Where both did, or in a memset,
+instruction selection got the intrinsic: it stopped with "cannot lower memory
+intrinsic in address space 2", or called memmove for a block in CODE.
+
+- The memory model takes the memory from the pointer if that names one, and
+  calls the function for this pair of memories as for plain pointers.
+- Code for either memory of a plain pointer gets the loops in place for the
+  cases that instruction selection cannot unroll.
+- What no instruction can do is an error with the function and the reason: to
+  write to CODE, to copy bits as bytes, SFRs at addresses that are not known,
+  and memmove between PDATA and XDATA.
+- 256 bytes are no longer 0 in the function for internal RAM.
+
+The reference firmware and the corpus of the toolchain keep their size.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ .../MCS51/MCS51GenericPointerLowering.cpp     | 131 +++++++----
+ llvm/lib/Target/MCS51/MCS51MemoryModel.cpp    | 108 +++++++--
+ llvm/lib/Target/MCS51/MCS51PointsTo.cpp       |  20 ++
+ llvm/lib/Target/MCS51/MCS51PointsTo.h         |   5 +
+ llvm/lib/Target/MCS51/README.md               |   8 +
+ llvm/test/CodeGen/8051/memory-model-blocks.ll | 216 ++++++++++++++++++
+ 6 files changed, 428 insertions(+), 60 deletions(-)
+ create mode 100644 llvm/test/CodeGen/8051/memory-model-blocks.ll
+
+diff --git a/llvm/lib/Target/MCS51/MCS51GenericPointerLowering.cpp b/llvm/lib/Target/MCS51/MCS51GenericPointerLowering.cpp
+index 68cdfb290..69f233f2c 100644
+--- a/llvm/lib/Target/MCS51/MCS51GenericPointerLowering.cpp
++++ b/llvm/lib/Target/MCS51/MCS51GenericPointerLowering.cpp
+@@ -7,6 +7,7 @@
+ //===----------------------------------------------------------------------===//
+ 
+ #include "MCS51.h"
++#include "MCS51PointsTo.h"
+ #include "llvm/ADT/DenseMap.h"
+ #include "llvm/ADT/SetVector.h"
+ #include "llvm/ADT/SmallPtrSet.h"
+@@ -138,16 +139,20 @@ public:
+     Changed |= rejectUnsupportedGenericCasts(F);
+     SmallVector<MemCpyInst *, 4> DynamicCopies;
+     SmallVector<MemMoveInst *, 4> DynamicMoves;
+-    SmallVector<MemSetInst *, 4> XDataMemsets;
++    SmallVector<MemSetInst *, 4> Memsets;
+     SmallVector<MemTransferInst *, 4> XDataTransfers;
+-    for (Instruction &I : instructions(F)) {
+-      if (auto *Copy = dyn_cast<MemCpyInst>(&I)) {
++    for (Instruction &I : make_early_inc_range(instructions(F))) {
++      if (auto *Block = dyn_cast<MemIntrinsic>(&I); Block && reject(*Block)) {
++        Changed = true;
++      } else if (auto *Copy = dyn_cast<MemCpyInst>(&I)) {
+         if (!isa<ConstantInt>(Copy->getLength()))
+           DynamicCopies.push_back(Copy);
+         else if (hasMergedMemTransferPointer(*Copy))
+           DynamicCopies.push_back(Copy);
+         else if (isXDataTransfer(*Copy))
+           XDataTransfers.push_back(Copy);
++        else if (needsLoop(*Copy))
++          DynamicCopies.push_back(Copy);
+       } else if (auto *Move = dyn_cast<MemMoveInst>(&I)) {
+         if (!isa<ConstantInt>(Move->getLength()))
+           DynamicMoves.push_back(Move);
+@@ -155,11 +160,12 @@ public:
+           DynamicMoves.push_back(Move);
+         else if (isXDataTransfer(*Move))
+           XDataTransfers.push_back(Move);
++        else if (getMemory(Move->getRawDest()) != MCS51::Default ||
++                 getMemory(Move->getRawSource()) != MCS51::Default)
++          DynamicMoves.push_back(Move);
+       } else if (auto *Set = dyn_cast<MemSetInst>(&I)) {
+-        Value *Destination = getMemIntrinsicMemoryPointer(Set->getRawDest());
+-        if (cast<PointerType>(Destination->getType())->getAddressSpace() ==
+-            MCS51::XData)
+-          XDataMemsets.push_back(Set);
++        if (getMemory(Set->getRawDest()) != MCS51::Default)
++          Memsets.push_back(Set);
+       }
+     }
+     for (MemTransferInst *Transfer : XDataTransfers) {
+@@ -181,8 +187,8 @@ public:
+       lowerDynamicAddressSpaceMove(*Move);
+       Changed = true;
+     }
+-    for (MemSetInst *Set : XDataMemsets) {
+-      lowerXDataMemset(*Set);
++    for (MemSetInst *Set : Memsets) {
++      lowerMemset(*Set);
+       Changed = true;
+     }
+ 
+@@ -612,6 +618,53 @@ private:
+     return false;
+   }
+ 
++  // The address space behind a pointer of a block operation.
++  static unsigned getMemory(Value *Pointer) {
++    if (!Pointer->getType()->isPointerTy())
++      return MCS51::Default;
++    return getMemIntrinsicMemoryPointer(Pointer)
++        ->getType()
++        ->getPointerAddressSpace();
++  }
++
++  // Reports and removes a block operation that no instructions can do.
++  static bool reject(MemIntrinsic &Block) {
++    StringRef Why =
++        MCS51::whyUnsupported(Block, getMemory(Block.getRawDest()),
++                              getMemory(Block.getArgOperand(1)));
++    if (Why.empty())
++      return false;
++    Block.getContext().emitError("in '" + Block.getFunction()->getName() +
++                                 "': " + Why);
++    Block.eraseFromParent();
++    return true;
++  }
++
++  // Whether instruction selection cannot unroll Copy, whose size is constant:
++  // its offsets have eight bits in most memories, an address in Data is part of
++  // the instruction, and a generic pointer takes a call.
++  static bool needsLoop(MemCpyInst &Copy) {
++    if (cast<ConstantInt>(Copy.getLength())->getValue().ugt(255) &&
++        (getMemory(Copy.getRawDest()) != MCS51::Default ||
++         getMemory(Copy.getRawSource()) != MCS51::Default))
++      return true;
++    return any_of(ArrayRef<Value *>{Copy.getRawDest(), Copy.getRawSource()},
++                  [](Value *Pointer) {
++                    unsigned Memory = getMemory(Pointer);
++                    return Memory == MCS51::Generic ||
++                           (Memory == MCS51::Data && !isa<Constant>(Pointer));
++                  });
++  }
++
++  // Pointer, or for one into Data the same address for @Ri: instructions for
++  // Data contain the address.
++  static Value *forIndirectAccess(IRBuilder<> &B, Value *Pointer) {
++    if (Pointer->getType()->getPointerAddressSpace() != MCS51::Data)
++      return Pointer;
++    return B.CreateIntToPtr(B.CreatePtrToInt(Pointer, B.getInt8Ty()),
++                            PointerType::get(B.getContext(), MCS51::IData));
++  }
++
+   static bool hasMergedMemTransferPointer(MemTransferInst &Transfer) {
+     for (Value *Pointer : {Transfer.getRawDest(), Transfer.getRawSource()}) {
+       Pointer = getMemIntrinsicMemoryPointer(Pointer);
+@@ -709,7 +762,7 @@ private:
+     Transfer.eraseFromParent();
+   }
+ 
+-  static void lowerXDataMemset(MemSetInst &Set) {
++  static void lowerMemset(MemSetInst &Set) {
+     Function &F = *Set.getFunction();
+     LLVMContext &C = F.getContext();
+     Type *I8Ty = Type::getInt8Ty(C);
+@@ -717,16 +770,27 @@ private:
+     Type *LengthTy = Set.getLength()->getType();
+ 
+     // SelectionDAG's generic memset expansion cannot issue stores through
+-    // address space 4. Keep the pointer's XDATA address space and express the
+-    // intrinsic as an ordinary byte loop before instruction selection.
++    // other address spaces. Keep the pointer's address space and express the
++    // intrinsic as ordinary byte stores before instruction selection.
++    if (Destination->getType()->getPointerAddressSpace() == MCS51::SFR) {
++      IRBuilder<> Builder(&Set);
++      uint64_t Size = cast<ConstantInt>(Set.getLength())->getZExtValue();
++      for (uint64_t Offset = 0; Offset != Size; ++Offset)
++        Builder.CreateStore(
++            Set.getValue(),
++            Builder.CreateConstGEP1_32(I8Ty, Destination, Offset),
++            Set.isVolatile());
++      Set.eraseFromParent();
++      return;
++    }
+     BasicBlock *Preheader = Set.getParent();
+     BasicBlock *Continue =
+-        Preheader->splitBasicBlock(Set.getIterator(), "mcs51.xdata.memset.cont");
++        Preheader->splitBasicBlock(Set.getIterator(), "mcs51.memset.cont");
+     Preheader->getTerminator()->eraseFromParent();
+     BasicBlock *Loop =
+-        BasicBlock::Create(C, "mcs51.xdata.memset.loop", &F, Continue);
++        BasicBlock::Create(C, "mcs51.memset.loop", &F, Continue);
+     BasicBlock *Body =
+-        BasicBlock::Create(C, "mcs51.xdata.memset.body", &F, Continue);
++        BasicBlock::Create(C, "mcs51.memset.body", &F, Continue);
+ 
+     IRBuilder<> Entry(Preheader);
+     Entry.SetCurrentDebugLocation(Set.getDebugLoc());
+@@ -735,22 +799,23 @@ private:
+     IRBuilder<> LoopBuilder(Loop);
+     LoopBuilder.SetCurrentDebugLocation(Set.getDebugLoc());
+     PHINode *Index =
+-        LoopBuilder.CreatePHI(LengthTy, 2, "mcs51.xdata.memset.index");
++        LoopBuilder.CreatePHI(LengthTy, 2, "mcs51.memset.index");
+     Index->addIncoming(ConstantInt::get(LengthTy, 0), Preheader);
+     Value *More = LoopBuilder.CreateICmpULT(Index, Set.getLength(),
+-                                            "mcs51.xdata.memset.more");
++                                            "mcs51.memset.more");
+     LoopBuilder.CreateCondBr(More, Body, Continue);
+ 
+     IRBuilder<> BodyBuilder(Body);
+     BodyBuilder.SetCurrentDebugLocation(Set.getDebugLoc());
+     Value *Address = BodyBuilder.CreateGEP(I8Ty, Destination, Index,
+-                                           "mcs51.xdata.memset.address");
+-    StoreInst *Store = BodyBuilder.CreateStore(Set.getValue(), Address);
++                                           "mcs51.memset.address");
++    StoreInst *Store = BodyBuilder.CreateStore(
++        Set.getValue(), forIndirectAccess(BodyBuilder, Address));
+     Store->setAlignment(Align(1));
+     Store->setVolatile(Set.isVolatile());
+     Store->setAAMetadata(Set.getAAMetadata());
+     Value *Next = BodyBuilder.CreateAdd(
+-        Index, ConstantInt::get(LengthTy, 1), "mcs51.xdata.memset.next");
++        Index, ConstantInt::get(LengthTy, 1), "mcs51.memset.next");
+     BodyBuilder.CreateBr(Loop);
+     Index->addIncoming(Next, Body);
+ 
+@@ -777,10 +842,6 @@ private:
+       Dst = Dst->stripAndAccumulateConstantOffsets(DL, DstOffset, true);
+     if (SrcIsStack)
+       Src = Src->stripAndAccumulateConstantOffsets(DL, SrcOffset, true);
+-    if (DstAS == MCS51::Code)
+-      report_fatal_error("cannot copy bytes into MCS-51 code memory");
+-    if (DstAS == MCS51::Bit || SrcAS == MCS51::Bit)
+-      report_fatal_error("byte copy through MCS-51 bit pointers is unsupported");
+ 
+     BasicBlock *Preheader = Copy.getParent();
+     BasicBlock *Continue =
+@@ -849,9 +910,11 @@ private:
+       DestinationAddress = BodyBuilder.CreateAddrSpaceCast(
+           DestinationAddress, PointerType::get(C, MCS51::IData),
+           "mcs51.memcpy.dst.idata");
+-    LoadInst *Byte = BodyBuilder.CreateLoad(I8Ty, SourceAddress);
++    LoadInst *Byte = BodyBuilder.CreateLoad(
++        I8Ty, forIndirectAccess(BodyBuilder, SourceAddress));
+     Byte->setVolatile(Copy.isVolatile());
+-    StoreInst *Store = BodyBuilder.CreateStore(Byte, DestinationAddress);
++    StoreInst *Store = BodyBuilder.CreateStore(
++        Byte, forIndirectAccess(BodyBuilder, DestinationAddress));
+     Store->setVolatile(Copy.isVolatile());
+     Value *Next = BodyBuilder.CreateAdd(Index, ConstantInt::get(LengthTy, 1),
+                                         "mcs51.memcpy.next");
+@@ -887,10 +950,6 @@ private:
+     if (SrcIsStack)
+       SrcStackObject = Src =
+           Src->stripAndAccumulateConstantOffsets(DL, SrcOffset, true);
+-    if (DstAS == MCS51::Code)
+-      report_fatal_error("cannot move bytes into MCS-51 code memory");
+-    if (DstAS == MCS51::Bit || SrcAS == MCS51::Bit)
+-      report_fatal_error("byte move through MCS-51 bit pointers is unsupported");
+ 
+     BasicBlock *Preheader = Move.getParent();
+     BasicBlock *Continue =
+@@ -1043,16 +1102,8 @@ private:
+       Value *DestinationAddress = Builder.CreateGEP(
+           I8Ty, DestinationBase, DestinationIndex,
+           "mcs51.memmove.dst.ptr");
+-      if (SrcAS == MCS51::Data) {
+-        Value *Bits = Builder.CreatePtrToInt(SourceAddress, I8Ty);
+-        SourceAddress = Builder.CreateIntToPtr(
+-            Bits, PointerType::get(C, MCS51::IData));
+-      }
+-      if (DstAS == MCS51::Data) {
+-        Value *Bits = Builder.CreatePtrToInt(DestinationAddress, I8Ty);
+-        DestinationAddress = Builder.CreateIntToPtr(
+-            Bits, PointerType::get(C, MCS51::IData));
+-      }
++      SourceAddress = forIndirectAccess(Builder, SourceAddress);
++      DestinationAddress = forIndirectAccess(Builder, DestinationAddress);
+       LoadInst *Byte = Builder.CreateLoad(I8Ty, SourceAddress);
+       Byte->setVolatile(Move.isVolatile());
+       StoreInst *Store = Builder.CreateStore(Byte, DestinationAddress);
+diff --git a/llvm/lib/Target/MCS51/MCS51MemoryModel.cpp b/llvm/lib/Target/MCS51/MCS51MemoryModel.cpp
+index d5d963059..b2758f6e1 100644
+--- a/llvm/lib/Target/MCS51/MCS51MemoryModel.cpp
++++ b/llvm/lib/Target/MCS51/MCS51MemoryModel.cpp
+@@ -236,6 +236,28 @@ static bool isDangling(const Object &O) {
+          isPowerOf2_64(O.Address);
+ }
+ 
++// The memory that operand N of Block names, or Default. The space Data is the
++// lower half of internal RAM, at the same addresses.
++static unsigned namedMemory(const MemIntrinsic &Block, unsigned N) {
++  auto *Ty = dyn_cast<PointerType>(Block.getArgOperand(N)->getType());
++  if (!Ty)
++    return Default;
++  return Ty->getAddressSpace() == Data ? IData : Ty->getAddressSpace();
++}
++
++// Block, with operands whose pointers can be in other spaces.
++static void replaceOperands(MemIntrinsic &Block, ArrayRef<Value *> Operands) {
++  SmallVector<Type *, 3> Types{Operands[0]->getType()};
++  if (isa<MemTransferInst>(Block))
++    Types.push_back(Operands[1]->getType());
++  Types.push_back(Operands[2]->getType());
++  Value *New = IRBuilder<>(&Block).CreateIntrinsic(Block.getIntrinsicID(),
++                                                   Types, Operands);
++  cast<CallInst>(New)->setTailCallKind(
++      cast<CallInst>(Block).getTailCallKind());
++  Block.eraseFromParent();
++}
++
+ // Whether I accesses memory behind a plain pointer in a way that forEachAccess
+ // does not know.
+ static bool isUnknownAccess(const Instruction &I) {
+@@ -355,12 +377,7 @@ void MemoryModel::usePlainPointers(SmallSetVector<Instruction *, 16> &OnStack) {
+       SmallVector<Value *, 4> Operands;
+       for (Value *Operand : Memory->args())
+         Operands.push_back(PlainOf(Operand));
+-      SmallVector<Type *, 3> Types{Operands[0]->getType()};
+-      if (isa<MemTransferInst>(Memory))
+-        Types.push_back(Operands[1]->getType());
+-      Types.push_back(Operands[2]->getType());
+-      IRBuilder<>(I).CreateIntrinsic(Memory->getIntrinsicID(), Types, Operands);
+-      I->eraseFromParent();
++      replaceOperands(*Memory, Operands);
+     } else {
+       error(*I, "the address of a local is used in a way that is not supported");
+     }
+@@ -1182,6 +1199,24 @@ void MemoryModel::check() {
+             Size > MaxInternalObject)
+           error(I, describe({Object::Local, Local}) + TooLarge(Size) +
+                        whyOnStack(&F));
++      if (auto *Block = dyn_cast<MemIntrinsic>(&I)) {
++        // Accesses through plain pointers to CODE have been reported.
++        auto MemoryOf = [&](unsigned N) -> unsigned {
++          if (unsigned Named = namedMemory(*Block, N))
++            return Named;
++          if (isa<MemSetInst>(Block) && N == 1)
++            return Default;
++          MemoryMask Mask = memoriesOf(PT->get(Block->getArgOperand(N)));
++          return isPowerOf2_32(Mask) && Mask != 1u << Code ? Log2_32(Mask)
++                                                           : Default;
++        };
++        if (StringRef Why = whyUnsupported(*Block, MemoryOf(0), MemoryOf(1));
++            !Why.empty())
++          error(I, Why);
++      }
++      if (auto *Store = dyn_cast<StoreInst>(&I);
++          Store && Store->getPointerAddressSpace() == Code)
++        error(I, "writes to CODE, which a program can only read");
+       if (isUnknownAccess(I))
+         error(I, cast<IntrinsicInst>(I).getCalledFunction()->getName() +
+                      " accesses memory in a way that is not supported with "
+@@ -1359,6 +1394,8 @@ Value *MemoryModel::convert(Value *Pointer, unsigned Space) {
+ }
+ 
+ Value *MemoryModel::inMemory(Value *Pointer, unsigned Memory, Instruction &At) {
++  if (Pointer->getType()->getPointerAddressSpace() == Memory)
++    return Pointer;
+   if (Memory == IData)
+     return convert(Pointer, IData);
+   return IRBuilder<>(&At).CreateAddrSpaceCast(Pointer,
+@@ -1469,12 +1506,18 @@ void MemoryModel::rewriteBlockOperation(CallBase &Call, unsigned DstMemory,
+                                                  : getMemoryFunction(Call);
+   bool Set = Kind == MemoryFunction::Set;
+   bool Volatile = Intrinsic && Intrinsic->isVolatile();
+-  if (DstMemory == XData && (Set || SrcMemory == XData) && !Volatile)
+-    return; // the runtime library
++  if (DstMemory == XData && (Set || SrcMemory == XData) && !Volatile) {
++    // The runtime library, whose plain pointers mean XDATA.
++    if (Intrinsic) {
++      SmallVector<Value *, 4> Operands(Intrinsic->args());
++      for (Value *&Operand : MutableArrayRef(Operands).take_front(Set ? 1 : 2))
++        Operand = inMemory(Operand, Default, Call);
++      replaceOperands(*Intrinsic, Operands);
++    }
++    return;
++  }
+   if (Set)
+     SrcMemory = 0;
+-  if (Kind == MemoryFunction::Move && DstMemory != SrcMemory)
+-    Kind = MemoryFunction::Copy;
+ 
+   IRBuilder<> B(&Call);
+   Value *Dst = inMemory(Call.getArgOperand(0), DstMemory, Call);
+@@ -1483,21 +1526,42 @@ void MemoryModel::rewriteBlockOperation(CallBase &Call, unsigned DstMemory,
+   auto *Known = dyn_cast<ConstantInt>(Length);
+   Src = Set ? B.CreateIntCast(Src, B.getInt8Ty(), false)
+             : inMemory(Src, SrcMemory, Call);
+-  if (Known && Known->getValue().ule(InlineBytes) &&
++  // The instructions for special function registers contain the address.
++  bool Direct = DstMemory == SFR || SrcMemory == SFR;
++  if (Known && (Direct || Known->getValue().ule(InlineBytes)) &&
+       Kind != MemoryFunction::Compare) {
+-    SmallVector<Value *, InlineBytes> Bytes;
+     auto At = [&](Value *Pointer, unsigned N) {
+-      return B.CreateGEP(B.getInt8Ty(), Pointer, B.getInt8(N));
++      return B.CreateGEP(B.getInt8Ty(), Pointer, B.getInt16(N));
++    };
++    unsigned Size = Known->getZExtValue();
++    SmallVector<Value *, InlineBytes> Bytes(Size, Src);
++    // Blocks that can overlap are read before they are written.
++    bool Overlaps = Kind == MemoryFunction::Move;
++    auto Read = [&](unsigned N) {
++      if (!Set)
++        Bytes[N] = B.CreateLoad(B.getInt8Ty(), At(Src, N), Volatile);
+     };
+-    for (unsigned N = 0; N != Known->getZExtValue(); ++N)
+-      Bytes.push_back(Set ? Src
+-                          : B.CreateLoad(B.getInt8Ty(), At(Src, N), Volatile));
+-    for (auto [N, Byte] : llvm::enumerate(Bytes))
+-      B.CreateStore(Byte, At(Dst, N), Volatile);
++    for (unsigned N = 0; Overlaps && N != Size; ++N)
++      Read(N);
++    for (unsigned N = 0; N != Size; ++N) {
++      if (!Overlaps)
++        Read(N);
++      B.CreateStore(Bytes[N], At(Dst, N), Volatile);
++    }
+   } else {
++    if (Kind == MemoryFunction::Move && DstMemory != SrcMemory) {
++      if (DstMemory == Generic || SrcMemory == Generic) {
++        // The blocks can be in one memory, which shows when the program runs.
++        Dst = inMemory(Dst, Generic, Call);
++        Src = inMemory(Src, Generic, Call);
++        DstMemory = SrcMemory = Generic;
++      } else {
++        Kind = MemoryFunction::Copy;
++      }
++    }
+     // Internal RAM has 256 bytes, none of which is part of an object as large.
+-    bool Short = DstMemory == IData || SrcMemory == IData ||
+-                 (Known && Known->getValue().ule(255));
++    bool Short = Known ? Known->getValue().ule(255)
++                       : DstMemory == IData || SrcMemory == IData;
+     Type *LengthTy = Short ? B.getInt8Ty() : B.getInt16Ty();
+     CallInst *New = B.CreateCall(
+         getHelper(Kind, DstMemory, SrcMemory, LengthTy, Volatile),
+@@ -1599,6 +1663,10 @@ void MemoryModel::rewriteAccesses() {
+       Accesses.push_back({A, Log2_32(Mask)});
+     });
+   SmallMapVector<CallBase *, std::pair<unsigned, unsigned>, 8> Blocks;
++  for (Function &F : M)
++    for (Instruction &I : instructions(F))
++      if (auto *Block = dyn_cast<MemIntrinsic>(&I))
++        Blocks[Block] = {namedMemory(*Block, 0), namedMemory(*Block, 1)};
+   for (auto [A, Memory] : Accesses) {
+     if (auto *Call = dyn_cast<CallBase>(A.I)) {
+       if (Call->isInlineAsm()) {
+diff --git a/llvm/lib/Target/MCS51/MCS51PointsTo.cpp b/llvm/lib/Target/MCS51/MCS51PointsTo.cpp
+index 010bdf60e..31c8f6246 100644
+--- a/llvm/lib/Target/MCS51/MCS51PointsTo.cpp
++++ b/llvm/lib/Target/MCS51/MCS51PointsTo.cpp
+@@ -114,6 +114,26 @@ MemoryFunction MCS51::getMemoryFunction(const CallBase &Call) {
+                                                       : MemoryFunction::None;
+ }
+ 
++StringRef MCS51::whyUnsupported(const MemIntrinsic &Block, unsigned Dst,
++                                unsigned Src) {
++  if (Dst == Code)
++    return "writes to CODE, which a program can only read";
++  if (Dst == Bit || Src == Bit)
++    return "copies or sets bits as bytes";
++  auto IsVariable = [&](unsigned Space, unsigned N) {
++    return Space == SFR && !(isa<Constant>(Block.getArgOperand(N)) &&
++                             isa<ConstantInt>(Block.getLength()));
++  };
++  if (IsVariable(Dst, 0) || IsVariable(Src, 1))
++    return "copies or sets special function registers, for which the address "
++           "and the size must be constants";
++  if (isa<MemMoveInst>(Block) &&
++      ((Dst == PData && Src == XData) || (Dst == XData && Src == PData)))
++    return "moves bytes between PDATA and XDATA, whose blocks can overlap "
++           "without a way to tell; use memcpy for blocks that do not";
++  return "";
++}
++
+ ArrayRef<std::pair<Type *, uint64_t>> PointsTo::leaves(Type *Ty) {
+   auto [It, New] = Leaves.try_emplace(Ty);
+   if (New && Ty->isSized() && !Ty->isVoidTy()) {
+diff --git a/llvm/lib/Target/MCS51/MCS51PointsTo.h b/llvm/lib/Target/MCS51/MCS51PointsTo.h
+index e77cb8221..11f58478d 100644
+--- a/llvm/lib/Target/MCS51/MCS51PointsTo.h
++++ b/llvm/lib/Target/MCS51/MCS51PointsTo.h
+@@ -39,6 +39,7 @@ class DataLayout;
+ class Function;
+ class GEPOperator;
+ class Instruction;
++class MemIntrinsic;
+ class Module;
+ class Type;
+ class Value;
+@@ -94,6 +95,10 @@ public:
+ enum class MemoryFunction { None, Copy, Move, Set, Compare };
+ MemoryFunction getMemoryFunction(const CallBase &Call);
+ 
++/// What no instructions can do about Block, whose pointers lead to the address
++/// spaces Dst and Src (Default if it only sets bytes). Empty if there are some.
++StringRef whyUnsupported(const MemIntrinsic &Block, unsigned Dst, unsigned Src);
++
+ class PointsTo {
+ public:
+   explicit PointsTo(const Module &M);
+diff --git a/llvm/lib/Target/MCS51/README.md b/llvm/lib/Target/MCS51/README.md
+index decc210a1..23c2653e9 100644
+--- a/llvm/lib/Target/MCS51/README.md
++++ b/llvm/lib/Target/MCS51/README.md
+@@ -55,6 +55,14 @@ every pointer to exactly that many bytes. All pointers have byte alignment.
+ Because DATA, IDATA and PDATA pointers are one byte wide, Clang rejects
+ objects larger than 255 bytes in those spaces.
+ 
++`memcpy`, `memmove`, `memset` and the assignment of a structure work between any
++two of these memories. These are errors, as no instructions can do them:
++
++* to write to CODE, and to copy or set bits as bytes;
++* to copy or set SFRs, if the address or the size is not a constant;
++* `memmove` between PDATA and XDATA. The blocks can overlap, but the page of
++  PDATA is not known.
++
+ # Global storage and initialized XDATA
+ 
+ An unqualified global, including a `const` global, uses the default XDATA
+diff --git a/llvm/test/CodeGen/8051/memory-model-blocks.ll b/llvm/test/CodeGen/8051/memory-model-blocks.ll
+new file mode 100644
+index 000000000..174d5df0d
+--- /dev/null
++++ b/llvm/test/CodeGen/8051/memory-model-blocks.ll
+@@ -0,0 +1,216 @@
++; RUN: split-file %s %t
++; RUN: llc -mtriple=mcs51 -mcs51-ram=xdata %t/pairs.ll -o - | FileCheck %t/pairs.ll --check-prefixes=CHECK,XDATA
++; RUN: llc -mtriple=mcs51 -mcs51-ram=idata %t/pairs.ll -o - | FileCheck %t/pairs.ll --check-prefixes=CHECK,IDATA
++; RUN: llc -mtriple=mcs51 -mcs51-ram=xdata %t/kinds.ll -o - | FileCheck %t/kinds.ll
++; RUN: llc -mtriple=mcs51 -mcs51-ram=idata %t/kinds.ll -o - | FileCheck %t/kinds.ll
++; RUN: not llc -mtriple=mcs51 -mcs51-ram=xdata %t/refused.ll -o /dev/null 2>&1 | FileCheck %t/refused.ll
++; RUN: not llc -mtriple=mcs51 -mcs51-ram=idata %t/refused.ll -o /dev/null 2>&1 | FileCheck %t/refused.ll
++; RUN: not llc -mtriple=mcs51 %t/refused.ll -o /dev/null 2>&1 | FileCheck %t/refused.ll
++; RUN: not llc -mtriple=mcs51 -mcs51-ram=xdata %t/stored.ll -o /dev/null 2>&1 | FileCheck %t/stored.ll
++; RUN: llc -mtriple=mcs51 %t/library.ll -o - | FileCheck %t/library.ll
++
++; Block operations through pointers that name their memory. The name of the
++; function has the address spaces of both blocks and the width of the length.
++
++;--- pairs.ll
++; CHECK-LABEL: one_named:
++; XDATA: lcall __mcs51_copy_4_2_8
++; XDATA: lcall __mcs51_copy_2_4_8
++; XDATA: lcall memcpy
++; XDATA: lcall memcpy
++; XDATA: lcall __mcs51_copy_4_5_8
++; IDATA: lcall __mcs51_copy_2_2_8
++; IDATA: lcall __mcs51_copy_2_2_8
++; IDATA: lcall __mcs51_copy_2_4_8
++; IDATA: lcall __mcs51_copy_4_2_8
++; IDATA: lcall __mcs51_copy_2_5_8
++; CHECK: ret
++define void @one_named(ptr %p, ptr addrspace(2) %i, ptr addrspace(4) %x, ptr addrspace(5) %c) {
++  call void @llvm.memcpy.p0.p2.i16(ptr %p, ptr addrspace(2) %i, i16 20, i1 false)
++  call void @llvm.memcpy.p2.p0.i16(ptr addrspace(2) %i, ptr %p, i16 20, i1 false)
++  call void @llvm.memcpy.p0.p4.i16(ptr %p, ptr addrspace(4) %x, i16 20, i1 false)
++  call void @llvm.memcpy.p4.p0.i16(ptr addrspace(4) %x, ptr %p, i16 20, i1 false)
++  call void @llvm.memcpy.p0.p5.i16(ptr %p, ptr addrspace(5) %c, i16 20, i1 false)
++  ret void
++}
++
++; Addresses in the lower half of internal RAM are addresses in internal RAM.
++; CHECK-LABEL: both_named:
++; CHECK: lcall __mcs51_copy_2_4_8
++; CHECK: lcall __mcs51_copy_4_2_8
++; CHECK: lcall __mcs51_copy_2_5_8
++; CHECK: lcall __mcs51_copy_3_2_8
++; CHECK: lcall memcpy
++; CHECK: ret
++define void @both_named(ptr addrspace(1) %d, ptr addrspace(2) %i, ptr addrspace(3) %p, ptr addrspace(4) %x, ptr addrspace(4) %y, ptr addrspace(5) %c) {
++  call void @llvm.memcpy.p1.p4.i16(ptr addrspace(1) %d, ptr addrspace(4) %x, i16 20, i1 false)
++  call void @llvm.memcpy.p4.p2.i16(ptr addrspace(4) %x, ptr addrspace(2) %i, i16 20, i1 false)
++  call void @llvm.memcpy.p2.p5.i16(ptr addrspace(2) %i, ptr addrspace(5) %c, i16 20, i1 false)
++  call void @llvm.memcpy.p3.p1.i16(ptr addrspace(3) %p, ptr addrspace(1) %d, i16 20, i1 false)
++  call void @llvm.memcpy.p4.p4.i16(ptr addrspace(4) %x, ptr addrspace(4) %y, i16 20, i1 false)
++  ret void
++}
++
++;--- kinds.ll
++; Blocks can only overlap in one memory.
++; CHECK-LABEL: move:
++; CHECK: lcall __mcs51_move_2_2_8
++; CHECK: lcall __mcs51_copy_4_2_8
++; CHECK: lcall __mcs51_copy_4_5_16
++; CHECK: lcall __mcs51_move_3_3_16
++; CHECK: lcall memmove
++; CHECK: ret
++define void @move(ptr addrspace(1) %d, ptr addrspace(2) %i, ptr addrspace(3) %p, ptr addrspace(3) %q, ptr addrspace(4) %x, ptr addrspace(4) %y, ptr addrspace(5) %c, i16 %n) {
++  call void @llvm.memmove.p1.p2.i16(ptr addrspace(1) %d, ptr addrspace(2) %i, i16 %n, i1 false)
++  call void @llvm.memmove.p4.p2.i16(ptr addrspace(4) %x, ptr addrspace(2) %i, i16 %n, i1 false)
++  call void @llvm.memmove.p4.p5.i16(ptr addrspace(4) %x, ptr addrspace(5) %c, i16 %n, i1 false)
++  call void @llvm.memmove.p3.p3.i16(ptr addrspace(3) %p, ptr addrspace(3) %q, i16 %n, i1 false)
++  call void @llvm.memmove.p4.p4.i16(ptr addrspace(4) %x, ptr addrspace(4) %y, i16 20, i1 false)
++  ret void
++}
++
++; CHECK-LABEL: set:
++; CHECK: lcall __mcs51_set_2_0_8
++; CHECK: lcall __mcs51_set_2_0_8
++; CHECK: lcall __mcs51_set_3_0_16
++; CHECK: movx @dptr, a
++; CHECK: ret
++define void @set(ptr addrspace(1) %d, ptr addrspace(2) %i, ptr addrspace(3) %p, ptr addrspace(4) %x, i8 %v) {
++  call void @llvm.memset.p1.i16(ptr addrspace(1) %d, i8 %v, i16 20, i1 false)
++  call void @llvm.memset.p2.i16(ptr addrspace(2) %i, i8 %v, i16 20, i1 false)
++  call void @llvm.memset.p3.i16(ptr addrspace(3) %p, i8 %v, i16 256, i1 false)
++  call void @llvm.memset.p4.i16(ptr addrspace(4) %x, i8 %v, i16 20, i1 false)
++  ret void
++}
++
++; CHECK-LABEL: volatile:
++; CHECK: lcall __mcs51_copy_4_4_8_volatile
++; CHECK: lcall __mcs51_move_2_2_8_volatile
++; CHECK: lcall __mcs51_set_4_0_16_volatile
++; CHECK: ret
++define void @volatile(ptr addrspace(1) %d, ptr addrspace(2) %i, ptr addrspace(4) %x, ptr addrspace(4) %y, i8 %v) {
++  call void @llvm.memcpy.p4.p4.i16(ptr addrspace(4) %x, ptr addrspace(4) %y, i16 20, i1 true)
++  call void @llvm.memmove.p2.p1.i16(ptr addrspace(2) %i, ptr addrspace(1) %d, i16 20, i1 true)
++  call void @llvm.memset.p4.i16(ptr addrspace(4) %x, i8 %v, i16 300, i1 true)
++  ret void
++}
++
++; CHECK-LABEL: nothing:
++; CHECK-NOT: call
++; CHECK: ret
++define void @nothing(ptr addrspace(2) %i, ptr addrspace(5) %c) {
++  call void @llvm.memcpy.p2.p5.i16(ptr addrspace(2) %i, ptr addrspace(5) %c, i16 0, i1 false)
++  call void @llvm.memset.p2.i16(ptr addrspace(2) %i, i8 1, i16 0, i1 false)
++  ret void
++}
++
++; A generic pointer may lead to the block that the other one names.
++; CHECK-LABEL: generic:
++; CHECK: lcall __mcs51_copy_8_5_8
++; CHECK: lcall __mcs51_move_8_8_16
++; CHECK: lcall __mcs51_set_8_0_8
++; CHECK: ret
++define void @generic(ptr addrspace(8) %g, ptr addrspace(4) %x, ptr addrspace(5) %c, i16 %n) {
++  call void @llvm.memcpy.p8.p5.i16(ptr addrspace(8) %g, ptr addrspace(5) %c, i16 20, i1 false)
++  call void @llvm.memmove.p8.p4.i16(ptr addrspace(8) %g, ptr addrspace(4) %x, i16 %n, i1 false)
++  call void @llvm.memset.p8.i16(ptr addrspace(8) %g, i8 1, i16 20, i1 false)
++  ret void
++}
++
++; Special function registers only have direct addresses.
++; CHECK-LABEL: registers:
++; CHECK: mov a, -112
++; CHECK: movx @dptr, a
++; CHECK: mov a, -111
++; CHECK: movx @dptr, a
++; CHECK: mov a, -110
++; CHECK: movx @dptr, a
++; CHECK: mov -96, #0
++; CHECK: mov -95, #0
++; CHECK: mov -94, #0
++; CHECK: ret
++define void @registers(ptr addrspace(4) %x) {
++  call void @llvm.memcpy.p4.p7.i16(ptr addrspace(4) %x, ptr addrspace(7) inttoptr (i8 144 to ptr addrspace(7)), i16 3, i1 true)
++  call void @llvm.memset.p7.i16(ptr addrspace(7) inttoptr (i8 160 to ptr addrspace(7)), i8 0, i16 3, i1 true)
++  ret void
++}
++
++;--- refused.ll
++; CHECK: error: in 'to_code': writes to CODE, which a program can only read
++define void @to_code(ptr addrspace(5) %c, ptr addrspace(4) %x) {
++  call void @llvm.memcpy.p5.p4.i16(ptr addrspace(5) %c, ptr addrspace(4) %x, i16 20, i1 false)
++  ret void
++}
++; CHECK: error: in 'clear_code': writes to CODE, which a program can only read
++define void @clear_code(ptr addrspace(5) %c) {
++  call void @llvm.memset.p5.i16(ptr addrspace(5) %c, i8 0, i16 20, i1 false)
++  ret void
++}
++; CHECK: error: in 'registers': copies or sets special function registers, for which the address and the size must be constants
++define void @registers(ptr addrspace(7) %s, ptr addrspace(4) %x) {
++  call void @llvm.memcpy.p4.p7.i16(ptr addrspace(4) %x, ptr addrspace(7) %s, i16 20, i1 false)
++  ret void
++}
++; CHECK: error: in 'bits': copies or sets bits as bytes
++define void @bits(ptr addrspace(6) %b, ptr addrspace(4) %x) {
++  call void @llvm.memcpy.p4.p6.i16(ptr addrspace(4) %x, ptr addrspace(6) %b, i16 20, i1 false)
++  ret void
++}
++; CHECK: error: in 'page': moves bytes between PDATA and XDATA, whose blocks can overlap without a way to tell; use memcpy for blocks that do not
++define void @page(ptr addrspace(3) %p, ptr addrspace(4) %x) {
++  call void @llvm.memmove.p3.p4.i16(ptr addrspace(3) %p, ptr addrspace(4) %x, i16 20, i1 false)
++  ret void
++}
++
++;--- stored.ll
++; CHECK: error: in 'store_code': writes to CODE, which a program can only read
++define void @store_code(ptr addrspace(5) %c) {
++  store i32 0, ptr addrspace(5) %c
++  ret void
++}
++
++;--- library.ll
++; Code for either memory of a plain pointer has the loops in place.
++; CHECK-LABEL: set:
++; CHECK: mov @r0, a
++; CHECK: mov @r0, a
++; CHECK: movx @r0, a
++; CHECK: lcall __mcs51_gptrput8
++; CHECK: mov -96, #0
++; CHECK: mov -95, #0
++; CHECK: ret
++define void @set(ptr addrspace(1) %d, ptr addrspace(2) %i, ptr addrspace(3) %p, ptr addrspace(8) %g) {
++  call void @llvm.memset.p1.i16(ptr addrspace(1) %d, i8 7, i16 20, i1 false)
++  call void @llvm.memset.p2.i16(ptr addrspace(2) %i, i8 7, i16 20, i1 false)
++  call void @llvm.memset.p3.i16(ptr addrspace(3) %p, i8 7, i16 256, i1 false)
++  call void @llvm.memset.p8.i16(ptr addrspace(8) %g, i8 7, i16 20, i1 false)
++  call void @llvm.memset.p7.i16(ptr addrspace(7) inttoptr (i8 160 to ptr addrspace(7)), i8 0, i16 2, i1 true)
++  ret void
++}
++
++; CHECK-LABEL: copy:
++; CHECK: movx a, @dptr
++; CHECK: mov @r0, a
++; CHECK: movc a, @a+dptr
++; CHECK: movx @r0, a
++; CHECK: movc a, @a+dptr
++; CHECK: lcall __mcs51_gptrput8
++; CHECK: ret
++define void @copy(ptr addrspace(1) %d, ptr addrspace(3) %p, ptr addrspace(4) %x, ptr addrspace(5) %c, ptr addrspace(8) %g) {
++  call void @llvm.memcpy.p1.p4.i16(ptr addrspace(1) %d, ptr addrspace(4) %x, i16 20, i1 false)
++  call void @llvm.memcpy.p3.p5.i16(ptr addrspace(3) %p, ptr addrspace(5) %c, i16 256, i1 false)
++  call void @llvm.memcpy.p8.p5.i16(ptr addrspace(8) %g, ptr addrspace(5) %c, i16 20, i1 false)
++  ret void
++}
++
++; CHECK-LABEL: move:
++; CHECK: mov a, @r{{[01]}}
++; CHECK: mov @r{{[01]}}, a
++; CHECK: movc a, @a+dptr
++; CHECK: movx @dptr, a
++; CHECK: ret
++define void @move(ptr addrspace(1) %d, ptr addrspace(2) %i, ptr addrspace(4) %x, ptr addrspace(5) %c) {
++  call void @llvm.memmove.p1.p2.i16(ptr addrspace(1) %d, ptr addrspace(2) %i, i16 20, i1 false)
++  call void @llvm.memmove.p4.p5.i16(ptr addrspace(4) %x, ptr addrspace(5) %c, i16 20, i1 false)
++  ret void
++}

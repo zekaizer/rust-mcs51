@@ -1,0 +1,295 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Luke Lee <zekaizer@gmail.com>
+Date: Sun, 27 Dec 2026 03:50:38 +0900
+Subject: [PATCH] MCS51: Compute indexes in a byte where they fit
+
+An index that is a word by its type but whose high byte is known to be zero,
+such as a masked one, was computed as a word. Ask for the known bits when a
+word is added, shifted or multiplied, and compute the byte. A byte shifted
+left by a constant into a word is a product of two bytes, 7 bytes in place
+of a shift of 16 bits, and a constant factor of MUL AB is an immediate. A
+constant shift of a byte does not become a loop any more.
+
+Reference firmware, before and after: 15260 -> 15133, 12030 -> 11924 and
+14849 -> 14756 bytes. Objects of the corpus: 1137227 -> 1127403 bytes; 5 of
+599 grow, by 13 bytes together.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ llvm/lib/Target/MCS51/MCS51ISelLowering.cpp | 105 ++++++++++++++++----
+ llvm/lib/Target/MCS51/MCS51InstrInfo.td     |  14 +++
+ llvm/test/CodeGen/8051/byte-index.ll        |  75 ++++++++++++++
+ 3 files changed, 172 insertions(+), 22 deletions(-)
+ create mode 100644 llvm/test/CodeGen/8051/byte-index.ll
+
+diff --git a/llvm/lib/Target/MCS51/MCS51ISelLowering.cpp b/llvm/lib/Target/MCS51/MCS51ISelLowering.cpp
+index 70705bef7..d2a34c102 100644
+--- a/llvm/lib/Target/MCS51/MCS51ISelLowering.cpp
++++ b/llvm/lib/Target/MCS51/MCS51ISelLowering.cpp
+@@ -867,6 +867,58 @@ void MCS51TargetLowering::emitExpandAtomicCmpXchg(
+   Exchange->eraseFromParent();
+ }
+ 
++// Byte << Amount, where Amount is a word. Constants below eight need no loop.
++static SDValue shiftByteLeft(SDValue Byte, SDValue Amount, const SDLoc &DL,
++                             SelectionDAG &DAG) {
++  if (auto *C = dyn_cast<ConstantSDNode>(Amount); C && C->getZExtValue() < 8)
++    return DAG.getNode(ISD::SHL, DL, MVT::i8, Byte,
++                       DAG.getConstant(C->getZExtValue(), DL, MVT::i8));
++  return DAG.getNode(MCS51ISD::SHL8, DL, MVT::i8, Byte, Amount);
++}
++
++// The low byte of V, computed without the high one unless other users of V
++// need that and \p Narrow is not set.
++static SDValue getLowByte(SDValue V, SelectionDAG &DAG, bool Narrow = false) {
++  SDLoc DL(V);
++  Narrow |= V.hasOneUse();
++  switch (V.getOpcode()) {
++  case ISD::ZERO_EXTEND:
++  case ISD::SIGN_EXTEND:
++  case ISD::ANY_EXTEND:
++    if (V.getOperand(0).getValueType() == MVT::i8)
++      return V.getOperand(0);
++    break;
++  case ISD::ADD:
++  case ISD::SUB:
++  case ISD::MUL:
++  case ISD::AND:
++  case ISD::OR:
++  case ISD::XOR:
++    if (Narrow)
++      return DAG.getNode(V.getOpcode(), DL, MVT::i8,
++                         getLowByte(V.getOperand(0), DAG),
++                         getLowByte(V.getOperand(1), DAG));
++    break;
++  case ISD::SHL:
++    if (Narrow && isa<ConstantSDNode>(V.getOperand(1)) &&
++        V.getConstantOperandVal(1) < 8)
++      return shiftByteLeft(getLowByte(V.getOperand(0), DAG), V.getOperand(1),
++                           DL, DAG);
++    break;
++  default:
++    break;
++  }
++  return DAG.getNode(ISD::TRUNCATE, DL, MVT::i8, V);
++}
++
++// The byte that the word V is the zero extension of, or null if bits of its
++// high byte may be set.
++static SDValue getZeroExtendedByte(SDValue V, SelectionDAG &DAG) {
++  if (DAG.computeKnownBits(V).countMinLeadingZeros() < 8)
++    return SDValue();
++  return getLowByte(V, DAG, /*Narrow=*/true);
++}
++
+ SDValue MCS51TargetLowering::LowerOperation(SDValue Op,
+                                             SelectionDAG &DAG) const {
+   SDLoc DL(Op);
+@@ -985,6 +1037,8 @@ SDValue MCS51TargetLowering::LowerOperation(SDValue Op,
+                  Extended.getOperand(0).getValueType() == MVT::i8) {
+         IsSigned = Extended.getOpcode() == ISD::SIGN_EXTEND;
+         Byte = Extended.getOperand(0);
++      } else if (!isa<ConstantSDNode>(Extended)) {
++        Byte = getZeroExtendedByte(Extended, DAG);
+       }
+ 
+       if (!Byte)
+@@ -1175,12 +1229,19 @@ SDValue MCS51TargetLowering::LowerOperation(SDValue Op,
+       if (User->getOpcode() == ISD::TRUNCATE &&
+           User->getValueType(0) == MVT::i8 &&
+           User->getOperand(0) == Op)
+-        return DAG.getNode(
+-            ISD::ZERO_EXTEND, DL, MVT::i16,
+-            DAG.getNode(MCS51ISD::SHL8, DL, MVT::i8,
+-                        Op.getOperand(0).getOperand(0), Op.getOperand(1)));
++        return DAG.getNode(ISD::ZERO_EXTEND, DL, MVT::i16,
++                           shiftByteLeft(Op.getOperand(0).getOperand(0),
++                                         Op.getOperand(1), DL, DAG));
+     }
+     auto *Amount = dyn_cast<ConstantSDNode>(Op.getOperand(1));
++    if (Op.getOpcode() == ISD::SHL && Amount && Amount->getZExtValue() < 8) {
++      if (SDValue Byte = getZeroExtendedByte(Op, DAG))
++        return DAG.getNode(ISD::ZERO_EXTEND, DL, MVT::i16, Byte);
++      if (SDValue Byte = getZeroExtendedByte(Op.getOperand(0), DAG))
++        return DAG.getNode(
++            MCS51ISD::MUL8_TO_16, DL, MVT::i16, Byte,
++            DAG.getConstant(1 << Amount->getZExtValue(), DL, MVT::i8));
++    }
+     if (Op.getOpcode() != ISD::SRA && Amount &&
+         Amount->getZExtValue() == 8) {
+       SDValue Source = Op.getOperand(0);
+@@ -1198,12 +1259,10 @@ SDValue MCS51TargetLowering::LowerOperation(SDValue Op,
+   if (Op.getOpcode() == ISD::MUL && Op.getValueType() == MVT::i16) {
+     SDValue LHS = Op.getOperand(0);
+     SDValue RHS = Op.getOperand(1);
+-    if (LHS.getOpcode() == ISD::ZERO_EXTEND &&
+-        LHS.getOperand(0).getValueType() == MVT::i8 &&
+-        RHS.getOpcode() == ISD::ZERO_EXTEND &&
+-        RHS.getOperand(0).getValueType() == MVT::i8)
+-      return DAG.getNode(MCS51ISD::MUL8_TO_16, DL, MVT::i16,
+-                         LHS.getOperand(0), RHS.getOperand(0));
++    SDValue LHSByte = getZeroExtendedByte(LHS, DAG);
++    SDValue RHSByte = getZeroExtendedByte(RHS, DAG);
++    if (LHSByte && RHSByte)
++      return DAG.getNode(MCS51ISD::MUL8_TO_16, DL, MVT::i16, LHSByte, RHSByte);
+     return DAG.getNode(MCS51ISD::MUL16, DL, MVT::i16, Op.getOperand(0),
+                        Op.getOperand(1));
+   }
+@@ -2235,9 +2294,8 @@ SDValue MCS51TargetLowering::PerformDAGCombine(SDNode *N,
+     if (User->getOpcode() == ISD::TRUNCATE &&
+         User->getValueType(0) == MVT::i8 &&
+         User->getOperand(0) == SDValue(N, 0)) {
+-      SDValue ShiftedByte = DCI.DAG.getNode(
+-          MCS51ISD::SHL8, SDLoc(N), MVT::i8,
+-          N->getOperand(0).getOperand(0), N->getOperand(1));
++      SDValue ShiftedByte = shiftByteLeft(N->getOperand(0).getOperand(0),
++                                          N->getOperand(1), SDLoc(N), DCI.DAG);
+       return DCI.DAG.getNode(ISD::ZERO_EXTEND, SDLoc(N), MVT::i16,
+                              ShiftedByte);
+     }
+@@ -2307,11 +2365,11 @@ SDValue MCS51TargetLowering::PerformDAGCombine(SDNode *N,
+           (Amount.getOpcode() == ISD::ZERO_EXTEND ||
+            Amount.getOpcode() == ISD::SIGN_EXTEND) &&
+           Amount.getOperand(0).getValueType() == MVT::i8;
+-      return DCI.DAG.getNode(NarrowAmount ? MCS51ISD::SHL8_REG
+-                                          : MCS51ISD::SHL8,
+-                             SDLoc(N), MVT::i8,
+-                             Shift.getOperand(0).getOperand(0),
+-                             NarrowAmount ? Amount.getOperand(0) : Amount);
++      SDValue Byte = Shift.getOperand(0).getOperand(0);
++      return NarrowAmount
++                 ? DCI.DAG.getNode(MCS51ISD::SHL8_REG, SDLoc(N), MVT::i8, Byte,
++                                   Amount.getOperand(0))
++                 : shiftByteLeft(Byte, Amount, SDLoc(N), DCI.DAG);
+     }
+     return SDValue();
+   }
+@@ -3231,15 +3289,18 @@ MachineBasicBlock *MCS51TargetLowering::emitCustomInserter(
+     MI.eraseFromParent();
+     return MBB;
+   }
+-  if (MI.getOpcode() == MCS51::MUL8TO16rr) {
++  if (MI.getOpcode() == MCS51::MUL8TO16rr ||
++      MI.getOpcode() == MCS51::MUL8TO16ri) {
+     MachineRegisterInfo &MRI = MBB->getParent()->getRegInfo();
+     Register Dst = MI.getOperand(0).getReg();
+     Register LHS = MI.getOperand(1).getReg();
+-    Register RHS = MI.getOperand(2).getReg();
+     BuildMI(*MBB, MII, DL, TII.get(MCS51::MOV_A_RN)).addReg(LHS);
+-    BuildMI(*MBB, MII, DL, TII.get(MCS51::MOV_DIRECT_RN))
++    const MachineOperand &RHS = MI.getOperand(2);
++    BuildMI(*MBB, MII, DL,
++            TII.get(RHS.isImm() ? MCS51::MOV_DIRECT_IMM
++                                : MCS51::MOV_DIRECT_RN))
+         .addImm(0xF0)
+-        .addReg(RHS);
++        .add(RHS);
+     BuildMI(*MBB, MII, DL, TII.get(MCS51::MUL_AB));
+     Register Lo = saveAToImag(*MBB, MII, DL, TII, MRI);
+     BuildMI(*MBB, MII, DL, TII.get(MCS51::MOV_A_B), MCS51::A);
+diff --git a/llvm/lib/Target/MCS51/MCS51InstrInfo.td b/llvm/lib/Target/MCS51/MCS51InstrInfo.td
+index 57d5a3ebf..5d055ff76 100644
+--- a/llvm/lib/Target/MCS51/MCS51InstrInfo.td
++++ b/llvm/lib/Target/MCS51/MCS51InstrInfo.td
+@@ -2176,6 +2176,20 @@ def MUL8TO16rr : Instruction {
+                       (MCS51mul8to16 MCS51GPR8:$lhs, MCS51GPR8:$rhs))];
+ }
+ 
++def MUL8TO16ri : Instruction {
++  let Namespace = "MCS51";
++  let OutOperandList = (outs MCS51GPR16:$dst);
++  let InOperandList = (ins MCS51GPR8:$lhs, MCS51Imm8:$rhs);
++  let AsmString = "";
++  let Size = 0;
++  let isPseudo = 1;
++  let isCodeGenOnly = 1;
++  let usesCustomInserter = 1;
++  let hasSideEffects = 1;
++  let Pattern = [(set MCS51GPR16:$dst,
++                      (MCS51mul8to16 MCS51GPR8:$lhs, MCS51Imm8:$rhs))];
++}
++
+ def SRL32_PARTS : Instruction {
+   let Namespace = "MCS51";
+   let OutOperandList = (outs MCS51GPR16:$dstlo, MCS51GPR16:$dsthi);
+diff --git a/llvm/test/CodeGen/8051/byte-index.ll b/llvm/test/CodeGen/8051/byte-index.ll
+new file mode 100644
+index 000000000..8ff724d83
+--- /dev/null
++++ b/llvm/test/CodeGen/8051/byte-index.ll
+@@ -0,0 +1,75 @@
++; RUN: llc -mtriple=mcs51 -O2 -mcs51-ram=xdata -verify-machineinstrs -o - %s | FileCheck %s
++
++; An index whose high byte is known to be zero is computed in a byte.
++
++@bytes = external addrspace(4) global [300 x i8]
++@words = external addrspace(4) global [256 x i16]
++
++define i8 @masked_word(i16 %i) {
++; CHECK-LABEL: masked_word:
++; CHECK: mov a, 48
++; CHECK-NEXT: anl a, #63
++; CHECK-NEXT: add a, #xlo8(bytes)
++; CHECK-NEXT: mov 130, a
++; CHECK-NEXT: clr a
++; CHECK-NEXT: addc a, #xhi8(bytes)
++; CHECK-NEXT: mov 131, a
++; CHECK-NEXT: movx a, @dptr
++  %index = and i16 %i, 63
++  %p = getelementptr i8, ptr addrspace(4) @bytes, i16 %index
++  %v = load i8, ptr addrspace(4) %p
++  ret i8 %v
++}
++
++; Twice a byte is a product, not a shift of a word.
++define i8 @low_byte_of_word(i8 %i) {
++; CHECK-LABEL: low_byte_of_word:
++; CHECK: mov a, r7
++; CHECK-NEXT: mov 240, #2
++; CHECK-NEXT: mul ab
++; CHECK-NEXT: add a, #xlo8(words)
++; CHECK-NEXT: mov 130, a
++; CHECK-NEXT: mov a, 240
++; CHECK-NEXT: addc a, #xhi8(words)
++; CHECK-NEXT: mov 131, a
++; CHECK-NEXT: movx a, @dptr
++  %index = zext i8 %i to i16
++  %p = getelementptr i16, ptr addrspace(4) @words, i16 %index
++  %v = load i8, ptr addrspace(4) %p
++  ret i8 %v
++}
++
++; Twice a masked byte fits a byte.
++define i8 @masked_byte(i8 %i) {
++; CHECK-LABEL: masked_byte:
++; CHECK-NOT: mul
++; CHECK-NOT: djnz
++; CHECK: add a, #xlo8(words)
++; CHECK-NEXT: mov 130, a
++; CHECK-NEXT: clr a
++; CHECK-NEXT: addc a, #xhi8(words)
++; CHECK: movx a, @dptr
++  %masked = and i8 %i, 15
++  %index = zext i8 %masked to i16
++  %p = getelementptr i16, ptr addrspace(4) @words, i16 %index
++  %v = load i8, ptr addrspace(4) %p
++  ret i8 %v
++}
++
++; A sum that can carry is a word.
++define i8 @sum(i8 %i, i8 %j) {
++; CHECK-LABEL: sum:
++; CHECK: add a, {{r[67]|4[89]}}
++; CHECK: clr a
++; CHECK: {{addc|rlc}} a
++; CHECK: add a, #xlo8(bytes)
++; CHECK: addc a, #xhi8(bytes)
++; CHECK: movx a, @dptr
++  %x = zext i8 %i to i16
++  %y = zext i8 %j to i16
++  %index = add i16 %x, %y
++  %half = and i16 %index, 511
++  %p = getelementptr i8, ptr addrspace(4) @bytes, i16 %half
++  %v = load i8, ptr addrspace(4) %p
++  ret i8 %v
++}

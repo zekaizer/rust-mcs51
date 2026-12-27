@@ -1,0 +1,99 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Luke Lee <zekaizer@gmail.com>
+Date: Sun, 27 Dec 2026 09:35:23 +0900
+Subject: [PATCH] MCS51: Convert the generic pointers of a phi in the block
+ they come from
+
+The conversion was put in front of the phi, which no other instruction may
+precede. The compiler stopped at every loop over a plain pointer that is made
+of a generic one, and at a phi that takes a converted constant.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ .../MCS51/MCS51GenericPointerLowering.cpp     | 13 +++--
+ llvm/test/CodeGen/8051/generic-pointer-phi.ll | 49 +++++++++++++++++++
+ 2 files changed, 59 insertions(+), 3 deletions(-)
+ create mode 100644 llvm/test/CodeGen/8051/generic-pointer-phi.ll
+
+diff --git a/llvm/lib/Target/MCS51/MCS51GenericPointerLowering.cpp b/llvm/lib/Target/MCS51/MCS51GenericPointerLowering.cpp
+index 2a7d6800c..6d619ab48 100644
+--- a/llvm/lib/Target/MCS51/MCS51GenericPointerLowering.cpp
++++ b/llvm/lib/Target/MCS51/MCS51GenericPointerLowering.cpp
+@@ -242,12 +242,19 @@ public:
+         if (!Cast || (Cast->getSrcAddressSpace() != MCS51::Generic &&
+                       Cast->getDestAddressSpace() != MCS51::Generic))
+           continue;
+-        IRBuilder<> B(&I);
++        // A phi needs one value for all edges from a block, made in that block.
++        auto *Phi = dyn_cast<PHINode>(&I);
++        BasicBlock *From = Phi ? Phi->getIncomingBlock(Operand) : nullptr;
++        IRBuilder<> B(Phi ? From->getTerminator() : &I);
+         DenseMap<const PHINode *, PHINode *> GenericPointerPhis;
+-        Operand.set(lowerAddressSpaceCast(
++        Value *Lowered = lowerAddressSpaceCast(
+             B, Cast->getPointerOperand(), Cast->getType(),
+             Cast->getSrcAddressSpace(), Cast->getDestAddressSpace(),
+-            GenericPointerPhis));
++            GenericPointerPhis);
++        if (Phi)
++          Phi->setIncomingValueForBlock(From, Lowered);
++        else
++          Operand.set(Lowered);
+         Changed = true;
+       }
+     }
+diff --git a/llvm/test/CodeGen/8051/generic-pointer-phi.ll b/llvm/test/CodeGen/8051/generic-pointer-phi.ll
+new file mode 100644
+index 000000000..4310afaca
+--- /dev/null
++++ b/llvm/test/CodeGen/8051/generic-pointer-phi.ll
+@@ -0,0 +1,49 @@
++; A conversion of a pointer whose result a phi takes is lowered in the block
++; that the result comes from, once for all edges from there.
++;
++; RUN: llc -mtriple=mcs51 -verify-machineinstrs < %s | FileCheck %s
++; RUN: llc -mtriple=mcs51 -mcs51-ram=xdata -verify-machineinstrs < %s | FileCheck %s
++; RUN: llc -mtriple=mcs51 -mcs51-ram=idata -verify-machineinstrs < %s | FileCheck %s
++target triple = "mcs51"
++
++@x = internal addrspace(4) global i8 0
++@c = internal addrspace(5) constant i8 3
++
++; CHECK-LABEL: walk:
++; CHECK: djnz
++define i8 @walk(ptr addrspace(8) %g, i8 %n) {
++entry:
++  %start = addrspacecast ptr addrspace(8) %g to ptr
++  br label %loop
++loop:
++  %p = phi ptr [ %start, %entry ], [ %next, %loop ]
++  %k = phi i8 [ %n, %entry ], [ %less, %loop ]
++  %sum = phi i8 [ 0, %entry ], [ %more, %loop ]
++  %v = load i8, ptr %p
++  %more = add i8 %sum, %v
++  %next = getelementptr i8, ptr %p, i16 1
++  %less = add i8 %k, -1
++  %done = icmp eq i8 %less, 0
++  br i1 %done, label %exit, label %loop
++exit:
++  ret i8 %more
++}
++
++; CHECK-LABEL: constant:
++; CHECK: #{{128|-128}}
++; CHECK: __mcs51_gptrget8
++define i8 @constant(i8 %which) {
++entry:
++  switch i8 %which, label %other [
++    i8 1, label %meet
++    i8 7, label %meet
++  ]
++other:
++  br label %meet
++meet:
++  %p = phi ptr addrspace(8) [ addrspacecast (ptr addrspace(4) @x to ptr addrspace(8)), %entry ],
++                            [ addrspacecast (ptr addrspace(4) @x to ptr addrspace(8)), %entry ],
++                            [ addrspacecast (ptr addrspace(5) @c to ptr addrspace(8)), %other ]
++  %v = load i8, ptr addrspace(8) %p
++  ret i8 %v
++}

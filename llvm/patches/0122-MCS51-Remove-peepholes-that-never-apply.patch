@@ -1,0 +1,489 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Luke Lee <zekaizer@gmail.com>
+Date: Sun, 27 Dec 2026 05:16:05 +0900
+Subject: [PATCH] MCS51: Remove peepholes that never apply
+
+They match sequences that the code generator does not emit any more: none of
+the 706 modules of the corpus and the generators, of the 1716 of gcc-torture
+and c-testsuite, of the reference firmware and of the lit tests reaches them.
+The object code of all these files stays the same.
+
+- MOV A,SP; ADD A,#0; MOV R1,A and a step of a stack address in A took the
+  address out of A although a successor can read it there.
+- A mask from a sign bit in front of an addition, and an addition in the
+  other order behind a mask, trusted kill flags.
+- The passage of a byte through DPTR, and writes of DPL and DPH in front of a
+  load of DPTR, assumed that nothing else looks at DPTR.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ llvm/lib/Target/MCS51/MCS51TargetMachine.cpp  | 347 +-----------------
+ .../8051/peephole-register-liveness.mir       |  47 +++
+ 2 files changed, 50 insertions(+), 344 deletions(-)
+ create mode 100644 llvm/test/CodeGen/8051/peephole-register-liveness.mir
+
+diff --git a/llvm/lib/Target/MCS51/MCS51TargetMachine.cpp b/llvm/lib/Target/MCS51/MCS51TargetMachine.cpp
+index 8d47ee328..957ac0ac2 100644
+--- a/llvm/lib/Target/MCS51/MCS51TargetMachine.cpp
++++ b/llvm/lib/Target/MCS51/MCS51TargetMachine.cpp
+@@ -1124,28 +1124,17 @@ public:
+             MO.setIsKill(false);
+ 
+     bool HasObservablePSWAccess = false;
+-    bool HasObservableDPTRAccess = false;
+     for (const MachineBasicBlock &MBB : MF)
+       for (const MachineInstr &MI : MBB) {
+         // The sign-extension fold below uses SUBB, which changes AC and OV.
+         // Those flags can be observed through PSW SFR/bit accesses or inline
+         // assembly, so keep the original rotates in functions that expose
+         // machine state this way.
+-        if (MI.isInlineAsm()) {
++        if (MI.isInlineAsm())
+           HasObservablePSWAccess = true;
+-          HasObservableDPTRAccess = true;
+-        }
+-        bool HasVolatileMMO = false;
+-        for (const MachineMemOperand *MMO : MI.memoperands())
+-          HasVolatileMMO |= MMO->isVolatile();
+         for (const MachineOperand &MO : MI.operands())
+-          if (MO.isImm()) {
+-            if (MO.getImm() >= 0xD0 && MO.getImm() <= 0xD7)
+-              HasObservablePSWAccess = true;
+-            if (HasVolatileMMO &&
+-                (MO.getImm() == 0x82 || MO.getImm() == 0x83))
+-              HasObservableDPTRAccess = true;
+-          }
++          if (MO.isImm() && MO.getImm() >= 0xD0 && MO.getImm() <= 0xD7)
++            HasObservablePSWAccess = true;
+       }
+     for (MachineBasicBlock &MBB : MF)
+       for (auto I = MBB.begin(); I != MBB.end();) {
+@@ -1253,48 +1242,6 @@ public:
+       std::optional<int> R1StackOffset;
+       auto I = MBB.begin();
+       while (I != MBB.end()) {
+-        MachineInstr *CopySPToA = &*I;
+-        MachineInstr *AddZero = CopySPToA->getNextNode();
+-        MachineInstr *CopyAToR1 = AddZero ? AddZero->getNextNode() : nullptr;
+-        bool LoadsSP = CopySPToA->getOpcode() == MCS51::MOV_A_SP ||
+-                       (CopySPToA->getOpcode() == MCS51::MOV_A_DIRECT &&
+-                        CopySPToA->getNumOperands() > 1 &&
+-                        CopySPToA->getOperand(1).isImm() &&
+-                        CopySPToA->getOperand(1).getImm() == 0x81);
+-        // The rewrite drops the address from A, so skip it when a later
+-        // instruction still reads A.
+-        auto AReadAfter = [&](MachineInstr *Start) {
+-          for (auto J = std::next(Start->getIterator()); J != MBB.end(); ++J) {
+-            if (J->readsRegister(MCS51::A, TRI))
+-              return true;
+-            if (J->modifiesRegister(MCS51::A, TRI))
+-              return false;
+-          }
+-          return false;
+-        };
+-        if (LoadsSP && AddZero &&
+-            CopyAToR1 && !AReadAfter(CopyAToR1) &&
+-            AddZero->getOpcode() == MCS51::ADD_A_IMM &&
+-            AddZero->getNumOperands() > 1 &&
+-            AddZero->getOperand(1).isImm() &&
+-            AddZero->getOperand(1).getImm() == 0 &&
+-            CopyAToR1->getOpcode() == MCS51::MOV_RN_A &&
+-            CopyAToR1->getNumOperands() &&
+-            CopyAToR1->getOperand(0).isReg() &&
+-            CopyAToR1->getOperand(0).getReg() == MCS51::R1) {
+-          BuildMI(MBB, CopySPToA, CopySPToA->getDebugLoc(),
+-                  TII->get(MCS51::MOV_RN_DIRECT))
+-              .addReg(MCS51::R1, RegState::Define)
+-              .addImm(0x81);
+-          auto Next = CopyAToR1->getNextNode();
+-          CopySPToA->eraseFromParent();
+-          AddZero->eraseFromParent();
+-          CopyAToR1->eraseFromParent();
+-          I = Next ? Next->getIterator() : MBB.end();
+-          Changed = true;
+-          continue;
+-        }
+-
+         auto ADeadOnSuccessors = [&]() {
+           bool Dead = !MBB.succ_empty();
+           for (MachineBasicBlock *Succ : MBB.successors()) {
+@@ -1314,75 +1261,6 @@ public:
+           return Dead;
+         };
+ 
+-        // A sign mask used only to conditionally add a byte can be replaced
+-        // with a branch around the addition. This avoids materializing
+-        // 0x00/0xff, masking the value, and adding zero on the false path.
+-        if (!HasObservablePSWAccess && I->getOpcode() == MCS51::MOV_C_BIT &&
+-            I->getNumOperands() && I->getOperand(0).isImm()) {
+-          MachineInstr *ClearA = I->getNextNode();
+-          MachineInstr *Subtract = ClearA ? ClearA->getNextNode() : nullptr;
+-          MachineInstr *And = Subtract ? Subtract->getNextNode() : nullptr;
+-          MachineInstr *Add = And ? And->getNextNode() : nullptr;
+-          MachineInstr *Store = Add ? Add->getNextNode() : nullptr;
+-          if (ClearA && Subtract && And && Add && Store &&
+-              ClearA->getOpcode() == MCS51::CLR_A &&
+-              Subtract->getOpcode() == MCS51::SUBB_A_IMM &&
+-              Subtract->getNumOperands() > 1 &&
+-              Subtract->getOperand(1).isImm() &&
+-              Subtract->getOperand(1).getImm() == 0 &&
+-              And->getOpcode() == MCS51::ANL_A_RN &&
+-              And->getNumOperands() && And->getOperand(0).isReg() &&
+-              Add->getOpcode() == MCS51::ADD_A_RN &&
+-              Add->getNumOperands() && Add->getOperand(0).isReg() &&
+-              Store->getOpcode() == MCS51::MOV_RN_A &&
+-              Store->getNumOperands() && Store->getOperand(0).isReg()) {
+-            MachineFunction &MF = *MBB.getParent();
+-            Register ValueReg = And->getOperand(0).getReg();
+-            Register SumReg = Add->getOperand(0).getReg();
+-            MachineBasicBlock *Tail = MBB.splitAt(*Store);
+-            if (Tail == &MBB) {
+-              Tail = MF.CreateMachineBasicBlock(MBB.getBasicBlock());
+-              MF.insert(std::next(MBB.getIterator()), Tail);
+-              Tail->transferSuccessorsAndUpdatePHIs(&MBB);
+-              MBB.addSuccessor(Tail);
+-            }
+-            Tail->splice(Tail->begin(), &MBB, Store->getIterator());
+-            MachineBasicBlock *AddBlock =
+-                MF.CreateMachineBasicBlock(MBB.getBasicBlock());
+-            MF.insert(Tail->getIterator(), AddBlock);
+-            while (!MBB.succ_empty())
+-              MBB.removeSuccessor(MBB.succ_begin());
+-            MBB.addSuccessor(AddBlock);
+-            MBB.addSuccessor(Tail);
+-            AddBlock->addSuccessor(Tail);
+-            AddBlock->addLiveIn(MCS51::A);
+-            AddBlock->addLiveIn(MCS51::R1);
+-            AddBlock->addLiveIn(ValueReg);
+-            Tail->addLiveIn(MCS51::A);
+-            Tail->addLiveIn(MCS51::R1);
+-
+-            // MOV_C_BIT captured the original condition before loading the
+-            // accumulator with the running sum. MOV A,Rn preserves carry, so
+-            // JNC can skip the add without losing the selected bit.
+-            BuildMI(MBB, MBB.end(), I->getDebugLoc(),
+-                    TII->get(MCS51::MOV_A_RN))
+-                .addReg(SumReg);
+-            BuildMI(MBB, MBB.end(), I->getDebugLoc(), TII->get(MCS51::JNC))
+-                .addMBB(Tail);
+-            BuildMI(*AddBlock, AddBlock->end(), Add->getDebugLoc(),
+-                    TII->get(MCS51::ADD_A_RN))
+-                .addReg(ValueReg);
+-
+-            SmallVector<MachineInstr *, 4> Replaced;
+-            Replaced.append({ClearA, Subtract, And, Add});
+-            for (MachineInstr *MI : Replaced)
+-              MI->eraseFromParent();
+-            I = MBB.end();
+-            Changed = true;
+-            continue;
+-          }
+-        }
+-
+         // Moving a selected bit into A.7 with repeated CLR C / RLC A pairs
+         // is unnecessary when the shifted accumulator is cleared immediately
+         // afterward. Read the original bit directly from the bit-addressable
+@@ -1552,43 +1430,6 @@ public:
+           }
+         }
+ 
+-        // After saving a masked operand, keep it in A and commute the add
+-        // instead of reloading the running sum into A.
+-        if (I->getOpcode() == MCS51::ANL_A_RN) {
+-          MachineInstr *SaveMask = I->getNextNode();
+-          MachineInstr *LoadSum = SaveMask ? SaveMask->getNextNode() : nullptr;
+-          MachineInstr *Add = LoadSum ? LoadSum->getNextNode() : nullptr;
+-          MachineInstr *AddImmediate = Add ? Add->getNextNode() : nullptr;
+-          MachineInstr *StoreSum =
+-              AddImmediate ? AddImmediate->getNextNode() : nullptr;
+-          if (SaveMask && LoadSum && Add && AddImmediate && StoreSum &&
+-              SaveMask->getOpcode() == MCS51::MOV_RN_A &&
+-              LoadSum->getOpcode() == MCS51::MOV_A_RN &&
+-              Add->getOpcode() == MCS51::ADD_A_RN &&
+-              AddImmediate->getOpcode() == MCS51::ADD_A_IMM &&
+-              StoreSum->getOpcode() == MCS51::MOV_RN_A &&
+-              SaveMask->getNumOperands() && LoadSum->getNumOperands() &&
+-              Add->getNumOperands() && StoreSum->getNumOperands() &&
+-              SaveMask->getOperand(0).isReg() &&
+-              LoadSum->getOperand(0).isReg() &&
+-              Add->getOperand(0).isReg() &&
+-              StoreSum->getOperand(0).isReg()) {
+-            Register MaskReg = SaveMask->getOperand(0).getReg();
+-            Register SumReg = LoadSum->getOperand(0).getReg();
+-            if (MaskReg != SumReg && Add->getOperand(0).getReg() == MaskReg &&
+-                StoreSum->getOperand(0).getReg() == SumReg) {
+-              bool MaskDies = Add->getOperand(0).isKill();
+-              Add->getOperand(0).setReg(SumReg);
+-              Add->getOperand(0).setIsKill(false);
+-              if (MaskDies)
+-                SaveMask->eraseFromParent();
+-              LoadSum->eraseFromParent();
+-              Changed = true;
+-              continue;
+-            }
+-          }
+-        }
+-
+         // Frame-index elimination forms R1 = SP + offset before most stack
+         // accesses. Reuse its current value for an adjacent stack byte.
+         if (I->getOpcode() == MCS51::MOV_RN_DIRECT &&
+@@ -1715,17 +1556,6 @@ public:
+         }
+ 
+         // Calls may use R1 in the callee, and pushes/pops change the SP base.
+-        auto PointerStep = std::next(I);
+-        auto PointerStepMove = PointerStep == MBB.end()
+-                                   ? MBB.end()
+-                                   : std::next(PointerStep);
+-        Register PointerReg;
+-        if (I->getOpcode() == MCS51::MOV_A_RN)
+-          PointerReg = I->getOperand(0).getReg();
+-        std::optional<int> *PointerOffset =
+-            PointerReg == MCS51::R0 ? &R0StackOffset
+-            : PointerReg == MCS51::R1 ? &R1StackOffset
+-                                      : nullptr;
+         Register StepReg = I->getNumOperands() && I->getOperand(0).isReg()
+                                ? I->getOperand(0).getReg()
+                                : Register();
+@@ -1740,32 +1570,6 @@ public:
+           ++I;
+           continue;
+         }
+-        if (PointerOffset && *PointerOffset &&
+-            PointerStepMove != MBB.end() &&
+-            I->getOpcode() == MCS51::MOV_A_RN &&
+-            (PointerStep->getOpcode() == MCS51::INC_A ||
+-             PointerStep->getOpcode() == MCS51::DEC_A) &&
+-            PointerStepMove->getOpcode() == MCS51::MOV_RN_A &&
+-            PointerStepMove->getOperand(0).getReg() == PointerReg) {
+-          **PointerOffset += PointerStep->getOpcode() == MCS51::INC_A ? 1 : -1;
+-          // Keep stack cursor updates in the pointer register. The generic
+-          // lowering uses MOV A,Rn / INC|DEC A / MOV Rn,A, but MCS-51 has
+-          // single-instruction INC Rn and DEC Rn forms that preserve A.
+-          MRI.clearKillFlags(PointerReg);
+-          unsigned Opcode = PointerStep->getOpcode() == MCS51::INC_A
+-                                ? MCS51::INC_RN
+-                                : MCS51::DEC_RN;
+-          BuildMI(MBB, I, I->getDebugLoc(), TII->get(Opcode), PointerReg)
+-              .addReg(PointerReg);
+-          auto AfterStep = std::next(PointerStepMove);
+-          I->eraseFromParent();
+-          PointerStep->eraseFromParent();
+-          PointerStepMove->eraseFromParent();
+-          I = AfterStep;
+-          Changed = true;
+-          continue;
+-        }
+-
+         // Any SP movement (pushes of direct, imaginary or PSW bytes, argument
+         // pops, INC/DEC SP) changes the base the cached offsets refer to.
+         if (I->isCall() || TII->getSPAdjust(*I) != 0 ||
+@@ -1885,155 +1689,10 @@ public:
+           continue;
+         }
+ 
+-        if (Second->getOpcode() == MCS51::MOV_A_RN &&
+-            (Third->getOpcode() == MCS51::INC_A ||
+-             Third->getOpcode() == MCS51::DEC_A) &&
+-            First->getOperand(0).getReg() == Second->getOperand(0).getReg() &&
+-            IsDeadAfter(*Second, Second->getOperand(0).getReg())) {
+-          First->eraseFromParent();
+-          Second->eraseFromParent();
+-          I = Third;
+-          Changed = true;
+-          continue;
+-        }
+-
+-        if (Second->getOpcode() != MCS51::INC_RN &&
+-            Second->getOpcode() != MCS51::DEC_RN) {
+-          ++I;
+-          continue;
+-        }
+-
+         ++I;
+       }
+       }
+ 
+-    // Byte truncation can leave behind a zero-extension round trip through
+-    // DPTR: copy a GPR byte into DPH, move it to DPL with DPH cleared, then
+-    // copy DPL back to a GPR. The source byte already has the final value.
+-    // Keep the accumulator result and destination copy, but drop the DPTR
+-    // traffic when no source code can observe DPL/DPH.
+-    if (!HasObservableDPTRAccess)
+-      for (MachineBasicBlock &MBB : MF) {
+-        for (auto I = MBB.begin(); I != MBB.end();) {
+-          MachineInstr *CopyToA = &*I++;
+-          if (CopyToA->getOpcode() != MCS51::MOV_A_RN)
+-            continue;
+-          auto At = I;
+-          auto MatchDirectWrite = [&](MachineBasicBlock::iterator Pos,
+-                                      int64_t Address) {
+-            return Pos != MBB.end() &&
+-                   Pos->getOpcode() == MCS51::MOV_DIRECT_A &&
+-                   Pos->getNumOperands() >= 1 &&
+-                   Pos->getOperand(0).isImm() &&
+-                   Pos->getOperand(0).getImm() == Address &&
+-                   Pos->memoperands_empty();
+-          };
+-          auto MatchDirectRead = [&](MachineBasicBlock::iterator Pos,
+-                                     int64_t Address) {
+-            return Pos != MBB.end() &&
+-                   Pos->getOpcode() == MCS51::MOV_A_DIRECT &&
+-                   Pos->getNumOperands() >= 2 &&
+-                   Pos->getOperand(1).isImm() &&
+-                   Pos->getOperand(1).getImm() == Address &&
+-                   Pos->memoperands_empty();
+-          };
+-          if (!MatchDirectWrite(At, 0x83))
+-            continue;
+-          ++At;
+-          if (!MatchDirectRead(At, 0x83))
+-            continue;
+-          ++At;
+-          if (!MatchDirectWrite(At, 0x82))
+-            continue;
+-          ++At;
+-          if (At == MBB.end() || At->getOpcode() != MCS51::CLR_A ||
+-              !At->memoperands_empty())
+-            continue;
+-          ++At;
+-          if (!MatchDirectWrite(At, 0x83))
+-            continue;
+-          ++At;
+-          if (!MatchDirectRead(At, 0x82))
+-            continue;
+-          ++At;
+-          if (At == MBB.end() || At->getOpcode() != MCS51::MOV_RN_A ||
+-              At->getNumOperands() == 0 ||
+-              !MCS51::MCS51GPR8RegClass.contains(
+-                  At->getOperand(0).getReg()) ||
+-              !At->memoperands_empty())
+-            continue;
+-
+-          Register Src = CopyToA->getOperand(0).getReg();
+-          Register Dst = At->getOperand(0).getReg();
+-          MachineBasicBlock::iterator After = std::next(At);
+-          bool AccumulatorDead = true;
+-          for (MachineInstr *Next = After == MBB.end() ? nullptr : &*After;
+-               Next;
+-               Next = Next->getNextNode()) {
+-            if (Next->readsRegister(MCS51::A, TRI)) {
+-              AccumulatorDead = false;
+-              break;
+-            }
+-            if (Next->modifiesRegister(MCS51::A, TRI))
+-              break;
+-          }
+-          if (Src == Dst) {
+-            if (AccumulatorDead)
+-              CopyToA->eraseFromParent();
+-            else
+-              CopyToA->getOperand(0).setIsKill(false);
+-          } else {
+-            BuildMI(MBB, I, CopyToA->getDebugLoc(),
+-                    TII->get(MCS51::MOV_RN_A), Dst);
+-          }
+-          while (I != After) {
+-            MachineInstr *Drop = &*I++;
+-            Drop->eraseFromParent();
+-          }
+-          Changed = true;
+-        }
+-      }
+-
+-    // A low/high DPTR byte store may become dead after the round-trip above is
+-    // removed. Drop it when a full DPTR reload overwrites it before any use.
+-    if (!HasObservableDPTRAccess)
+-      for (MachineBasicBlock &MBB : MF) {
+-        for (auto I = MBB.begin(); I != MBB.end();) {
+-          MachineInstr *Write = &*I++;
+-          if (Write->getOpcode() != MCS51::MOV_DIRECT_A ||
+-              Write->getNumOperands() == 0 ||
+-              !Write->getOperand(0).isImm() ||
+-              (Write->getOperand(0).getImm() != 0x82 &&
+-               Write->getOperand(0).getImm() != 0x83) ||
+-              !Write->memoperands_empty())
+-            continue;
+-          bool Overwritten = false;
+-          for (MachineInstr *Next = Write->getNextNode(); Next;
+-               Next = Next->getNextNode()) {
+-            if (Next->readsRegister(MCS51::DPTR, TRI))
+-              break;
+-            if (isMCS51DptrImmediateLoad(Next->getOpcode())) {
+-              Overwritten = true;
+-              break;
+-            }
+-            if ((Next->getOpcode() == MCS51::MOV_DIRECT_A ||
+-                 Next->getOpcode() == MCS51::MOV_DIRECT_IMM) &&
+-                Next->getNumOperands() > 0 && Next->getOperand(0).isImm() &&
+-                Next->getOperand(0).getImm() ==
+-                    Write->getOperand(0).getImm()) {
+-              Overwritten = true;
+-              break;
+-            }
+-            if (Next->isTerminator())
+-              break;
+-          }
+-          if (Overwritten) {
+-            Write->eraseFromParent();
+-            Changed = true;
+-          }
+-        }
+-      }
+-
+     // The folds above free R0 from bytes that only pass through it.
+     for (MachineBasicBlock &MBB : MF)
+       for (Register Reg : {MCS51::R0, MCS51::R1})
+diff --git a/llvm/test/CodeGen/8051/peephole-register-liveness.mir b/llvm/test/CodeGen/8051/peephole-register-liveness.mir
+new file mode 100644
+index 000000000..c4ee31231
+--- /dev/null
++++ b/llvm/test/CodeGen/8051/peephole-register-liveness.mir
+@@ -0,0 +1,47 @@
++# RUN: llc -mtriple=mcs51 -verify-machineinstrs -start-after=patchable-function \
++# RUN:   -stop-before=branch-relaxation %s -o - | FileCheck %s
++
++# What the peepholes behind register allocation leave out must not be read later,
++# in the same block or in another one.
++
++--- |
++  define void @stack_top_in_a_of_successor() { ret void }
++  define void @stack_step_in_a() { ret void }
++...
++
++# CHECK-LABEL: name: stack_top_in_a_of_successor
++# CHECK:       ADD_A_IMM 0
++# CHECK-NEXT:  MOV_RN_A
++---
++name:            stack_top_in_a_of_successor
++tracksRegLiveness: true
++body:             |
++  bb.0:
++    successors: %bb.1
++    $a = MOV_A_SP implicit $sp
++    $a = ADD_A_IMM 0, implicit-def $a, implicit-def dead $c, implicit $a
++    $r1 = MOV_RN_A implicit $a
++
++  bb.1:
++    liveins: $a
++    MOV_R1_IND_IMM 7, implicit $r1
++    RET_NOA implicit $a
++...
++
++# CHECK-LABEL: name: stack_step_in_a
++# CHECK:       MOV_RN_DIRECT 129
++# CHECK-NEXT:  INC_RN
++# CHECK-NEXT:  MOV_A_RN
++# CHECK-NEXT:  MOV_R1_IND_IMM
++---
++name:            stack_step_in_a
++tracksRegLiveness: true
++body:             |
++  bb.0:
++    $r1 = MOV_RN_DIRECT 129
++    MOV_A_RN $r1, implicit-def $a
++    INC_A implicit-def $a, implicit $a
++    $r1 = MOV_RN_A implicit $a
++    MOV_R1_IND_IMM 7, implicit $r1
++    RET_NOA implicit $a
++...

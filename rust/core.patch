@@ -1,0 +1,48 @@
+--- a/library/core/src/ffi/primitives.rs
++++ b/library/core/src/ffi/primitives.rs
+@@ -117,6 +117,7 @@
+                 target_arch = "arm",
+                 target_arch = "csky",
+                 target_arch = "hexagon",
++                target_arch = "mcs51",
+                 target_arch = "msp430",
+                 target_arch = "powerpc",
+                 target_arch = "powerpc64",
+@@ -176,7 +177,7 @@
+ 
+ mod c_int_definition {
+     crate::cfg_select! {
+-        any(target_arch = "avr", target_arch = "msp430") => {
++        any(target_arch = "avr", target_arch = "mcs51", target_arch = "msp430") => {
+             pub(super) type c_int = i16;
+             pub(super) type c_uint = u16;
+         }
+@@ -189,7 +190,7 @@
+ 
+ mod c_double_definition {
+     crate::cfg_select! {
+-        target_arch = "avr" => {
++        any(target_arch = "avr", target_arch = "mcs51") => {
+             // avr:
+             //     Per https://gcc.gnu.org/wiki/avr-gcc#Type_Layout. The table says `4,8` because
+             //     in C the width of `double` can be changed with the `-mdouble=32/64` setting. But
+--- a/library/core/src/ffi/va_list.rs
++++ b/library/core/src/ffi/va_list.rs
+@@ -313,7 +313,7 @@
+ pub impl(self) unsafe trait VaArgSafe {}
+ 
+ crate::cfg_select! {
+-    any(target_arch = "avr", target_arch = "msp430") => {
++    any(target_arch = "avr", target_arch = "mcs51", target_arch = "msp430") => {
+         // c_int/c_uint are i16/u16 on these targets.
+         //
+         // - i8 is implicitly promoted to c_int in C, and cannot implement `VaArgSafe`.
+@@ -332,7 +332,7 @@
+ }
+ 
+ crate::cfg_select! {
+-    target_arch = "avr" => {
++    any(target_arch = "avr", target_arch = "mcs51") => {
+         // c_double is f32 on this target.
+         #[unstable(feature = "c_variadic_va_arg_safe", issue = "162911", implied_by = "c_variadic")]
+         unsafe impl VaArgSafe for f32 {}

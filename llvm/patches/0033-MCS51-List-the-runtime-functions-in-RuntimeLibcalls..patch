@@ -1,0 +1,157 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Luke Lee <zekaizer@gmail.com>
+Date: Sat, 26 Dec 2026 15:34:51 +0900
+Subject: [PATCH] MCS51: List the runtime functions in RuntimeLibcalls.td
+
+The names were set by the subtarget only, so nothing that works on the triple
+alone knew them: LTO::getRuntimeLibcallSymbols returned nothing for mcs51, and
+the linker neither loaded nor kept a runtime function in bitcode that only code
+generation refers to.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ lld/test/ELF/lto/mcs51-late-runtime.ll   | 13 +++---
+ llvm/include/llvm/IR/RuntimeLibcalls.td  | 21 ++++++++++
+ llvm/lib/Target/MCS51/MCS51Subtarget.cpp | 52 ------------------------
+ llvm/lib/Target/MCS51/MCS51Subtarget.h   |  2 -
+ 4 files changed, 26 insertions(+), 62 deletions(-)
+
+diff --git a/lld/test/ELF/lto/mcs51-late-runtime.ll b/lld/test/ELF/lto/mcs51-late-runtime.ll
+index aeb0a302a..137dcb7b2 100644
+--- a/lld/test/ELF/lto/mcs51-late-runtime.ll
++++ b/lld/test/ELF/lto/mcs51-late-runtime.ll
+@@ -1,5 +1,5 @@
+ ; The code generator calls __udivsi3 for the division, which no symbol table of
+-; the inputs mentions. Bitcode cannot be compiled any more at that point.
++; the inputs mentions.
+ ; RUN: rm -rf %t && split-file %s %t && cd %t
+ ; RUN: llvm-as main.ll -o main.bc
+ ; RUN: llvm-as builtins.ll -o builtins.bc
+@@ -17,13 +17,10 @@
+ ; CHECK-NEXT: ret
+ ; CHECK-NOT: lcall 0{{$}}
+ 
+-;; Without it the link fails, it does not call address 0.
+-; RUN: not ld.lld -m elf32-mcs51 main.bc builtins.a -o c 2>&1 | FileCheck %s --check-prefix=ERR
+-; ERR: error: undefined symbol: __udivsi3
+-; ERR-NEXT: >>> referenced by code that LTO generated
+-; ERR-NEXT: >>> defined in the bitcode builtins.a(builtins.bc), which was not part of LTO; '-u __udivsi3' adds it
+-; RUN: ld.lld -m elf32-mcs51 -u __udivsi3 main.bc builtins.a -o d
+-; RUN: llvm-objdump -d d | FileCheck %s --check-prefix=BC
++;; LLVM lists it as a runtime function, so without machine code the bitcode is
++;; part of LTO.
++; RUN: ld.lld -m elf32-mcs51 main.bc builtins.a -o c
++; RUN: llvm-objdump -d c | FileCheck %s --check-prefix=BC
+ ; BC: <__udivsi3>:
+ ; BC-NOT: lcall 0{{$}}
+ 
+diff --git a/llvm/include/llvm/IR/RuntimeLibcalls.td b/llvm/include/llvm/IR/RuntimeLibcalls.td
+index d5f38b967..31252a7d0 100644
+--- a/llvm/include/llvm/IR/RuntimeLibcalls.td
++++ b/llvm/include/llvm/IR/RuntimeLibcalls.td
+@@ -2584,6 +2584,27 @@ def AVRSystemLibrary
+               // Trigonometric rtlib functions
+               avr_sin, avr_cos)>;
+ 
++//===----------------------------------------------------------------------===//
++// MCS-51 Runtime Libcalls
++//===----------------------------------------------------------------------===//
++
++def isMCS51 : RuntimeLibcallPredicate<"TT.getArch() == Triple::mcs51">;
++
++// The functions that mcs51-runtime.c defines.
++def MCS51SystemLibrary
++    : SystemRuntimeLibrary<isMCS51,
++          (add memcpy, memmove, memset,
++               __divhi3, __modhi3, __udivhi3, __umodhi3,
++               __divsi3, __modsi3, __udivsi3, __umodsi3,
++               __ashlsi3, __lshrsi3, __ashrsi3,
++               __addsf3, __subsf3, __mulsf3, __divsf3,
++               __eqsf2, __nesf2, __ltsf2, __lesf2, __gesf2, __gtsf2,
++               __unordsf2,
++               __fixsfsi, __fixunssfsi, __floatsisf, __floatunsisf,
++               __divdi3, __moddi3, __udivdi3, __umoddi3,
++               __ashldi3, __lshrdi3, __ashrdi3,
++               __fixsfdi, __fixunssfdi, __floatdisf, __floatundisf)>;
++
+ //===----------------------------------------------------------------------===//
+ // DXIL Runtime Libcalls
+ //===----------------------------------------------------------------------===//
+diff --git a/llvm/lib/Target/MCS51/MCS51Subtarget.cpp b/llvm/lib/Target/MCS51/MCS51Subtarget.cpp
+index e85424a26..c995c84b9 100644
+--- a/llvm/lib/Target/MCS51/MCS51Subtarget.cpp
++++ b/llvm/lib/Target/MCS51/MCS51Subtarget.cpp
+@@ -1,5 +1,4 @@
+ #include "MCS51Subtarget.h"
+-#include "llvm/IR/RuntimeLibcalls.h"
+ 
+ #define DEBUG_TYPE "mcs51-subtarget"
+ 
+@@ -14,54 +13,3 @@ MCS51Subtarget::MCS51Subtarget(const Triple &TT, StringRef CPU, StringRef FS,
+     : MCS51GenSubtargetInfo(TT, CPU, CPU, FS), InstrInfo(*this), TLInfo(TM, *this) {
+   ParseSubtargetFeatures(CPU, CPU, FS);
+ }
+-
+-void MCS51Subtarget::initLibcallLoweringInfo(
+-    LibcallLoweringInfo &Info) const {
+-  const struct {
+-    RTLIB::Libcall Op;
+-    RTLIB::LibcallImpl Impl;
+-  } LibraryCalls[] = {
+-      {RTLIB::MEMCPY, RTLIB::impl_memcpy},
+-      {RTLIB::MEMMOVE, RTLIB::impl_memmove},
+-      {RTLIB::MEMSET, RTLIB::impl_memset},
+-      {RTLIB::UDIV_I16, RTLIB::impl___udivhi3},
+-      {RTLIB::SDIV_I16, RTLIB::impl___divhi3},
+-      {RTLIB::UREM_I16, RTLIB::impl___umodhi3},
+-      {RTLIB::SREM_I16, RTLIB::impl___modhi3},
+-      {RTLIB::UDIV_I32, RTLIB::impl___udivsi3},
+-      {RTLIB::SDIV_I32, RTLIB::impl___divsi3},
+-      {RTLIB::UREM_I32, RTLIB::impl___umodsi3},
+-      {RTLIB::SREM_I32, RTLIB::impl___modsi3},
+-      {RTLIB::UDIV_I64, RTLIB::impl___udivdi3},
+-      {RTLIB::SDIV_I64, RTLIB::impl___divdi3},
+-      {RTLIB::UREM_I64, RTLIB::impl___umoddi3},
+-      {RTLIB::SREM_I64, RTLIB::impl___moddi3},
+-      {RTLIB::SHL_I32, RTLIB::impl___ashlsi3},
+-      {RTLIB::SRL_I32, RTLIB::impl___lshrsi3},
+-      {RTLIB::SRA_I32, RTLIB::impl___ashrsi3},
+-      {RTLIB::SHL_I64, RTLIB::impl___ashldi3},
+-      {RTLIB::SRL_I64, RTLIB::impl___lshrdi3},
+-      {RTLIB::SRA_I64, RTLIB::impl___ashrdi3},
+-      {RTLIB::FPTOSINT_F32_I32, RTLIB::impl___fixsfsi},
+-      {RTLIB::FPTOUINT_F32_I32, RTLIB::impl___fixunssfsi},
+-      {RTLIB::SINTTOFP_I32_F32, RTLIB::impl___floatsisf},
+-      {RTLIB::UINTTOFP_I32_F32, RTLIB::impl___floatunsisf},
+-      {RTLIB::FPTOSINT_F32_I64, RTLIB::impl___fixsfdi},
+-      {RTLIB::FPTOUINT_F32_I64, RTLIB::impl___fixunssfdi},
+-      {RTLIB::SINTTOFP_I64_F32, RTLIB::impl___floatdisf},
+-      {RTLIB::UINTTOFP_I64_F32, RTLIB::impl___floatundisf},
+-      {RTLIB::ADD_F32, RTLIB::impl___addsf3},
+-      {RTLIB::SUB_F32, RTLIB::impl___subsf3},
+-      {RTLIB::MUL_F32, RTLIB::impl___mulsf3},
+-      {RTLIB::DIV_F32, RTLIB::impl___divsf3},
+-      {RTLIB::UO_F32, RTLIB::impl___unordsf2},
+-      {RTLIB::OEQ_F32, RTLIB::impl___eqsf2},
+-      {RTLIB::UNE_F32, RTLIB::impl___nesf2},
+-      {RTLIB::OGE_F32, RTLIB::impl___gesf2},
+-      {RTLIB::OLT_F32, RTLIB::impl___ltsf2},
+-      {RTLIB::OLE_F32, RTLIB::impl___lesf2},
+-      {RTLIB::OGT_F32, RTLIB::impl___gtsf2},
+-  };
+-  for (const auto &LC : LibraryCalls)
+-    Info.setLibcallImpl(LC.Op, LC.Impl);
+-}
+diff --git a/llvm/lib/Target/MCS51/MCS51Subtarget.h b/llvm/lib/Target/MCS51/MCS51Subtarget.h
+index 1e0c1a58e..6c864f457 100644
+--- a/llvm/lib/Target/MCS51/MCS51Subtarget.h
++++ b/llvm/lib/Target/MCS51/MCS51Subtarget.h
+@@ -32,8 +32,6 @@ public:
+     return &InstrInfo.getRegisterInfo();
+   }
+ 
+-  void initLibcallLoweringInfo(LibcallLoweringInfo &Info) const override;
+-
+   // Word values are pairs of independent bytes, so liveness per byte lets the
+   // allocator build a result in the place of an operand half that is dead.
+   bool enableSubRegLiveness() const override { return true; }

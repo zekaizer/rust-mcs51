@@ -1,0 +1,328 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Luke Lee <zekaizer@gmail.com>
+Date: Sun, 27 Dec 2026 01:57:37 +0900
+Subject: [PATCH] MCS51: Keep plain pointers out of the runtime library
+
+One object of the runtime library serves programs with plain pointers into
+XDATA and into internal RAM, but strlen and the other string functions in
+it were compiled with MOVX. In a program for internal RAM they read
+addresses that the chip may not have. LLVM makes calls of strlen from
+loops, so this happened to programs that name none of them.
+
+The string functions are now in a file of their own, which such a library
+has as bitcode, so they are compiled with the program. memcpy, memmove,
+memset and memcmp stay machine code, because the code generator adds calls
+of them after LTO has chosen the bitcode it needs, and say that they take
+addresses in XDATA. That is what the memory model calls them for.
+
+memcpy and memset are 4 bytes smaller each, from 58 to 54 and from 46 to
+42 bytes. The memory model compiles most string functions for XDATA to the
+same size as before, strncpy to 129 bytes instead of 137, strcat to 53
+instead of 50 and strncat to 146 instead of 116. For internal RAM they have
+23 to 74 bytes. The same source for one memory, without
+MCS51_RELOCATABLE_REGISTERS, has all functions as before.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ llvm/CMakeLists.txt                   |  1 +
+ llvm/lib/Target/MCS51/CMakeLists.txt  |  4 +-
+ llvm/lib/Target/MCS51/README.md       | 23 ++++++-
+ llvm/lib/Target/MCS51/mcs51-runtime.c | 92 +++++----------------------
+ llvm/lib/Target/MCS51/mcs51-strings.c | 73 +++++++++++++++++++++
+ 5 files changed, 114 insertions(+), 79 deletions(-)
+ create mode 100644 llvm/lib/Target/MCS51/mcs51-strings.c
+
+diff --git a/llvm/CMakeLists.txt b/llvm/CMakeLists.txt
+index 0b1d2a2f4..d417dcf52 100644
+--- a/llvm/CMakeLists.txt
++++ b/llvm/CMakeLists.txt
+@@ -1482,6 +1482,7 @@ if("MCS51" IN_LIST LLVM_TARGETS_TO_BUILD AND TARGET clang AND TARGET llvm-ar)
+             "${MCS51_LINKER_SCRIPT}"
+     DEPENDS clang llvm-ar
+             "${LLVM_MAIN_SRC_DIR}/lib/Target/MCS51/mcs51-runtime.c"
++            "${LLVM_MAIN_SRC_DIR}/lib/Target/MCS51/mcs51-strings.c"
+             "${LLVM_MAIN_SRC_DIR}/lib/Target/MCS51/cc2530_startup.s"
+             "${LLVM_MAIN_SRC_DIR}/lib/Target/MCS51/cc2530.ld"
+     VERBATIM)
+diff --git a/llvm/lib/Target/MCS51/CMakeLists.txt b/llvm/lib/Target/MCS51/CMakeLists.txt
+index ddfb2b2f2..497947c82 100644
+--- a/llvm/lib/Target/MCS51/CMakeLists.txt
++++ b/llvm/lib/Target/MCS51/CMakeLists.txt
+@@ -25,7 +25,8 @@ tablegen(LLVM MCS51GenSubtargetInfo.inc -gen-subtarget)
+ 
+ add_public_tablegen_target(MCS51CommonTableGen)
+ 
+-set_source_files_properties(mcs51-runtime.c PROPERTIES HEADER_FILE_ONLY TRUE)
++set_source_files_properties(mcs51-runtime.c mcs51-strings.c
++  PROPERTIES HEADER_FILE_ONLY TRUE)
+ 
+ add_llvm_target(MCS51CodeGen
+   MCS51AlignLocals.cpp
+@@ -52,6 +53,7 @@ add_llvm_target(MCS51CodeGen
+   MCS51Subtarget.cpp
+   MCS51TargetMachine.cpp
+   mcs51-runtime.c
++  mcs51-strings.c
+ 
+   DEPENDS
+   MCS51CommonTableGen
+diff --git a/llvm/lib/Target/MCS51/README.md b/llvm/lib/Target/MCS51/README.md
+index b05430eb8..8bfb21d10 100644
+--- a/llvm/lib/Target/MCS51/README.md
++++ b/llvm/lib/Target/MCS51/README.md
+@@ -164,8 +164,7 @@ the settings of all.
+ * `-mcs51-relocatable-registers` leaves the address at 0, because the linker
+   fills it in from the symbol `__mcs51_registers`. Without `-mcs51-ram` the
+   memory is 0 as well: such a library is for programs of either memory. Nothing
+-  checks that it dereferences no plain pointer. `memcpy` and the other functions
+-  for memory and strings in `mcs51-runtime.c` do, and are right only for XDATA.
++  checks that it follows no plain pointer.
+ * Without `-mcs51-ram`, other code uses MOVX for a plain pointer, so the memory
+   is XDATA.
+ * A file with nothing but variables has 0. LLD finds an access to a variable in
+@@ -230,6 +229,26 @@ which names the memory: 0x00 XDATA, 0x40 internal RAM, 0x60 PDATA, 0x80 CODE.
+ Structures, arrays, `double` and integers of more than 8 bytes by value,
+ variable arguments and pointers to a named memory are errors.
+ 
++# Plain pointers in the runtime library
++
++With `-DMCS51_RELOCATABLE_REGISTERS`, `mcs51-runtime.c` becomes one object for
++programs of either `-mcs51-ram`. Two groups of functions need more than that:
++
++* `memcpy`, `memmove`, `memset` and `memcmp` take addresses in XDATA, in every
++  program. The compiler calls them only for these and makes functions of its own
++  for other memories. The address of `memcpy`, for a call through a pointer, is
++  that of a function that follows plain pointers. Assembly that calls `memcpy`
++  has to pass addresses in XDATA.
++* The string functions follow plain pointers. They are in `mcs51-strings.c`, to
++  be added to the library as bitcode. LLD compiles them with the options of the
++  program, which it has to get even if nothing else is bitcode
++  (`-mllvm -mcs51-ram=idata`). In LTO, they work for text in CODE as well. Code
++  compiled without LTO can only pass them pointers into the RAM of
++  `-mcs51-ram`; the compiler rejects others.
++
++Without the macro, `mcs51-runtime.c` includes `mcs51-strings.c`, and a plain
++pointer means XDATA in all functions.
++
+ # Runtime simulator checks
+ 
+ `verify-div64-runtime.sh` builds the MCS-51 runtime and a flat test image,
+diff --git a/llvm/lib/Target/MCS51/mcs51-runtime.c b/llvm/lib/Target/MCS51/mcs51-runtime.c
+index 79c98a81c..bf70700ea 100644
+--- a/llvm/lib/Target/MCS51/mcs51-runtime.c
++++ b/llvm/lib/Target/MCS51/mcs51-runtime.c
+@@ -14,6 +14,7 @@ typedef volatile uint8_t __attribute__((address_space(2))) *MCS51IDataPtr;
+ typedef volatile uint8_t __attribute__((address_space(3))) *MCS51PDataPtr;
+ typedef volatile uint8_t __attribute__((address_space(4))) *MCS51XDataPtr;
+ typedef const volatile uint8_t __attribute__((address_space(5))) *MCS51CodePtr;
++typedef uint8_t __attribute__((address_space(4))) XDataByte;
+ 
+ #ifdef __mcs51__
+ #ifdef MCS51_RELOCATABLE_REGISTERS
+@@ -2933,20 +2934,22 @@ float __powisf2(float Base, int Exponent) {
+   return Exponent < 0 ? 1.0f / Result : Result;
+ }
+ 
++// The compiler calls these with addresses in XDATA, whatever a plain pointer
++// means in the program. For other memories it makes functions of its own.
+ void *memcpy(void *Destination, const void *Source, uint16_t Count) {
+-  uint8_t *D = (uint8_t *)Destination;
+-  const uint8_t *S = (const uint8_t *)Source;
++  XDataByte *D = (XDataByte *)Destination;
++  const XDataByte *S = (const XDataByte *)Source;
+   while (Count--)
+     *D++ = *S++;
+   return Destination;
+ }
+ 
+ void *memmove(void *Destination, const void *Source, uint16_t Count) {
+-  uint8_t *D = (uint8_t *)Destination;
+-  const uint8_t *S = (const uint8_t *)Source;
++  XDataByte *D = (XDataByte *)Destination;
++  const XDataByte *S = (const XDataByte *)Source;
+   uintptr_t DestinationAddress = (uintptr_t)D;
+   uintptr_t SourceAddress = (uintptr_t)S;
+-  if (!Count || DestinationAddress <= SourceAddress ||
++  if (DestinationAddress <= SourceAddress ||
+       DestinationAddress - SourceAddress >= Count)
+     return memcpy(Destination, Source, Count);
+ 
+@@ -2958,7 +2961,7 @@ void *memmove(void *Destination, const void *Source, uint16_t Count) {
+ }
+ 
+ void *memset(void *Destination, int Value, uint16_t Count) {
+-  uint8_t *D = (uint8_t *)Destination;
++  XDataByte *D = (XDataByte *)Destination;
+   uint8_t Byte = (uint8_t)Value;
+   while (Count--)
+     *D++ = Byte;
+@@ -2966,8 +2969,8 @@ void *memset(void *Destination, int Value, uint16_t Count) {
+ }
+ 
+ int memcmp(const void *LHS, const void *RHS, uint16_t Count) {
+-  const uint8_t *A = (const uint8_t *)LHS;
+-  const uint8_t *B = (const uint8_t *)RHS;
++  const XDataByte *A = (const XDataByte *)LHS;
++  const XDataByte *B = (const XDataByte *)RHS;
+   while (Count--) {
+     if (*A != *B)
+       return (int)*A - (int)*B;
+@@ -2977,74 +2980,11 @@ int memcmp(const void *LHS, const void *RHS, uint16_t Count) {
+   return 0;
+ }
+ 
+-uint16_t strlen(const char *String) {
+-  const char *End = String;
+-  while (*End)
+-    ++End;
+-  return (uint16_t)(End - String);
+-}
+-
+-char *strcpy(char *Destination, const char *Source) {
+-  char *Result = Destination;
+-  char Byte;
+-  do {
+-    Byte = *Source++;
+-    *Destination++ = Byte;
+-  } while (Byte);
+-  return Result;
+-}
+-
+-char *strncpy(char *Destination, const char *Source, uint16_t Count) {
+-  char *Result = Destination;
+-  while (Count && *Source) {
+-    *Destination++ = *Source++;
+-    --Count;
+-  }
+-  while (Count) {
+-    *Destination++ = '\0';
+-    --Count;
+-  }
+-  return Result;
+-}
+-
+-int strcmp(const char *LHS, const char *RHS) {
+-  while (*LHS && *LHS == *RHS) {
+-    ++LHS;
+-    ++RHS;
+-  }
+-  return (int)(uint8_t)*LHS - (int)(uint8_t)*RHS;
+-}
+-
+-int strncmp(const char *LHS, const char *RHS, uint16_t Count) {
+-  while (Count && *LHS && *LHS == *RHS) {
+-    ++LHS;
+-    ++RHS;
+-    --Count;
+-  }
+-  if (!Count)
+-    return 0;
+-  return (int)(uint8_t)*LHS - (int)(uint8_t)*RHS;
+-}
+-
+-char *strcat(char *Destination, const char *Source) {
+-  char *Result = Destination;
+-  while (*Destination)
+-    ++Destination;
+-  strcpy(Destination, Source);
+-  return Result;
+-}
+-
+-char *strncat(char *Destination, const char *Source, uint16_t Count) {
+-  char *Result = Destination;
+-  while (*Destination)
+-    ++Destination;
+-  while (Count && *Source) {
+-    *Destination++ = *Source++;
+-    --Count;
+-  }
+-  *Destination = '\0';
+-  return Result;
+-}
++// Everything above works for programs of either -mcs51-ram. These functions
++// follow plain pointers, so a library for both has them as bitcode.
++#ifndef MCS51_RELOCATABLE_REGISTERS
++#include "mcs51-strings.c"
++#endif
+ 
+ // Generic pointers follow the classic MCS-51 three-byte encoding in the low
+ // 24 bits: address in bits 0-15 and a memory-space tag in bits 16-23. The
+diff --git a/llvm/lib/Target/MCS51/mcs51-strings.c b/llvm/lib/Target/MCS51/mcs51-strings.c
+new file mode 100644
+index 000000000..54be985de
+--- /dev/null
++++ b/llvm/lib/Target/MCS51/mcs51-strings.c
+@@ -0,0 +1,73 @@
++/* The string functions of the runtime library. They follow plain pointers, whose
++   memory the program chooses with -mcs51-ram. Compile them to bitcode for a
++   library that programs of either memory link. */
++#include <stdint.h>
++
++uint16_t strlen(const char *String) {
++  const char *End = String;
++  while (*End)
++    ++End;
++  return (uint16_t)(End - String);
++}
++
++char *strcpy(char *Destination, const char *Source) {
++  char *Result = Destination;
++  char Byte;
++  do {
++    Byte = *Source++;
++    *Destination++ = Byte;
++  } while (Byte);
++  return Result;
++}
++
++char *strncpy(char *Destination, const char *Source, uint16_t Count) {
++  char *Result = Destination;
++  while (Count && *Source) {
++    *Destination++ = *Source++;
++    --Count;
++  }
++  while (Count) {
++    *Destination++ = '\0';
++    --Count;
++  }
++  return Result;
++}
++
++int strcmp(const char *LHS, const char *RHS) {
++  while (*LHS && *LHS == *RHS) {
++    ++LHS;
++    ++RHS;
++  }
++  return (int)(uint8_t)*LHS - (int)(uint8_t)*RHS;
++}
++
++int strncmp(const char *LHS, const char *RHS, uint16_t Count) {
++  while (Count && *LHS && *LHS == *RHS) {
++    ++LHS;
++    ++RHS;
++    --Count;
++  }
++  if (!Count)
++    return 0;
++  return (int)(uint8_t)*LHS - (int)(uint8_t)*RHS;
++}
++
++char *strcat(char *Destination, const char *Source) {
++  char *Result = Destination;
++  while (*Destination)
++    ++Destination;
++  strcpy(Destination, Source);
++  return Result;
++}
++
++char *strncat(char *Destination, const char *Source, uint16_t Count) {
++  char *Result = Destination;
++  while (*Destination)
++    ++Destination;
++  while (Count && *Source) {
++    *Destination++ = *Source++;
++    --Count;
++  }
++  *Destination = '\0';
++  return Result;
++}

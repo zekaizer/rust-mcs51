@@ -1,0 +1,114 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Luke Lee <zekaizer@gmail.com>
+Date: Sat, 26 Dec 2026 17:25:01 +0900
+Subject: [PATCH] MCS51: Reject a stack frame that cannot fit in internal RAM
+
+Only frames of more than 255 bytes were refused. But the stack begins behind
+the virtual registers and the variables in internal RAM, so a frame of 200
+bytes wrapped around, overwrote the registers, and the program gave wrong
+values without a message. The check now counts what the module itself puts
+there. It looks at each frame alone: whether a chain of calls fits is not
+known here.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ llvm/lib/Target/MCS51/MCS51FrameLowering.cpp | 29 +++++++++++++++++++
+ llvm/test/CodeGen/8051/idata-frame-size.ll   | 30 ++++++++++++++++++++
+ 2 files changed, 59 insertions(+)
+ create mode 100644 llvm/test/CodeGen/8051/idata-frame-size.ll
+
+diff --git a/llvm/lib/Target/MCS51/MCS51FrameLowering.cpp b/llvm/lib/Target/MCS51/MCS51FrameLowering.cpp
+index 694385f30..b221808c9 100644
+--- a/llvm/lib/Target/MCS51/MCS51FrameLowering.cpp
++++ b/llvm/lib/Target/MCS51/MCS51FrameLowering.cpp
+@@ -1,11 +1,14 @@
+ #include "MCS51FrameLowering.h"
++#include "MCS51.h"
+ #include "MCS51InstrInfo.h"
+ #include "MCS51RegisterInfo.h"
++#include "MCS51TargetMachine.h"
+ #include "MCTargetDesc/MCS51MCTargetDesc.h"
+ #include "llvm/ADT/SmallVector.h"
+ #include "llvm/CodeGen/MachineFrameInfo.h"
+ #include "llvm/CodeGen/MachineFunction.h"
+ #include "llvm/CodeGen/MachineInstrBuilder.h"
++#include "llvm/IR/Module.h"
+ #include "llvm/Support/ErrorHandling.h"
+ #include <algorithm>
+ #include "llvm/ADT/Twine.h"
+@@ -235,6 +238,20 @@ static void emitStackAdjustment(MachineBasicBlock &MBB,
+         .setMIFlag(FrameFlag);
+ }
+ 
++// Internal RAM behind the virtual registers and the variables. The runtime
++// library and what the program calls take their part of it as well. 0 when the
++// variables alone do not fit: the linker names their region.
++static uint64_t getStackRoom(const MachineFunction &MF) {
++  const Module &M = *MF.getFunction().getParent();
++  uint64_t Used =
++      MF.getSubtarget().getRegisterInfo()->getEncodingValue(MCS51::IM23) + 1;
++  for (const GlobalVariable &GV : M.globals())
++    if (!GV.isDeclaration() && (GV.getAddressSpace() == MCS51::Data ||
++                                GV.getAddressSpace() == MCS51::IData))
++      Used += M.getDataLayout().getTypeAllocSize(GV.getValueType());
++  return Used < 256 ? 256 - Used : 0;
++}
++
+ void MCS51FrameLowering::emitPrologue(MachineFunction &MF,
+                                      MachineBasicBlock &MBB) const {
+   const TargetInstrInfo &TII = *MF.getSubtarget().getInstrInfo();
+@@ -246,6 +263,18 @@ void MCS51FrameLowering::emitPrologue(MachineFunction &MF,
+                        " bytes of locals and " +
+                        Twine(MF.getFrameInfo().getCalleeSavedInfo().size()) +
+                        " saved registers");
++  constexpr unsigned ReturnAddress = 2;
++  uint64_t Saved = MF.getFrameInfo().getCalleeSavedInfo().size();
++  if (MCS51::getPlainMemory() != MCS51::Default)
++    if (uint64_t Room = getStackRoom(MF);
++        Room && StackSize + Saved + ReturnAddress > Room)
++      report_fatal_error("the stack frame of '" + MF.getName() +
++                             "' cannot fit in internal RAM: " +
++                             Twine(StackSize) + " bytes of locals, " +
++                             Twine(Saved) +
++                             " saved registers and a return address, but " +
++                             Twine(Room) + " bytes are free",
++                         /*gen_crash_diag=*/false);
+   // Frame-setup instructions load incoming stack arguments relative to the
+   // entry SP, so the frame is allocated after the last of them. Copies that
+   // the allocator placed ahead of some of them do not end the sequence.
+diff --git a/llvm/test/CodeGen/8051/idata-frame-size.ll b/llvm/test/CodeGen/8051/idata-frame-size.ll
+new file mode 100644
+index 000000000..08120822e
+--- /dev/null
++++ b/llvm/test/CodeGen/8051/idata-frame-size.ll
+@@ -0,0 +1,30 @@
++; RUN: split-file %s %t
++; RUN: llc -mtriple=mcs51 -mcs51-ram=idata -o /dev/null %t/fits.ll
++; RUN: not llc -mtriple=mcs51 -mcs51-ram=idata -o /dev/null %t/large.ll 2>&1 | FileCheck %t/large.ll
++; RUN: llc -mtriple=mcs51 -mcs51-ram=xdata -o /dev/null %t/large.ll
++
++; The stack begins behind the virtual registers and the variables in internal
++; RAM. A frame that is larger than the rest wraps around.
++
++;--- fits.ll
++@variable = internal global [10 x i8] zeroinitializer
++declare void @use(ptr, ptr)
++define void @fits() {
++  %a = alloca [100 x i8]
++  %b = alloca [70 x i8]
++  call void @use(ptr %a, ptr %b)
++  store volatile i8 1, ptr @variable
++  ret void
++}
++
++;--- large.ll
++; CHECK: the stack frame of 'large' cannot fit in internal RAM: 173 bytes of locals, {{[0-9]+}} saved registers and a return address, but 174 bytes are free
++@variable = internal global [10 x i8] zeroinitializer
++declare void @use(ptr, ptr)
++define void @large() {
++  %a = alloca [100 x i8]
++  %b = alloca [73 x i8]
++  call void @use(ptr %a, ptr %b)
++  store volatile i8 1, ptr @variable
++  ret void
++}

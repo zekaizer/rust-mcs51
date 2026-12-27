@@ -1,0 +1,111 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Luke Lee <zekaizer@gmail.com>
+Date: Sun, 27 Dec 2026 05:49:59 +0900
+Subject: [PATCH] MCS51: Do not stop at a broken module after an error with
+ aliases
+
+After an error the functions lose their bodies, so that no other message
+hides it. An alias of one was then invalid, and "Broken module found" with a
+stack dump followed the message. rustc makes aliases of functions with the
+same code.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ llvm/lib/Target/MCS51/MCS51MemoryModel.cpp    | 17 ++++++++++++-----
+ llvm/lib/Target/MCS51/MCS51SdccCalls.cpp      |  6 +-----
+ llvm/lib/Target/MCS51/MCS51TargetMachine.h    |  4 ++++
+ llvm/test/CodeGen/8051/memory-model-errors.ll |  1 +
+ llvm/test/CodeGen/8051/sdcc-errors.ll         |  1 +
+ 5 files changed, 19 insertions(+), 10 deletions(-)
+
+diff --git a/llvm/lib/Target/MCS51/MCS51MemoryModel.cpp b/llvm/lib/Target/MCS51/MCS51MemoryModel.cpp
+index 725384530..d5d963059 100644
+--- a/llvm/lib/Target/MCS51/MCS51MemoryModel.cpp
++++ b/llvm/lib/Target/MCS51/MCS51MemoryModel.cpp
+@@ -74,6 +74,17 @@ static cl::opt<unsigned> CopyLimit(
+ 
+ unsigned MCS51::getPlainMemory() { return PlainRAM; }
+ 
++void MCS51::deleteFunctions(Module &M) {
++  for (GlobalAlias &A : make_early_inc_range(M.aliases()))
++    if (auto *F = dyn_cast_if_present<Function>(A.getAliaseeObject())) {
++      A.replaceAllUsesWith(F);
++      A.eraseFromParent();
++    }
++  for (Function &F : M)
++    if (!F.isDeclaration())
++      F.deleteBody();
++}
++
+ namespace {
+ 
+ // Offsets are signed, so those of eight bits do not reach behind these bytes.
+@@ -1721,11 +1732,7 @@ void MemoryModel::run() {
+     }
+   }
+   if (Failed) {
+-    // Nothing is written after an error. Selecting instructions for these
+-    // functions would stop with a message that hides the ones above.
+-    for (Function &F : M)
+-      if (!F.isDeclaration())
+-        F.deleteBody();
++    deleteFunctions(M);
+     return;
+   }
+   rewriteTags();
+diff --git a/llvm/lib/Target/MCS51/MCS51SdccCalls.cpp b/llvm/lib/Target/MCS51/MCS51SdccCalls.cpp
+index 22a179f61..f05b3b85b 100644
+--- a/llvm/lib/Target/MCS51/MCS51SdccCalls.cpp
++++ b/llvm/lib/Target/MCS51/MCS51SdccCalls.cpp
+@@ -517,11 +517,7 @@ bool SdccCalls::run() {
+     if (!F->isDeclaration() || F->hasAddressTaken())
+       check("'" + demangle(F->getName()) + "'", *F->getFunctionType());
+   if (Failed) {
+-    // Nothing is written after an error. Selecting instructions for these
+-    // functions would stop with a message that hides the ones above.
+-    for (Function &F : M)
+-      if (!F.isDeclaration())
+-        F.deleteBody();
++    deleteFunctions(M);
+     return true;
+   }
+ 
+diff --git a/llvm/lib/Target/MCS51/MCS51TargetMachine.h b/llvm/lib/Target/MCS51/MCS51TargetMachine.h
+index c743d35bc..67a33afd8 100644
+--- a/llvm/lib/Target/MCS51/MCS51TargetMachine.h
++++ b/llvm/lib/Target/MCS51/MCS51TargetMachine.h
+@@ -15,6 +15,10 @@ namespace MCS51 {
+ /// classic C compilers for the 8051.
+ unsigned getPlainMemory();
+ 
++/// For the end of a pass that reported an error, after which nothing is
++/// written. Selecting instructions would stop with a message that hides it.
++void deleteFunctions(Module &M);
++
+ /// Attributes of functions that code outside the program enters in a context of
+ /// its own: the first one of a task, and one that an interrupt entry calls. The
+ /// values are the names of the contexts, separated by commas.
+diff --git a/llvm/test/CodeGen/8051/memory-model-errors.ll b/llvm/test/CodeGen/8051/memory-model-errors.ll
+index 297d771f5..6c7ecbb50 100644
+--- a/llvm/test/CodeGen/8051/memory-model-errors.ll
++++ b/llvm/test/CodeGen/8051/memory-model-errors.ll
+@@ -19,6 +19,7 @@
+ @text = internal constant [3 x i8] c"off"
+ @buffer = internal global [3 x i8] zeroinitializer
+ @current = internal global ptr @text
++@read_again = unnamed_addr alias i8 (), ptr @read
+ define i8 @read() {
+   %p = load ptr, ptr @current
+   %v = load i8, ptr %p
+diff --git a/llvm/test/CodeGen/8051/sdcc-errors.ll b/llvm/test/CodeGen/8051/sdcc-errors.ll
+index 4db89f415..9e2676210 100644
+--- a/llvm/test/CodeGen/8051/sdcc-errors.ll
++++ b/llvm/test/CodeGen/8051/sdcc-errors.ll
+@@ -21,6 +21,7 @@ declare x86_stdcallcc void @_wide(i8, i128)
+ declare x86_stdcallcc void @_double(double)
+ declare x86_stdcallcc void @_near(ptr addrspace(1))
+ declare x86_stdcallcc void @_unused({ i8 })
++@_defined_again = unnamed_addr alias void (i8, { i8, i8 }), ptr @_defined
+ define x86_stdcallcc void @_defined(i8 %a, { i8, i8 } %b) {
+   ret void
+ }

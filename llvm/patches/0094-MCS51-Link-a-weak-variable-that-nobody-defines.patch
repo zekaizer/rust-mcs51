@@ -1,0 +1,68 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Luke Lee <zekaizer@gmail.com>
+Date: Sat, 26 Dec 2026 23:22:06 +0900
+Subject: [PATCH] MCS51: Link a weak variable that nobody defines
+
+lld took its address, null, for one that is outside of XDATA, so a program
+that asks whether the variable is there did not link when plain pointers
+mean XDATA.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ lld/ELF/Arch/MCS51.cpp                   |  4 ++-
+ lld/test/ELF/mcs51-undefined-weak-data.s | 31 ++++++++++++++++++++++++
+ 2 files changed, 34 insertions(+), 1 deletion(-)
+ create mode 100644 lld/test/ELF/mcs51-undefined-weak-data.s
+
+diff --git a/lld/ELF/Arch/MCS51.cpp b/lld/ELF/Arch/MCS51.cpp
+index 0468c7702..2d5ae9b76 100644
+--- a/lld/ELF/Arch/MCS51.cpp
++++ b/lld/ELF/Arch/MCS51.cpp
+@@ -729,7 +729,9 @@ void MCS51::relocateAlloc(InputSection &sec, uint8_t *buf) const {
+     uint64_t place = secAddr + rel.offset;
+     uint64_t val = sec.getRelocTargetVA(ctx, rel, place);
+     MCS51AddressSpace sourceSpace = getMCS51AccessSpace(rel.type);
+-    if (rel.sym && sourceSpace != MCS51AddressSpace::Unknown) {
++    // A weak symbol that nobody defines is null in every memory.
++    if (rel.sym && !rel.sym->isUndefWeak() &&
++        sourceSpace != MCS51AddressSpace::Unknown) {
+       auto *target = dyn_cast<Defined>(rel.sym);
+       // Constants of some sizes are in a MergeInputSection.
+       auto *targetSec =
+diff --git a/lld/test/ELF/mcs51-undefined-weak-data.s b/lld/test/ELF/mcs51-undefined-weak-data.s
+new file mode 100644
+index 000000000..34343327f
+--- /dev/null
++++ b/lld/test/ELF/mcs51-undefined-weak-data.s
+@@ -0,0 +1,31 @@
++# The address of a weak variable that nobody defines is null, whichever memory
++# the program looks in. A symbol with a value but no memory stays an error.
++# RUN: rm -rf %t && split-file %s %t && cd %t
++# RUN: llvm-mc -triple=mcs51 -filetype=obj weak.s -o weak.o
++# RUN: ld.lld -m elf32-mcs51 -Ttext=0 weak.o -o out
++# RUN: llvm-objdump -d --no-show-raw-insn out | FileCheck %s
++# RUN: not ld.lld -m elf32-mcs51 -Ttext=0 --defsym=missing=0 weak.o -o out 2>&1 | FileCheck %s --check-prefix=ERR
++
++# CHECK-LABEL: <_start>:
++# CHECK-NEXT: mov dptr, #0
++# CHECK-NEXT: mov 48, #0
++# CHECK-NEXT: mov 49, #0
++# CHECK-NEXT: mov dptr, #0
++# CHECK-NEXT: mov 48, #0
++# CHECK-NEXT: mov 49, #0
++
++# ERR: error: {{.*}}MCS-51 XDATA access from section '.text' targets symbol 'missing' in section '<absolute>' (unknown)
++
++#--- weak.s
++.weak missing
++.globl _start
++.type _start, @function
++_start:
++  mov dptr, #xdata16(missing)
++  mov 48, #xlo8(missing)
++  mov 49, #xhi8(missing)
++  mov dptr, #code16(missing)
++  mov 48, #clo8(missing)
++  mov 49, #chi8(missing)
++  ret
++.size _start, .-_start

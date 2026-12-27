@@ -1,0 +1,9 @@
+[package]
+name = "mcs51-macros"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.100"
+description = "Attributes of the crate `mcs51`"
+
+[lib]
+proc-macro = true

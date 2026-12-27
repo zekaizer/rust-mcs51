@@ -1,0 +1,125 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Luke Lee <zekaizer@gmail.com>
+Date: Sun, 27 Dec 2026 05:50:51 +0900
+Subject: [PATCH] MCS51: Read the pins of a port that has a name
+
+INC and CPL read the latch of a port. A volatile read followed by a volatile
+write must read the pins, so it stays two accesses. That was checked for a
+number as the address but not for a symbol, and P1++ on an external P1 became
+INC P1.
+
+A symbol in the space of the special function registers is one of them. A bit
+that another module defines can be one of a port.
+
+No function changes in 2425 modules of the corpus, of the generators, of
+gcc-torture and c-testsuite, and in the reference firmware.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ llvm/lib/Target/MCS51/MCS51ISelDAGToDAG.cpp   | 11 +++--
+ llvm/lib/Target/MCS51/MCS51TargetMachine.cpp  |  9 +++-
+ .../test/CodeGen/8051/volatile-port-update.ll | 49 +++++++++++++++++++
+ 3 files changed, 64 insertions(+), 5 deletions(-)
+
+diff --git a/llvm/lib/Target/MCS51/MCS51ISelDAGToDAG.cpp b/llvm/lib/Target/MCS51/MCS51ISelDAGToDAG.cpp
+index 013e6c652..255d6ba07 100644
+--- a/llvm/lib/Target/MCS51/MCS51ISelDAGToDAG.cpp
++++ b/llvm/lib/Target/MCS51/MCS51ISelDAGToDAG.cpp
+@@ -851,9 +851,14 @@ bool MCS51DAGToDAGISel::selectXDataMemory(SDNode *N) {
+       else if (Addr.getOpcode() != ISD::TargetGlobalAddress)
+         Addr = SDValue();
+       // CPL reads the latch of a port, not its pins, so it cannot stand for a
+-      // volatile read of a bit outside internal RAM.
+-      auto *Constant = dyn_cast_or_null<ConstantSDNode>(Addr.getNode());
+-      if (LD->isVolatile() && Constant && (Constant->getZExtValue() & 0x80))
++      // volatile read of a bit outside internal RAM, where one that another
++      // module defines can be.
++      auto IsOutsideRAM = [](SDNode *Address) {
++        if (auto *C = dyn_cast<ConstantSDNode>(Address))
++          return (C->getZExtValue() & 0x80) != 0;
++        return cast<GlobalAddressSDNode>(Address)->getGlobal()->isDeclaration();
++      };
++      if (LD->isVolatile() && Addr && IsOutsideRAM(Addr.getNode()))
+         Addr = SDValue();
+ 
+       if (Addr) {
+diff --git a/llvm/lib/Target/MCS51/MCS51TargetMachine.cpp b/llvm/lib/Target/MCS51/MCS51TargetMachine.cpp
+index 318a1ee85..8e531dcbe 100644
+--- a/llvm/lib/Target/MCS51/MCS51TargetMachine.cpp
++++ b/llvm/lib/Target/MCS51/MCS51TargetMachine.cpp
+@@ -1720,10 +1720,15 @@ public:
+           }
+           // INC reads the latch of a port, not its pins, so it cannot stand for
+           // a volatile read of a special function register.
++          auto IsSpecialFunctionRegister = [](const MachineOperand &Address) {
++            return Address.isImm() ? (Address.getImm() & 0x80) != 0
++                                   : Address.isGlobal() &&
++                                         Address.getGlobal()->getAddressSpace() ==
++                                             MCS51::SFR;
++          };
+           if (!ReplacementOpcode ||
+               (ReplacementOpcode == MCS51::INC_DIRECT &&
+-               Load->getOperand(1).isImm() &&
+-               (Load->getOperand(1).getImm() & 0x80) &&
++               IsSpecialFunctionRegister(Load->getOperand(1)) &&
+                Load->hasOrderedMemoryRef()))
+             continue;
+ 
+diff --git a/llvm/test/CodeGen/8051/volatile-port-update.ll b/llvm/test/CodeGen/8051/volatile-port-update.ll
+index 6ffa585fc..7e9bce55f 100644
+--- a/llvm/test/CodeGen/8051/volatile-port-update.ll
++++ b/llvm/test/CodeGen/8051/volatile-port-update.ll
+@@ -37,4 +37,53 @@ define void @ram_byte() {
+   ret void
+ }
+ 
++; The address of a named register is known when linking only.
++; CHECK-LABEL: named_port_byte:
++; CHECK: mov a, P1
++; CHECK: inc a
++; CHECK: mov P1, a
++; CHECK: ret
++@P1 = external addrspace(7) global i8
++define void @named_port_byte() {
++  %v = load volatile i8, ptr addrspace(7) @P1
++  %n = add i8 %v, 1
++  store volatile i8 %n, ptr addrspace(7) @P1
++  ret void
++}
++
++; A bit of another module can be one of a port.
++; CHECK-LABEL: named_port_bit:
++; CHECK: mov c, P1_3
++; CHECK: mov P1_3, c
++; CHECK: ret
++@P1_3 = external addrspace(6) global i8
++define void @named_port_bit() {
++  %v = load volatile i8, ptr addrspace(6) @P1_3, !range !0
++  %n = xor i8 %v, 1
++  store volatile i8 %n, ptr addrspace(6) @P1_3
++  ret void
++}
++
++; CHECK-LABEL: ram_bit:
++; CHECK: cpl flag
++; CHECK: ret
++@flag = addrspace(6) global i8 0
++define void @ram_bit() {
++  %v = load volatile i8, ptr addrspace(6) @flag, !range !0
++  %n = xor i8 %v, 1
++  store volatile i8 %n, ptr addrspace(6) @flag
++  ret void
++}
++
++; CHECK-LABEL: named_ram_byte:
++; CHECK: inc counter
++; CHECK: ret
++@counter = external addrspace(1) global i8
++define void @named_ram_byte() {
++  %v = load volatile i8, ptr addrspace(1) @counter
++  %n = add i8 %v, 1
++  store volatile i8 %n, ptr addrspace(1) @counter
++  ret void
++}
++
+ !0 = !{i8 0, i8 2}

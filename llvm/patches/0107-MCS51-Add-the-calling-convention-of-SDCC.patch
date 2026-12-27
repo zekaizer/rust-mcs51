@@ -1,0 +1,2608 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Luke Lee <zekaizer@gmail.com>
+Date: Sun, 27 Dec 2026 00:24:24 +0900
+Subject: [PATCH] MCS51: Add the calling convention of SDCC
+
+Calling convention 64 is that of SDCC 4.5.0, for definitions, calls and calls
+through pointers. A module pass takes the signatures apart into registers, the
+variables _f_PARM_n or bytes on the stack, and gives plain pointers the byte that
+names their memory. README.md has the details.
+
+A pointer that comes from code outside of the module can lead to each variable
+that this code knows. So a pointer that the program stores there now counts as
+one that each of them can hold.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ llvm/lib/Target/MCS51/CMakeLists.txt          |   1 +
+ llvm/lib/Target/MCS51/MCS51.h                 |   8 +
+ llvm/lib/Target/MCS51/MCS51AsmPrinter.cpp     |  68 ++-
+ llvm/lib/Target/MCS51/MCS51Banking.h          |   3 +-
+ llvm/lib/Target/MCS51/MCS51CallingConv.td     |  15 +
+ llvm/lib/Target/MCS51/MCS51FrameLowering.cpp  |  27 +-
+ llvm/lib/Target/MCS51/MCS51ISelLowering.cpp   | 116 +++-
+ llvm/lib/Target/MCS51/MCS51ISelLowering.h     |   1 +
+ llvm/lib/Target/MCS51/MCS51InstrInfo.cpp      |  49 +-
+ llvm/lib/Target/MCS51/MCS51InstrInfo.td       |  64 ++
+ llvm/lib/Target/MCS51/MCS51MemoryModel.cpp    |  95 ++-
+ llvm/lib/Target/MCS51/MCS51PointsTo.cpp       |  31 +-
+ llvm/lib/Target/MCS51/MCS51PointsTo.h         |   7 +
+ llvm/lib/Target/MCS51/MCS51RegisterInfo.cpp   |  10 +-
+ llvm/lib/Target/MCS51/MCS51RegisterInfo.td    |   7 +
+ llvm/lib/Target/MCS51/MCS51SdccCalls.cpp      | 572 ++++++++++++++++++
+ llvm/lib/Target/MCS51/MCS51SdccCalls.h        |  45 ++
+ llvm/lib/Target/MCS51/MCS51TargetMachine.cpp  |   1 +
+ llvm/lib/Target/MCS51/MCS51TargetMachine.h    |   1 +
+ .../MCS51/MCTargetDesc/MCS51MCCodeEmitter.cpp |   3 +
+ llvm/lib/Target/MCS51/README.md               |  56 +-
+ llvm/test/CodeGen/8051/sdcc-calls.ll          | 160 +++++
+ llvm/test/CodeGen/8051/sdcc-definitions.ll    | 119 ++++
+ llvm/test/CodeGen/8051/sdcc-e-flags.ll        |  56 ++
+ llvm/test/CodeGen/8051/sdcc-errors.ll         |  61 ++
+ .../CodeGen/8051/sdcc-function-pointers.ll    |  70 +++
+ llvm/test/CodeGen/8051/sdcc-main.ll           |  42 ++
+ llvm/test/CodeGen/8051/sdcc-pointers.ll       | 141 +++++
+ 28 files changed, 1758 insertions(+), 71 deletions(-)
+ create mode 100644 llvm/lib/Target/MCS51/MCS51SdccCalls.cpp
+ create mode 100644 llvm/lib/Target/MCS51/MCS51SdccCalls.h
+ create mode 100644 llvm/test/CodeGen/8051/sdcc-calls.ll
+ create mode 100644 llvm/test/CodeGen/8051/sdcc-definitions.ll
+ create mode 100644 llvm/test/CodeGen/8051/sdcc-e-flags.ll
+ create mode 100644 llvm/test/CodeGen/8051/sdcc-errors.ll
+ create mode 100644 llvm/test/CodeGen/8051/sdcc-function-pointers.ll
+ create mode 100644 llvm/test/CodeGen/8051/sdcc-main.ll
+ create mode 100644 llvm/test/CodeGen/8051/sdcc-pointers.ll
+
+diff --git a/llvm/lib/Target/MCS51/CMakeLists.txt b/llvm/lib/Target/MCS51/CMakeLists.txt
+index e2387ded9..f10f18dbc 100644
+--- a/llvm/lib/Target/MCS51/CMakeLists.txt
++++ b/llvm/lib/Target/MCS51/CMakeLists.txt
+@@ -42,6 +42,7 @@ add_llvm_target(MCS51CodeGen
+   MCS51MemoryModel.cpp
+   MCS51PointsTo.cpp
+   MCS51RegisterInfo.cpp
++  MCS51SdccCalls.cpp
+   MCS51SelectionDAGInfo.cpp
+   MCS51StackAddressLowering.cpp
+   MCS51Subtarget.cpp
+diff --git a/llvm/lib/Target/MCS51/MCS51.h b/llvm/lib/Target/MCS51/MCS51.h
+index 38d830583..f7c4b1370 100644
+--- a/llvm/lib/Target/MCS51/MCS51.h
++++ b/llvm/lib/Target/MCS51/MCS51.h
+@@ -9,6 +9,8 @@
+ #ifndef LLVM_LIB_TARGET_MCS51_MCS51_H
+ #define LLVM_LIB_TARGET_MCS51_MCS51_H
+ 
++#include "llvm/IR/CallingConv.h"
++
+ namespace llvm {
+ 
+ class PassRegistry;
+@@ -31,6 +33,12 @@ enum AddressSpace {
+   Generic = 8,
+ };
+ 
++/// The calling convention of SDCC 4.5.0, `x86_stdcallcc` in LLVM IR. It has the
++/// number of a convention that no 8051 has, because rustc can only name those
++/// of LLVM. Every other number is the convention of this backend. See "The
++/// convention of SDCC" in README.md.
++constexpr CallingConv::ID SDCC = CallingConv::X86_StdCall;
++
+ } // namespace MCS51
+ } // namespace llvm
+ 
+diff --git a/llvm/lib/Target/MCS51/MCS51AsmPrinter.cpp b/llvm/lib/Target/MCS51/MCS51AsmPrinter.cpp
+index ff9e4bac6..53d0d708e 100644
+--- a/llvm/lib/Target/MCS51/MCS51AsmPrinter.cpp
++++ b/llvm/lib/Target/MCS51/MCS51AsmPrinter.cpp
+@@ -1,6 +1,7 @@
+ #include "MCS51.h"
+ #include "MCS51Banking.h"
+ #include "MCS51RegisterInfo.h"
++#include "MCS51SdccCalls.h"
+ #include "MCS51TargetMachine.h"
+ #include "MCTargetDesc/MCS51InstPrinter.h"
+ #include "MCTargetDesc/MCS51MCTargetDesc.h"
+@@ -44,7 +45,7 @@ static bool isMCS51LongCallOpcode(unsigned Opcode) {
+ }
+ 
+ static bool isMCS51IndirectCallOpcode(unsigned Opcode) {
+-  return Opcode == MCS51::ICALL;
++  return Opcode == MCS51::ICALL || Opcode == MCS51::ICALL_RET;
+ }
+ 
+ static bool isAutoBankFunction(const Function &F, StringRef CPU,
+@@ -120,6 +121,9 @@ public:
+     // any RAM. Other code reads a plain pointer with MOVX.
+     else if (MCS51::getPlainMemory() == MCS51::XData || First)
+       Flags |= ELF::EF_MCS51_RAM_XDATA;
++    if (auto *Model = mdconst::extract_or_null<ConstantInt>(
++            M.getModuleFlag(MCS51::SdccModelFlag)))
++      Flags |= Model->getZExtValue();
+     static_cast<MCS51TargetStreamer *>(OutStreamer->getTargetStreamer())
+         ->emitEFlags(Flags);
+   }
+@@ -192,15 +196,16 @@ public:
+       OutStreamer->switchSection(SavedSection);
+     }
+ 
+-    bool HasIndirectCall = false;
++    std::set<unsigned> IndirectCalls;
+     for (const MachineBasicBlock &MBB : *MF)
+       for (const MachineInstr &MI : MBB)
+-        HasIndirectCall |= isMCS51IndirectCallOpcode(MI.getOpcode());
+-    if (HasIndirectCall) {
+-      OutStreamer->emitLabel(getIndirectCallThunkSymbol(F));
+-      emitIndirectCallThunk();
++        if (isMCS51IndirectCallOpcode(MI.getOpcode()))
++          IndirectCalls.insert(MI.getOpcode());
++    for (unsigned Opcode : IndirectCalls) {
++      OutStreamer->emitLabel(getIndirectCallThunkSymbol(F, Opcode));
++      emitIndirectCallThunk(Opcode);
+     }
+-    emitSignatures(HasIndirectCall);
++    emitSignatures(IndirectCalls);
+ 
+     if (TM.getTargetCPU().equals_insensitive("cc2530"))
+       emitExternalBankCallThunks();
+@@ -534,7 +539,8 @@ public:
+       MCInst Call;
+       Call.setOpcode(MCS51::LCALL);
+       Call.addOperand(MCOperand::createExpr(MCSymbolRefExpr::create(
+-          getIndirectCallThunkSymbol(MF->getFunction()), OutContext)));
++          getIndirectCallThunkSymbol(MF->getFunction(), MI->getOpcode()),
++          OutContext)));
+       EmitToStreamer(*OutStreamer, Call);
+       return;
+     }
+@@ -641,7 +647,7 @@ public:
+               Expr, MCConstantExpr::create(MO.getOffset(), OutContext),
+               OutContext);
+         Inst.addOperand(MCOperand::createExpr(Expr));
+-      } else
++      } else if (!MO.isRegMask())
+         report_fatal_error("unsupported MCS-51 machine operand in AsmPrinter");
+     }
+     EmitToStreamer(*OutStreamer, Inst);
+@@ -653,10 +659,10 @@ private:
+         getMCS51BankThunkName(getSymbol(&F)->getName()));
+   }
+ 
+-  MCSymbol *getIndirectCallThunkSymbol(const Function &F) {
++  MCSymbol *getIndirectCallThunkSymbol(const Function &F, unsigned Opcode) {
+     SmallString<64> Name(".L");
+     Name.append(getSymbol(&F)->getName());
+-    Name.append(".mcs51.icall");
++    Name.append(Opcode == MCS51::ICALL ? ".mcs51.icall" : ".mcs51.icall.ret");
+     return OutContext.getOrCreateSymbol(Name);
+   }
+ 
+@@ -744,7 +750,14 @@ private:
+     EmitToStreamer(*OutStreamer, Inst);
+   }
+ 
+-  void emitIndirectCallThunk() {
++  void emitIndirectCallThunk(unsigned Opcode) {
++    if (Opcode == MCS51::ICALL_RET) {
++      // RET takes the target that is in IP0 off the stack, high byte first.
++      for (MCRegister Byte : {MCS51::IM0, MCS51::IM1})
++        emitThunkInstruction(MCS51::PUSH_IM, {MCOperand::createReg(Byte)});
++      emitThunkInstruction(MCS51::RET, {});
++      return;
++    }
+     // The caller already has the target in DPTR. LCALL pushes the ordinary
+     // return address, and the indirect callee's RET returns directly to it.
+     // DPTR survives LCALL and remains available for the tail transfer.
+@@ -754,9 +767,11 @@ private:
+ 
+   /// The types in registers and on the stack. A pointer is the integer that it
+   /// is there, because passes that merge equal functions take it for that too.
+-  std::string getSignature(const FunctionType &Type) {
++  std::string getSignature(const FunctionType &Type, CallingConv::ID CC) {
+     std::string Signature;
+     raw_string_ostream OS(Signature);
++    if (CC == MCS51::SDCC)
++      OS << "sdcc ";
+     auto Print = [&](llvm::Type *T, ListSeparator &Separator) {
+       SmallVector<EVT, 4> Parts;
+       ComputeValueVTs(*MF->getSubtarget().getTargetLowering(), getDataLayout(),
+@@ -779,11 +794,11 @@ private:
+ 
+   /// Describes this function to a tool that follows the machine code: its
+   /// signature, and those of the functions that it calls through a pointer,
+-  /// with the address of the JMP in its indirect call thunk. Another record names
+-  /// each task that begins with this function, or the entry of an interrupt that
+-  /// calls it. Each record is an address and a string. The section is not part of
+-  /// the image.
+-  void emitSignatures(bool HasIndirectCall) {
++  /// with the address of the JMP or RET in its indirect call thunk. Another
++  /// record names each task that begins with this function, or the entry of an
++  /// interrupt that calls it. Each record is an address and a string. The section
++  /// is not part of the image.
++  void emitSignatures(const std::set<unsigned> &IndirectCalls) {
+     const Function &F = MF->getFunction();
+     const auto &Code = static_cast<const MCSectionELF &>(*MF->getSection());
+     unsigned Flags = ELF::SHF_LINK_ORDER;
+@@ -804,17 +819,20 @@ private:
+       OutStreamer->emitBytes(Text);
+     };
+     Emit(MCSymbolRefExpr::create(getSymbol(&F), OutContext),
+-         "function " + getSignature(*F.getFunctionType()));
++         "function " +
++             getSignature(*F.getFunctionType(), F.getCallingConv()));
+     for (auto [Attr, Kind] : {std::pair(MCS51::TaskAttr, "task "),
+                               std::pair(MCS51::InterruptCalleeAttr,
+                                         "interrupt ")})
+       for (StringRef Name : MCS51::getContextNames(F, Attr))
+         Emit(MCSymbolRefExpr::create(getSymbol(&F), OutContext),
+              Kind + Name.str());
+-    if (HasIndirectCall) {
++    for (unsigned Opcode : IndirectCalls) {
++      unsigned Before = Opcode == MCS51::ICALL ? /*CLR A*/ 1 : /*two PUSH*/ 4;
+       const MCExpr *Jump = MCBinaryExpr::createAdd(
+-          MCSymbolRefExpr::create(getIndirectCallThunkSymbol(F), OutContext),
+-          MCConstantExpr::create(/*size of CLR A*/ 1, OutContext), OutContext);
++          MCSymbolRefExpr::create(getIndirectCallThunkSymbol(F, Opcode),
++                                  OutContext),
++          MCConstantExpr::create(Before, OutContext), OutContext);
+       std::set<std::string> Signatures;
+       for (const Instruction &I : instructions(F)) {
+         auto *Call = dyn_cast<CallBase>(&I);
+@@ -824,7 +842,11 @@ private:
+                 Call->getCalledOperand(),
+                 PatternMatch::m_IntToPtr(PatternMatch::m_ConstantInt())))
+           continue;
+-        Signatures.insert(getSignature(*Call->getFunctionType()));
++        bool HasArgument =
++            Call->getCallingConv() == MCS51::SDCC && Call->arg_size();
++        if (HasArgument == (Opcode == MCS51::ICALL_RET))
++          Signatures.insert(getSignature(*Call->getFunctionType(),
++                                         Call->getCallingConv()));
+       }
+       for (const std::string &Signature : Signatures)
+         Emit(Jump, "call " + Signature);
+diff --git a/llvm/lib/Target/MCS51/MCS51Banking.h b/llvm/lib/Target/MCS51/MCS51Banking.h
+index 1cfd4d6c5..fe911f563 100644
+--- a/llvm/lib/Target/MCS51/MCS51Banking.h
++++ b/llvm/lib/Target/MCS51/MCS51Banking.h
+@@ -9,6 +9,7 @@
+ #ifndef LLVM_LIB_TARGET_MCS51_MCS51BANKING_H
+ #define LLVM_LIB_TARGET_MCS51_MCS51BANKING_H
+ 
++#include "MCS51SdccCalls.h"
+ #include "llvm/ADT/StringRef.h"
+ #include "llvm/ADT/Twine.h"
+ #include "llvm/IR/Function.h"
+@@ -47,7 +48,7 @@ inline bool isMCS51AutoBankFunction(const Function &F, StringRef CPU,
+   if (F.getName().starts_with("__mcs51_"))
+     return false;
+   if (!CPU.equals_insensitive("cc2530") || !FunctionSections ||
+-      F.getName() == "main" || F.hasFnAttribute("interrupt"))
++      MCS51::isMain(F) || F.hasFnAttribute("interrupt"))
+     return false;
+   if (!F.hasSection())
+     return true;
+diff --git a/llvm/lib/Target/MCS51/MCS51CallingConv.td b/llvm/lib/Target/MCS51/MCS51CallingConv.td
+index 94d56267d..8fa1119a1 100644
+--- a/llvm/lib/Target/MCS51/MCS51CallingConv.td
++++ b/llvm/lib/Target/MCS51/MCS51CallingConv.td
+@@ -16,8 +16,23 @@ def RetCC_MCS51 : CallingConv<[
+   CCIfType<[i16], CCAssignToReg<[IP0, IP1, IP2, IP3]>>
+ ]>;
+ 
++// The convention of SDCC. MCS51SdccCalls has taken every signature apart: what
++// has inreg is the first argument, a word and then bytes, and the rest are the
++// bytes on the stack, that next to the return address first.
++def CC_MCS51_SDCC : CallingConv<[
++  CCIfInReg<CCIfType<[i16], CCAssignToReg<[DPTR]>>>,
++  CCIfInReg<CCIfType<[i8], CCAssignToReg<[DPL, B, A, R4, R5, R6, R7]>>>,
++  CCIfType<[i8], CCAssignToStack<1, 1>>
++]>;
++def RetCC_MCS51_SDCC : CallingConv<[
++  CCIfType<[i16], CCAssignToReg<[DPTR]>>,
++  CCIfType<[i8], CCAssignToReg<[DPL, B, A, R4, R5, R6, R7]>>
++]>;
++
+ // R2-R7 and IM8-IM23 are callee-saved. This lets values remain in registers
+ // across calls instead of spilling each one through the 8051's expensive
+ // SP-relative path. IM0-IM7 carry arguments and results.
+ def CSR_MCS51 : CalleeSavedRegs<(add R2, R3, R4, R5, R6, R7,
+                                     (sequence "IM%d", 8, 23))>;
++// C uses all of R0-R7 and none of the imaginary registers.
++def CSR_MCS51_SDCC : CalleeSavedRegs<(sequence "IM%d", 8, 23)>;
+diff --git a/llvm/lib/Target/MCS51/MCS51FrameLowering.cpp b/llvm/lib/Target/MCS51/MCS51FrameLowering.cpp
+index cb2be13ef..99f2a37d4 100644
+--- a/llvm/lib/Target/MCS51/MCS51FrameLowering.cpp
++++ b/llvm/lib/Target/MCS51/MCS51FrameLowering.cpp
+@@ -43,9 +43,16 @@ static MCRegister getCSRGroupReg(int Group, unsigned Index) {
+                             : MCRegister(MCS51::IM8 + Index);
+ }
+ 
++// Whether F has an argument or a result of SDCC in DPTR or A, which the shared
++// routines change.
++static bool usesRegistersOfHelpers(const Function &F) {
++  return F.getCallingConv() == MCS51::SDCC &&
++         (F.arg_size() || !F.getReturnType()->isVoidTy());
++}
++
+ // Number of registers of each group handled by the shared routines (0 if the
+ // group is saved inline).
+-static void getCSRHelperCounts(const TargetRegisterInfo *TRI,
++static void getCSRHelperCounts(const Function &F, const TargetRegisterInfo *TRI,
+                                ArrayRef<CalleeSavedInfo> CSI,
+                                unsigned (&Counts)[NumCSRGroups]) {
+   unsigned Members[NumCSRGroups] = {};
+@@ -60,7 +67,9 @@ static void getCSRHelperCounts(const TargetRegisterInfo *TRI,
+   }
+   for (int G = 0; G != NumCSRGroups; ++G) {
+     bool Prefix = (Mask[G] & (Mask[G] + 1)) == 0;
+-    Counts[G] = Prefix && Members[G] >= 3 ? Members[G] : 0;
++    Counts[G] = Prefix && Members[G] >= 3 && !usesRegistersOfHelpers(F)
++                    ? Members[G]
++                    : 0;
+   }
+ }
+ 
+@@ -98,7 +107,8 @@ bool MCS51FrameLowering::assignCalleeSavedSpillSlots(
+     MachineFunction &MF, const TargetRegisterInfo *TRI,
+     std::vector<CalleeSavedInfo> &CSI) const {
+   // Callee-saved R registers are pushed directly; they do not need frame slots.
+-  if (MF.getFunction().hasFnAttribute("interrupt"))
++  if (MF.getFunction().hasFnAttribute("interrupt") ||
++      usesRegistersOfHelpers(MF.getFunction()))
+     return true;
+   // Round a group up to a prefix of its range so that one shared routine can
+   // save it, when only a couple of unused registers have to be added.
+@@ -131,7 +141,7 @@ bool MCS51FrameLowering::spillCalleeSavedRegisters(
+     ArrayRef<CalleeSavedInfo> CSI, const TargetRegisterInfo *TRI) const {
+   const TargetInstrInfo &TII = *MBB.getParent()->getSubtarget().getInstrInfo();
+   unsigned Counts[NumCSRGroups];
+-  getCSRHelperCounts(TRI, CSI, Counts);
++  getCSRHelperCounts(MBB.getParent()->getFunction(), TRI, CSI, Counts);
+   for (const CalleeSavedInfo &CS : CSI)
+     MBB.addLiveIn(CS.getReg());
+ 
+@@ -166,7 +176,7 @@ bool MCS51FrameLowering::restoreCalleeSavedRegisters(
+     MutableArrayRef<CalleeSavedInfo> CSI, const TargetRegisterInfo *TRI) const {
+   const TargetInstrInfo &TII = *MBB.getParent()->getSubtarget().getInstrInfo();
+   unsigned Counts[NumCSRGroups];
+-  getCSRHelperCounts(TRI, CSI, Counts);
++  getCSRHelperCounts(MBB.getParent()->getFunction(), TRI, CSI, Counts);
+   SmallVector<CSRSaveAction, 16> Actions =
+       getCSRSaveActions(TRI, CSI, Counts);
+   for (const CSRSaveAction &Action : llvm::reverse(Actions)) {
+@@ -215,8 +225,8 @@ static void emitStackAdjustment(MachineBasicBlock &MBB,
+ 
+   MachineInstr::MIFlag FrameFlag = Deallocate ? MachineInstr::FrameDestroy
+                                               : MachineInstr::FrameSetup;
+-  // R0 is free at a return: it neither holds a result nor belongs to the
+-  // caller.
++  // R0 is free at the entry and at a return: it neither holds an argument or a
++  // result nor belongs to the caller.
+   if (ALive)
+     BuildMI(MBB, I, DebugLoc(), TII.get(MCS51::MOV_RN_A), MCS51::R0)
+         .setMIFlag(FrameFlag);
+@@ -283,7 +293,8 @@ void MCS51FrameLowering::emitPrologue(MachineFunction &MF,
+       I = std::next(It);
+   while (I != MBB.end() && I->isDebugInstr())
+     ++I;
+-  emitStackAdjustment(MBB, I, TII, StackSize, /*Deallocate=*/false);
++  emitStackAdjustment(MBB, I, TII, StackSize, /*Deallocate=*/false,
++                      /*ALive=*/MBB.isLiveIn(MCS51::A));
+ }
+ 
+ void MCS51FrameLowering::emitEpilogue(MachineFunction &MF,
+diff --git a/llvm/lib/Target/MCS51/MCS51ISelLowering.cpp b/llvm/lib/Target/MCS51/MCS51ISelLowering.cpp
+index 1b46a05ad..eb74a595d 100644
+--- a/llvm/lib/Target/MCS51/MCS51ISelLowering.cpp
++++ b/llvm/lib/Target/MCS51/MCS51ISelLowering.cpp
+@@ -1540,7 +1540,8 @@ SDValue MCS51TargetLowering::LowerFormalArguments(
+   MachineFunction &MF = DAG.getMachineFunction();
+   IsVarArg |= MF.getFunction().isVarArg();
+   CCState CCInfo(CallConv, IsVarArg, MF, ArgLocs, *DAG.getContext());
+-  CCInfo.AnalyzeFormalArguments(Ins, CC_MCS51);
++  CCInfo.AnalyzeFormalArguments(
++      Ins, CallConv == MCS51::SDCC ? CC_MCS51_SDCC : CC_MCS51);
+   const unsigned IncomingArgBias = getMCS51IncomingStackArgBias(
+       MF.getFunction(), MF.getTarget().getTargetCPU(),
+       MF.getTarget().getFunctionSections());
+@@ -1676,6 +1677,35 @@ static bool wordsLeaveNoRegister(bool UsesIP3) {
+   return UsesIP3 && MCS51::getNumImaginaryRegisters() == 8;
+ }
+ 
++// A constant goes into a register of SDCC directly: a copy out of another
++// register is longer. Returns the chain, with the glue behind it, or nothing.
++static SDValue loadConstantForSDCC(MCRegister Reg, SDValue Value, SDValue Chain,
++                                   SDValue Glue, const SDLoc &DL,
++                                   SelectionDAG &DAG) {
++  unsigned Opcode = Reg == MCS51::DPTR  ? MCS51::LDI16_DPTR
++                    : Reg == MCS51::DPL ? MCS51::MOV_DPL_IMM
++                    : Reg == MCS51::B   ? MCS51::MOV_B_IMM
++                                        : 0;
++  if (Value.getOpcode() == ISD::MERGE_VALUES)
++    Value = Value.getOperand(Value.getResNo());
++  SDValue Constant;
++  if (auto *C = dyn_cast<ConstantSDNode>(Value))
++    Constant = DAG.getTargetConstant(C->getZExtValue(), DL,
++                                     Value.getSimpleValueType());
++  else if (auto *Address = dyn_cast<GlobalAddressSDNode>(Value))
++    Constant = DAG.getTargetGlobalAddress(Address->getGlobal(), DL, MVT::i16,
++                                          Address->getOffset());
++  if (!Opcode || !Constant)
++    return SDValue();
++  SmallVector<SDValue, 3> Operands{Constant, Chain};
++  if (Glue)
++    Operands.push_back(Glue);
++  return SDValue(DAG.getMachineNode(Opcode, DL,
++                                    DAG.getVTList(MVT::Other, MVT::Glue),
++                                    Operands),
++                 0);
++}
++
+ SDValue MCS51TargetLowering::LowerCall(
+     CallLoweringInfo &CLI, SmallVectorImpl<SDValue> &InVals) const {
+   SelectionDAG &DAG = CLI.DAG;
+@@ -1704,7 +1734,8 @@ SDValue MCS51TargetLowering::LowerCall(
+ 
+   SmallVector<CCValAssign, 8> ArgLocs;
+   CCState CCInfo(CallConv, IsVarArg, MF, ArgLocs, *DAG.getContext());
+-  CCInfo.AnalyzeCallOperands(Outs, CC_MCS51);
++  const bool IsSDCC = CallConv == MCS51::SDCC;
++  CCInfo.AnalyzeCallOperands(Outs, IsSDCC ? CC_MCS51_SDCC : CC_MCS51);
+ 
+   SDValue Chain = CLI.Chain;
+   SDValue InGlue;
+@@ -1756,7 +1787,17 @@ SDValue MCS51TargetLowering::LowerCall(
+   while (StackCursor)
+     PushPadding();
+ 
++  // Most instructions use A, so its copy comes last.
++  std::stable_partition(
++      RegsToPass.begin(), RegsToPass.end(),
++      [](const auto &Pass) { return Pass.first != MCS51::A; });
+   for (auto &[Reg, Value] : RegsToPass) {
++    if (SDValue Load =
++            loadConstantForSDCC(Reg, Value, Chain, InGlue, DL, DAG)) {
++      Chain = Load;
++      InGlue = Chain.getValue(1);
++      continue;
++    }
+     // Load a constant byte argument in the class of its argument register.
+     // Otherwise it is selected into A, and every such constant stays live in
+     // the single A register until the call, so all but one are spilled to the
+@@ -1819,6 +1860,10 @@ SDValue MCS51TargetLowering::LowerCall(
+   Ops.push_back(Callee);
+   for (const auto &[Reg, Value] : RegsToPass)
+     Ops.push_back(DAG.getRegister(Reg, Value.getValueType()));
++  // The call instructions name what a callee of our convention can change.
++  if (IsSDCC)
++    Ops.push_back(DAG.getRegisterMask(
++        STI.getRegisterInfo()->getCallPreservedMask(MF, CallConv)));
+   if (InGlue.getNode())
+     Ops.push_back(InGlue);
+   SDVTList CallVTs = DAG.getVTList(MVT::Other, MVT::Glue);
+@@ -1840,14 +1885,18 @@ SDValue MCS51TargetLowering::LowerCall(
+ 
+   SmallVector<CCValAssign, 2> RetLocs;
+   CCState RetInfo(CallConv, IsVarArg, MF, RetLocs, *DAG.getContext());
+-  RetInfo.AnalyzeCallResult(CLI.Ins, RetCC_MCS51);
+-  for (const CCValAssign &VA : RetLocs) {
+-    SDValue Copy = DAG.getCopyFromReg(Chain, DL, VA.getLocReg(), VA.getValVT(),
+-                                      InGlue);
+-    Chain = Copy.getValue(1);
+-    InGlue = Copy.getValue(2);
+-    InVals.push_back(Copy.getValue(0));
+-  }
++  RetInfo.AnalyzeCallResult(CLI.Ins, IsSDCC ? RetCC_MCS51_SDCC : RetCC_MCS51);
++  InVals.resize(RetLocs.size());
++  // Most instructions use A, so its copy comes first.
++  for (bool FromA : {true, false})
++    for (const auto &[VA, Result] : llvm::zip_equal(RetLocs, InVals)) {
++      if ((VA.getLocReg() == MCS51::A) != FromA)
++        continue;
++      Result = DAG.getCopyFromReg(Chain, DL, VA.getLocReg(), VA.getValVT(),
++                                  InGlue);
++      Chain = Result.getValue(1);
++      InGlue = Result.getValue(2);
++    }
+   return Chain;
+ }
+ 
+@@ -1857,7 +1906,8 @@ bool MCS51TargetLowering::CanLowerReturn(
+     const Type *) const {
+   SmallVector<CCValAssign, 4> RetLocs;
+   CCState RetInfo(CallConv, IsVarArg, MF, RetLocs, Context);
+-  return RetInfo.CheckReturn(Outs, RetCC_MCS51);
++  return RetInfo.CheckReturn(
++      Outs, CallConv == MCS51::SDCC ? RetCC_MCS51_SDCC : RetCC_MCS51);
+ }
+ 
+ SDValue MCS51TargetLowering::LowerReturn(
+@@ -1872,7 +1922,8 @@ SDValue MCS51TargetLowering::LowerReturn(
+       report_fatal_error("MCS-51 interrupt handlers must return void");
+     return DAG.getNode(MCS51ISD::RET_INTERRUPT, DL, MVT::Other, Chain);
+   }
+-  if (Outs.size() == 1 && Outs.front().VT == MVT::i8) {
++  const bool IsSDCC = CallConv == MCS51::SDCC;
++  if (!IsSDCC && Outs.size() == 1 && Outs.front().VT == MVT::i8) {
+     SDValue RetVal = OutVals.front();
+     if (isa<ConstantSDNode>(RetVal)) {
+       uint8_t Value = cast<ConstantSDNode>(RetVal)->getZExtValue();
+@@ -1882,7 +1933,7 @@ SDValue MCS51TargetLowering::LowerReturn(
+     SDValue Ops[] = {Chain, RetVal};
+     return DAG.getNode(MCS51ISD::RET_A, DL, MVT::Other, Ops);
+   }
+-  if (Outs.size() == 1) {
++  if (!IsSDCC && Outs.size() == 1) {
+     SDValue RetVal = OutVals.front();
+     int Extension = -1;
+     SDValue ByteValue;
+@@ -1917,7 +1968,7 @@ SDValue MCS51TargetLowering::LowerReturn(
+   SmallVector<CCValAssign, 4> RetLocs;
+   CCState RetInfo(CallConv, IsVarArg, DAG.getMachineFunction(), RetLocs,
+                   *DAG.getContext());
+-  RetInfo.AnalyzeReturn(Outs, RetCC_MCS51);
++  RetInfo.AnalyzeReturn(Outs, IsSDCC ? RetCC_MCS51_SDCC : RetCC_MCS51);
+   // The copies are glued, so that nothing that computes one part can change a
+   // register that holds another. A comes last: most instructions use it.
+   SDValue Glue;
+@@ -1926,7 +1977,10 @@ SDValue MCS51TargetLowering::LowerReturn(
+     for (const auto &[VA, Value] : llvm::zip_equal(RetLocs, OutVals)) {
+       if ((VA.getLocReg() == MCS51::A) != ToA)
+         continue;
+-      Chain = DAG.getCopyToReg(Chain, DL, VA.getLocReg(), Value, Glue);
++      SDValue Load =
++          loadConstantForSDCC(VA.getLocReg(), Value, Chain, Glue, DL, DAG);
++      Chain = Load ? Load
++                   : DAG.getCopyToReg(Chain, DL, VA.getLocReg(), Value, Glue);
+       Glue = Chain.getValue(1);
+       Ops.push_back(DAG.getRegister(VA.getLocReg(), VA.getLocVT()));
+     }
+@@ -2426,6 +2480,22 @@ MachineBasicBlock *MCS51TargetLowering::EmitInstrWithCustomInserter(
+   return Result;
+ }
+ 
++void MCS51TargetLowering::finalizeLowering(MachineFunction &MF) const {
++  MachineRegisterInfo &MRI = MF.getRegInfo();
++  for (MachineBasicBlock &MBB : MF)
++    for (MachineInstr &MI : MBB) {
++      if (!MI.isCopy())
++        continue;
++      Register Dest = MI.getOperand(0).getReg();
++      Register Src = MI.getOperand(1).getReg();
++      if (Src == MCS51::DPL && Dest.isVirtual())
++        MRI.constrainRegClass(Dest, &MCS51::MCS51WorkingRegRegClass);
++      else if (Dest == MCS51::DPL && Src.isVirtual())
++        MRI.constrainRegClass(Src, &MCS51::MCS51WorkingRegRegClass);
++    }
++  TargetLowering::finalizeLowering(MF);
++}
++
+ MachineBasicBlock *MCS51TargetLowering::emitCustomInserter(
+     MachineInstr &MI, MachineBasicBlock *MBB) const {
+   struct PhysicalLiveInLowering {
+@@ -2909,7 +2979,14 @@ MachineBasicBlock *MCS51TargetLowering::emitCustomInserter(
+   unsigned CallOpcode = MI.getOpcode();
+   if (CallOpcode == MCS51::ICALL_W) {
+     Register Target = MI.getOperand(0).getReg();
+-    if (wordsLeaveNoRegister(MI.readsRegister(MCS51::IP3, /*TRI=*/nullptr))) {
++    unsigned Opcode = MCS51::ICALL;
++    if (MI.readsRegister(MCS51::DPL, STI.getRegisterInfo())) {
++      // An argument of SDCC is in DPTR.
++      BuildMI(*MBB, MI, DL, TII.get(TargetOpcode::COPY), MCS51::IP0)
++          .addReg(Target);
++      Opcode = MCS51::ICALL_RET;
++    } else if (wordsLeaveNoRegister(
++                   MI.readsRegister(MCS51::IP3, /*TRI=*/nullptr))) {
+       MachineBasicBlock::iterator Arguments = MI;
+       while (Arguments != MBB->begin() && std::prev(Arguments)->isCopy() &&
+              std::prev(Arguments)->getOperand(0).getReg().isPhysical())
+@@ -2927,15 +3004,16 @@ MachineBasicBlock *MCS51TargetLowering::emitCustomInserter(
+       BuildMI(*MBB, MI, DL, TII.get(TargetOpcode::COPY), MCS51::DPTR)
+           .addReg(Target);
+     }
+-    auto Call = BuildMI(*MBB, MI, DL, TII.get(MCS51::ICALL));
++    auto Call = BuildMI(*MBB, MI, DL, TII.get(Opcode));
+     // Preserve the argument-register uses and result-register defs attached
+     // by LowerCall; dropping them lets the argument copies be deleted.
+     for (const MachineOperand &MO : llvm::drop_begin(MI.operands())) {
+       if (MO.isRegMask())
+         Call.addRegMask(MO.getRegMask());
+       else if (MO.isReg() && MO.isImplicit() &&
+-               !MI.getDesc().hasImplicitUseOfPhysReg(MO.getReg()) &&
+-               !MI.getDesc().hasImplicitDefOfPhysReg(MO.getReg()))
++               !(MO.isDef()
++                     ? MI.getDesc().hasImplicitDefOfPhysReg(MO.getReg())
++                     : MI.getDesc().hasImplicitUseOfPhysReg(MO.getReg())))
+         Call.add(MO);
+     }
+     MI.eraseFromParent();
+diff --git a/llvm/lib/Target/MCS51/MCS51ISelLowering.h b/llvm/lib/Target/MCS51/MCS51ISelLowering.h
+index f896a66b3..0fb38d64c 100644
+--- a/llvm/lib/Target/MCS51/MCS51ISelLowering.h
++++ b/llvm/lib/Target/MCS51/MCS51ISelLowering.h
+@@ -90,6 +90,7 @@ public:
+ 
+   MachineBasicBlock *EmitInstrWithCustomInserter(
+       MachineInstr &MI, MachineBasicBlock *MBB) const override;
++  void finalizeLowering(MachineFunction &MF) const override;
+ 
+ private:
+   MachineBasicBlock *emitCustomInserter(MachineInstr &MI,
+diff --git a/llvm/lib/Target/MCS51/MCS51InstrInfo.cpp b/llvm/lib/Target/MCS51/MCS51InstrInfo.cpp
+index c7fa597e6..c6e253af0 100644
+--- a/llvm/lib/Target/MCS51/MCS51InstrInfo.cpp
++++ b/llvm/lib/Target/MCS51/MCS51InstrInfo.cpp
+@@ -39,9 +39,12 @@ void MCS51InstrInfo::copyPhysReg(MachineBasicBlock &MBB,
+     return Pair == MCS51::R2R3 ? MCS51::R3
+                                : Pair == MCS51::R4R5 ? MCS51::R5 : MCS51::R7;
+   };
+-  // Byte copies to and from one half of DPTR.
++  // Byte copies to and from one half of DPTR, and B.
+   auto IsHalf = [](Register Reg) {
+-    return Reg == MCS51::DPL || Reg == MCS51::DPH;
++    return Reg == MCS51::DPL || Reg == MCS51::DPH || Reg == MCS51::B;
++  };
++  auto HalfAddress = [](Register Reg) {
++    return Reg == MCS51::DPL ? 0x82 : Reg == MCS51::DPH ? 0x83 : 0xf0;
+   };
+   // Imaginary registers are bytes of direct RAM, so they move with ordinary
+   // direct-addressed instructions.
+@@ -63,11 +66,11 @@ void MCS51InstrInfo::copyPhysReg(MachineBasicBlock &MBB,
+           .addReg(Src, getKillRegState(Kill));
+     else if (IsImag8(Dst) && IsHalf(Src))
+       BuildMI(MBB, MI, DL, get(MCS51::MOV_IM_DIRECT), Dst)
+-          .addImm(Src == MCS51::DPL ? 0x82 : 0x83)
++          .addImm(HalfAddress(Src))
+           .addReg(Src, RegState::Implicit);
+     else if (IsImag8(Src) && IsHalf(Dst))
+       BuildMI(MBB, MI, DL, get(MCS51::MOV_DIRECT_IM))
+-          .addImm(Dst == MCS51::DPL ? 0x82 : 0x83)
++          .addImm(HalfAddress(Dst))
+           .addReg(Src, getKillRegState(Kill))
+           .addReg(Dst, RegState::ImplicitDefine);
+     else if (IsImag8(Dst) && Src == MCS51::A)
+@@ -117,12 +120,26 @@ void MCS51InstrInfo::copyPhysReg(MachineBasicBlock &MBB,
+     MoveImagByte(DestReg, ImagLo(SrcReg), KillSrc);
+     return;
+   }
++  if (IsHalf(SrcReg) && IsHalf(DestReg)) {
++    BuildMI(MBB, MI, DL, get(MCS51::MOV_SFR_SFR))
++        .addImm(HalfAddress(DestReg))
++        .addImm(HalfAddress(SrcReg))
++        .addReg(DestReg, RegState::ImplicitDefine)
++        .addReg(SrcReg, RegState::Implicit);
++    return;
++  }
+   if (IsHalf(SrcReg) && MCS51::MCS51GPR8RegClass.contains(DestReg)) {
+     BuildMI(MBB, MI, DL,
+-            get(SrcReg == MCS51::DPL ? MCS51::MOV_RN_DPL : MCS51::MOV_RN_DPH),
++            get(SrcReg == MCS51::DPL   ? MCS51::MOV_RN_DPL
++                : SrcReg == MCS51::DPH ? MCS51::MOV_RN_DPH
++                                       : MCS51::MOV_RN_B),
+             DestReg);
+     return;
+   }
++  if (SrcReg == MCS51::B && DestReg == MCS51::A) {
++    BuildMI(MBB, MI, DL, get(MCS51::MOV_A_B), MCS51::A);
++    return;
++  }
+   if (IsHalf(SrcReg) && DestReg == MCS51::A) {
+     BuildMI(MBB, MI, DL,
+             get(SrcReg == MCS51::DPL ? MCS51::MOV_A_DPL : MCS51::MOV_A_DPH),
+@@ -132,13 +149,17 @@ void MCS51InstrInfo::copyPhysReg(MachineBasicBlock &MBB,
+   }
+   if (IsHalf(DestReg) && MCS51::MCS51GPR8RegClass.contains(SrcReg)) {
+     BuildMI(MBB, MI, DL,
+-            get(DestReg == MCS51::DPL ? MCS51::MOV_DPL_RN : MCS51::MOV_DPH_RN))
++            get(DestReg == MCS51::DPL   ? MCS51::MOV_DPL_RN
++                : DestReg == MCS51::DPH ? MCS51::MOV_DPH_RN
++                                        : MCS51::MOV_B_RN))
+         .addReg(SrcReg, getKillRegState(KillSrc));
+     return;
+   }
+   if (IsHalf(DestReg) && SrcReg == MCS51::A) {
+     BuildMI(MBB, MI, DL,
+-            get(DestReg == MCS51::DPL ? MCS51::MOV_DPL_A : MCS51::MOV_DPH_A));
++            get(DestReg == MCS51::DPL   ? MCS51::MOV_DPL_A
++                : DestReg == MCS51::DPH ? MCS51::MOV_DPH_A
++                                        : MCS51::MOV_B_A));
+     return;
+   }
+   if (DestReg == MCS51::DPTR && IsPair(SrcReg)) {
+@@ -233,7 +254,8 @@ void MCS51InstrInfo::storeRegToStackSlot(
+     MachineBasicBlock &MBB, MachineBasicBlock::iterator MI, Register SrcReg,
+     bool IsKill, int FrameIndex, const TargetRegisterClass *RC, Register,
+     MachineInstr::MIFlag Flags) const {
+-  bool IsByte = RC == &MCS51::MCS51GPR8RegClass;
++  bool IsByte = RC == &MCS51::MCS51GPR8RegClass ||
++                RC == &MCS51::MCS51WorkingRegRegClass;
+   bool IsImagByte = MCS51::MCS51Imag8RegClass.hasSubClassEq(RC);
+   bool IsIndirectByte = RC == &MCS51::MCS51Indirect8RegClass;
+   bool IsAccumulator = RC == &MCS51::MCS51ARegRegClass;
+@@ -267,7 +289,8 @@ void MCS51InstrInfo::loadRegFromStackSlot(
+     MachineBasicBlock &MBB, MachineBasicBlock::iterator MI, Register DestReg,
+     int FrameIndex, const TargetRegisterClass *RC, Register, unsigned SubReg,
+     MachineInstr::MIFlag Flags) const {
+-  bool IsByte = RC == &MCS51::MCS51GPR8RegClass;
++  bool IsByte = RC == &MCS51::MCS51GPR8RegClass ||
++                RC == &MCS51::MCS51WorkingRegRegClass;
+   bool IsImagByte = MCS51::MCS51Imag8RegClass.hasSubClassEq(RC);
+   bool IsIndirectByte = RC == &MCS51::MCS51Indirect8RegClass;
+   bool IsAccumulator = RC == &MCS51::MCS51ARegRegClass;
+@@ -347,6 +370,14 @@ static unsigned getDptrLoadOpcode(const MachineOperand &Value) {
+ 
+ bool MCS51InstrInfo::expandPostRAPseudo(MachineInstr &MI) const {
+   unsigned Opcode = MI.getOpcode();
++  if (Opcode == MCS51::LDI16_DPTR) {
++    const MachineOperand &Value = MI.getOperand(0);
++    BuildMI(*MI.getParent(), MI, MI.getDebugLoc(),
++            get(getDptrLoadOpcode(Value)), MCS51::DPTR)
++        .add(Value);
++    MI.eraseFromParent();
++    return true;
++  }
+   if (Opcode == MCS51::WIDE_CALL8 || Opcode == MCS51::WIDE_CALL16) {
+     MI.removeOperand(1);
+     MI.setDesc(get(MCS51::LCALL));
+diff --git a/llvm/lib/Target/MCS51/MCS51InstrInfo.td b/llvm/lib/Target/MCS51/MCS51InstrInfo.td
+index d5078d529..57d5a3ebf 100644
+--- a/llvm/lib/Target/MCS51/MCS51InstrInfo.td
++++ b/llvm/lib/Target/MCS51/MCS51InstrInfo.td
+@@ -1571,6 +1571,19 @@ def ICALL_W : Instruction {
+ }
+ def : Pat<(MCS51icall (i16 MCS51GPR16:$target)), (ICALL_W MCS51GPR16:$target)>;
+ 
++// ICALL with the target in IP0, for a callee that has an argument in DPTR. The
++// dispatch block pushes the target and gets there with RET, so that it changes
++// no register.
++let Defs = !listconcat([A, B, C, DPTR, SP, R0, R1], ImagRegs), Uses = [SP, IP0],
++    isCall = 1, isPseudo = 1, isCodeGenOnly = 1 in
++def ICALL_RET : Instruction {
++  let Namespace = "MCS51";
++  let OutOperandList = (outs);
++  let InOperandList = (ins);
++  let AsmString = "";
++  let Size = 8;
++}
++
+ def MOV_DPTR_IMM : Instruction {
+   let Namespace = "MCS51";
+   let OutOperandList = (outs MCS51PTR:$dst);
+@@ -1637,6 +1650,19 @@ def LDI16 : Instruction {
+ 
+ def : Pat<(i16 tglobaladdr:$addr), (LDI16 tglobaladdr:$addr)>;
+ 
++// A constant word as the first argument or the result of SDCC.
++def LDI16_DPTR : Instruction {
++  let Namespace = "MCS51";
++  let OutOperandList = (outs);
++  let InOperandList = (ins MCS51Imm16BE:$imm);
++  let AsmString = "";
++  let Size = 3;
++  let isPseudo = 1;
++  let isCodeGenOnly = 1;
++  let hasSideEffects = 1;
++  let Defs = [DPTR];
++}
++
+ def LOADSTACKARG8 : Instruction {
+   let Namespace = "MCS51";
+   let OutOperandList = (outs MCS51GPR8:$dst);
+@@ -2625,6 +2651,44 @@ def MOV_DPL_RN : MCS51DptrHalfFromRn<0x82, "130", DPL>;
+ def MOV_DPH_RN : MCS51DptrHalfFromRn<0x83, "131", DPH>;
+ def MOV_RN_DPL : MCS51RnFromDptrHalf<0x82, "130", DPL>;
+ def MOV_RN_DPH : MCS51RnFromDptrHalf<0x83, "131", DPH>;
++def MOV_B_RN : MCS51DptrHalfFromRn<0xF0, "240", B>;
++def MOV_RN_B : MCS51RnFromDptrHalf<0xF0, "240", B>;
++// Constants for the first argument and the result of SDCC.
++class MCS51FixedSFRImm<bits<8> address, string mnemonic, Register DefReg>
++    : Instruction {
++  let Namespace = "MCS51";
++  let OutOperandList = (outs);
++  let InOperandList = (ins MCS51Imm8:$imm);
++  let AsmString = mnemonic # ", #$imm";
++  let Size = 3;
++  let hasSideEffects = 1;
++  let isCodeGenOnly = 1;
++  let Defs = [DefReg];
++  bits<8> imm;
++  bits<24> Inst;
++  let Inst{7-0} = 0x75;
++  let Inst{15-8} = address;
++  let Inst{23-16} = imm;
++}
++def MOV_DPL_IMM : MCS51FixedSFRImm<0x82, "mov 130", DPL>;
++def MOV_B_IMM : MCS51FixedSFRImm<0xF0, "mov 240", B>;
++// Copies between DPL, DPH and B. The operands that say so are added to each
++// instruction, unlike the generic direct move that models a write to all.
++def MOV_SFR_SFR : Instruction {
++  let Namespace = "MCS51";
++  let OutOperandList = (outs);
++  let InOperandList = (ins MCS51Direct8:$dst, MCS51Direct8:$src);
++  let AsmString = "mov $dst, $src";
++  let Size = 3;
++  let hasSideEffects = 1;
++  let isCodeGenOnly = 1;
++  bits<8> dst;
++  bits<8> src;
++  bits<24> Inst;
++  let Inst{7-0} = 0x85;
++  let Inst{15-8} = src;
++  let Inst{23-16} = dst;
++}
+ class MCS51DptrByteLoad<bits<8> address, string mnemonic> : Instruction {
+   let Namespace = "MCS51";
+   let OutOperandList = (outs MCS51AReg:$dst);
+diff --git a/llvm/lib/Target/MCS51/MCS51MemoryModel.cpp b/llvm/lib/Target/MCS51/MCS51MemoryModel.cpp
+index d28be90cf..47f964503 100644
+--- a/llvm/lib/Target/MCS51/MCS51MemoryModel.cpp
++++ b/llvm/lib/Target/MCS51/MCS51MemoryModel.cpp
+@@ -28,6 +28,7 @@
+ 
+ #include "MCS51.h"
+ #include "MCS51PointsTo.h"
++#include "MCS51SdccCalls.h"
+ #include "MCS51TargetMachine.h"
+ #include "llvm/ADT/BitVector.h"
+ #include "llvm/ADT/DenseMap.h"
+@@ -134,6 +135,7 @@ class MemoryModel {
+ 
+   // Pointers by the space that they were converted to.
+   DenseMap<std::pair<Value *, unsigned>, Value *> Converted;
++  DenseMap<Value *, Value *> Tags;
+ 
+ public:
+   explicit MemoryModel(Module &M)
+@@ -160,6 +162,9 @@ private:
+   MemoryMask knownMemoriesOf(const PointerSet &Set) const;
+   MemoryMask memoriesOf(const PointerSet &Set) const;
+   void forEachAccess(Function &F, function_ref<void(Access)> Visit) const;
++  bool hasTag(Value *Pointer, SmallPtrSetImpl<Value *> &Seen) const;
++  SmallVector<CallBase *, 8> markers(SdccMarker Kind);
++  void forEachUntagged(function_ref<void(Access)> Visit);
+   bool resolve(ArrayRef<Access> Conflicts);
+   bool separate(Instruction &Merge);
+   bool copyFunction(Function &F, ArrayRef<unsigned> Arguments);
+@@ -179,6 +184,9 @@ private:
+ 
+   // Rewriting
+   void placeLocals();
++  void rewriteTags();
++  void rewriteRAMPointers();
++  Value *tagOf(Value *Pointer);
+   void rewriteAccesses();
+   void rewriteCompares();
+   void rewriteAsmOperand(CallBase &Call, unsigned N, unsigned Memory);
+@@ -435,7 +443,7 @@ bool MemoryModel::isCalledBack(const Function &F) const {
+   if (F.hasFnAttribute("interrupt") || F.hasFnAttribute(TaskAttr))
+     return false;
+   return PT->hasEscaped(F) ||
+-         (!F.hasLocalLinkage() && !isContextEntry(F) && F.getName() != "main");
++         (!F.hasLocalLinkage() && !isContextEntry(F) && !isMain(F));
+ }
+ 
+ void MemoryModel::buildCallGraph() {
+@@ -509,7 +517,7 @@ void MemoryModel::findContexts() {
+       Begin("interrupt '" + Name + "'", true);
+     for (StringRef Name : getContextNames(*F, TaskAttr))
+       Begin("task '" + Name + "'", false);
+-    if (F->getName() == "main" || isCalledBack(*F))
++    if (isMain(*F) || isCalledBack(*F))
+       Add(Contexts.front().Reached);
+   }
+ }
+@@ -634,6 +642,24 @@ void MemoryModel::forEachAccess(Function &F,
+   }
+ }
+ 
++// Whether the program can tell at run time which memory Pointer leads to: at
++// each place where pointers come together, or because there is only one.
++bool MemoryModel::hasTag(Value *Pointer,
++                         SmallPtrSetImpl<Value *> &Seen) const {
++  if (!Seen.insert(Pointer).second ||
++      isPowerOf2_32(memoriesOf(PT->get(Pointer))))
++    return true;
++  if (auto *GEP = dyn_cast<GEPOperator>(Pointer))
++    return hasTag(GEP->getPointerOperand(), Seen);
++  if (auto *Select = dyn_cast<SelectInst>(Pointer))
++    return hasTag(Select->getTrueValue(), Seen) &&
++           hasTag(Select->getFalseValue(), Seen);
++  if (auto *Phi = dyn_cast<PHINode>(Pointer))
++    return llvm::all_of(Phi->incoming_values(),
++                        [&](Value *V) { return hasTag(V, Seen); });
++  return false;
++}
++
+ // The pointers stored behind the pointers in Set, by their positions relative
+ // to them.
+ std::map<std::pair<int64_t, uint64_t>, PointerSet>
+@@ -1066,6 +1092,14 @@ void MemoryModel::reportConflict(const Access &A) {
+ // Rewriting
+ //===----------------------------------------------------------------------===//
+ 
++void MemoryModel::forEachUntagged(function_ref<void(Access)> Visit) {
++  for (CallBase *Marker : markers(SdccMarker::MemoryTag)) {
++    SmallPtrSet<Value *, 8> Seen;
++    if (!hasTag(Marker->getArgOperand(0), Seen))
++      Visit({Marker, 0, false});
++  }
++}
++
+ void MemoryModel::check() {
+   auto TooLarge = [&](uint64_t Size) {
+     return (" has " + Twine(Size) +
+@@ -1081,6 +1115,7 @@ void MemoryModel::check() {
+       C.emitError(describe({Object::Global, &GV}) + TooLarge(Size));
+     }
+   }
++  forEachUntagged([&](Access A) { reportConflict(A); });
+   for (Function &F : M) {
+     forEachAccess(F, [&](Access A) {
+       const PointerSet &Set = PT->get(A.I->getOperand(A.Operand));
+@@ -1454,6 +1489,59 @@ void MemoryModel::rewriteAsmOperand(CallBase &Call, unsigned N,
+       Asm->canThrow()));
+ }
+ 
++// The byte with which SDCC names the memory of Pointer, which hasTag().
++Value *MemoryModel::tagOf(Value *Pointer) {
++  if (Value *Known = Tags.lookup(Pointer))
++    return Known;
++  Type *I8 = Type::getInt8Ty(C);
++  MemoryMask Mask = memoriesOf(PT->get(Pointer));
++  if (isPowerOf2_32(Mask)) {
++    unsigned Memory = Log2_32(Mask);
++    return ConstantInt::get(I8, Memory == Code    ? SdccCode
++                                : Memory == IData ? SdccIData
++                                : Memory == PData ? SdccPData
++                                                  : SdccXData);
++  }
++  if (auto *GEP = dyn_cast<GEPOperator>(Pointer))
++    return tagOf(GEP->getPointerOperand());
++  if (auto *Select = dyn_cast<SelectInst>(Pointer))
++    return Tags[Pointer] = IRBuilder<>(Select).CreateSelect(
++               Select->getCondition(), tagOf(Select->getTrueValue()),
++               tagOf(Select->getFalseValue()));
++  auto *Phi = cast<PHINode>(Pointer);
++  auto *Result = PHINode::Create(I8, Phi->getNumIncomingValues(), "",
++                                 Phi->getIterator());
++  Tags[Pointer] = Result;
++  for (auto [V, From] : llvm::zip(Phi->incoming_values(), Phi->blocks()))
++    Result->addIncoming(tagOf(V), From);
++  return Result;
++}
++
++SmallVector<CallBase *, 8> MemoryModel::markers(SdccMarker Kind) {
++  SmallVector<CallBase *, 8> Markers;
++  for (Function &F : M)
++    for (Instruction &I : instructions(F))
++      if (auto *Call = dyn_cast<CallBase>(&I);
++          Call && getSdccMarker(*Call) == Kind)
++        Markers.push_back(Call);
++  return Markers;
++}
++
++void MemoryModel::rewriteTags() {
++  for (CallBase *Marker : markers(SdccMarker::MemoryTag)) {
++    Marker->replaceAllUsesWith(tagOf(Marker->getArgOperand(0)));
++    Marker->eraseFromParent();
++  }
++}
++
++void MemoryModel::rewriteRAMPointers() {
++  for (CallBase *Marker : markers(SdccMarker::RAMPointer)) {
++    Marker->replaceAllUsesWith(IRBuilder<>(Marker).CreateIntToPtr(
++        Marker->getArgOperand(0), Plain));
++    Marker->eraseFromParent();
++  }
++}
++
+ void MemoryModel::rewriteAccesses() {
+   // Decide first: the rewriting makes values that the analysis has not seen.
+   SmallVector<std::pair<Access, unsigned>, 0> Accesses;
+@@ -1589,6 +1677,7 @@ void MemoryModel::run() {
+         if (!isPowerOf2_32(memoriesOf(PT->get(A.I->getOperand(A.Operand)))))
+           Conflicts.push_back(A);
+       });
++    forEachUntagged([&](Access A) { Conflicts.push_back(A); });
+     if (Conflicts.empty() || Round == MaxRounds || !resolve(Conflicts)) {
+       check();
+       break;
+@@ -1602,11 +1691,13 @@ void MemoryModel::run() {
+         F.deleteBody();
+     return;
+   }
++  rewriteTags();
+   rewriteAccesses();
+   if (RAM == IData)
+     rewriteCompares();
+   else
+     placeLocals();
++  rewriteRAMPointers();
+   moveGlobals();
+   moveAliases();
+   forgetLibrary();
+diff --git a/llvm/lib/Target/MCS51/MCS51PointsTo.cpp b/llvm/lib/Target/MCS51/MCS51PointsTo.cpp
+index e2e8673c1..8fb1e14f7 100644
+--- a/llvm/lib/Target/MCS51/MCS51PointsTo.cpp
++++ b/llvm/lib/Target/MCS51/MCS51PointsTo.cpp
+@@ -8,6 +8,7 @@
+ 
+ #include "MCS51PointsTo.h"
+ #include "MCS51.h"
++#include "MCS51SdccCalls.h"
+ #include "MCS51TargetMachine.h"
+ #include "llvm/ADT/SmallPtrSet.h"
+ #include "llvm/ADT/StringExtras.h"
+@@ -212,7 +213,8 @@ PointsTo::PointsTo(const Module &M) : M(M), DL(M.getDataLayout()) {
+     do {
+       Changed = false;
+       for (unsigned Id = 1; Id != Objects.size(); ++Id) {
+-        if (EscapedPointers.contains(Id))
++        if (EscapedPointers.contains(Id) ||
++            (Id == UnknownId && HasForeignPointer))
+           Changed |= Escaped.insert(Id).second;
+         if (Escaped.contains(Id))
+           for (const Field &F : Contents[Id])
+@@ -567,8 +569,11 @@ PointerSet PointsTo::read(unsigned Id, Position At, uint64_t Width,
+     return Result;
+   if (Id == UnknownId || Escaped.contains(Id)) {
+     Result.merge(EscapedPointers);
+-    if (IsPointer)
++    if (IsPointer) {
+       Result.add(UnknownId, Position::any());
++      if (Id != UnknownId)
++        foundForeignPointer();
++    }
+   }
+   return Result;
+ }
+@@ -622,6 +627,8 @@ void PointsTo::enter(const Function &F) {
+       if (L.first->isPtrOrPtrVectorTy()) {
+         addTo(&A, Leaf, EscapedPointers);
+         addTo(&A, Leaf, UnknownId);
++        if (!F.hasLocalLinkage() && !F.isDeclaration())
++          foundForeignPointer();
+       }
+ }
+ 
+@@ -683,13 +690,19 @@ void PointsTo::leave(const CallBase &Call) {
+             EscapedPointers.merge(fromOutside(get(A, Leaf)), Position::any());
+   for (auto [Leaf, L] : llvm::enumerate(leaves(Call.getType()))) {
+     addTo(&Call, Leaf, EscapedPointers);
+-    if (L.first->isPtrOrPtrVectorTy())
++    // The pointer to a function is a number in the convention of SDCC.
++    if (L.first->isPtrOrPtrVectorTy() ||
++        (Call.getCallingConv() == MCS51::SDCC && L.first->isIntegerTy(16))) {
+       addTo(&Call, Leaf, UnknownId);
++      if (isa<Function>(Call.getCalledOperand()))
++        foundForeignPointer();
++    }
+   }
+ }
+ 
+ void PointsTo::bind(const CallBase &Call, const Function &F) {
+-  if (Call.getCalledFunction() != &F) {
++  bool IsOutside = F.isDeclaration() && Call.getCalledOperand() == &F;
++  if (Call.getCalledFunction() != &F && !IsOutside) {
+     // A call through a pointer only reaches functions of its own shape.
+     auto SameShape = [&](Type *A, Type *B) {
+       return A == B || (A->isSized() && B->isSized() && !A->isVoidTy() &&
+@@ -754,6 +767,16 @@ void PointsTo::call(const CallBase &Call) {
+   case MemoryFunction::None:
+     break;
+   }
++  switch (getSdccMarker(Call)) {
++  case SdccMarker::MemoryTag:
++    return;
++  case SdccMarker::RAMPointer:
++    addTo(&Call, 0, UnknownId);
++    foundForeignPointer();
++    return;
++  case SdccMarker::None:
++    break;
++  }
+   if (Call.isInlineAsm()) {
+     leave(Call);
+     return;
+diff --git a/llvm/lib/Target/MCS51/MCS51PointsTo.h b/llvm/lib/Target/MCS51/MCS51PointsTo.h
+index 6c64f6308..e77cb8221 100644
+--- a/llvm/lib/Target/MCS51/MCS51PointsTo.h
++++ b/llvm/lib/Target/MCS51/MCS51PointsTo.h
+@@ -150,6 +150,9 @@ private:
+   DenseMap<Key, PointerSet> Constants;
+   DenseSet<unsigned> Escaped;
+   PointerSet EscapedPointers;
++  /// Whether code outside the module makes a pointer. It can lead to any of the
++  /// Escaped objects, so what the program writes there can be read in them all.
++  bool HasForeignPointer = false;
+   DenseMap<const CallBase *, SmallVector<const Function *, 4>> Callees;
+   DenseSet<const CallBase *> External;
+   // A map whose elements stay where they are: leaves() returns references.
+@@ -169,6 +172,10 @@ private:
+   void addTo(const Value *V, unsigned Leaf, const PointerSet &Set,
+              Position Shift = Position());
+   void addTo(const Value *V, unsigned Leaf, unsigned Id);
++  void foundForeignPointer() {
++    Changed |= !HasForeignPointer;
++    HasForeignPointer = true;
++  }
+   void move(const Value *To, Type *FromTy,
+             function_ref<PointerSet(unsigned)> From, int64_t Shift = 0);
+   void move(const Value *To, const Value *From, int64_t Shift = 0);
+diff --git a/llvm/lib/Target/MCS51/MCS51RegisterInfo.cpp b/llvm/lib/Target/MCS51/MCS51RegisterInfo.cpp
+index 76153e1ad..8991dbbc1 100644
+--- a/llvm/lib/Target/MCS51/MCS51RegisterInfo.cpp
++++ b/llvm/lib/Target/MCS51/MCS51RegisterInfo.cpp
+@@ -30,13 +30,15 @@ unsigned MCS51::getNumImaginaryRegisters() {
+ MCS51RegisterInfo::MCS51RegisterInfo() : MCS51GenRegisterInfo(MCS51::PC) {}
+ 
+ const MCPhysReg *
+-MCS51RegisterInfo::getCalleeSavedRegs(const MachineFunction *) const {
+-  return CSR_MCS51_SaveList;
++MCS51RegisterInfo::getCalleeSavedRegs(const MachineFunction *MF) const {
++  return MF->getFunction().getCallingConv() == MCS51::SDCC
++             ? CSR_MCS51_SDCC_SaveList
++             : CSR_MCS51_SaveList;
+ }
+ 
+ const uint32_t *MCS51RegisterInfo::getCallPreservedMask(
+-    const MachineFunction &, CallingConv::ID) const {
+-  return CSR_MCS51_RegMask;
++    const MachineFunction &, CallingConv::ID CC) const {
++  return CC == MCS51::SDCC ? CSR_MCS51_SDCC_RegMask : CSR_MCS51_RegMask;
+ }
+ 
+ BitVector MCS51RegisterInfo::getReservedRegs(const MachineFunction &MF) const {
+diff --git a/llvm/lib/Target/MCS51/MCS51RegisterInfo.td b/llvm/lib/Target/MCS51/MCS51RegisterInfo.td
+index a06386bea..4d3b5f08d 100644
+--- a/llvm/lib/Target/MCS51/MCS51RegisterInfo.td
++++ b/llvm/lib/Target/MCS51/MCS51RegisterInfo.td
+@@ -112,8 +112,15 @@ def MCS51GPR8 : RegisterClass<"MCS51", [i8], 8,
+ // imaginary register without copying it into an R register first.
+ def MCS51Byte : RegisterClass<"MCS51", [i8], 8,
+                               (add MCS51Imag8, MCS51GPR8)>;
++// Copies from and to DPL are in this class. In MCS51GPR8 the coalescer would put
++// DPL into instructions whose encoding has a place for R0 to R7 only.
++def MCS51WorkingReg : RegisterClass<"MCS51", [i8], 8, (sequence "R%d", 0, 7)>;
+ def MCS51Indirect8 : RegisterClass<"MCS51", [i8], 8, (add R0, R1)>;
+ def MCS51AReg : RegisterClass<"MCS51", [i8], 8, (add A)>;
++// Only for copies of the arguments and results of SDCC.
++def MCS51BReg : RegisterClass<"MCS51", [i8], 8, (add B)> {
++  let isAllocatable = 0;
++}
+ def MCS51PTR : RegisterClass<"MCS51", [i16], 8, (add DPTR)>;
+ def MCS51GPR16 : RegisterClass<"MCS51", [i16], 8,
+                                (sequence "IP%d", 0, 11)>;
+diff --git a/llvm/lib/Target/MCS51/MCS51SdccCalls.cpp b/llvm/lib/Target/MCS51/MCS51SdccCalls.cpp
+new file mode 100644
+index 000000000..57177481d
+--- /dev/null
++++ b/llvm/lib/Target/MCS51/MCS51SdccCalls.cpp
+@@ -0,0 +1,572 @@
++//===-- MCS51SdccCalls.cpp - calls in the convention of SDCC --------------===//
++//
++// Part of the LLVM Project, under the Apache License v2.0 with LLVM Exceptions.
++// See https://llvm.org/LICENSE.txt for license information.
++// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
++//
++//===----------------------------------------------------------------------===//
++//
++// Takes apart the signatures of functions and calls with the convention of
++// SDCC, MCS51::SDCC, so that instruction selection only assigns registers:
++//
++//   first argument, result     a word and then bytes, or one byte
++//   further arguments          accesses to the variables _f_PARM_2 and so on,
++//                              or bytes on the stack when f is reentrant
++//   plain pointer              its address and the byte that names the memory
++//
++// A function is reentrant when it is called through a pointer. Otherwise the
++// linker knows it from the variables that other objects define or use, and says
++// it with the attribute "mcs51-sdcc-parameters": "stack", "data" or "xdata".
++// Without the attribute the variables are where -mcs51-sdcc-model puts them.
++//
++//===----------------------------------------------------------------------===//
++
++#include "MCS51SdccCalls.h"
++#include "MCS51.h"
++#include "MCS51TargetMachine.h"
++#include "llvm/ADT/SmallVector.h"
++#include "llvm/ADT/StringSwitch.h"
++#include "llvm/BinaryFormat/ELF.h"
++#include "llvm/Demangle/Demangle.h"
++#include "llvm/IR/IRBuilder.h"
++#include "llvm/IR/InstIterator.h"
++#include "llvm/IR/Instructions.h"
++#include "llvm/IR/Module.h"
++#include "llvm/Pass.h"
++#include "llvm/Support/CommandLine.h"
++#include "llvm/Transforms/Utils/BasicBlockUtils.h"
++#include "llvm/Transforms/Utils/ModuleUtils.h"
++
++using namespace llvm;
++using namespace llvm::MCS51;
++
++static cl::opt<AddressSpace> ParameterMemory(
++    "mcs51-sdcc-model", cl::init(Data),
++    cl::desc("memory model of the C code from SDCC in the program"),
++    cl::values(clEnumValN(Data, "small", "arguments in internal RAM"),
++               clEnumValN(XData, "large", "arguments in XDATA")));
++
++static constexpr StringLiteral MemoryTagName = "__mcs51_sdcc_memory_tag";
++static constexpr StringLiteral RAMPointerName = "__mcs51_sdcc_ram_pointer";
++
++bool MCS51::isMain(const Function &F) {
++  return F.getName() == "main" || F.getName() == "_main";
++}
++
++SdccMarker MCS51::getSdccMarker(const CallBase &Call) {
++  const Function *Callee = Call.getCalledFunction();
++  if (!Callee || !Callee->isDeclaration())
++    return SdccMarker::None;
++  return StringSwitch<SdccMarker>(Callee->getName())
++      .Case(MemoryTagName, SdccMarker::MemoryTag)
++      .Case(RAMPointerName, SdccMarker::RAMPointer)
++      .Default(SdccMarker::None);
++}
++
++// The memory of the arguments behind the first, IData for the stack.
++static unsigned memoryOfParameters(const Function &F) {
++  if (F.hasLocalLinkage())
++    return IData;
++  Attribute Known = F.getFnAttribute("mcs51-sdcc-parameters");
++  if (!Known.isValid())
++    return ParameterMemory;
++  return StringSwitch<unsigned>(Known.getValueAsString())
++      .Case("stack", IData)
++      .Case("data", Data)
++      .Case("xdata", XData);
++}
++
++namespace {
++class SdccCalls {
++  Module &M;
++  LLVMContext &C;
++  const DataLayout &DL;
++  Type *const I8, *const I16;
++  bool Failed = false;
++
++public:
++  explicit SdccCalls(Module &M)
++      : M(M), C(M.getContext()), DL(M.getDataLayout()), I8(Type::getInt8Ty(C)),
++        I16(Type::getInt16Ty(C)) {}
++
++  bool run();
++
++private:
++  using Values = SmallVector<Value *, 7>;
++
++  bool check(const Twine &What, const FunctionType &Type);
++  uint64_t sizeOf(Type *Ty) const;
++  GlobalVariable *getParameter(const Function &F, unsigned N, Type *Ty,
++                               bool Define);
++
++  Values split(IRBuilder<> &B, Value *V);
++  Value *join(IRBuilder<> &B, ArrayRef<Value *> Pieces, Type *Ty,
++              bool NonNull);
++  SmallVector<Type *, 7> piecesOf(Type *Ty) const;
++  Type *resultOf(Type *Ty) const;
++  Values splitOnStack(IRBuilder<> &B, Value *V);
++  Value *joinFromStack(IRBuilder<> &B, ArrayRef<Value *> Bytes, Type *Ty,
++                       bool NonNull);
++  void store(IRBuilder<> &B, Value *V, GlobalVariable *Parameter);
++  Value *load(IRBuilder<> &B, GlobalVariable *Parameter, Type *Ty,
++              bool NonNull);
++
++  void makeNative(Function &F);
++  void separateUses(Function &F, bool HasVariables,
++                    SmallVectorImpl<Function *> &Functions,
++                    SmallVectorImpl<CallBase *> &Calls);
++  void lowerDefinition(Function &F);
++  void lowerCall(CallBase &Call);
++};
++} // namespace
++
++// Why a value of this type has no place in the convention, or nothing.
++static StringRef getObstacle(const Type *Ty) {
++  if (Ty->isVoidTy() || Ty->isFloatTy())
++    return "";
++  if (Ty->isIntegerTy())
++    return Ty->getIntegerBitWidth() <= 64 ? ""
++                                          : "an integer of more than 64 bits";
++  if (Ty->isAggregateType())
++    return "a structure or an array by value";
++  if (Ty->isDoubleTy())
++    return "a floating-point number of 8 bytes, where double has 4 in SDCC";
++  if (Ty->isPointerTy() && Ty->getPointerAddressSpace() == Default)
++    return getPlainMemory() != Default
++               ? ""
++               : "a plain pointer, which has no memory without -mcs51-ram";
++  return "a value of a type that SDCC does not have";
++}
++
++bool SdccCalls::check(const Twine &What, const FunctionType &Type) {
++  auto Fail = [&](const Twine &Why) {
++    Failed = true;
++    C.emitError(What + " cannot use the calling convention of SDCC: " + Why);
++    return false;
++  };
++  if (Type.isVarArg())
++    return Fail("it has variable arguments");
++  if (StringRef Why = getObstacle(Type.getReturnType()); !Why.empty())
++    return Fail("the result is " + Why);
++  for (auto [N, Parameter] : llvm::enumerate(Type.params()))
++    if (StringRef Why = getObstacle(Parameter); !Why.empty())
++      return Fail("argument " + Twine(N + 1) + " is " + Why);
++  return true;
++}
++
++uint64_t SdccCalls::sizeOf(Type *Ty) const {
++  return Ty->isPointerTy() ? 3 : DL.getTypeStoreSize(Ty).getFixedValue();
++}
++
++GlobalVariable *SdccCalls::getParameter(const Function &F, unsigned N, Type *Ty,
++                                        bool Define) {
++  std::string Name = (GlobalValue::dropLLVMManglingEscape(F.getName()) +
++                      "_PARM_" + Twine(N))
++                         .str();
++  auto *Bytes = ArrayType::get(I8, sizeOf(Ty));
++  GlobalVariable *Known = M.getNamedGlobal(Name);
++  if (!Known) {
++    Known = new GlobalVariable(M, Bytes, /*isConstant=*/false,
++                               GlobalValue::ExternalLinkage, nullptr, Name,
++                               nullptr, GlobalValue::NotThreadLocal,
++                               memoryOfParameters(F));
++    Known->setAlignment(Align(1));
++  }
++  if (Define)
++    Known->setInitializer(Constant::getNullValue(Bytes));
++  return Known;
++}
++
++SmallVector<Type *, 7> SdccCalls::piecesOf(Type *Ty) const {
++  uint64_t Size = sizeOf(Ty);
++  if (Size == 1)
++    return {I8};
++  SmallVector<Type *, 7> Pieces{I16};
++  Pieces.append(Size - 2, I8);
++  return Pieces;
++}
++
++// The type of a result in pieces.
++Type *SdccCalls::resultOf(Type *Ty) const {
++  if (Ty->isVoidTy())
++    return Ty;
++  SmallVector<Type *, 7> Pieces = piecesOf(Ty);
++  return Pieces.size() == 1 ? Pieces[0] : StructType::get(C, Pieces);
++}
++
++SdccCalls::Values SdccCalls::split(IRBuilder<> &B, Value *V) {
++  Type *Ty = V->getType();
++  if (Ty->isPointerTy()) {
++    FunctionCallee Tag = M.getOrInsertFunction(MemoryTagName, I8, Ty);
++    cast<Function>(Tag.getCallee())->setDoesNotAccessMemory();
++    return {B.CreatePtrToInt(V, I16), B.CreateCall(Tag, V)};
++  }
++  uint64_t Size = sizeOf(Ty);
++  Type *Whole = B.getIntNTy(Size * 8);
++  V = Ty->isIntegerTy() ? B.CreateZExt(V, Whole) : B.CreateBitCast(V, Whole);
++  if (Size == 1)
++    return {V};
++  Values Pieces{B.CreateTrunc(V, I16)};
++  for (unsigned Byte = 2; Byte != Size; ++Byte)
++    Pieces.push_back(B.CreateTrunc(B.CreateLShr(V, Byte * 8), I8));
++  return Pieces;
++}
++
++Value *SdccCalls::join(IRBuilder<> &B, ArrayRef<Value *> Pieces, Type *Ty,
++                       bool NonNull) {
++  if (Ty->isPointerTy()) {
++    // Memory that Rust cannot reach with this pointer. SDCC does not look at
++    // the tag of a null pointer.
++    Value *Wrong = B.CreateICmpNE(
++        Pieces[1],
++        B.getInt8(getPlainMemory() == IData ? SdccIData : SdccXData));
++    if (!NonNull)
++      Wrong = B.CreateAnd(Wrong, B.CreateICmpNE(Pieces[0], B.getInt16(0)));
++    Instruction *Next = &*B.GetInsertPoint();
++    IRBuilder<>(SplitBlockAndInsertIfThen(Wrong, Next, /*Unreachable=*/true))
++        .CreateIntrinsic(Intrinsic::trap, {});
++    B.SetInsertPoint(Next);
++    FunctionCallee Pointer = M.getOrInsertFunction(RAMPointerName, Ty, I16);
++    cast<Function>(Pointer.getCallee())->setDoesNotAccessMemory();
++    return B.CreateCall(Pointer, Pieces[0]);
++  }
++  uint64_t Size = sizeOf(Ty);
++  Type *Whole = B.getIntNTy(Size * 8);
++  Value *V = B.CreateZExt(Pieces[0], Whole);
++  for (auto [N, Byte] : llvm::enumerate(Pieces.drop_front()))
++    V = B.CreateOr(V, B.CreateShl(B.CreateZExt(Byte, Whole), (N + 2) * 8));
++  return Ty->isIntegerTy() ? B.CreateTrunc(V, Ty) : B.CreateBitCast(V, Ty);
++}
++
++// SDCC pushes the low byte of each argument first, so that the high byte is the
++// one next to the return address.
++SdccCalls::Values SdccCalls::splitOnStack(IRBuilder<> &B, Value *V) {
++  Values Bytes;
++  for (Value *Piece : llvm::reverse(split(B, V))) {
++    if (Piece->getType() == I16)
++      Bytes.push_back(B.CreateTrunc(B.CreateLShr(Piece, 8), I8));
++    Bytes.push_back(B.CreateTrunc(Piece, I8));
++  }
++  return Bytes;
++}
++
++Value *SdccCalls::joinFromStack(IRBuilder<> &B, ArrayRef<Value *> Bytes,
++                                Type *Ty, bool NonNull) {
++  Values Pieces(llvm::reverse(Bytes));
++  if (Pieces.size() > 1) {
++    Value *High = B.CreateShl(B.CreateZExt(Pieces[1], I16), 8);
++    Pieces[1] = B.CreateOr(B.CreateZExt(Pieces[0], I16), High);
++    Pieces.erase(Pieces.begin());
++  }
++  return join(B, Pieces, Ty, NonNull);
++}
++
++void SdccCalls::store(IRBuilder<> &B, Value *V, GlobalVariable *Parameter) {
++  if (!V->getType()->isPointerTy()) {
++    if (V->getType()->isIntegerTy())
++      V = B.CreateZExt(V, B.getIntNTy(sizeOf(V->getType()) * 8));
++    B.CreateAlignedStore(V, Parameter, Align(1));
++    return;
++  }
++  Values Pieces = split(B, V);
++  B.CreateAlignedStore(Pieces[0], Parameter, Align(1));
++  B.CreateAlignedStore(
++      Pieces[1], B.CreateConstInBoundsGEP1_32(I8, Parameter, 2), Align(1));
++}
++
++Value *SdccCalls::load(IRBuilder<> &B, GlobalVariable *Parameter, Type *Ty,
++                       bool NonNull) {
++  if (!Ty->isPointerTy()) {
++    Type *Whole = Ty->isIntegerTy() ? B.getIntNTy(sizeOf(Ty) * 8) : Ty;
++    Value *V = B.CreateAlignedLoad(Whole, Parameter, Align(1));
++    return Ty->isIntegerTy() ? B.CreateTrunc(V, Ty) : V;
++  }
++  Value *Address = B.CreateAlignedLoad(I16, Parameter, Align(1));
++  Value *Tag = B.CreateAlignedLoad(
++      I8, B.CreateConstInBoundsGEP1_32(I8, Parameter, 2), Align(1));
++  return join(B, {Address, Tag}, Ty, NonNull);
++}
++
++// No code outside of the program can call F, and nothing calls it through a
++// pointer.
++void SdccCalls::makeNative(Function &F) {
++  F.setCallingConv(CallingConv::C);
++  for (User *U : F.users())
++    if (auto *Call = dyn_cast<CallBase>(U);
++        Call && Call->getCalledOperand() == &F)
++      Call->setCallingConv(CallingConv::C);
++}
++
++// The variables of F hold the arguments of one call, and a pointer that enters
++// F has to lead to the RAM of the program. Both are for C only: if the program
++// calls F too, it gets a function of its own, and F calls that. If F has
++// variables, pointers to it go to one more function, which has its arguments on
++// the stack.
++void SdccCalls::separateUses(Function &F, bool HasVariables,
++                             SmallVectorImpl<Function *> &Functions,
++                             SmallVectorImpl<CallBase *> &Calls) {
++  const bool IsElsewhere = F.isDeclaration();
++  F.removeDeadConstantUsers();
++  SmallVector<Use *, 8> Direct;
++  for (Use &U : F.uses())
++    if (auto *Call = dyn_cast<CallBase>(U.getUser());
++        Call && Call->isCallee(&U))
++      Direct.push_back(&U);
++  bool HasPointers = HasVariables && Direct.size() != F.getNumUses();
++  if (!HasPointers && (IsElsewhere || Direct.empty()))
++    return;
++
++  auto Create = [&](GlobalValue::LinkageTypes Linkage, const Twine &Name) {
++    auto *New = Function::Create(F.getFunctionType(),
++                                 GlobalValue::ExternalLinkage, Name, &M);
++    New->copyAttributesFrom(&F);
++    New->setLinkage(Linkage);
++    return New;
++  };
++  // What the program calls directly.
++  Function *Target;
++  if (IsElsewhere) {
++    Target = Create(F.getLinkage(), "");
++  } else {
++    Target = Create(GlobalValue::InternalLinkage, F.getName() + ".body");
++    Target->setCallingConv(CallingConv::C);
++    Target->splice(Target->begin(), &F);
++    Target->copyMetadata(&F, 0);
++    for (auto [Old, New] : llvm::zip_equal(F.args(), Target->args())) {
++      New.takeName(&Old);
++      Old.replaceAllUsesWith(&New);
++    }
++  }
++  for (Use *U : Direct) {
++    cast<CallBase>(U->getUser())->setCallingConv(Target->getCallingConv());
++    U->set(Target);
++  }
++  auto Forward = [&](Function &From) {
++    IRBuilder<> B(BasicBlock::Create(C, "", &From));
++    Values Arguments(llvm::make_pointer_range(From.args()));
++    CallInst *Call = B.CreateCall(Target, Arguments);
++    Call->setCallingConv(Target->getCallingConv());
++    if (From.getReturnType()->isVoidTy())
++      B.CreateRetVoid();
++    else
++      B.CreateRet(Call);
++    if (Call->getCallingConv() == SDCC)
++      Calls.push_back(Call);
++  };
++  if (HasPointers) {
++    Function *Reentrant =
++        Create(GlobalValue::InternalLinkage, F.getName() + ".reentrant");
++    F.replaceAllUsesWith(Reentrant);
++    Forward(*Reentrant);
++    Functions.push_back(Reentrant);
++  }
++  if (IsElsewhere) {
++    Target->takeName(&F);
++    F.eraseFromParent();
++  } else {
++    F.clearMetadata();
++    Forward(F);
++  }
++}
++
++void SdccCalls::lowerDefinition(Function &F) {
++  if (F.arg_size() == 0 && F.getReturnType() == resultOf(F.getReturnType()))
++    return;
++  unsigned Memory = memoryOfParameters(F);
++  SmallVector<Type *, 16> Parameters;
++  unsigned InRegisters = 0;
++  for (Argument &A : F.args()) {
++    if (A.getArgNo() == 0) {
++      append_range(Parameters, piecesOf(A.getType()));
++      InRegisters = Parameters.size();
++    } else if (Memory == IData) {
++      Parameters.append(sizeOf(A.getType()), I8);
++    }
++  }
++  auto *New = Function::Create(
++      FunctionType::get(resultOf(F.getReturnType()), Parameters, false),
++      F.getLinkage(), F.getAddressSpace());
++  M.getFunctionList().insert(F.getIterator(), New);
++  New->copyAttributesFrom(&F);
++  New->copyMetadata(&F, 0);
++  New->setComdat(F.getComdat());
++  AttrBuilder Attributes(C, F.getAttributes().getFnAttrs());
++  Attributes.removeAttribute(Attribute::Memory);
++  New->setAttributes(AttributeList::get(C, AttributeList::FunctionIndex,
++                                        Attributes));
++  for (unsigned N = 0; N != InRegisters; ++N)
++    New->addParamAttr(N, Attribute::InReg);
++  New->takeName(&F);
++  F.replaceAllUsesWith(New);
++
++  New->splice(New->begin(), &F);
++  IRBuilder<> B(&*New->getEntryBlock().getFirstNonPHIOrDbgOrAlloca());
++  Values Arguments(llvm::make_pointer_range(New->args()));
++  ArrayRef<Value *> Rest = Arguments;
++  for (Argument &A : F.args()) {
++    unsigned Count = A.getArgNo() == 0   ? InRegisters
++                     : Memory == IData ? sizeOf(A.getType())
++                                       : 0;
++    ArrayRef<Value *> Parts = Rest.take_front(Count);
++    Rest = Rest.drop_front(Count);
++    GlobalVariable *Parameter = nullptr;
++    if (!Count)
++      Parameter = getParameter(*New, A.getArgNo() + 1, A.getType(),
++                               /*Define=*/true);
++    if (A.use_empty())
++      continue;
++    Type *Ty = A.getType();
++    bool NonNull = Ty->isPointerTy() && A.hasNonNullAttr();
++    Value *V = Parameter           ? load(B, Parameter, Ty, NonNull)
++               : A.getArgNo() == 0 ? join(B, Parts, Ty, NonNull)
++                                   : joinFromStack(B, Parts, Ty, NonNull);
++    V->takeName(&A);
++    A.replaceAllUsesWith(V);
++  }
++  if (!F.getReturnType()->isVoidTy())
++    for (BasicBlock &BB : *New)
++      if (auto *Return = dyn_cast<ReturnInst>(BB.getTerminator())) {
++        IRBuilder<> At(Return);
++        Values Pieces = split(At, Return->getReturnValue());
++        if (Pieces.size() == 1)
++          At.CreateRet(Pieces[0]);
++        else
++          At.CreateAggregateRet(Pieces);
++        Return->eraseFromParent();
++      }
++  F.eraseFromParent();
++}
++
++void SdccCalls::lowerCall(CallBase &Call) {
++  auto *Callee = dyn_cast<Function>(Call.getCalledOperand());
++  unsigned Memory = Callee ? memoryOfParameters(*Callee) : unsigned(IData);
++  IRBuilder<> B(&Call);
++  Values Arguments;
++  unsigned InRegisters = 0;
++  for (auto [N, Argument] : llvm::enumerate(Call.args())) {
++    if (N == 0) {
++      append_range(Arguments, split(B, Argument));
++      InRegisters = Arguments.size();
++    } else if (Memory == IData) {
++      append_range(Arguments, splitOnStack(B, Argument));
++    } else {
++      store(B, Argument,
++            getParameter(*Callee, N + 1, Argument->getType(),
++                         /*Define=*/false));
++    }
++  }
++  SmallVector<Type *, 16> Types;
++  for (Value *Argument : Arguments)
++    Types.push_back(Argument->getType());
++  Type *Ty = Call.getType();
++  CallInst *New = B.CreateCall(FunctionType::get(resultOf(Ty), Types, false),
++                               Call.getCalledOperand(), Arguments);
++  New->setCallingConv(SDCC);
++  AttrBuilder Attributes(C, Call.getAttributes().getFnAttrs());
++  Attributes.removeAttribute(Attribute::Memory);
++  New->setAttributes(
++      AttributeList::get(C, AttributeList::FunctionIndex, Attributes));
++  for (unsigned N = 0; N != InRegisters; ++N)
++    New->addParamAttr(N, Attribute::InReg);
++  if (!Call.use_empty()) {
++    Values Pieces;
++    if (New->getType()->isStructTy())
++      for (unsigned N = 0; N != New->getType()->getStructNumElements(); ++N)
++        Pieces.push_back(B.CreateExtractValue(New, N));
++    else
++      Pieces.push_back(New);
++    bool NonNull = Ty->isPointerTy() && Call.hasRetAttr(Attribute::NonNull);
++    Value *Result = join(B, Pieces, Ty, NonNull);
++    Result->takeName(&Call);
++    Call.replaceAllUsesWith(Result);
++  }
++  Call.eraseFromParent();
++}
++
++bool SdccCalls::run() {
++  SmallVector<Function *, 8> Functions;
++  for (Function &F : M)
++    if (F.getCallingConv() == SDCC)
++      Functions.push_back(&F);
++  bool Changed = !Functions.empty();
++  llvm::erase_if(Functions, [&](Function *F) {
++    bool IsNative = F->hasFnAttribute("interrupt") ||
++                    (F->hasLocalLinkage() && !F->hasAddressTaken());
++    if (IsNative)
++      makeNative(*F);
++    return IsNative;
++  });
++
++  SmallVector<CallBase *, 16> Calls;
++  for (Function &F : M)
++    for (Instruction &I : instructions(F))
++      if (auto *Call = dyn_cast<CallBase>(&I);
++          Call && Call->getCallingConv() == SDCC) {
++        Calls.push_back(Call);
++        auto *Callee = dyn_cast<Function>(Call->getCalledOperand());
++        check(Callee ? "the call of '" + demangle(Callee->getName()) +
++                           "' in '" + demangle(F.getName()) + "'"
++                     : "a call through a pointer in '" +
++                           demangle(F.getName()) + "'",
++              *Call->getFunctionType());
++      }
++  for (Function *F : Functions)
++    if (!F->isDeclaration() || F->hasAddressTaken())
++      check("'" + demangle(F->getName()) + "'", *F->getFunctionType());
++  if (Failed) {
++    // Nothing is written after an error. Selecting instructions for these
++    // functions would stop with a message that hides the ones above.
++    for (Function &F : M)
++      if (!F.isDeclaration())
++        F.deleteBody();
++    return true;
++  }
++
++  SmallVector<Function *, 8> Definitions;
++  for (Function *F : Functions) {
++    if (!F->isDeclaration())
++      Definitions.push_back(F);
++    unsigned Memory = memoryOfParameters(*F);
++    bool HasVariables = F->arg_size() > 1 && Memory != IData;
++    if (HasVariables && (!F->isDeclaration() || !F->use_empty()))
++      M.setModuleFlag(Module::Error, SdccModelFlag,
++                      Memory == Data ? ELF::EF_MCS51_SDCC_SMALL
++                                     : ELF::EF_MCS51_SDCC_LARGE);
++    bool PassesPointer =
++        !F->isDeclaration() &&
++        (F->getReturnType()->isPointerTy() ||
++         llvm::any_of(F->args(), [](const Argument &A) {
++           return A.getType()->isPointerTy();
++         }));
++    if (!HasVariables && !PassesPointer)
++      continue;
++    std::string Name = F->getName().str();
++    SmallVector<GlobalValue *, 8> Kept;
++    collectUsedGlobalVariables(M, Kept, /*CompilerUsed=*/false);
++    removeFromUsedLists(M, [&](Constant *Entry) { return Entry == F; });
++    separateUses(*F, HasVariables, Definitions, Calls);
++    if (is_contained(Kept, F))
++      appendToUsed(M, M.getNamedValue(Name));
++  }
++  llvm::erase_if(Calls, [](const CallBase *Call) {
++    return Call->getCallingConv() != SDCC;
++  });
++  for (Function *F : Definitions)
++    lowerDefinition(*F);
++  for (CallBase *Call : Calls)
++    lowerCall(*Call);
++  return Changed || !Calls.empty();
++}
++
++namespace {
++class MCS51SdccCalls final : public ModulePass {
++public:
++  static char ID;
++  MCS51SdccCalls() : ModulePass(ID) {}
++  StringRef getPassName() const override { return "MCS-51 calls of SDCC"; }
++  bool runOnModule(Module &M) override { return SdccCalls(M).run(); }
++};
++char MCS51SdccCalls::ID = 0;
++} // namespace
++
++ModulePass *llvm::createMCS51SdccCallsPass() { return new MCS51SdccCalls(); }
+diff --git a/llvm/lib/Target/MCS51/MCS51SdccCalls.h b/llvm/lib/Target/MCS51/MCS51SdccCalls.h
+new file mode 100644
+index 000000000..fb25de7e2
+--- /dev/null
++++ b/llvm/lib/Target/MCS51/MCS51SdccCalls.h
+@@ -0,0 +1,45 @@
++//===-- MCS51SdccCalls.h - calls in the convention of SDCC ------*- C++ -*-===//
++//
++// Part of the LLVM Project, under the Apache License v2.0 with LLVM Exceptions.
++// See https://llvm.org/LICENSE.txt for license information.
++// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
++//
++//===----------------------------------------------------------------------===//
++
++#ifndef LLVM_LIB_TARGET_MCS51_MCS51SDCCCALLS_H
++#define LLVM_LIB_TARGET_MCS51_MCS51SDCCCALLS_H
++
++namespace llvm {
++class CallBase;
++class Function;
++
++namespace MCS51 {
++
++/// The third byte of a pointer in SDCC, by the memory that it leads to.
++enum SdccTag {
++  SdccXData = 0x00,
++  SdccIData = 0x40,
++  SdccPData = 0x60,
++  SdccCode = 0x80,
++};
++
++/// What MCS51SdccCalls leaves to MCS51MemoryModel, as calls of functions that
++/// do not exist:
++/// MemoryTag, i8 (ptr): the SdccTag of a plain pointer.
++/// RAMPointer, ptr (i16): the plain pointer with this address. It comes from
++/// outside of the program, and leads to the memory of -mcs51-ram.
++enum class SdccMarker { None, MemoryTag, RAMPointer };
++SdccMarker getSdccMarker(const CallBase &Call);
++
++/// Whether startup code calls F to run the program. SDCC has a `_` before the
++/// name.
++bool isMain(const Function &F);
++
++/// The module flag that says for which memory model of SDCC the code is, one of
++/// EF_MCS51_SDCC_*. Without a function that has _f_PARM_n there is none.
++inline constexpr char SdccModelFlag[] = "mcs51-sdcc-model";
++
++} // namespace MCS51
++} // namespace llvm
++
++#endif
+diff --git a/llvm/lib/Target/MCS51/MCS51TargetMachine.cpp b/llvm/lib/Target/MCS51/MCS51TargetMachine.cpp
+index 95aaa4f23..d3dddd38c 100644
+--- a/llvm/lib/Target/MCS51/MCS51TargetMachine.cpp
++++ b/llvm/lib/Target/MCS51/MCS51TargetMachine.cpp
+@@ -2982,6 +2982,7 @@ public:
+   void addIRPasses() override {
+     // The places of locals depend on what runs at the same time.
+     addPass(createMCS51ContextsPass());
++    addPass(createMCS51SdccCallsPass());
+     addPass(createAtomicExpandLegacyPass());
+     addPass(createIndirectBrExpandPass());
+     if (MCS51::getPlainMemory() != MCS51::Default) {
+diff --git a/llvm/lib/Target/MCS51/MCS51TargetMachine.h b/llvm/lib/Target/MCS51/MCS51TargetMachine.h
+index 3cbd6e7ff..6a048aa24 100644
+--- a/llvm/lib/Target/MCS51/MCS51TargetMachine.h
++++ b/llvm/lib/Target/MCS51/MCS51TargetMachine.h
+@@ -77,6 +77,7 @@ ModulePass *createMCS51CodeConstantEscapePass();
+ ModulePass *createMCS51ContextsPass();
+ FunctionPass *createMCS51InterruptSavesPass();
+ ModulePass *createMCS51MemoryModelPass();
++ModulePass *createMCS51SdccCallsPass();
+ void initializeMCS51AsmPrinterPass(PassRegistry &PR);
+ void initializeMCS51DAGToDAGISelLegacyPass(PassRegistry &PR);
+ 
+diff --git a/llvm/lib/Target/MCS51/MCTargetDesc/MCS51MCCodeEmitter.cpp b/llvm/lib/Target/MCS51/MCTargetDesc/MCS51MCCodeEmitter.cpp
+index 13113b3fe..35ab39b23 100644
+--- a/llvm/lib/Target/MCS51/MCTargetDesc/MCS51MCCodeEmitter.cpp
++++ b/llvm/lib/Target/MCS51/MCTargetDesc/MCS51MCCodeEmitter.cpp
+@@ -28,6 +28,9 @@ class MCS51MCCodeEmitter final : public MCCodeEmitter {
+                              SmallVectorImpl<MCFixup> &Fixups,
+                              const MCSubtargetInfo &STI) const {
+     if (Op.isReg()) {
++      // Its number is that of R4, and no instruction has a field for it.
++      if (Op.getReg() == MCS51::DPL || Op.getReg() == MCS51::DPH)
++        report_fatal_error("a half of DPTR in the place of a working register");
+       unsigned Value = MCS51::getDirectAddress(MRI, Op.getReg());
+       return isImaginary(Op.getReg())
+                  ? getDirectAddressValue(MI, &Op - MI.begin(), Value, Fixups,
+diff --git a/llvm/lib/Target/MCS51/README.md b/llvm/lib/Target/MCS51/README.md
+index 27d519955..87b4a7487 100644
+--- a/llvm/lib/Target/MCS51/README.md
++++ b/llvm/lib/Target/MCS51/README.md
+@@ -149,7 +149,7 @@ machine code of a file depends on (`EF_MCS51_*` in `BinaryFormat/ELF.h`):
+ | 4-7   | memory that a plain pointer means                   | 1 XDATA, 2 internal RAM |
+ | 8-15  | number of imaginary registers                       | 8, 16, 24        |
+ | 16-23 | address of the first one                            |                  |
+-| 24-27 | memory model of SDCC, for calls in its convention; the code generator does not set it yet | 1 small, 2 medium, 3 large, 4 huge |
++| 24-27 | memory model of SDCC, if a function has the variables `_f_PARM_n` | 1 small, 2 medium, 3 large, 4 huge |
+ | 28-31 | reserved                                            | 0                |
+ 
+ A setting of 0 means that the file does not depend on it. LLD compares each
+@@ -171,6 +171,60 @@ the settings of all.
+ * A file with nothing but variables has 0. LLD finds an access to a variable in
+   another memory by the relocation.
+ 
++# The convention of SDCC
++
++Calling convention 64, `x86_stdcallcc` in LLVM IR and `MCS51::SDCC` in the
++backend, is that of SDCC 4.5.0. Every other number is the convention of this
++backend. The number is one of LLVM's because rustc can emit no others, and it
++means nothing else for this target. `MCS51SdccCalls.cpp` takes the signatures
++apart, instruction selection assigns the registers.
++
++| Value                              | Place                                    |
++|------------------------------------|------------------------------------------|
++| first argument, result             | DPL, DPH, B, A; for 8 bytes also R4 - R7 |
++| argument *n* > 1                   | the variable `_f_PARM_n`, low byte first |
++| argument *n* > 1, reentrant callee | the stack                                |
++
++One byte is in DPL, two are in DPTR. On the stack the last argument is pushed
++first, and of each argument the low byte first. The caller takes them off. A
++call preserves SP and nothing else of what SDCC knows; the code of SDCC does not
++change IM8 to IM23, so these count as preserved too.
++
++A function is reentrant when it is called through a pointer. For a direct call
++and for a definition the function attribute `"mcs51-sdcc-parameters"` tells:
++`"stack"`, or the memory of the variables, `"data"` or `"xdata"`. lld sets it
++for each function in LTO, from the variables that object files define and use:
++
++- An object defines `_f_PARM_n`: the variables are where that section is.
++- An object only refers to it: `f` is ours, and C calls it. The variables are
++  where the memory model in the `e_flags` of the objects has them.
++- No object has it: the stack.
++
++`_f_PARM_1` or one in a section for bits is an error: C passes a structure or a
++`__bit` there. Without the attribute, as in llc, the variables are in the memory
++of `-mcs51-sdcc-model=small|large`.
++
++The variables hold the arguments of one call. If the program itself calls such a
++definition or takes its address, it gets `f.body` with the convention of this
++backend, and `f.reentrant` for the pointers. A definition with a plain pointer in
++its signature has `f.body` too. A function that only the program calls has the
++convention of this backend, whatever the IR says.
++
++An integer or `float` is what it is in C; `i1` is a byte. A pointer to a function
++is the integer of its address, 2 bytes. A plain pointer has 3 bytes, the last of
++which names the memory: 0x00 XDATA, 0x40 internal RAM, 0x60 PDATA, 0x80 CODE.
++
++- To C, the byte says where the object is. One pointer can lead to objects in
++  several memories if it is chosen in the same function; otherwise that is an
++  error, as for an access.
++- From C, the pointer has to lead to the memory of `-mcs51-ram`, because a plain
++  pointer has no byte to keep another one. With another byte the program stops
++  there (`llvm.trap`). The address 0 is null with any byte.
++- Pointers inside of objects have 2 bytes and no such byte.
++
++Structures, arrays, `double` and integers of more than 8 bytes by value,
++variable arguments and pointers to a named memory are errors.
++
+ # Runtime simulator checks
+ 
+ `verify-div64-runtime.sh` builds the MCS-51 runtime and a flat test image,
+diff --git a/llvm/test/CodeGen/8051/sdcc-calls.ll b/llvm/test/CodeGen/8051/sdcc-calls.ll
+new file mode 100644
+index 000000000..d80e4d658
+--- /dev/null
++++ b/llvm/test/CodeGen/8051/sdcc-calls.ll
+@@ -0,0 +1,160 @@
++; Calls of C functions that SDCC compiled: x86_stdcallcc, see
++; llvm/lib/Target/MCS51/README.md. The first argument and the result are in DPL,
++; DPH, B, A and then R4 to R7. The others are in _f_PARM_n, or on the stack if
++; the C function is __reentrant. No instruction has a field for DPL, so it must
++; not be an operand by name.
++; RUN: llc -mtriple=mcs51 -verify-machineinstrs < %s | FileCheck %s --check-prefixes=CHECK,SMALL --implicit-check-not=dpl
++; RUN: llc -mtriple=mcs51 -verify-machineinstrs -mcs51-sdcc-model=large < %s | FileCheck %s --check-prefixes=CHECK,LARGE --implicit-check-not=dpl
++
++declare x86_stdcallcc i8 @_byte(i8)
++declare x86_stdcallcc i16 @_word(i16)
++declare x86_stdcallcc i32 @_long(i32)
++declare x86_stdcallcc i64 @_long_long(i64)
++declare x86_stdcallcc float @_float(float)
++declare x86_stdcallcc i1 @_bool(i1)
++declare x86_stdcallcc void @_none()
++
++; CHECK-LABEL: byte:
++; CHECK: mov 130, r7
++; CHECK-NEXT: lcall _byte
++; CHECK: mov {{r[0-7]}}, 130
++; CHECK: ret
++define i8 @byte(i8 %a) {
++  %r = call x86_stdcallcc i8 @_byte(i8 %a)
++  ret i8 %r
++}
++
++; CHECK-LABEL: word:
++; CHECK: mov 130, 48
++; CHECK-NEXT: mov 131, 49
++; CHECK-NEXT: lcall _word
++; CHECK-NEXT: mov 48, 130
++; CHECK-NEXT: mov 49, 131
++define i16 @word(i16 %a) {
++  %r = call x86_stdcallcc i16 @_word(i16 %a)
++  ret i16 %r
++}
++
++; Constants need no other register.
++; CHECK-LABEL: long:
++; CHECK: mov a, #18
++; CHECK-NEXT: mov dptr, #22136
++; CHECK-NEXT: mov 240, #52
++; CHECK-NEXT: lcall _long
++; CHECK-NEXT: mov [[R:r[0-7]]], a
++; CHECK: mov {{.*}}, 240
++define i32 @long() {
++  %r = call x86_stdcallcc i32 @_long(i32 305419896)
++  ret i32 %r
++}
++
++; CHECK-LABEL: long_long:
++; CHECK: mov r4, #5
++; CHECK-NEXT: mov r5, #6
++; CHECK-NEXT: mov r6, #7
++; CHECK-NEXT: mov r7, #8
++; CHECK-NEXT: mov a, #4
++; CHECK-NEXT: mov dptr, #513
++; CHECK-NEXT: mov 240, #3
++; CHECK-NEXT: lcall _long_long
++; CHECK-NEXT: mov r{{[0-3]}}, a
++; CHECK-DAG: mov {{[0-9]+}}, r4
++; CHECK-DAG: mov {{[0-9]+}}, r7
++define i64 @long_long() {
++  %r = call x86_stdcallcc i64 @_long_long(i64 578437695752307201)
++  ret i64 %r
++}
++
++; CHECK-LABEL: float_:
++; CHECK: mov a, #63
++; CHECK-NEXT: mov dptr, #0
++; CHECK-NEXT: mov 240, #-128
++; CHECK-NEXT: lcall _float
++define float @float_() {
++  %r = call x86_stdcallcc float @_float(float 1.0)
++  ret float %r
++}
++
++; CHECK-LABEL: bool:
++; CHECK: anl a, #1
++; CHECK: mov 130,
++; CHECK: lcall _bool
++define zeroext i1 @bool(i8 %a) {
++  %b = trunc i8 %a to i1
++  %r = call x86_stdcallcc i1 @_bool(i1 %b)
++  ret i1 %r
++}
++
++; CHECK-LABEL: none:
++; CHECK: lcall _none
++define void @none() {
++  call x86_stdcallcc void @_none()
++  ret void
++}
++
++; C can change R2 to R7, and does not know the registers in internal RAM that
++; other functions of the program preserve.
++; CHECK-LABEL: preserved:
++; CHECK: lcall _none
++; CHECK-NOT: r{{[2-7]}}
++; CHECK: ret
++define i16 @preserved(i16 %a) {
++  call x86_stdcallcc void @_none()
++  ret i16 %a
++}
++
++declare x86_stdcallcc void @_three(i8, i16, i32)
++
++; CHECK-LABEL: three:
++; SMALL-DAG: mov _three_PARM_2, 48
++; SMALL-DAG: mov _three_PARM_2+1, 49
++; SMALL-DAG: mov _three_PARM_3, 50
++; SMALL-DAG: mov _three_PARM_3+1, 51
++; SMALL-DAG: mov _three_PARM_3+2, 50
++; SMALL-DAG: mov _three_PARM_3+3, 51
++; LARGE-DAG: mov dptr, #xdata16(_three_PARM_2)
++; LARGE-DAG: mov dptr, #xdata16(_three_PARM_3)
++; CHECK: mov 130, #7
++; CHECK-NEXT: lcall _three
++define void @three(i16 %b) {
++  call x86_stdcallcc void @_three(i8 7, i16 %b, i32 305419896)
++  ret void
++}
++
++; The last argument is pushed first, each with its low byte first. The caller
++; removes them.
++declare x86_stdcallcc void @_three_reentrant(i8, i16, i32) "mcs51-sdcc-parameters"="stack"
++; CHECK-LABEL: three_reentrant:
++; CHECK: mov a, #120
++; CHECK-NEXT: push 224
++; CHECK-NEXT: mov a, #86
++; CHECK-NEXT: push 224
++; CHECK-NEXT: mov a, #52
++; CHECK-NEXT: push 224
++; CHECK-NEXT: mov a, #18
++; CHECK-NEXT: push 224
++; CHECK-NEXT: mov [[LOW:r[0-7]]], 48
++; CHECK-NEXT: mov a, [[LOW]]
++; CHECK-NEXT: push 224
++; CHECK-NEXT: mov [[HIGH:r[0-7]]], 49
++; CHECK-NEXT: mov a, [[HIGH]]
++; CHECK-NEXT: push 224
++; CHECK-NEXT: mov 130, #7
++; CHECK-NEXT: lcall _three_reentrant
++; CHECK-COUNT-6: dec 129
++define void @three_reentrant(i16 %b) {
++  call x86_stdcallcc void @_three_reentrant(i8 7, i16 %b, i32 305419896)
++  ret void
++}
++
++; The linker knows the place better than the option.
++declare x86_stdcallcc void @_in_data(i8, i8) "mcs51-sdcc-parameters"="data"
++declare x86_stdcallcc void @_in_xdata(i8, i8) "mcs51-sdcc-parameters"="xdata"
++; CHECK-LABEL: places:
++; CHECK: mov _in_data_PARM_2, #2
++; CHECK: mov dptr, #xdata16(_in_xdata_PARM_2)
++define void @places() {
++  call x86_stdcallcc void @_in_data(i8 1, i8 2)
++  call x86_stdcallcc void @_in_xdata(i8 1, i8 2)
++  ret void
++}
+diff --git a/llvm/test/CodeGen/8051/sdcc-definitions.ll b/llvm/test/CodeGen/8051/sdcc-definitions.ll
+new file mode 100644
+index 000000000..c2ec6045c
+--- /dev/null
++++ b/llvm/test/CodeGen/8051/sdcc-definitions.ll
+@@ -0,0 +1,119 @@
++; Functions that C code from SDCC calls: x86_stdcallcc, see
++; llvm/lib/Target/MCS51/README.md.
++; RUN: llc -mtriple=mcs51 -verify-machineinstrs < %s | FileCheck %s --check-prefixes=CHECK,SMALL --implicit-check-not=dpl
++; RUN: llc -mtriple=mcs51 -verify-machineinstrs -mcs51-sdcc-model=large < %s | FileCheck %s --check-prefixes=CHECK,LARGE --implicit-check-not=dpl
++
++; CHECK-LABEL: _byte:
++; CHECK: mov [[R:r[0-7]]], 130
++; CHECK-NEXT: inc [[R]]
++; CHECK-NEXT: mov 130, [[R]]
++; CHECK-NEXT: ret
++define x86_stdcallcc i8 @_byte(i8 %a) {
++  %r = add i8 %a, 1
++  ret i8 %r
++}
++
++; CHECK-LABEL: _high_word:
++; CHECK-DAG: mov {{.*}}, a
++; CHECK-DAG: mov {{.*}}, 240
++; CHECK: mov 130,
++; CHECK-NEXT: mov 131,
++; CHECK-NEXT: ret
++define x86_stdcallcc i16 @_high_word(i32 %a) {
++  %h = lshr i32 %a, 16
++  %r = trunc i32 %h to i16
++  ret i16 %r
++}
++
++; CHECK-LABEL: _long:
++; CHECK: mov a, #18
++; CHECK-NEXT: mov dptr, #22136
++; CHECK-NEXT: mov 240, #52
++; CHECK-NEXT: ret
++define x86_stdcallcc i32 @_long() {
++  ret i32 305419896
++}
++
++; CHECK-LABEL: _top_byte:
++; CHECK: mov 130, r7
++; CHECK-NEXT: ret
++define x86_stdcallcc i8 @_top_byte(i64 %a) {
++  %h = lshr i64 %a, 56
++  %r = trunc i64 %h to i8
++  ret i8 %r
++}
++
++; CHECK-LABEL: _three:
++; SMALL: mov {{.*}}, _three_PARM_3+2
++; LARGE: mov dptr, #xdata16(_three_PARM_3+2)
++; CHECK: ret
++define x86_stdcallcc i8 @_three(i8 %a, i16 %b, i32 %c) {
++  %h = lshr i32 %c, 16
++  %r = trunc i32 %h to i8
++  ret i8 %r
++}
++
++; Nothing is on top of the last byte of the last argument but the others and the
++; return address.
++; CHECK-LABEL: _on_stack:
++; CHECK: mov r1, 129
++; CHECK-NEXT: dec r1
++; CHECK-NEXT: dec r1
++; CHECK-NEXT: mov a, @r1
++; CHECK: ret
++define x86_stdcallcc i8 @_on_stack(i8 %a, i16 %b) "mcs51-sdcc-parameters"="stack" {
++  %h = lshr i16 %b, 8
++  %r = trunc i16 %h to i8
++  ret i8 %r
++}
++
++; The variables hold the arguments of one call, so other functions of the
++; program do not use them: an interrupt could come between.
++; CHECK-LABEL: _called:
++; SMALL: mov a, _called_PARM_2
++; CHECK: {{lcall|ljmp}} _called.body
++; CHECK-LABEL: caller:
++; CHECK-NOT: PARM
++; CHECK: {{lcall|ljmp}} _called.body
++define x86_stdcallcc i8 @_called(i8 %a, i8 %b) noinline {
++  %r = xor i8 %a, %b
++  ret i8 %r
++}
++define i8 @caller(i8 %a) {
++  %r = call x86_stdcallcc i8 @_called(i8 %a, i8 9)
++  ret i8 %r
++}
++
++; A function that nothing outside of the program can call has the convention of
++; the program.
++; CHECK-LABEL: inner:
++; CHECK-NOT: 130
++; CHECK: ret
++define internal x86_stdcallcc i8 @inner(i8 %a, i8 %b) noinline {
++  %r = xor i8 %a, %b
++  ret i8 %r
++}
++define i8 @outer(i8 %a) {
++  %r = call x86_stdcallcc i8 @inner(i8 %a, i8 9)
++  ret i8 %r
++}
++
++; A handler of an interrupt is no function for C. It saves what it changes.
++; CHECK-LABEL: handler:
++; CHECK: reti
++@flag = global i8 0
++@vector = constant ptr @handler, section ".mcs51.vector.1"
++define internal x86_stdcallcc void @handler() {
++  store volatile i8 1, ptr @flag
++  ret void
++}
++
++; SMALL: .section .mcs51.data1.bss,"aw",@nobits
++; LARGE: .section .mcs51.xdata.bss,"aw",@nobits
++; CHECK: .globl _three_PARM_2
++; CHECK: _three_PARM_2:
++; CHECK-NEXT: .zero 2
++; CHECK: _three_PARM_3:
++; CHECK-NEXT: .zero 4
++; CHECK-NOT: _on_stack_PARM
++; CHECK-NOT: inner_PARM
+diff --git a/llvm/test/CodeGen/8051/sdcc-e-flags.ll b/llvm/test/CodeGen/8051/sdcc-e-flags.ll
+new file mode 100644
+index 000000000..59bf43256
+--- /dev/null
++++ b/llvm/test/CodeGen/8051/sdcc-e-flags.ll
+@@ -0,0 +1,56 @@
++; e_flags have the memory model of SDCC if a function finds its arguments in the
++; variables of that model.
++; RUN: rm -rf %t && split-file %s %t && cd %t
++; RUN: llc -filetype=obj definition.ll -o - | llvm-readelf -h - | FileCheck %s --check-prefix=SMALL
++; RUN: llc -filetype=obj -mcs51-sdcc-model=large definition.ll -o - | llvm-readelf -h - | FileCheck %s --check-prefix=LARGE
++; RUN: llc -filetype=obj -mcs51-sdcc-model=large call.ll -o - | llvm-readelf -h - | FileCheck %s --check-prefix=LARGE
++; SMALL: Flags: 0x1301811
++; LARGE: Flags: 0x3301811
++
++;; What the linker says about a function counts more than the model.
++; RUN: llc -filetype=obj xdata.ll -o - | llvm-readelf -h - | FileCheck %s --check-prefix=LARGE
++; RUN: llc -filetype=obj -mcs51-sdcc-model=large data.ll -o - | llvm-readelf -h - | FileCheck %s --check-prefix=SMALL
++
++;; Registers and the stack are the same in both models.
++; RUN: llc -filetype=obj -mcs51-sdcc-model=large neither.ll -o - | llvm-readelf -h - | FileCheck %s --check-prefix=NONE
++; NONE: Flags: 0x301811
++
++#--- definition.ll
++target triple = "mcs51"
++define x86_stdcallcc i8 @_f(i8 %a, i8 %b) {
++  ret i8 %b
++}
++#--- call.ll
++target triple = "mcs51"
++declare x86_stdcallcc void @_f(i8, i8)
++define void @g() {
++  call x86_stdcallcc void @_f(i8 1, i8 2)
++  ret void
++}
++#--- xdata.ll
++target triple = "mcs51"
++define x86_stdcallcc i8 @_f(i8 %a, i8 %b) "mcs51-sdcc-parameters"="xdata" {
++  ret i8 %b
++}
++#--- data.ll
++target triple = "mcs51"
++define x86_stdcallcc i8 @_f(i8 %a, i8 %b) "mcs51-sdcc-parameters"="data" {
++  ret i8 %b
++}
++#--- neither.ll
++target triple = "mcs51"
++declare x86_stdcallcc void @_unused(i8, i8)
++define x86_stdcallcc i8 @_one(i8 %a) {
++  ret i8 %a
++}
++define x86_stdcallcc i8 @_stack(i8 %a, i8 %b) "mcs51-sdcc-parameters"="stack" {
++  ret i8 %b
++}
++define internal x86_stdcallcc i8 @_local(i8 %a, i8 %b) noinline {
++  ret i8 %b
++}
++define i8 @call(ptr %f) {
++  call x86_stdcallcc void %f(i8 1, i8 2)
++  %r = call x86_stdcallcc i8 @_local(i8 1, i8 2)
++  ret i8 %r
++}
+diff --git a/llvm/test/CodeGen/8051/sdcc-errors.ll b/llvm/test/CodeGen/8051/sdcc-errors.ll
+new file mode 100644
+index 000000000..4db89f415
+--- /dev/null
++++ b/llvm/test/CodeGen/8051/sdcc-errors.ll
+@@ -0,0 +1,61 @@
++; What the convention of SDCC has no place for is an error that names the
++; function.
++; RUN: split-file %s %t
++; RUN: not llc -mtriple=mcs51 -mcs51-ram=xdata < %t/types.ll 2>&1 | FileCheck %t/types.ll --implicit-check-not=error:
++; RUN: not llc -mtriple=mcs51 -mcs51-ram=xdata < %t/alias.ll 2>&1 | FileCheck %t/alias.ll --implicit-check-not=error:
++; RUN: not llc -mtriple=mcs51 < %t/plain.ll 2>&1 | FileCheck %t/plain.ll --implicit-check-not=error:
++
++;--- types.ll
++; CHECK: error: the call of '_variadic' in 'calls' cannot use the calling convention of SDCC: it has variable arguments
++; CHECK: error: the call of '_struct' in 'calls' cannot use the calling convention of SDCC: argument 1 is a structure or an array by value
++; CHECK: error: the call of '_result' in 'calls' cannot use the calling convention of SDCC: the result is a structure or an array by value
++; CHECK: error: the call of '_wide' in 'calls' cannot use the calling convention of SDCC: argument 2 is an integer of more than 64 bits
++; CHECK: error: the call of '_double' in 'calls' cannot use the calling convention of SDCC: argument 1 is a floating-point number of 8 bytes, where double has 4 in SDCC
++; CHECK: error: the call of '_near' in 'calls' cannot use the calling convention of SDCC: argument 1 is a value of a type that SDCC does not have
++; CHECK: error: a call through a pointer in 'calls' cannot use the calling convention of SDCC: argument 2 is an integer of more than 64 bits
++; CHECK: error: '_defined' cannot use the calling convention of SDCC: argument 2 is a structure or an array by value
++declare x86_stdcallcc void @_variadic(i16, ...)
++declare x86_stdcallcc void @_struct({ i16, i16 })
++declare x86_stdcallcc [4 x i8] @_result()
++declare x86_stdcallcc void @_wide(i8, i128)
++declare x86_stdcallcc void @_double(double)
++declare x86_stdcallcc void @_near(ptr addrspace(1))
++declare x86_stdcallcc void @_unused({ i8 })
++define x86_stdcallcc void @_defined(i8 %a, { i8, i8 } %b) {
++  ret void
++}
++define void @calls(ptr %f) {
++  call x86_stdcallcc void (i16, ...) @_variadic(i16 1, i16 2)
++  call x86_stdcallcc void @_struct({ i16, i16 } zeroinitializer)
++  %r = call x86_stdcallcc [4 x i8] @_result()
++  call x86_stdcallcc void @_wide(i8 1, i128 2)
++  call x86_stdcallcc void @_double(double 1.0)
++  call x86_stdcallcc void @_near(ptr addrspace(1) null)
++  call x86_stdcallcc void %f(i8 1, i128 2)
++  ret void
++}
++
++;--- alias.ll
++; A pointer from C can be the one to a variable that C knows.
++; CHECK: error: in 'read': a plain pointer can mean constant 'text' ("off") in CODE or
++@text = internal constant [3 x i8] c"off"
++@known = global ptr null
++declare x86_stdcallcc ptr @_give()
++define void @write() {
++  %p = call x86_stdcallcc ptr @_give()
++  store ptr @text, ptr %p
++  ret void
++}
++define i8 @read() {
++  %p = load ptr, ptr @known
++  %v = load i8, ptr %p
++  ret i8 %v
++}
++
++;--- plain.ll
++; CHECK: error: the call of '_pointer' in 'plain' cannot use the calling convention of SDCC: argument 1 is a plain pointer, which has no memory without -mcs51-ram
++declare x86_stdcallcc void @_pointer(ptr)
++define void @plain(ptr %p) {
++  call x86_stdcallcc void @_pointer(ptr %p)
++  ret void
++}
+diff --git a/llvm/test/CodeGen/8051/sdcc-function-pointers.ll b/llvm/test/CodeGen/8051/sdcc-function-pointers.ll
+new file mode 100644
+index 000000000..7640f6806
+--- /dev/null
++++ b/llvm/test/CodeGen/8051/sdcc-function-pointers.ll
+@@ -0,0 +1,70 @@
++; Calls through pointers to C functions from SDCC. Only a __reentrant function
++; can be called like that, so the other arguments are on the stack.
++; RUN: llc -mtriple=mcs51 -verify-machineinstrs < %s | FileCheck %s
++
++; The address is on the stack while the registers have the first argument.
++; CHECK-LABEL: with_argument:
++; CHECK: push
++; CHECK: lcall .Lwith_argument.mcs51.icall.ret
++; CHECK-NEXT: dec 129
++; CHECK: .Lwith_argument.mcs51.icall.ret:
++; CHECK-NEXT: push 48
++; CHECK-NEXT: push 49
++; CHECK-NEXT: ret
++; CHECK: .asciz "{{.*}}sdcc {{.*}}"
++define i32 @with_argument(ptr %f, i32 %a, i8 %b) {
++  %r = call x86_stdcallcc i32 %f(i32 %a, i8 %b)
++  ret i32 %r
++}
++
++; The call reads all four registers of its first argument.
++; CHECK-LABEL: with_constant:
++; CHECK-DAG: mov dptr, #4660
++; CHECK-DAG: mov 240, #86
++; CHECK-DAG: mov a, #120
++; CHECK: lcall .Lwith_constant.mcs51.icall.ret
++define void @with_constant(ptr %f) {
++  call x86_stdcallcc void %f(i32 2018906676, i8 1)
++  ret void
++}
++
++; CHECK-LABEL: without_argument:
++; CHECK: mov 130, 48
++; CHECK-NEXT: mov 131, 49
++; CHECK-NEXT: lcall .Lwithout_argument.mcs51.icall
++; CHECK: .Lwithout_argument.mcs51.icall:
++; CHECK-NEXT: clr a
++; CHECK-NEXT: jmp @a+dptr
++define i16 @without_argument(ptr %f) {
++  %r = call x86_stdcallcc i16 %f()
++  ret i16 %r
++}
++
++; A function with _f_PARM_n gets another entrance for pointers.
++; CHECK-LABEL: take:
++; CHECK: mov {{[0-9]+}}, #lo8(_defined.reentrant)
++; CHECK: mov {{[0-9]+}}, #lo8(_elsewhere.reentrant)
++; CHECK: mov {{[0-9]+}}, #lo8(_one)
++@place = global [3 x i16] zeroinitializer
++declare x86_stdcallcc i8 @_elsewhere(i8, i8)
++declare x86_stdcallcc i8 @_one(i8)
++define x86_stdcallcc i8 @_defined(i8 %a, i8 %b) {
++  %r = xor i8 %a, %b
++  ret i8 %r
++}
++define void @take(ptr %p) {
++  call void @use(ptr @_defined)
++  call void @use(ptr @_elsewhere)
++  call void @use(ptr @_one)
++  ret void
++}
++declare void @use(ptr)
++
++; CHECK-LABEL: _elsewhere.reentrant:
++; CHECK: mov a, @r1
++; CHECK-NEXT: mov _elsewhere_PARM_2, a
++; CHECK: {{lcall|ljmp}} _elsewhere
++; CHECK-LABEL: _defined.reentrant:
++; CHECK: mov a, @r1
++; CHECK-NOT: PARM
++; CHECK: {{lcall|ljmp}} _defined.body
+diff --git a/llvm/test/CodeGen/8051/sdcc-main.ll b/llvm/test/CodeGen/8051/sdcc-main.ll
+new file mode 100644
+index 000000000..b312f5228
+--- /dev/null
++++ b/llvm/test/CodeGen/8051/sdcc-main.ll
+@@ -0,0 +1,42 @@
++; RUN: llc -mtriple=mcs51 -mcs51-ram=xdata < %s | FileCheck %s
++; RUN: llc -mtriple=mcs51 -mcpu=cc2530 -function-sections < %s | FileCheck %s --check-prefix=BANKS
++
++; Startup code jumps to it without changing the bank of CODE.
++; BANKS-NOT: __mcs51_bankcall__main
++
++; The startup code calls main of C, and nothing else does. The assembly in the
++; handler could call other functions back, but not this one, so its locals keep a
++; fixed place.
++
++@vector = constant ptr @tick, section ".mcs51.vector.1", align 1
++@llvm.used = appending global [1 x ptr] [ptr @vector], section "llvm.metadata"
++@port = external addrspace(4) global i8
++
++; CHECK-LABEL: tick:
++; CHECK: xlo8(__mcs51_locals)
++; CHECK: reti
++; CHECK-LABEL: _main:
++; CHECK: xlo8(__mcs51_locals+{{[1-9]}})
++define internal void @tick() {
++  call void asm sideeffect "clr 0xaf", "~{memory}"()
++  %a = alloca [3 x i8], align 1, addrspace(2)
++  %p = addrspacecast ptr addrspace(2) %a to ptr
++  %i = load volatile i8, ptr addrspace(4) @port
++  %e = getelementptr i8, ptr %p, i8 %i
++  store volatile i8 1, ptr %e
++  ret void
++}
++
++define x86_stdcallcc void @_main() {
++  %a = alloca [4 x i8], align 1, addrspace(2)
++  %p = addrspacecast ptr addrspace(2) %a to ptr
++  %i = load volatile i8, ptr addrspace(4) @port
++  %e = getelementptr i8, ptr %p, i8 %i
++  store volatile i8 2, ptr %e
++  %x = load volatile i8, ptr %e
++  store volatile i8 %x, ptr addrspace(4) @port
++  ret void
++}
++
++; CHECK-LABEL: __mcs51_locals:
++; CHECK-NEXT: .zero 7
+diff --git a/llvm/test/CodeGen/8051/sdcc-pointers.ll b/llvm/test/CodeGen/8051/sdcc-pointers.ll
+new file mode 100644
+index 000000000..4d28cf044
+--- /dev/null
++++ b/llvm/test/CodeGen/8051/sdcc-pointers.ll
+@@ -0,0 +1,141 @@
++; A pointer has 3 bytes for C code from SDCC. The third names the memory: 0 for
++; XDATA, 0x40 for internal RAM and 0x80 for CODE.
++; RUN: llc -mtriple=mcs51 -verify-machineinstrs -mcs51-ram=xdata < %s | FileCheck %s --check-prefixes=CHECK,XDATA
++; RUN: llc -mtriple=mcs51 -verify-machineinstrs -mcs51-ram=idata < %s | FileCheck %s --check-prefixes=CHECK,IDATA
++
++declare x86_stdcallcc void @_take(ptr)
++declare x86_stdcallcc void @_second(i8, ptr)
++declare x86_stdcallcc ptr @_give()
++@ram = global i16 0
++@text = constant [3 x i8] c"ab\00"
++
++; CHECK-LABEL: send_ram:
++; XDATA: mov 240, #0
++; IDATA: mov 240, #64
++; CHECK-NEXT: lcall _take
++define void @send_ram() {
++  call x86_stdcallcc void @_take(ptr @ram)
++  ret void
++}
++
++; CHECK-LABEL: send_text:
++; CHECK: mov 240, #{{-128|128}}
++; CHECK-NEXT: lcall _take
++define void @send_text() {
++  call x86_stdcallcc void @_take(ptr @text)
++  ret void
++}
++
++; C does not look at the memory of a null pointer.
++; CHECK-LABEL: send_null:
++; CHECK: mov dptr, #0
++; CHECK: lcall _take
++define void @send_null() {
++  call x86_stdcallcc void @_take(ptr null)
++  ret void
++}
++
++; One place in the program can send pointers to both memories.
++; CHECK-LABEL: send_either:
++; CHECK-DAG: mov r0, #{{-128|128}}
++; XDATA-DAG: mov r0, #0
++; IDATA-DAG: mov r0, #64
++; CHECK: mov 240, r0
++; CHECK: lcall _take
++define void @send_either(i1 %b) {
++  %p = select i1 %b, ptr @ram, ptr @text
++  call x86_stdcallcc void @_take(ptr %p)
++  ret void
++}
++
++; Each memory gets its own function, as for an access.
++; CHECK-LABEL: through:
++; XDATA: mov _second_PARM_2+2, #0
++; IDATA: mov _second_PARM_2+2, #64
++; CHECK: lcall _second
++; CHECK-LABEL: through.1:
++; CHECK: mov _second_PARM_2+2, #{{-128|128}}
++; CHECK: lcall _second
++; CHECK-LABEL: send_through:
++; CHECK: lcall through
++; CHECK: lcall through.1
++define void @send_through() {
++  call void @through(ptr @ram)
++  call void @through(ptr @text)
++  ret void
++}
++define internal void @through(ptr %p) noinline {
++  call x86_stdcallcc void @_second(i8 1, ptr %p)
++  ret void
++}
++
++; A pointer from C has to lead to the RAM of the program. A null pointer can have
++; any tag.
++; CHECK-LABEL: receive:
++; CHECK: lcall _give
++; XDATA: jz [[RAM:.LBB[0-9_]+]]
++; IDATA: xrl a, #64
++; IDATA: jz [[RAM:.LBB[0-9_]+]]
++; CHECK: orl a,
++; CHECK: jnz [[STOP:.LBB[0-9_]+]]
++; CHECK: [[RAM]]:
++; XDATA: movx a, @dptr
++; IDATA: mov a, @r
++; CHECK: ret
++; CHECK: [[STOP]]:
++; CHECK-NEXT: sjmp .
++define i8 @receive() {
++  %p = call x86_stdcallcc ptr @_give()
++  %v = load i8, ptr %p
++  ret i8 %v
++}
++
++; CHECK-LABEL: _receive_nonnull:
++; CHECK-NOT: orl a
++; CHECK: sjmp .
++; CHECK: _receive_nullable:
++; CHECK: orl a
++; CHECK: sjmp .
++define x86_stdcallcc i8 @_receive_nonnull(ptr nonnull %p) {
++  %v = load i8, ptr %p
++  ret i8 %v
++}
++define x86_stdcallcc i8 @_receive_nullable(ptr %p) {
++  %v = load i8, ptr %p
++  ret i8 %v
++}
++
++; Only C has to give the RAM of the program. A call in the program reaches the
++; function without the checks, so it can give any memory, and get any.
++; CHECK-LABEL: _for_both:
++; CHECK: {{lcall|ljmp}} _for_both.body
++; CHECK-LABEL: _give_both:
++; CHECK: {{lcall|ljmp}} _give_both.body
++; CHECK-LABEL: _on_stack:
++; CHECK: {{lcall|ljmp}} _on_stack.body
++; CHECK-LABEL: call_for_both:
++; CHECK-NOT: sjmp
++; CHECK: lcall _for_both.body
++; CHECK: lcall _give_both.body
++; CHECK: lcall _on_stack.body
++; CHECK-NOT: sjmp
++; CHECK: .Lfunc_end
++define x86_stdcallcc i8 @_for_both(ptr %p) noinline {
++  %v = load volatile i8, ptr %p
++  ret i8 %v
++}
++define x86_stdcallcc ptr @_give_both() noinline {
++  ret ptr @text
++}
++define x86_stdcallcc i8 @_on_stack(i8 %a, ptr %p) noinline "mcs51-sdcc-parameters"="stack" {
++  %v = load volatile i8, ptr %p
++  ret i8 %v
++}
++define i8 @call_for_both() {
++  %a = call x86_stdcallcc i8 @_for_both(ptr @text)
++  %p = call x86_stdcallcc ptr @_give_both()
++  %b = load volatile i8, ptr %p
++  %c = call x86_stdcallcc i8 @_on_stack(i8 %b, ptr @text)
++  %r = add i8 %a, %c
++  ret i8 %r
++}

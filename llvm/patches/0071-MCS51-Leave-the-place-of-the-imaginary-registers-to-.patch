@@ -1,0 +1,540 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Luke Lee <zekaizer@gmail.com>
+Date: Sat, 26 Dec 2026 20:22:13 +0900
+Subject: [PATCH] MCS51: Leave the place of the imaginary registers to the
+ linker
+
+The runtime library is compiled ahead of the programs, so it has to serve
+those that have the registers at another place. With
+-mcs51-relocatable-registers, each direct address from 48 to 71 becomes a
+relocation against __mcs51_registers. The assembly of the library says
+itself where it needs such an address as an immediate value. Neither form
+is larger, and without the option the library is the same as before.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ llvm/lib/Target/MCS51/MCS51InstrInfo.td       |   2 +-
+ .../MCS51/MCTargetDesc/MCS51MCCodeEmitter.cpp |  62 ++++++++++-
+ llvm/lib/Target/MCS51/mcs51-runtime.c         | 100 ++++++++++--------
+ llvm/test/MC/MCS51/relocatable-registers.s    |  37 +++++++
+ 4 files changed, 150 insertions(+), 51 deletions(-)
+ create mode 100644 llvm/test/MC/MCS51/relocatable-registers.s
+
+diff --git a/llvm/lib/Target/MCS51/MCS51InstrInfo.td b/llvm/lib/Target/MCS51/MCS51InstrInfo.td
+index b8ff55682..106fdf4ed 100644
+--- a/llvm/lib/Target/MCS51/MCS51InstrInfo.td
++++ b/llvm/lib/Target/MCS51/MCS51InstrInfo.td
+@@ -614,7 +614,7 @@ def MCS51FrameIndex : Operand<i16>;
+ def MCS51Direct8 : Operand<i8>,
+                    ImmLeaf<i8, "return isUInt<8>(Imm) || isInt<8>(Imm);"> {
+   let ParserMatchClass = ImmAsmOperand;
+-  let EncoderMethod = "getImm8OpValue";
++  let EncoderMethod = "getDirect8OpValue";
+   let DecoderMethod = "DecodeImm8";
+ }
+ 
+diff --git a/llvm/lib/Target/MCS51/MCTargetDesc/MCS51MCCodeEmitter.cpp b/llvm/lib/Target/MCS51/MCTargetDesc/MCS51MCCodeEmitter.cpp
+index 0902b6377..6134c6ec8 100644
+--- a/llvm/lib/Target/MCS51/MCTargetDesc/MCS51MCCodeEmitter.cpp
++++ b/llvm/lib/Target/MCS51/MCTargetDesc/MCS51MCCodeEmitter.cpp
+@@ -9,21 +9,39 @@
+ #include "llvm/MC/MCInstrInfo.h"
+ #include "llvm/MC/MCRegisterInfo.h"
+ #include "llvm/MC/MCSubtargetInfo.h"
++#include "llvm/MC/MCSymbol.h"
++#include "llvm/Support/CommandLine.h"
+ #include "llvm/Support/ErrorHandling.h"
+ 
+ using namespace llvm;
+ 
++// For a library that serves programs with their registers at any place: every
++// direct address from 48 to 71 stands for an imaginary register.
++static cl::opt<bool> RelocatableRegisters(
++    "mcs51-relocatable-registers",
++    cl::desc("leave the place of the imaginary registers to the linker, as "
++             "the symbol __mcs51_registers"));
++
+ namespace {
+ class MCS51MCCodeEmitter final : public MCCodeEmitter {
+   const MCInstrInfo &MII;
+   const MCRegisterInfo &MRI;
+   MCContext &Ctx;
+ 
+-  uint32_t getMachineOpValue(const MCInst &, const MCOperand &Op,
+-                             SmallVectorImpl<MCFixup> &,
+-                             const MCSubtargetInfo &) const {
+-    if (Op.isReg())
+-      return MCS51::getDirectAddress(MRI, Op.getReg());
++  bool isImaginary(MCRegister Reg) const {
++    return MRI.getRegClass(MCS51::MCS51Imag8RegClassID).contains(Reg);
++  }
++
++  uint32_t getMachineOpValue(const MCInst &MI, const MCOperand &Op,
++                             SmallVectorImpl<MCFixup> &Fixups,
++                             const MCSubtargetInfo &STI) const {
++    if (Op.isReg()) {
++      unsigned Value = MCS51::getDirectAddress(MRI, Op.getReg());
++      return isImaginary(Op.getReg())
++                 ? getDirectAddressValue(MI, &Op - MI.begin(), Value, Fixups,
++                                         STI)
++                 : Value;
++    }
+     if (Op.isImm())
+       return static_cast<uint32_t>(Op.getImm());
+     report_fatal_error("unsupported MCS-51 machine operand encoding");
+@@ -34,6 +52,10 @@ class MCS51MCCodeEmitter final : public MCCodeEmitter {
+   unsigned getOperandByteOffset(const MCInst &MI, unsigned OpNo,
+                                 const MCSubtargetInfo &STI) const {
+     MCInst Probe = MI;
++    // A relocatable address among the other operands would ask for its offset.
++    for (MCOperand &Op : Probe)
++      if (Op.isImm() || (Op.isReg() && isImaginary(Op.getReg())))
++        Op = MCOperand::createImm(0);
+     SmallVector<MCFixup, 4> Scratch;
+     Probe.getOperand(OpNo) = MCOperand::createImm(0);
+     uint64_t Zero = getBinaryCodeForInstr(Probe, Scratch, STI);
+@@ -46,6 +68,36 @@ class MCS51MCCodeEmitter final : public MCCodeEmitter {
+     return Shift / 8;
+   }
+ 
++  uint32_t getDirectAddressValue(const MCInst &MI, unsigned OpNo,
++                                 unsigned Value,
++                                 SmallVectorImpl<MCFixup> &Fixups,
++                                 const MCSubtargetInfo &STI) const {
++    if (!RelocatableRegisters || Value < 48 || Value > 71)
++      return Value;
++    MCSymbol *First = Ctx.getOrCreateSymbol("__mcs51_registers");
++    // Only the parser and the streamer put symbols into the symbol table.
++    if (!First->isRegistered())
++      report_fatal_error("-mcs51-relocatable-registers needs a declaration, "
++                         ".globl __mcs51_registers, before the first use",
++                         /*gen_crash_diag=*/false);
++    const MCExpr *Address =
++        MCBinaryExpr::createAdd(MCSymbolRefExpr::create(First, Ctx),
++                                MCConstantExpr::create(Value - 48, Ctx), Ctx);
++    Fixups.push_back(MCFixup::create(getOperandByteOffset(MI, OpNo, STI),
++                                     Address, MCS51::fixup_8));
++    return 0;
++  }
++
++  uint32_t getDirect8OpValue(const MCInst &MI, unsigned OpNo,
++                             SmallVectorImpl<MCFixup> &Fixups,
++                             const MCSubtargetInfo &STI) const {
++    const MCOperand &Op = MI.getOperand(OpNo);
++    if (!Op.isImm())
++      return getImm8OpValue(MI, OpNo, Fixups, STI);
++    return getDirectAddressValue(MI, OpNo, static_cast<uint8_t>(Op.getImm()),
++                                 Fixups, STI);
++  }
++
+   uint32_t getImm8OpValue(const MCInst &MI, unsigned OpNo,
+                           SmallVectorImpl<MCFixup> &Fixups,
+                           const MCSubtargetInfo &STI) const {
+diff --git a/llvm/lib/Target/MCS51/mcs51-runtime.c b/llvm/lib/Target/MCS51/mcs51-runtime.c
+index 1e92169bb..79c98a81c 100644
+--- a/llvm/lib/Target/MCS51/mcs51-runtime.c
++++ b/llvm/lib/Target/MCS51/mcs51-runtime.c
+@@ -1,4 +1,8 @@
+-/* Minimal arithmetic runtime for targets without a system libgcc. */
++/* Minimal arithmetic runtime for targets without a system libgcc.
++   Compiled with -mllvm -mcs51-relocatable-registers and the macro
++   MCS51_RELOCATABLE_REGISTERS, it takes the place of the imaginary registers
++   from the symbol __mcs51_registers when it is linked. In the assembly, 48 to
++   71 are their direct addresses either way. */
+ #include <stdint.h>
+ 
+ typedef union {
+@@ -12,6 +16,12 @@ typedef volatile uint8_t __attribute__((address_space(4))) *MCS51XDataPtr;
+ typedef const volatile uint8_t __attribute__((address_space(5))) *MCS51CodePtr;
+ 
+ #ifdef __mcs51__
++#ifdef MCS51_RELOCATABLE_REGISTERS
++__asm__(".globl __mcs51_registers\n");
++#else
++__asm__("__mcs51_registers = 48\n");
++#endif
++
+ /* Variable 32-bit shifts take the value in IP0:IP1 (direct addresses 48-51,
+    48 the low byte) and the count in IP2 (52, 53), and return the result in
+    IP0:IP1. They use only R0, A and C. */
+@@ -1184,7 +1194,7 @@ __divhi3:
+   pop 224
+   jnb 231, .Lpositive_word
+ .Lnegate_word:
+-  mov r0, #48
++  mov r0, #__mcs51_registers
+ .Lnegate_word_at_r0:
+   clr c
+   clr a
+@@ -1199,7 +1209,7 @@ __divhi3:
+ .Labs_words:
+   mov a, 51
+   jnb 231, .Labs_word
+-  mov r0, #50
++  mov r0, #__mcs51_registers+2
+   lcall .Lnegate_word_at_r0
+ .Labs_word:
+   mov a, 49
+@@ -1221,9 +1231,9 @@ __modhi3:
+ .globl __mulsi3
+ .type __mulsi3,@function
+ __mulsi3:
+-  mov r0, #51
++  mov r0, #__mcs51_registers+3
+ .Lmulsi3_row:
+-  mov r1, #52
++  mov r1, #__mcs51_registers+4
+   mov 130, @r0
+   mov @r0, #0
+   mov 131, #0
+@@ -1242,12 +1252,12 @@ __mulsi3:
+   mov 131, a
+   inc r1
+   inc r0
+-  cjne r0, #52, .Lmulsi3_byte
+-  mov a, #103
+-  clr c
++  cjne r0, #__mcs51_registers+4, .Lmulsi3_byte
++  mov a, r0
+   subb a, r1
++  add a, #__mcs51_registers+3
+   mov r0, a
+-  cjne r0, #47, .Lmulsi3_row
++  cjne r0, #__mcs51_registers-1, .Lmulsi3_row
+   ret
+ .size __mulsi3, .-__mulsi3
+ 
+@@ -1359,14 +1369,14 @@ __divsi3:
+   pop 224
+   jnb 231, .Lpositive_long
+ .Lnegate_long:
+-  mov r0, #48
++  mov r0, #__mcs51_registers
+   ljmp .Lnegate_long_at_r0
+ .Lpositive_long:
+   ret
+ .Labs_longs:
+   mov a, 55
+   jnb 231, .Labs_long
+-  mov r0, #52
++  mov r0, #__mcs51_registers+4
+   lcall .Lnegate_long_at_r0
+ .Labs_long:
+   mov a, 51
+@@ -1409,7 +1419,7 @@ __modsi3:
+ ; Returns the N bytes on top of the stack.
+ .Lwide_pop:
+   mov 240, 48
+-  mov r0, #48
++  mov r0, #__mcs51_registers
+ .Lwide_pop_byte:
+   pop 224
+   mov @r0, a
+@@ -1612,7 +1622,7 @@ __mcs51_mulo:
+   mov 129, 50
+   mov r1, 52
+   mov 240, 48
+-  mov r0, #48
++  mov r0, #__mcs51_registers
+ .Lmulo_pop:
+   pop 224
+   mov @r0, a
+@@ -1813,13 +1823,13 @@ __mcs51_sar16:
+ ; operand in the high half: bit 0 zero, bit 1 infinite, bit 2 no number.
+ .Lunpack_both:
+   mov 240, #0
+-  mov r0, #48
++  mov r0, #__mcs51_registers
+   lcall .Lunpack
+   mov 130, a
+   mov a, 240
+   swap a
+   mov 240, a
+-  mov r0, #52
++  mov r0, #__mcs51_registers+4
+ ; Unpacks the operand at R0 and leaves the address of its high byte there. A and
+ ; R1 = its exponent, 1 for zero and subnormal numbers.
+ .Lunpack:
+@@ -1925,11 +1935,11 @@ __mcs51_sar16:
+ .Lpack:
+   lcall .Ltest_zero
+   jz .Lpack_sign
+-  mov r0, #51
++  mov r0, #__mcs51_registers+3
+   lcall .Lnormalize
+   sjmp .Lpack_subnormal
+ .Lpack_shift:
+-  mov r0, #51
++  mov r0, #__mcs51_registers+3
+   lcall .Lshift_right
+   inc dptr
+ .Lpack_subnormal:
+@@ -2019,15 +2029,15 @@ __addsf3:
+   anl a, #127
+   subb a, 240
+   jnc .Ladd_ordered
+-  mov r0, #48
+-  mov r1, #52
++  mov r0, #__mcs51_registers
++  mov r1, #__mcs51_registers+4
+ .Ladd_swap:
+   mov a, @r0
+   xch a, @r1
+   mov @r0, a
+   inc r0
+   inc r1
+-  cjne r0, #52, .Ladd_swap
++  cjne r0, #__mcs51_registers+4, .Ladd_swap
+ ; The first operand is the larger one, and no number if any of them is none. DPH
+ ; tells whether the signs differ.
+ .Ladd_ordered:
+@@ -2058,12 +2068,12 @@ __addsf3:
+ .Ladd_near:
+   mov 240, a
+ .Ladd_align:
+-  mov r0, #55
++  mov r0, #__mcs51_registers+7
+   lcall .Lshift_right
+   djnz 240, .Ladd_align
+ .Ladd_aligned:
+-  mov r0, #48
+-  mov r1, #52
++  mov r0, #__mcs51_registers
++  mov r1, #__mcs51_registers+4
+   mov 240, #4
+   clr c
+   mov a, 131
+@@ -2122,9 +2132,9 @@ __mulsf3:
+ .Lmul_finite:
+   mov a, #130
+   lcall .Lexponent_add
+-  mov r0, #51
++  mov r0, #__mcs51_registers+3
+   lcall .Lnormalize
+-  mov r0, #55
++  mov r0, #__mcs51_registers+7
+   lcall .Lnormalize
+   push 130
+   push 131
+@@ -2137,7 +2147,7 @@ __mulsf3:
+   clr a
+   mov 53, a
+   mov 54, a
+-  mov 55, #51
++  mov 55, #__mcs51_registers+3
+ .Lmul_row:
+   mov r0, 55
+   mov 130, @r0
+@@ -2173,7 +2183,7 @@ __mulsf3:
+   jnz .Lmul_carry
+   dec 55
+   mov a, 55
+-  cjne a, #48, .Lmul_row
++  cjne a, #__mcs51_registers, .Lmul_row
+   pop 224
+   pop 224
+   pop 224
+@@ -2270,7 +2280,7 @@ __divsf3:
+   push 130
+   mov 130, r1
+   mov 131, #0
+-  mov r0, #55
++  mov r0, #__mcs51_registers+7
+   lcall .Lnormalize
+   xrl 130, #255
+   xrl 131, #255
+@@ -2278,7 +2288,7 @@ __divsf3:
+   lcall .Lexponent_add
+   mov a, #128
+   lcall .Lexponent_add
+-  mov r0, #51
++  mov r0, #__mcs51_registers+3
+   lcall .Lnormalize
+   mov r0, #32
+   clr c
+@@ -2315,7 +2325,7 @@ fmodf:
+   jb 241, .Lfmod_pack
+   push 130
+   mov 130, r1
+-  mov r0, #55
++  mov r0, #__mcs51_registers+7
+   lcall .Lnormalize
+   pop 224
+   clr c
+@@ -2343,7 +2353,7 @@ fmodf:
+ .Lfmod_last:
+   lcall .Ldivide_bits
+   mov 48, #0
+-  mov r0, #51
++  mov r0, #__mcs51_registers+3
+   lcall .Lshift_right_carry
+ .Lfmod_pack:
+   ljmp .Lpack
+@@ -2377,7 +2387,7 @@ __lesf2:
+   lcall .Lunordered
+   jb 231, .Lcompare_unordered
+   lcall .Lkey
+-  mov r0, #51
++  mov r0, #__mcs51_registers+3
+   lcall .Lkey
+   clr c
+   mov a, 48
+@@ -2431,7 +2441,7 @@ __unordsf2:
+   ret
+ ; Bit 7 of A = one of the operands is no number. Else R0 = 55.
+ .Lunordered:
+-  mov r0, #48
++  mov r0, #__mcs51_registers
+   lcall .Lno_number
+   jb 231, .Lno_number_done
+   inc r0
+@@ -2462,7 +2472,7 @@ __floatsisf:
+   mov c, 231
+   mov 213, c
+   jnc .Lfloat_long
+-  mov r0, #48
++  mov r0, #__mcs51_registers
+   lcall .Lnegate_long_at_r0
+   sjmp .Lfloat_long
+ .globl __floatunsisf
+@@ -2499,7 +2509,7 @@ __floatdisf:
+   dec a
+   dec a
+   mov r0, a
+-  mov r1, #48
++  mov r1, #__mcs51_registers
+   mov 130, #8
+   mov c, 213
+ .Lfloat_wide_byte:
+@@ -2517,7 +2527,7 @@ __floatdisf:
+   orl a, 54
+   orl a, 55
+   jz .Lfloat_wide_pack
+-  mov r0, #55
++  mov r0, #__mcs51_registers+7
+   mov r1, #8
+   clr c
+   lcall .Lshift_right_byte
+@@ -2539,7 +2549,7 @@ __mcs51_fixsf:
+   mov c, 231
+   mov 213, c
+   mov 240, #0
+-  mov r0, #48
++  mov r0, #__mcs51_registers
+   lcall .Lunpack
+   jb 242, .Lfix_zero
+   jnb 213, .Lfix_positive
+@@ -2568,7 +2578,7 @@ __mcs51_fixsf:
+ .Lfix_near:
+   mov 240, a
+ .Lfix_right_bit:
+-  mov r0, #51
++  mov r0, #__mcs51_registers+3
+   mov r1, #4
+   clr c
+ .Lfix_right_byte:
+@@ -2583,7 +2593,7 @@ __mcs51_fixsf:
+   jz .Lfix_sign
+   mov 240, a
+ .Lfix_left_bit:
+-  mov r0, #48
++  mov r0, #__mcs51_registers
+   mov r1, #8
+   clr c
+ .Lfix_left_byte:
+@@ -2595,7 +2605,7 @@ __mcs51_fixsf:
+   djnz 240, .Lfix_left_bit
+ .Lfix_sign:
+   jnb 213, .Lfix_done
+-  mov r0, #48
++  mov r0, #__mcs51_registers
+   mov r1, #8
+   ljmp .Lnegate_bytes
+ ; The largest magnitude: 0x7f or 0xff and bytes of 0xff, or 0x80 and zeros.
+@@ -2611,7 +2621,7 @@ __mcs51_fixsf:
+   rr a
+   rr a
+   anl a, #31
+-  add a, #47
++  add a, #__mcs51_registers-1
+   mov r0, a
+   mov a, r7
+   rrc a
+@@ -2624,7 +2634,7 @@ __mcs51_fixsf:
+ .Lfix_zero:
+   clr a
+ .Lfix_fill:
+-  mov r0, #48
++  mov r0, #__mcs51_registers
+   mov r1, #8
+ .Lfix_fill_byte:
+   mov @r0, a
+@@ -2667,7 +2677,7 @@ fmaximumf:
+   lcall .Lunordered
+   jnb 231, .Lminmax_ordered
+   jb 241, .Lminmax_no_number
+-  cjne r0, #51, .Lminmax_done
++  cjne r0, #__mcs51_registers+3, .Lminmax_done
+   sjmp .Lminmax_second
+ .Lminmax_no_number:
+   mov 50, #192
+@@ -2750,14 +2760,14 @@ roundevenf:
+ ; From an exponent of 150 on there is no fraction.
+   add a, #106
+   jc .Lround_done
+-  mov r0, #48
++  mov r0, #__mcs51_registers
+   lcall .Lunpack
+   clr c
+   mov a, #150
+   subb a, r1
+   mov 240, a
+ .Lround_shift:
+-  mov r0, #51
++  mov r0, #__mcs51_registers+3
+   lcall .Lshift_right
+   djnz 240, .Lround_shift
+   mov a, 131
+diff --git a/llvm/test/MC/MCS51/relocatable-registers.s b/llvm/test/MC/MCS51/relocatable-registers.s
+new file mode 100644
+index 000000000..3ff57ff42
+--- /dev/null
++++ b/llvm/test/MC/MCS51/relocatable-registers.s
+@@ -0,0 +1,37 @@
++; RUN: llvm-mc -triple=mcs51 -filetype=obj -mcs51-relocatable-registers %s -o %t.o
++; RUN: llvm-objdump -dr --no-show-raw-insn %t.o | FileCheck %s
++; RUN: llvm-mc -triple=mcs51 -filetype=obj %s | llvm-objdump -dr - | FileCheck %s --check-prefix=FIXED
++; RUN: grep -v globl %s | not llvm-mc -triple=mcs51 -filetype=obj -mcs51-relocatable-registers -o /dev/null 2>&1 | FileCheck %s --check-prefix=UNDECLARED
++; RUN: ld.lld -m elf32-mcs51 -Ttext=0 --defsym=__mcs51_registers=0x20 %t.o -o - | llvm-objdump -d - | FileCheck %s --check-prefix=LINKED
++
++; Direct addresses from 48 to 71 are imaginary registers in a library that
++; leaves their place to the linker. Immediate values and other addresses stay.
++
++; CHECK: R_8051_8 __mcs51_registers{{$}}
++; CHECK-NEXT: mov
++; CHECK-NEXT: R_8051_8 __mcs51_registers+0x17
++; CHECK-NEXT: R_8051_8 __mcs51_registers+0x1
++; CHECK-NEXT: mov 0, #48
++; CHECK-NEXT: R_8051_8 __mcs51_registers+0x2
++; CHECK-NEXT: djnz
++; CHECK-NEXT: R_8051_8 __mcs51_registers+0x3
++; CHECK-NOT: R_8051
++; FIXED-NOT: R_8051
++; FIXED: e5 30
++; LINKED: e5 20
++; LINKED: 85 37 21
++; LINKED: 75 22 30
++; LINKED: d5 23
++; LINKED: e5 48
++; LINKED: 78 30
++; LINKED: c0 e0
++; UNDECLARED: LLVM ERROR: -mcs51-relocatable-registers needs a declaration, .globl __mcs51_registers, before the first use
++.globl __mcs51_registers
++  mov a, 48
++  mov 49, 71
++  mov 50, #48
++.Lloop:
++  djnz 51, .Lloop
++  mov a, 72
++  mov r0, #48
++  push 224

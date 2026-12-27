@@ -1,0 +1,170 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Luke Lee <zekaizer@gmail.com>
+Date: Sat, 26 Dec 2026 21:13:37 +0900
+Subject: [PATCH] MCS51: Find an address that is the index of a number
+
+The last element of a constant can be read through a GEP whose pointer is the
+number -1 and whose index is the address of the end. The pointer analysis only
+looked at the pointer, so it took the address for one in RAM.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ llvm/lib/Target/MCS51/MCS51PointsTo.cpp       | 47 +++++++++++---
+ llvm/lib/Target/MCS51/MCS51PointsTo.h         |  2 +
+ .../test/CodeGen/8051/memory-model-numbers.ll | 62 +++++++++++++++++++
+ 3 files changed, 104 insertions(+), 7 deletions(-)
+ create mode 100644 llvm/test/CodeGen/8051/memory-model-numbers.ll
+
+diff --git a/llvm/lib/Target/MCS51/MCS51PointsTo.cpp b/llvm/lib/Target/MCS51/MCS51PointsTo.cpp
+index 1eab235c9..9ec8e729e 100644
+--- a/llvm/lib/Target/MCS51/MCS51PointsTo.cpp
++++ b/llvm/lib/Target/MCS51/MCS51PointsTo.cpp
+@@ -275,8 +275,7 @@ PointerSet PointsTo::evaluate(const Constant *C, unsigned Leaf) {
+     if (isa<ConstantPointerNull>(GEP->getPointerOperand()) && Offset.Base)
+       Result.add(fixedObject(Offset.Base & 0xffff), Position());
+     else
+-      Result.merge(evaluate(cast<Constant>(GEP->getPointerOperand()), 0),
+-                   Offset);
++      Result.merge(elementOf(*GEP));
+     return Result;
+   }
+   if (CE->getOpcode() == Instruction::IntToPtr)
+@@ -363,6 +362,44 @@ Position PointsTo::offsetOf(const GEPOperator &GEP) {
+   return Position::get(Constant.getSExtValue(), Stride);
+ }
+ 
++// Whether V is the address of an object, moved by a number. The distance of two
++// addresses holds pointers too, but is a number.
++bool PointsTo::isAddress(const Value *V, unsigned Depth) {
++  auto *Op = dyn_cast<Operator>(V);
++  if (!Op || Depth == MaxAnalysisRecursionDepth)
++    return false;
++  if (Op->getOpcode() == Instruction::PtrToInt)
++    return true;
++  if (Op->getOpcode() != Instruction::Add)
++    return false;
++  const Value *L = Op->getOperand(0), *R = Op->getOperand(1);
++  return (get(R).empty() && isAddress(L, Depth + 1)) ||
++         (get(L).empty() && isAddress(R, Depth + 1));
++}
++
++// What GEP can point to. Optimizers can swap the parts of an address: its
++// pointer is a constant number then, and its index the address of the object.
++PointerSet PointsTo::elementOf(const GEPOperator &GEP) {
++  const Value *Base = GEP.getPointerOperand();
++  PointerSet Bases = get(Base);
++  PointerSet Result;
++  if (isa<ConstantPointerNull>(Base)) {
++    for (const Use &Index : GEP.indices())
++      Result.merge(get(Index));
++    return Result;
++  }
++  if (isa<Constant>(Base) && GEP.getSourceElementType()->isIntegerTy(8) &&
++      isAddress(GEP.getOperand(1)))
++    for (auto [Id, At] : Bases)
++      if (Objects[Id].Kind == Object::Fixed && Objects[Id].Space == Default) {
++        int64_t Number = offset(APInt(16, Objects[Id].Address));
++        Result.merge(get(GEP.getOperand(1)), Position{Number, 0} + At);
++        return Result;
++      }
++  Result.merge(Bases, offsetOf(GEP));
++  return Result;
++}
++
+ void PointsTo::addTo(const Value *V, unsigned Leaf, const PointerSet &Set,
+                      Position Shift) {
+   if (Set.empty())
+@@ -695,11 +732,7 @@ void PointsTo::visit(const Instruction &I) {
+     return;
+   }
+   if (auto *GEP = dyn_cast<GetElementPtrInst>(&I)) {
+-    addTo(&I, 0, get(GEP->getPointerOperand()),
+-          offsetOf(cast<GEPOperator>(*GEP)));
+-    if (isa<ConstantPointerNull>(GEP->getPointerOperand()))
+-      for (const Use &Index : GEP->indices())
+-        addTo(&I, 0, get(Index));
++    addTo(&I, 0, elementOf(cast<GEPOperator>(*GEP)));
+     return;
+   }
+   unsigned Count = leaves(I.getType()).size();
+diff --git a/llvm/lib/Target/MCS51/MCS51PointsTo.h b/llvm/lib/Target/MCS51/MCS51PointsTo.h
+index 00becf2be..0bba93fb5 100644
+--- a/llvm/lib/Target/MCS51/MCS51PointsTo.h
++++ b/llvm/lib/Target/MCS51/MCS51PointsTo.h
+@@ -154,6 +154,8 @@ private:
+   PointerSet convert(const Value *From, const Type *To);
+   PointerSet evaluate(const Constant *C, unsigned Leaf);
+   Position offsetOf(const GEPOperator &GEP);
++  bool isAddress(const Value *V, unsigned Depth = 0);
++  PointerSet elementOf(const GEPOperator &GEP);
+   void addTo(const Value *V, unsigned Leaf, const PointerSet &Set,
+              Position Shift = Position());
+   void addTo(const Value *V, unsigned Leaf, unsigned Id);
+diff --git a/llvm/test/CodeGen/8051/memory-model-numbers.ll b/llvm/test/CodeGen/8051/memory-model-numbers.ll
+new file mode 100644
+index 000000000..1cc89599b
+--- /dev/null
++++ b/llvm/test/CodeGen/8051/memory-model-numbers.ll
+@@ -0,0 +1,62 @@
++; RUN: llc -mtriple=mcs51 -mcs51-ram=xdata < %s | FileCheck %s --check-prefixes=CHECK,XDATA
++; RUN: llc -mtriple=mcs51 -mcs51-ram=idata < %s | FileCheck %s --check-prefixes=CHECK,IDATA
++
++; Optimizers can swap the parts of an address: a small number becomes the
++; pointer, and the address of the object its index.
++
++@table = internal constant [4 x i8] c"\01\02\03\04"
++@buffer = internal global [4 x i8] zeroinitializer
++
++; CHECK-LABEL: constant:
++; CHECK: mov dptr, #{{.*}}table+1
++; CHECK: movc a, @a+dptr
++; CHECK-NEXT: ret
++define i8 @constant() {
++  %v = load i8, ptr getelementptr (i8, ptr inttoptr (i16 -1 to ptr), i16 ptrtoint (ptr getelementptr inbounds nuw (i8, ptr @table, i16 2) to i16))
++  ret i8 %v
++}
++
++; CHECK-LABEL: null:
++; CHECK: movc a, @a+dptr
++; CHECK-NEXT: ret
++define i8 @null() {
++  %v = load i8, ptr getelementptr (i8, ptr null, i16 ptrtoint (ptr getelementptr inbounds nuw (i8, ptr @table, i16 2) to i16))
++  ret i8 %v
++}
++
++; CHECK-LABEL: variable:
++; CHECK-NOT: movx
++; CHECK: movc a, @a+dptr
++; CHECK: ret
++define i8 @variable(i16 %i) {
++  %p = getelementptr inbounds i8, ptr @table, i16 %i
++  %n = ptrtoint ptr %p to i16
++  %q = getelementptr i8, ptr inttoptr (i16 -1 to ptr), i16 %n
++  %v = load i8, ptr %q
++  ret i8 %v
++}
++
++; CHECK-LABEL: ram:
++; CHECK-NOT: movc
++; XDATA: movx @dptr, a
++; IDATA-NOT: movx
++; CHECK: ret
++define void @ram(i8 %v) {
++  store volatile i8 %v, ptr getelementptr (i8, ptr inttoptr (i16 -1 to ptr), i16 ptrtoint (ptr getelementptr inbounds nuw (i8, ptr @buffer, i16 2) to i16))
++  ret void
++}
++
++; The distance of two pointers is no address: this one stays where it was.
++; CHECK-LABEL: distance:
++; CHECK-NOT: movc
++; CHECK: ret
++define void @distance(i16 %i, i16 %j, i8 %v) {
++  %p = getelementptr inbounds i8, ptr @table, i16 %i
++  %q = getelementptr inbounds i8, ptr @table, i16 %j
++  %m = ptrtoint ptr %p to i16
++  %n = ptrtoint ptr %q to i16
++  %d = sub i16 %m, %n
++  %r = getelementptr i8, ptr inttoptr (i16 128 to ptr), i16 %d
++  store volatile i8 %v, ptr %r
++  ret void
++}

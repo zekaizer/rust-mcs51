@@ -1,0 +1,81 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Luke Lee <zekaizer@gmail.com>
+Date: Sat, 26 Dec 2026 15:23:52 +0900
+Subject: [PATCH] MCS51: Read location lists with 2-byte addresses
+
+A location list of DWARF 4 marks a new base address with the largest address. The
+reader knew that value for 4 and 8 bytes only, took the entry for a range, and
+lost its place in the list. rustc writes DWARF 4 by default, and each function
+in a section of its own gets such an entry. Range lists were right already.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ llvm/lib/DebugInfo/DWARF/DWARFDebugLoc.cpp    |  2 +-
+ llvm/test/CodeGen/8051/debug-info-sections.ll | 45 +++++++++++++++++++
+ 2 files changed, 46 insertions(+), 1 deletion(-)
+ create mode 100644 llvm/test/CodeGen/8051/debug-info-sections.ll
+
+diff --git a/llvm/lib/DebugInfo/DWARF/DWARFDebugLoc.cpp b/llvm/lib/DebugInfo/DWARF/DWARFDebugLoc.cpp
+index 4b9709ab7..26f8113f6 100644
+--- a/llvm/lib/DebugInfo/DWARF/DWARFDebugLoc.cpp
++++ b/llvm/lib/DebugInfo/DWARF/DWARFDebugLoc.cpp
+@@ -225,7 +225,7 @@ Error DWARFDebugLoc::visitLocationList(
+     // address selection entry.
+     if (Value0 == 0 && Value1 == 0) {
+       E.Kind = dwarf::DW_LLE_end_of_list;
+-    } else if (Value0 == (Data.getAddressSize() == 4 ? -1U : -1ULL)) {
++    } else if (Value0 == dwarf::computeTombstoneAddress(Data.getAddressSize())) {
+       E.Kind = dwarf::DW_LLE_base_address;
+       E.Value0 = Value1;
+       E.SectionIndex = SectionIndex;
+diff --git a/llvm/test/CodeGen/8051/debug-info-sections.ll b/llvm/test/CodeGen/8051/debug-info-sections.ll
+new file mode 100644
+index 000000000..b1bdcafb6
+--- /dev/null
++++ b/llvm/test/CodeGen/8051/debug-info-sections.ll
+@@ -0,0 +1,45 @@
++; With a section for each function, a location list of DWARF 4 starts with a
++; base address entry, 0xffff for addresses of 2 bytes.
++; RUN: llc -mtriple=mcs51 -function-sections -filetype=obj %s -o %t.o
++; RUN: llvm-dwarfdump --verify %t.o
++; RUN: llvm-dwarfdump --debug-loc %t.o | FileCheck %s
++
++; CHECK: .debug_loc contents:
++; CHECK-NEXT: 0x00000000:
++; CHECK-NEXT: [0x0000, 0x{{[0-9a-f]+}}): DW_OP_reg7 R7
++
++target triple = "mcs51"
++
++declare void @use(i8)
++
++define void @f(i8 %a) !dbg !4 {
++    #dbg_value(i8 %a, !8, !DIExpression(), !9)
++  call void @use(i8 1), !dbg !9
++  call void @use(i8 %a), !dbg !9
++  ret void, !dbg !9
++}
++
++define void @g(i8 %a) !dbg !10 {
++    #dbg_value(i8 %a, !11, !DIExpression(), !12)
++  call void @use(i8 1), !dbg !12
++  call void @use(i8 %a), !dbg !12
++  ret void, !dbg !12
++}
++
++!llvm.dbg.cu = !{!0}
++!llvm.module.flags = !{!2, !3}
++!0 = distinct !DICompileUnit(language: DW_LANG_C99, file: !1, emissionKind: FullDebug)
++!1 = !DIFile(filename: "f.c", directory: "/")
++!2 = !{i32 7, !"Dwarf Version", i32 4}
++!3 = !{i32 2, !"Debug Info Version", i32 3}
++!4 = distinct !DISubprogram(name: "f", scope: !1, file: !1, line: 1, type: !5, scopeLine: 1, spFlags: DISPFlagDefinition, unit: !0, retainedNodes: !7)
++!5 = !DISubroutineType(types: !6)
++!6 = !{null, !13}
++!7 = !{!8}
++!8 = !DILocalVariable(name: "a", arg: 1, scope: !4, file: !1, line: 1, type: !13)
++!9 = !DILocation(line: 3, column: 1, scope: !4)
++!10 = distinct !DISubprogram(name: "g", scope: !1, file: !1, line: 5, type: !5, scopeLine: 5, spFlags: DISPFlagDefinition, unit: !0, retainedNodes: !14)
++!11 = !DILocalVariable(name: "a", arg: 1, scope: !10, file: !1, line: 5, type: !13)
++!12 = !DILocation(line: 7, column: 1, scope: !10)
++!13 = !DIBasicType(name: "byte", size: 8, encoding: DW_ATE_unsigned_char)
++!14 = !{!11}

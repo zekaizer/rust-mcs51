@@ -1,0 +1,202 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Luke Lee <zekaizer@gmail.com>
+Date: Sat, 26 Dec 2026 15:43:49 +0900
+Subject: [PATCH] MCS51: Let plain pointers mean internal RAM
+
+-mcs51-ram=idata puts globals and locals into internal RAM. Locals stay on
+the hardware stack, so recursion needs nothing special. An access uses only
+the low byte of the pointer and `mov @Ri`; its arithmetic is done in eight
+bits as well. Constants are still read from CODE.
+
+A fixed address above 0xff is an error, as is a pointer that can lead to
+internal RAM or to a global that its section puts into XDATA. Address space 4
+reaches XDATA in this mode.
+
+Nothing changes with -mcs51-ram=xdata or without the option.
+corpus/cases/ctest: 26103 bytes of code with xdata, 25807 with idata.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ llvm/lib/Target/MCS51/MCS51MemoryModel.cpp    |  9 +-
+ llvm/test/CodeGen/8051/memory-model-errors.ll | 27 ++++++
+ llvm/test/CodeGen/8051/memory-model-idata.ll  | 95 +++++++++++++++++++
+ 3 files changed, 130 insertions(+), 1 deletion(-)
+ create mode 100644 llvm/test/CodeGen/8051/memory-model-idata.ll
+
+diff --git a/llvm/lib/Target/MCS51/MCS51MemoryModel.cpp b/llvm/lib/Target/MCS51/MCS51MemoryModel.cpp
+index 5db775520..bcf086394 100644
+--- a/llvm/lib/Target/MCS51/MCS51MemoryModel.cpp
++++ b/llvm/lib/Target/MCS51/MCS51MemoryModel.cpp
+@@ -36,6 +36,7 @@
+ #include "llvm/ADT/SmallPtrSet.h"
+ #include "llvm/ADT/StringExtras.h"
+ #include "llvm/ADT/StringSwitch.h"
++#include "llvm/Analysis/ConstantFolding.h"
+ #include "llvm/CodeGen/Analysis.h"
+ #include "llvm/Demangle/Demangle.h"
+ #include "llvm/IR/DebugInfoMetadata.h"
+@@ -59,7 +60,8 @@ using namespace llvm::MCS51;
+ static cl::opt<AddressSpace> PlainRAM(
+     "mcs51-ram", cl::init(Default),
+     cl::desc("memory that plain pointers mean in the whole program"),
+-    cl::values(clEnumValN(XData, "xdata", "XDATA")));
++    cl::values(clEnumValN(XData, "xdata", "XDATA"),
++               clEnumValN(IData, "idata", "internal RAM")));
+ 
+ static cl::opt<unsigned> CopyLimit(
+     "mcs51-copy-limit", cl::init(100),
+@@ -997,6 +999,11 @@ Value *MemoryModel::narrow(Value *Pointer) {
+   if (auto *Constant = dyn_cast<llvm::Constant>(Pointer)) {
+     if (Constant->isNullValue())
+       return ConstantPointerNull::get(Target);
++    if (auto *Address = dyn_cast<ConstantInt>(ConstantFoldConstant(
++            ConstantExpr::getPtrToInt(Constant, Type::getInt16Ty(C)), DL)))
++      return ConstantExpr::getIntToPtr(
++          ConstantInt::get(Type::getInt8Ty(C), Address->getValue().trunc(8)),
++          Target);
+     return ConstantExpr::getAddrSpaceCast(Constant, Target);
+   }
+   if (auto *Cast = dyn_cast<AddrSpaceCastInst>(Pointer);
+diff --git a/llvm/test/CodeGen/8051/memory-model-errors.ll b/llvm/test/CodeGen/8051/memory-model-errors.ll
+index 7d4c7b67c..07cd08c86 100644
+--- a/llvm/test/CodeGen/8051/memory-model-errors.ll
++++ b/llvm/test/CodeGen/8051/memory-model-errors.ll
+@@ -6,6 +6,9 @@
+ ; RUN: not llc -mtriple=mcs51 -mcs51-ram=xdata %t/interrupt.ll -o /dev/null 2>&1 | FileCheck %t/interrupt.ll
+ ; RUN: not llc -mtriple=mcs51 -mcs51-ram=xdata %t/dynamic.ll -o /dev/null 2>&1 | FileCheck %t/dynamic.ll
+ ; RUN: not llc -mtriple=mcs51 -mcs51-ram=xdata %t/variadic.ll -o /dev/null 2>&1 | FileCheck %t/variadic.ll
++; RUN: not llc -mtriple=mcs51 -mcs51-ram=idata %t/address.ll -o /dev/null 2>&1 | FileCheck %t/address.ll
++; RUN: not llc -mtriple=mcs51 -mcs51-ram=idata %t/xdata.ll -o /dev/null 2>&1 | FileCheck %t/xdata.ll
++; RUN: llc -mtriple=mcs51 -mcs51-ram=idata %t/recursive.ll -o /dev/null
+ 
+ ; Nothing is written, and the message names the object and the function.
+ 
+@@ -105,3 +108,27 @@ define void @variadic(ptr %list, ...) {
+   call void @llvm.va_start.p0(ptr %list)
+   ret void
+ }
++
++;--- address.ll
++; CHECK: error: in 'address':
++@slot = internal global ptr null
++define void @address() {
++  store volatile i8 1, ptr inttoptr (i16 31744 to ptr)
++  ret void
++}
++
++;--- xdata.ll
++; CHECK: error: in 'read': a plain pointer can mean {{.*}}'buffer' in XDATA{{.*}} it must have one memory
++@text = internal global [3 x i8] zeroinitializer
++@buffer = internal global [3 x i8] zeroinitializer, section ".mcs51.xdata.bss"
++@current = internal global ptr @text
++define i8 @read() {
++  %p = load ptr, ptr @current
++  %v = load i8, ptr %p
++  ret i8 %v
++}
++define void @choose() {
++  store i8 1, ptr @text
++  store ptr @buffer, ptr @current
++  ret void
++}
+diff --git a/llvm/test/CodeGen/8051/memory-model-idata.ll b/llvm/test/CodeGen/8051/memory-model-idata.ll
+new file mode 100644
+index 000000000..2e75a83ff
+--- /dev/null
++++ b/llvm/test/CodeGen/8051/memory-model-idata.ll
+@@ -0,0 +1,95 @@
++; RUN: llc -mtriple=mcs51 -mcs51-ram=idata < %s | FileCheck %s
++
++; Constants are read from CODE, everything else that a plain pointer means is
++; in internal RAM, and locals are on the hardware stack.
++
++@table = internal constant [4 x i8] c"\01\02\03\04"
++@count = internal global i8 0
++@start = internal global i8 9
++@slot = internal global ptr @start
++@outer = internal global i8 0, section ".mcs51.xdata.bss"
++
++define i8 @constant(i16 %i) {
++; CHECK-LABEL: constant:
++; CHECK: movc a, @a+dptr
++; CHECK: ret
++  %p = getelementptr i8, ptr @table, i16 %i
++  %v = load i8, ptr %p
++  ret i8 %v
++}
++
++define void @global() {
++; CHECK-LABEL: global:
++; CHECK-NOT: dptr
++; CHECK: mov r0, #count
++; CHECK-NEXT: mov @r0, #7
++; CHECK: ret
++  store i8 7, ptr @count
++  ret void
++}
++
++; Only the low byte of the pointer counts.
++define internal i8 @first(ptr %p) noinline {
++; CHECK-LABEL: first:
++; CHECK-NOT: dptr
++; CHECK: mov a, @r0
++; CHECK: ret
++  %v = load volatile i8, ptr %p
++  ret i8 %v
++}
++
++define i8 @local(i8 %n) {
++; CHECK-LABEL: local:
++; CHECK-NOT: dptr
++; CHECK: mov a, 129
++; CHECK: lcall first
++; CHECK: ret
++  %a = alloca [3 x i8], align 1, addrspace(2)
++  %q = addrspacecast ptr addrspace(2) %a to ptr
++  store volatile i8 %n, ptr %q
++  %v = call i8 @first(ptr %q)
++  ret i8 %v
++}
++
++define i8 @behind() {
++; CHECK-LABEL: behind:
++; CHECK-NOT: dptr
++; CHECK: mov r0, #slot
++; CHECK: ret
++  %p = load ptr, ptr @slot
++  %v = call i8 @first(ptr %p)
++  store ptr @count, ptr @slot
++  ret i8 %v
++}
++
++; A fixed address in internal RAM.
++define i8 @fixed() {
++; CHECK-LABEL: fixed:
++; CHECK: mov r0, #127
++; CHECK: mov a, @r0
++; CHECK: ret
++  %v = load volatile i8, ptr inttoptr (i16 127 to ptr)
++  ret i8 %v
++}
++
++; Address space 4 is XDATA in either mode.
++define void @explicit(i8 %v) {
++; CHECK-LABEL: explicit:
++; CHECK: movx @dptr, a
++; CHECK: movx @dptr, a
++; CHECK: ret
++  store volatile i8 %v, ptr addrspace(4) inttoptr (i16 31744 to ptr addrspace(4))
++  store volatile i8 %v, ptr @outer
++  ret void
++}
++
++; Without bytes in XDATA there is no frame there.
++; CHECK-NOT: __mcs51_locals
++
++; CHECK: .section .mcs51.data2.bss
++; CHECK: count:
++; CHECK: .section .mcs51.data2,
++; CHECK: start:
++; CHECK-NEXT: .byte 9
++; CHECK: slot:
++; CHECK-NEXT: .{{short|2byte}} start

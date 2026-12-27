@@ -1,0 +1,68 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Luke Lee <zekaizer@gmail.com>
+Date: Sat, 26 Dec 2026 15:23:54 +0900
+Subject: [PATCH] MCS51: Move the debug information of dropped code away from
+ address 0
+
+lld gives a function that is not part of the image the address 0 in debug
+sections. On the 8051 the reset vector and the first functions are there, so
+llvm-symbolizer could name a dropped function for them, and llvm-dwarfdump
+--verify found ranges that contradict each other. Use 0xffff, which the DWARF
+readers of LLVM know as 'dead code', and 0xfffe where 0xffff is reserved.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ lld/ELF/InputSection.cpp        |  4 ++++
+ lld/test/ELF/mcs51-debug-dead.s | 28 ++++++++++++++++++++++++++++
+ 2 files changed, 32 insertions(+)
+ create mode 100644 lld/test/ELF/mcs51-debug-dead.s
+
+diff --git a/lld/ELF/InputSection.cpp b/lld/ELF/InputSection.cpp
+index c78800787..4c9ba7745 100644
+--- a/lld/ELF/InputSection.cpp
++++ b/lld/ELF/InputSection.cpp
+@@ -1060,6 +1060,10 @@ void InputSection::relocateNonAlloc(Ctx &ctx, uint8_t *buf,
+       tombstone = UINT64_MAX; // tombstone value
+     else
+       tombstone = 0;
++    // The largest address, or the one below where that is reserved. 0 is the
++    // reset vector of the 8051, and code follows it.
++    if (emachine == EM_8051)
++      tombstone = tombstone == 1 ? 0xfffe : 0xffff;
+   }
+   for (const auto &patAndValue : llvm::reverse(ctx.arg.deadRelocInNonAlloc))
+     if (patAndValue.first.match(this->name)) {
+diff --git a/lld/test/ELF/mcs51-debug-dead.s b/lld/test/ELF/mcs51-debug-dead.s
+new file mode 100644
+index 000000000..77cd16b3a
+--- /dev/null
++++ b/lld/test/ELF/mcs51-debug-dead.s
+@@ -0,0 +1,28 @@
++# Debug information of a function that is not part of the image gives it the
++# largest address. Address 0 belongs to the reset vector and the code behind it.
++# RUN: llvm-mc -triple=mcs51 -filetype=obj %s -o %t.o
++# RUN: ld.lld -m elf32-mcs51 -Ttext=0 --gc-sections %t.o -o %t
++# RUN: llvm-readelf -x .debug_info -x .debug_ranges %t | FileCheck %s
++# CHECK:      section '.debug_info':
++# CHECK-NEXT: 0x00000000 ffff0000 .
++# CHECK:      section '.debug_ranges':
++## 0xffff in front would be a new base address.
++# CHECK-NEXT: 0x00000000 fefffeff 00000100 .
++
++.globl _start
++_start:
++  ret
++.Lend:
++.section .text.dead,"ax",@progbits
++.Ldead:
++  nop
++  ret
++.Ldead_end:
++.section .debug_info,"",@progbits
++  .2byte .Ldead
++  .2byte _start
++.section .debug_ranges,"",@progbits
++  .2byte .Ldead
++  .2byte .Ldead_end
++  .2byte _start
++  .2byte .Lend

@@ -1,0 +1,55 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Luke Lee <zekaizer@gmail.com>
+Date: Sat, 26 Dec 2026 15:21:21 +0900
+Subject: [PATCH] MCS51: Do not warn about the metadata in Rust libraries
+
+rustc writes lib.rmeta as a plain file into a library when it knows no object
+format for the target, so every link of a program for the 8051 printed two
+warnings per library. Other members that are no objects still get one.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ lld/ELF/Driver.cpp                  |  5 ++++-
+ lld/test/ELF/rust-metadata-member.s | 17 +++++++++++++++++
+ 2 files changed, 21 insertions(+), 1 deletion(-)
+ create mode 100644 lld/test/ELF/rust-metadata-member.s
+
+diff --git a/lld/ELF/Driver.cpp b/lld/ELF/Driver.cpp
+index f8abf9c88..50c5b7b51 100644
+--- a/lld/ELF/Driver.cpp
++++ b/lld/ELF/Driver.cpp
+@@ -2173,7 +2173,10 @@ void LinkerDriver::loadFiles() {
+           if (mm == file_magic::elf_relocatable || mm == file_magic::bitcode ||
+               job.inWholeArchive)
+             job.out.push_back(makeFile(mb, mm, job.path, offset, lazy));
+-          else
++          // The metadata of a Rust library, which rustc writes as a plain file
++          // when it knows no object format for the target.
++          else if (StringRef name = mb.getBufferIdentifier();
++                   name != "lib.rmeta" && name != "lib.rmeta-link")
+             Warn(ctx) << job.path << ": archive member '"
+                       << mb.getBufferIdentifier()
+                       << "' is neither ET_REL nor LLVM bitcode";
+diff --git a/lld/test/ELF/rust-metadata-member.s b/lld/test/ELF/rust-metadata-member.s
+new file mode 100644
+index 000000000..dbe68e850
+--- /dev/null
++++ b/lld/test/ELF/rust-metadata-member.s
+@@ -0,0 +1,17 @@
++# REQUIRES: x86
++# The first members of a Rust library hold metadata for rustc, in a plain file
++# when rustc knows no object format for the target. They are no reason for a
++# warning at every link. Any other member that is not an object still is.
++# RUN: rm -rf %t && mkdir %t && cd %t
++# RUN: llvm-mc -triple=x86_64 -filetype=obj %s -o a.o
++# RUN: echo rust > lib.rmeta && echo rust > lib.rmeta-link && echo text > note.txt
++# RUN: llvm-ar rcs liba.rlib lib.rmeta lib.rmeta-link a.o
++# RUN: ld.lld --fatal-warnings -u foo liba.rlib -o out
++# RUN: llvm-ar rcs libb.rlib lib.rmeta note.txt a.o
++# RUN: ld.lld -u foo libb.rlib -o out 2>&1 | FileCheck %s --implicit-check-not=warning:
++# CHECK: warning: libb.rlib: archive member 'note.txt' is neither ET_REL nor LLVM bitcode
++
++.globl _start, foo
++_start:
++foo:
++  ret

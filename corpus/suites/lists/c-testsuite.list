@@ -1,0 +1,227 @@
+# Programs for C compilers, tests/single-exec.
+# origin: https://github.com/c-testsuite/c-testsuite
+# version: 2020-03-09
+# commit: 5c7275656d751de0e68b2d340a95b5681858ed07
+# licence: MIT for the scripts; each test has its own, see its .otags file
+# source: c-testsuite
+# paths: /tests/ /LICENSE
+pass,pass     00001.c
+pass,pass     00002.c
+pass,pass     00003.c
+pass,pass     00004.c
+pass,pass     00005.c
+pass,pass     00006.c
+pass,pass     00007.c
+pass,pass     00008.c
+pass,pass     00009.c
+pass,pass     00010.c
+pass,pass     00011.c
+pass,pass     00012.c
+pass,pass     00013.c
+pass,pass     00014.c
+pass,pass     00015.c
+pass,pass     00016.c
+pass,pass     00017.c
+pass,pass     00018.c
+pass,pass     00019.c
+pass,pass     00020.c
+pass,pass     00021.c
+pass,pass     00022.c
+pass,pass     00023.c
+pass,pass     00024.c
+pass,pass     00025.c
+pass,pass     00026.c
+pass,pass     00027.c
+pass,pass     00028.c
+pass,pass     00029.c
+pass,pass     00030.c
+pass,pass     00031.c
+pass,pass     00032.c
+pass,pass     00033.c
+pass,pass     00034.c
+pass,pass     00035.c
+pass,pass     00036.c
+pass,pass     00037.c
+pass,pass     00038.c
+pass,pass     00039.c
+fail,fail     00040.c # does not halt in 2.5 * 10^9 clocks # does not halt in 2.5 * 10^9 clocks
+pass,pass     00041.c
+pass,pass     00042.c
+pass,pass     00043.c
+pass,pass     00044.c
+pass,pass     00045.c
+pass,pass     00046.c
+pass,pass     00047.c
+pass,pass     00048.c
+pass,pass     00049.c
+pass,pass     00050.c
+pass,pass     00051.c
+pass,pass     00052.c
+pass,pass     00053.c
+pass,pass     00054.c
+pass,pass     00055.c
+pass,pass     00056.c
+pass,pass     00057.c
+pass,pass     00058.c
+pass,pass     00059.c
+pass,pass     00060.c
+pass,pass     00061.c
+pass,pass     00062.c
+pass,pass     00063.c
+pass,pass     00064.c
+pass,pass     00065.c
+pass,pass     00066.c
+pass,pass     00067.c
+pass,pass     00068.c
+pass,pass     00069.c
+pass,pass     00070.c
+pass,pass     00071.c
+pass,pass     00072.c
+pass,pass     00073.c
+pass,pass     00074.c
+pass,pass     00075.c
+pass,pass     00076.c
+pass,pass     00077.c
+pass,pass     00078.c
+pass,pass     00079.c
+pass,pass     00080.c
+pass,pass     00081.c
+pass,pass     00082.c
+pass,pass     00083.c
+pass,pass     00084.c
+pass,pass     00085.c
+pass,pass     00086.c
+pass,pass     00087.c
+pass,pass     00088.c
+pass,pass     00089.c
+pass,pass     00090.c
+pass,pass     00091.c
+pass,pass     00092.c
+pass,pass     00093.c
+pass,pass     00094.c
+pass,pass     00095.c
+pass,pass     00096.c
+pass,pass     00097.c
+pass,pass     00098.c
+pass,pass     00099.c
+pass,pass     00100.c
+pass,pass     00101.c
+pass,pass     00102.c
+pass,pass     00103.c
+pass,pass     00104.c
+pass,pass     00105.c
+pass,pass     00106.c
+pass,pass     00107.c
+pass,pass     00108.c
+pass,pass     00109.c
+pass,pass     00110.c
+pass,pass     00111.c
+pass,pass     00112.c
+pass,pass     00113.c
+pass,pass     00114.c
+pass,pass     00115.c
+pass,pass     00116.c
+pass,pass     00117.c
+pass,pass     00118.c
+reject,reject 00119.c # no runtime function for an operation # no runtime function for an operation
+pass,pass     00120.c
+pass,pass     00121.c
+pass,pass     00122.c
+reject,reject 00123.c # no runtime function for an operation # no runtime function for an operation
+pass,pass     00124.c
+pass,pass     00125.c
+pass,pass     00126.c
+pass,pass     00127.c
+pass,pass     00128.c
+pass,pass     00129.c
+pass,pass     00130.c
+pass,pass     00131.c
+pass,pass     00132.c
+pass,pass     00133.c
+pass,pass     00134.c
+pass,pass     00135.c
+pass,pass     00136.c
+pass,pass     00137.c
+pass,pass     00138.c
+pass,pass     00139.c
+pass,pass     00140.c
+pass,pass     00141.c
+pass,pass     00142.c
+pass,pass     00143.c
+pass,pass     00144.c
+pass,pass     00145.c
+pass,pass     00146.c
+pass,pass     00147.c
+pass,pass     00148.c
+pass,pass     00149.c
+pass,pass     00150.c
+pass,pass     00151.c
+pass,pass     00152.c
+pass,pass     00153.c
+pass,pass     00154.c
+pass,pass     00155.c
+pass,pass     00156.c
+pass,pass     00157.c
+pass,pass     00158.c
+pass,pass     00159.c
+pass,pass     00160.c
+pass,pass     00161.c
+pass,pass     00162.c
+pass,pass     00163.c
+pass,pass     00164.c
+pass,pass     00165.c
+n/a           00166.c # prints something else in the interpreter, with a 16-bit int
+pass,pass     00167.c
+n/a           00168.c # prints something else in the interpreter, with a 16-bit int
+pass,pass     00169.c
+pass,pass     00170.c
+pass,pass     00171.c
+pass,pass     00172.c
+pass,pass     00173.c
+n/a,reject    00174.c # prints floating point # undefined sin
+n/a           00175.c # prints floating point
+pass,pass     00176.c
+pass,pass     00177.c
+n/a           00178.c # prints something else in the interpreter, with a 16-bit int
+pass,pass     00179.c
+pass,pass     00180.c
+pass,pass     00181.c
+pass,pass     00182.c
+pass,pass     00183.c
+pass,pass     00184.c
+pass,pass     00185.c
+pass,pass     00186.c
+n/a           00187.c # clang: call to undeclared library function 'fopen' with type 'FILE *(const char *, const char *)'
+pass,pass     00188.c
+reject,reject 00189.c # variable arguments # variable arguments
+pass,pass     00190.c
+pass,pass     00191.c
+pass,pass     00192.c
+pass,pass     00193.c
+pass,pass     00194.c
+n/a           00195.c # prints floating point
+pass,pass     00196.c
+pass,pass     00197.c
+pass,pass     00198.c
+pass,pass     00199.c
+pass,pass     00200.c
+pass,pass     00201.c
+pass,pass     00202.c
+pass,pass     00203.c
+n/a           00204.c # undefined behaviour: Unknown or unsupported format specifier '.' in printf. in the interpreter, with a 16-bit int
+pass,pass     00205.c
+pass,pass     00206.c
+pass,pass     00207.c
+pass,pass     00208.c
+pass,pass     00209.c
+pass,pass     00210.c
+pass,pass     00211.c
+n/a           00212.c # prints something else in the interpreter, with a 16-bit int
+pass,pass     00213.c
+pass,pass     00214.c
+pass,pass     00215.c
+pass,pass     00216.c
+pass,pass     00217.c
+pass,pass     00218.c
+pass,pass     00219.c
+n/a           00220.c # needs <wchar.h>

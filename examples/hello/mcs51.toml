@@ -1,0 +1,8 @@
+# The chip and its board: an 8052 with 32 KiB of flash and 2 KiB of external RAM.
+# mcs51-ld/default.toml in the repository of the toolchain describes every key.
+
+[code]
+ranges = [[0x0000, 0x7fff]]
+
+[xdata]
+ranges = [[0x0000, 0x07ff]]

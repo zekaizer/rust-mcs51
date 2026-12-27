@@ -1,0 +1,10 @@
+[package]
+name = "mcs51-sim-tests"
+version = "0.0.0"
+edition = "2024"
+publish = false
+
+[dependencies]
+critical-section = "1.2"
+embedded-hal = "1"
+mcs51 = { path = "..", features = ["embedded-hal"] }

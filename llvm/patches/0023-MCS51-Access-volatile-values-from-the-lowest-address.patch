@@ -1,0 +1,270 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Luke Lee <zekaizer@gmail.com>
+Date: Sat, 26 Dec 2026 15:39:36 +0900
+Subject: [PATCH] MCS51: Access volatile values from the lowest address up
+
+The default expansion of a load or store wider than a word does not order its
+halves: a volatile 32-bit access to XDATA went to the high word first. A 16-bit
+store of two separate bytes had the same freedom.
+
+Split volatile accesses in the target, each part chained to the one before.
+Three-byte values, which rustc makes from [u8; 3], keep their three accesses.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ llvm/lib/Target/MCS51/MCS51ISelLowering.cpp |  65 ++++++++++++
+ llvm/test/CodeGen/8051/i32-word-operands.c  |  16 +--
+ llvm/test/CodeGen/8051/volatile-order.ll    | 106 ++++++++++++++++++++
+ 3 files changed, 179 insertions(+), 8 deletions(-)
+ create mode 100644 llvm/test/CodeGen/8051/volatile-order.ll
+
+diff --git a/llvm/lib/Target/MCS51/MCS51ISelLowering.cpp b/llvm/lib/Target/MCS51/MCS51ISelLowering.cpp
+index bb6658571..4e28bf499 100644
+--- a/llvm/lib/Target/MCS51/MCS51ISelLowering.cpp
++++ b/llvm/lib/Target/MCS51/MCS51ISelLowering.cpp
+@@ -534,6 +534,8 @@ MCS51TargetLowering::MCS51TargetLowering(const TargetMachine &TM,
+   setOperationAction(ISD::SMUL_LOHI, MVT::i8, Expand);
+   setOperationAction(ISD::ADD, MVT::i32, Custom);
+   setOperationAction(ISD::SUB, MVT::i32, Custom);
++  setOperationAction({ISD::LOAD, ISD::STORE}, {MVT::i32, MVT::i64, MVT::i128},
++                     Custom);
+   setOperationAction(ISD::SETCC, MVT::i8, Custom);
+   setOperationAction(ISD::SETCC, MVT::i16, Custom);
+   setOperationAction(ISD::SETCC, MVT::i32, Custom);
+@@ -600,8 +602,66 @@ MCS51TargetLowering::preferredShiftLegalizationStrategy(
+       DAG, N, ExpansionFactor);
+ }
+ 
++/// Splits a volatile access to more than a word, so that it goes from the lowest
++/// address up. The default expansion leaves the order of the parts open, and a
++/// device can see it.
++static SDValue splitVolatile(LSBaseSDNode *Access, SelectionDAG &DAG) {
++  auto *Store = dyn_cast<StoreSDNode>(Access);
++  auto *Load = dyn_cast<LoadSDNode>(Access);
++  EVT VT = Store ? Store->getValue().getValueType() : Load->getValueType(0);
++  EVT MemVT = Access->getMemoryVT();
++  EVT Half = VT.getHalfSizedIntegerVT(*DAG.getContext());
++  unsigned Size = Half.getSizeInBits(), MemSize = MemVT.getSizeInBits();
++  if (!Access->isVolatile() || !MemVT.isByteSized())
++    return SDValue();
++  SDLoc DL(Access);
++  MachineMemOperand *MMO = Access->getMemOperand();
++  SDValue Chain = Access->getChain(), Ptr = Access->getBasePtr();
++  // The low part has the size of Half, the high part the rest.
++  EVT LowVT = MemSize < Size ? MemVT : Half;
++  EVT HighVT = MemSize > Size
++                   ? EVT::getIntegerVT(*DAG.getContext(), MemSize - Size)
++                   : EVT();
++  MachinePointerInfo HighInfo =
++      MMO->getPointerInfo().getWithOffset(Size / 8);
++  SDValue HighPtr =
++      DAG.getMemBasePlusOffset(Ptr, TypeSize::getFixed(Size / 8), DL);
++  if (Store) {
++    auto [Low, High] = DAG.SplitScalar(Store->getValue(), DL, Half, Half);
++    Chain = DAG.getTruncStore(Chain, DL, Low, Ptr, MMO->getPointerInfo(), LowVT,
++                              Align(1), MMO->getFlags());
++    if (MemSize <= Size)
++      return Chain;
++    return DAG.getTruncStore(Chain, DL, High, HighPtr, HighInfo, HighVT,
++                             Align(1), MMO->getFlags());
++  }
++  ISD::LoadExtType Extension = Load->getExtensionType();
++  SDValue Low = DAG.getExtLoad(Extension, DL, Half, Chain, Ptr,
++                               MMO->getPointerInfo(), LowVT, Align(1),
++                               MMO->getFlags());
++  SDValue High;
++  if (MemSize > Size) {
++    High = DAG.getExtLoad(Extension, DL, Half, Low.getValue(1), HighPtr,
++                          HighInfo, HighVT, Align(1), MMO->getFlags());
++    Chain = High.getValue(1);
++  } else {
++    High = Extension == ISD::SEXTLOAD
++               ? DAG.getNode(ISD::SRA, DL, Half, Low,
++                             DAG.getShiftAmountConstant(Size - 1, Half, DL))
++               : DAG.getConstant(0, DL, Half);
++    Chain = Low.getValue(1);
++  }
++  return DAG.getMergeValues({DAG.getNode(ISD::BUILD_PAIR, DL, VT, Low, High),
++                             Chain}, DL);
++}
++
+ void MCS51TargetLowering::ReplaceNodeResults(
+     SDNode *N, SmallVectorImpl<SDValue> &Results, SelectionDAG &DAG) const {
++  if (N->getOpcode() == ISD::LOAD) {
++    if (SDValue Split = splitVolatile(cast<LoadSDNode>(N), DAG))
++      Results.append({Split.getValue(0), Split.getValue(1)});
++    return;
++  }
+   // A 32-bit multiply is a call to the runtime; expanding it inline costs
+   // hundreds of bytes at every use.
+   if (N->getOpcode() == ISD::MUL && N->getValueType(0) == MVT::i32) {
+@@ -721,6 +781,8 @@ SDValue MCS51TargetLowering::LowerOperation(SDValue Op,
+   }
+   if (Op.getOpcode() == ISD::STORE) {
+     auto *Store = cast<StoreSDNode>(Op);
++    if (Store->getValue().getScalarValueSizeInBits() > 16)
++      return splitVolatile(Store, DAG);
+     if (Store->getMemoryVT() == MVT::i1 && Store->isTruncatingStore()) {
+       SDValue Bit = DAG.getNode(ISD::AND, DL, MVT::i8,
+                                 DAG.getZExtOrTrunc(Store->getValue(), DL,
+@@ -1876,6 +1938,9 @@ SDValue MCS51TargetLowering::PerformDAGCombine(SDNode *N,
+       SDValue Lo = DAG.getStore(Chain, DL, Value.getOperand(0), Ptr,
+                                 Store->getPointerInfo(), Align(1), Flags);
+       SDValue HiPtr = DAG.getMemBasePlusOffset(Ptr, TypeSize::getFixed(1), DL);
++      // A device can see the order of volatile accesses.
++      if (Store->isVolatile())
++        Chain = Lo;
+       SDValue Hi = DAG.getStore(Chain, DL, Value.getOperand(1), HiPtr,
+                                 Store->getPointerInfo().getWithOffset(1),
+                                 Align(1), Flags);
+diff --git a/llvm/test/CodeGen/8051/i32-word-operands.c b/llvm/test/CodeGen/8051/i32-word-operands.c
+index ba70ca905..b53c730db 100644
+--- a/llvm/test/CodeGen/8051/i32-word-operands.c
++++ b/llvm/test/CodeGen/8051/i32-word-operands.c
+@@ -21,26 +21,26 @@ unsigned char signed_less_than_constant(void) {
+ // Each loaded word goes straight into a pair of direct bytes before the next
+ // XDATA load reuses DPTR, and the arithmetic then runs over those bytes.
+ // CHECK-LABEL: add_words:
+-// CHECK: mov dptr, #xdata16(lhs+2)
++// CHECK: mov dptr, #xdata16(lhs)
+ // CHECK: mov 48, a
+ // CHECK: mov 49, a
+-// CHECK: mov dptr, #xdata16(lhs)
++// CHECK: inc dptr
+ // CHECK: mov 50, a
+ // CHECK: mov 51, a
+-// CHECK: mov dptr, #xdata16(rhs+2)
++// CHECK: mov dptr, #xdata16(rhs)
+ // CHECK: mov 52, a
+ // CHECK: mov 53, a
+-// CHECK: mov dptr, #xdata16(rhs)
++// CHECK: inc dptr
+ // CHECK: mov 54, a
+ // CHECK: mov 55, a
+-// CHECK: add a, 50
++// CHECK: add a, 48
+ // CHECK-COUNT-3: addc a, {{[0-9]+}}
+ // CHECK-LABEL: subtract_words:
+-// CHECK: mov dptr, #xdata16(lhs+2)
+ // CHECK: mov dptr, #xdata16(lhs)
+-// CHECK: mov dptr, #xdata16(rhs+2)
++// CHECK: inc dptr
+ // CHECK: mov dptr, #xdata16(rhs)
+-// CHECK: subb a, 54
++// CHECK: inc dptr
++// CHECK: subb a, 52
+ // CHECK-COUNT-3: subb a, {{[0-9]+}}
+ // CHECK-LABEL: equals_all_ones:
+ // CHECK-COUNT-4: xrl a, #255
+diff --git a/llvm/test/CodeGen/8051/volatile-order.ll b/llvm/test/CodeGen/8051/volatile-order.ll
+new file mode 100644
+index 000000000..db9580b02
+--- /dev/null
++++ b/llvm/test/CodeGen/8051/volatile-order.ll
+@@ -0,0 +1,106 @@
++; RUN: llc -mtriple=mcs51 -O2 -verify-machineinstrs < %s | FileCheck %s
++; RUN: llc -mtriple=mcs51 -O0 -verify-machineinstrs < %s | FileCheck %s
++
++; A device sees each access: a volatile value goes byte by byte from the lowest
++; address up, and each byte exactly once.
++
++; CHECK-LABEL: load32:
++; CHECK: movx a, @dptr
++; CHECK-NEXT: mov 48, a
++; CHECK: movx a, @dptr
++; CHECK-NEXT: mov 49, a
++; CHECK: movx a, @dptr
++; CHECK-NEXT: mov 50, a
++; CHECK: movx a, @dptr
++; CHECK-NEXT: mov 51, a
++; CHECK-NOT: movx
++; CHECK: ret
++define i32 @load32() {
++  %v = load volatile i32, ptr inttoptr (i16 32768 to ptr), align 1
++  ret i32 %v
++}
++
++; CHECK-LABEL: store32:
++; CHECK: mov a, 48
++; CHECK-NEXT: movx @dptr, a
++; CHECK: mov a, 49
++; CHECK-NEXT: movx @dptr, a
++; CHECK: mov a, 50
++; CHECK-NEXT: movx @dptr, a
++; CHECK: mov a, 51
++; CHECK-NEXT: movx @dptr, a
++; CHECK-NOT: movx
++; CHECK: ret
++define void @store32(i32 %v) {
++  store volatile i32 %v, ptr inttoptr (i16 32768 to ptr), align 1
++  ret void
++}
++
++; CHECK-LABEL: store_float:
++; CHECK: mov a, 48
++; CHECK-NEXT: movx @dptr, a
++; CHECK: mov a, 49
++; CHECK-NEXT: movx @dptr, a
++; CHECK: mov a, 50
++; CHECK-NEXT: movx @dptr, a
++; CHECK: mov a, 51
++; CHECK-NEXT: movx @dptr, a
++; CHECK-NOT: movx
++; CHECK: ret
++define void @store_float(float %v) {
++  store volatile float %v, ptr inttoptr (i16 32768 to ptr), align 1
++  ret void
++}
++
++; CHECK-LABEL: store64:
++; CHECK: mov 48, #0
++; CHECK: movx @dptr, a
++; CHECK: mov 48, #1
++; CHECK: movx @dptr, a
++; CHECK: mov 48, #2
++; CHECK: movx @dptr, a
++; CHECK: mov 48, #3
++; CHECK: movx @dptr, a
++; CHECK: mov 48, #4
++; CHECK: movx @dptr, a
++; CHECK: mov 48, #5
++; CHECK: movx @dptr, a
++; CHECK: mov 48, #6
++; CHECK: movx @dptr, a
++; CHECK: mov 48, #7
++; CHECK: movx @dptr, a
++; CHECK-NOT: movx
++; CHECK: ret
++define void @store64(i64 %v) {
++  store volatile i64 %v, ptr inttoptr (i16 32768 to ptr), align 1
++  ret void
++}
++
++; Two bytes from two registers.
++; CHECK-LABEL: store_pair:
++; CHECK: mov a, r7
++; CHECK-NEXT: movx @dptr, a
++; CHECK: mov a, r6
++; CHECK-NEXT: movx @dptr, a
++; CHECK-NOT: movx
++; CHECK: ret
++define void @store_pair(i8 %low, i8 %high) {
++  %l = zext i8 %low to i16
++  %h = zext i8 %high to i16
++  %s = shl i16 %h, 8
++  %v = or i16 %s, %l
++  store volatile i16 %v, ptr inttoptr (i16 32768 to ptr), align 1
++  ret void
++}
++
++; Three bytes, as rustc copies `[u8; 3]`: no fourth one.
++; CHECK-LABEL: copy24:
++; CHECK-COUNT-3: movx a, @dptr
++; CHECK-COUNT-3: movx @dptr, a
++; CHECK-NOT: movx
++; CHECK: ret
++define void @copy24(ptr %from, ptr %to) {
++  %v = load volatile i24, ptr %from, align 1
++  store volatile i24 %v, ptr %to, align 1
++  ret void
++}

@@ -1,0 +1,137 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Luke Lee <zekaizer@gmail.com>
+Date: Sat, 26 Dec 2026 16:45:46 +0900
+Subject: [PATCH] MCS51: Reject objects of more than 128 bytes in internal RAM
+
+Addresses there have eight bits, and LLVM takes offsets as signed numbers of
+that width, so byte 128 of an object would lie in front of it. The optimizer
+stopped with an assertion for a local of 300 bytes; for 129 to 255 bytes its
+view of what overlaps would be wrong. Name the object and stop.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ llvm/lib/Target/MCS51/MCS51MemoryModel.cpp    | 37 +++++++++++++++++--
+ llvm/test/CodeGen/8051/memory-model-errors.ll | 33 +++++++++++++++++
+ 2 files changed, 66 insertions(+), 4 deletions(-)
+
+diff --git a/llvm/lib/Target/MCS51/MCS51MemoryModel.cpp b/llvm/lib/Target/MCS51/MCS51MemoryModel.cpp
+index 0902ceb71..abe524363 100644
+--- a/llvm/lib/Target/MCS51/MCS51MemoryModel.cpp
++++ b/llvm/lib/Target/MCS51/MCS51MemoryModel.cpp
+@@ -146,6 +146,7 @@ private:
+   // Messages
+   static std::string nameOf(const Value *V);
+   std::string describe(const Object &O) const;
++  std::string whyOnStack(const Function *F) const;
+   std::string whyOnStack(const PointerSet &Set) const;
+   void error(const Instruction &I, const Twine &Message);
+   void reportConflict(const Access &A);
+@@ -834,14 +835,21 @@ std::string MemoryModel::whyOnStack(const PointerSet &Set) const {
+     const Object &O = PT->object(Id);
+     if (O.Kind != Object::Local)
+       continue;
+-    const Function *F = cast<Instruction>(O.V)->getFunction();
+-    if (auto It = Reentrant.find(F); RAM == XData && It != Reentrant.end())
+-      return "; '" + nameOf(F) + "' can be active more than once (" +
+-             It->second + "), so its locals have no fixed place in XDATA";
++    std::string Why = whyOnStack(cast<Instruction>(O.V)->getFunction());
++    if (!Why.empty())
++      return Why;
+   }
+   return "";
+ }
+ 
++std::string MemoryModel::whyOnStack(const Function *F) const {
++  auto It = Reentrant.find(F);
++  if (It == Reentrant.end())
++    return "";
++  return "; '" + nameOf(F) + "' can be active more than once (" + It->second +
++         "), so its locals have no fixed place in XDATA";
++}
++
+ void MemoryModel::error(const Instruction &I, const Twine &Message) {
+   Failed = true;
+   std::string Place;
+@@ -876,6 +884,21 @@ void MemoryModel::reportConflict(const Access &A) {
+ //===----------------------------------------------------------------------===//
+ 
+ void MemoryModel::check() {
++  // Offsets are signed, so eight bits do not reach behind these bytes.
++  constexpr uint64_t Most = 128;
++  auto TooLarge = [&](uint64_t Size) {
++    return (" has " + Twine(Size) +
++            " bytes; an object in internal RAM can have " + Twine(Most))
++        .str();
++  };
++  for (GlobalVariable &GV : M.globals()) {
++    uint64_t Size = DL.getTypeAllocSize(GV.getValueType());
++    if (memoryOf(GV) == IData && Size > Most &&
++        !GV.getName().starts_with("llvm.")) {
++      Failed = true;
++      C.emitError(describe({Object::Global, &GV}) + TooLarge(Size));
++    }
++  }
+   for (Function &F : M) {
+     forEachAccess(F, [&](Access A) {
+       const PointerSet &Set = PT->get(A.I->getOperand(A.Operand));
+@@ -898,6 +921,12 @@ void MemoryModel::check() {
+       }
+     });
+     for (Instruction &I : instructions(F)) {
++      if (auto *Local = dyn_cast<AllocaInst>(&I);
++          Local && (RAM == IData || Reentrant.contains(&F)))
++        if (uint64_t Size = Local->getAllocationSize(DL)->getFixedValue();
++            Size > Most)
++          error(I, describe({Object::Local, Local}) + TooLarge(Size) +
++                       whyOnStack(&F));
+       auto *Call = dyn_cast<CallBase>(&I);
+       if (!Call || !PT->leavesModule(*Call))
+         continue;
+diff --git a/llvm/test/CodeGen/8051/memory-model-errors.ll b/llvm/test/CodeGen/8051/memory-model-errors.ll
+index 07cd08c86..3e249bece 100644
+--- a/llvm/test/CodeGen/8051/memory-model-errors.ll
++++ b/llvm/test/CodeGen/8051/memory-model-errors.ll
+@@ -8,6 +8,8 @@
+ ; RUN: not llc -mtriple=mcs51 -mcs51-ram=xdata %t/variadic.ll -o /dev/null 2>&1 | FileCheck %t/variadic.ll
+ ; RUN: not llc -mtriple=mcs51 -mcs51-ram=idata %t/address.ll -o /dev/null 2>&1 | FileCheck %t/address.ll
+ ; RUN: not llc -mtriple=mcs51 -mcs51-ram=idata %t/xdata.ll -o /dev/null 2>&1 | FileCheck %t/xdata.ll
++; RUN: not llc -mtriple=mcs51 -mcs51-ram=idata %t/large.ll -o /dev/null 2>&1 | FileCheck %t/large.ll
++; RUN: not llc -mtriple=mcs51 -mcs51-ram=xdata %t/large-recursive.ll -o /dev/null 2>&1 | FileCheck %t/large-recursive.ll
+ ; RUN: llc -mtriple=mcs51 -mcs51-ram=idata %t/recursive.ll -o /dev/null
+ 
+ ; Nothing is written, and the message names the object and the function.
+@@ -132,3 +134,34 @@ define void @choose() {
+   store ptr @buffer, ptr @current
+   ret void
+ }
++
++;--- large.ll
++; Addresses in internal RAM have eight bits, and offsets in them a sign.
++; CHECK-DAG: error: static 'buffer' has 129 bytes; an object in internal RAM can have 128
++; CHECK-DAG: error: in 'large': local 'a' of 'large' has 300 bytes; an object in internal RAM can have 128
++@buffer = internal global [129 x i8] zeroinitializer
++@most = internal global [128 x i8] zeroinitializer
++define i8 @large(i16 %i, i8 %v) {
++  %a = alloca [300 x i8], addrspace(2)
++  %q = addrspacecast ptr addrspace(2) %a to ptr
++  %e = getelementptr i8, ptr %q, i16 %i
++  store volatile i8 %v, ptr %e
++  %f = getelementptr i8, ptr @buffer, i16 %i
++  store volatile i8 %v, ptr %f
++  %p = getelementptr i8, ptr @most, i16 %i
++  %x = load volatile i8, ptr %p
++  ret i8 %x
++}
++
++;--- large-recursive.ll
++; CHECK: error: in 'again': local 'a' of 'again' has 200 bytes; an object in internal RAM can have 128; 'again' can be active more than once (it can call itself), so its locals have no fixed place in XDATA
++define void @again(i8 %n) {
++  %a = alloca [200 x i8], addrspace(2)
++  %q = addrspacecast ptr addrspace(2) %a to ptr
++  %e = getelementptr i8, ptr %q, i8 %n
++  store volatile i8 %n, ptr %e
++  %m = sub i8 %n, 1
++  call void @again(i8 %m)
++  %x = load volatile i8, ptr %e
++  ret void
++}

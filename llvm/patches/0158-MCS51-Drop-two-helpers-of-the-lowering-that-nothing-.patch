@@ -1,0 +1,42 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Luke Lee <zekaizer@gmail.com>
+Date: Sun, 27 Dec 2026 10:19:11 +0900
+Subject: [PATCH] MCS51: Drop two helpers of the lowering that nothing calls
+
+The build warned about isWordImmediate and extractWordByte.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ llvm/lib/Target/MCS51/MCS51ISelLowering.cpp | 19 -------------------
+ 1 file changed, 19 deletions(-)
+
+diff --git a/llvm/lib/Target/MCS51/MCS51ISelLowering.cpp b/llvm/lib/Target/MCS51/MCS51ISelLowering.cpp
+index 3144b115f..d2e8c3d56 100644
+--- a/llvm/lib/Target/MCS51/MCS51ISelLowering.cpp
++++ b/llvm/lib/Target/MCS51/MCS51ISelLowering.cpp
+@@ -31,25 +31,6 @@ using namespace llvm;
+ #define GET_CALLING_CONV_IMPL
+ #include "MCS51GenCallingConv.inc"
+ 
+-static bool isWordImmediate(const MachineInstr &MI) {
+-  return (MI.getOpcode() == MCS51::MOV_DPTR_IMM ||
+-          MI.getOpcode() == MCS51::LDI16) &&
+-         MI.getOperand(1).isImm();
+-}
+-
+-// One byte of a 16-bit value. This is a plain subregister copy, so a value
+-// held in a register pair never has to visit DPTR to be split.
+-static Register extractWordByte(MachineBasicBlock &MBB,
+-                                MachineBasicBlock::iterator I,
+-                                const DebugLoc &DL, const TargetInstrInfo &TII,
+-                                MachineRegisterInfo &MRI, Register Word,
+-                                bool High) {
+-  Register Byte = MRI.createVirtualRegister(&MCS51::MCS51GPR8RegClass);
+-  BuildMI(MBB, I, DL, TII.get(TargetOpcode::COPY), Byte)
+-      .addReg(Word, {}, High ? MCS51::sub_hi : MCS51::sub_lo);
+-  return Byte;
+-}
+-
+ static void buildWord(MachineBasicBlock &MBB, MachineBasicBlock::iterator I,
+                       const DebugLoc &DL, const TargetInstrInfo &TII,
+                       Register Dst, Register Lo, Register Hi) {

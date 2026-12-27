@@ -1,0 +1,333 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Luke Lee <zekaizer@gmail.com>
+Date: Sat, 26 Dec 2026 16:44:54 +0900
+Subject: [PATCH] MCS51: Follow the addresses of locals through select and phi
+
+Optimizers join the addresses of two locals, or of a local and an address
+behind it, while they are still pointers into the space of the stack. The
+memory model only knew loads, stores, casts and offsets there, so valid
+programs were rejected. It now repeats the whole calculation with plain
+pointers, with the function that already did so in the other direction.
+
+Found by fuzzing (rust-411).
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ llvm/lib/Target/MCS51/MCS51MemoryModel.cpp    | 126 ++++++++++--------
+ llvm/test/CodeGen/8051/memory-model-locals.ll |  75 +++++++++++
+ 2 files changed, 146 insertions(+), 55 deletions(-)
+ create mode 100644 llvm/test/CodeGen/8051/memory-model-locals.ll
+
+diff --git a/llvm/lib/Target/MCS51/MCS51MemoryModel.cpp b/llvm/lib/Target/MCS51/MCS51MemoryModel.cpp
+index 8340dbbeb..0902ceb71 100644
+--- a/llvm/lib/Target/MCS51/MCS51MemoryModel.cpp
++++ b/llvm/lib/Target/MCS51/MCS51MemoryModel.cpp
+@@ -113,7 +113,8 @@ class MemoryModel {
+   std::map<std::pair<unsigned, Signature>, Function *> Copies;
+   unsigned NextOrigin = 0;
+ 
+-  DenseMap<Value *, Value *> Narrow;
++  // Pointers by the space that they were converted to.
++  DenseMap<std::pair<Value *, unsigned>, Value *> Converted;
+ 
+ public:
+   explicit MemoryModel(Module &M)
+@@ -126,6 +127,7 @@ private:
+   void copyByValArguments();
+   void dropAlignment();
+   void castLocals();
++  void usePlainPointers(SmallSetVector<Instruction *, 16> &OnStack);
+ 
+   // Which memory
+   void buildCallGraph();
+@@ -156,7 +158,7 @@ private:
+                              unsigned SrcMemory);
+   void moveGlobals();
+   Value *inMemory(Value *Pointer, unsigned Memory, Instruction &At);
+-  Value *narrow(Value *Pointer);
++  Value *convert(Value *Pointer, unsigned Space);
+   Function *getHelper(MemoryFunction Kind, unsigned Dst, unsigned Src,
+                       Type *LengthTy, bool Volatile);
+ };
+@@ -240,45 +242,55 @@ void MemoryModel::dropAlignment() {
+   }
+ }
+ 
+-// Replaces the uses of Old, an address in the space of the stack, by the plain
+-// pointer New.
+-static bool usePlainPointer(Value *Old, Value *New) {
+-  for (Use &U : make_early_inc_range(Old->uses())) {
+-    auto *I = cast<Instruction>(U.getUser());
+-    if (I == New || isa<LifetimeIntrinsic>(I))
+-      continue;
+-    IRBuilder<> B(I);
+-    if (isa<AddrSpaceCastInst>(I)) {
+-      if (I->getType() != New->getType())
+-        return false;
+-      I->replaceAllUsesWith(New);
++// Optimizers join and move the addresses of locals before they become plain
++// pointers. Moves the casts back to the locals that are in OnStack.
++void MemoryModel::usePlainPointers(SmallSetVector<Instruction *, 16> &OnStack) {
++  for (unsigned N = 0; N != OnStack.size(); ++N)
++    for (User *U : OnStack[N]->users())
++      if (isa<GetElementPtrInst, PHINode, SelectInst>(U))
++        OnStack.insert(cast<Instruction>(U));
++  SmallSetVector<Instruction *, 16> Users;
++  for (Instruction *I : OnStack)
++    for (User *U : I->users())
++      if (auto *Use = cast<Instruction>(U);
++          !OnStack.contains(Use) && !isa<LifetimeIntrinsic>(Use))
++        Users.insert(Use);
++
++  auto PlainOf = [&](Value *V) {
++    bool Convert = V->getType()->isPointerTy() &&
++                   V->getType()->getPointerAddressSpace() == IData;
++    return Convert ? convert(V, Default) : V;
++  };
++  for (Instruction *I : Users) {
++    if (isa<AddrSpaceCastInst>(I) && I->getType() == Plain) {
++      I->replaceAllUsesWith(PlainOf(I->getOperand(0)));
+       I->eraseFromParent();
+-    } else if (auto *GEP = dyn_cast<GetElementPtrInst>(I)) {
+-      SmallVector<Value *, 4> Indices(GEP->indices());
+-      Value *Moved = B.CreateGEP(GEP->getSourceElementType(), New, Indices,
+-                                 GEP->getName(), GEP->getNoWrapFlags());
+-      if (!usePlainPointer(GEP, Moved))
+-        return false;
+-      GEP->eraseFromParent();
+-    } else if (auto *Load = dyn_cast<LoadInst>(I)) {
+-      Load->setOperand(0, New);
+-    } else if (isa<StoreInst>(I) && U.getOperandNo() == 1) {
+-      U.set(New);
++    } else if (isa<LoadInst, ICmpInst>(I) ||
++               (isa<StoreInst>(I) && !OnStack.contains(dyn_cast<Instruction>(
++                                         I->getOperand(0))))) {
++      for (Use &Operand : I->operands())
++        Operand.set(PlainOf(Operand));
+     } else if (auto *Memory = dyn_cast<MemIntrinsic>(I)) {
+-      Value *Operands[] = {Memory->getArgOperand(0), Memory->getArgOperand(1),
+-                           Memory->getArgOperand(2), Memory->getArgOperand(3)};
+-      Operands[U.getOperandNo()] = New;
++      SmallVector<Value *, 4> Operands;
++      for (Value *Operand : Memory->args())
++        Operands.push_back(PlainOf(Operand));
+       SmallVector<Type *, 3> Types{Operands[0]->getType()};
+       if (isa<MemTransferInst>(Memory))
+         Types.push_back(Operands[1]->getType());
+       Types.push_back(Operands[2]->getType());
+-      B.CreateIntrinsic(Memory->getIntrinsicID(), Types, Operands);
+-      Memory->eraseFromParent();
++      IRBuilder<>(I).CreateIntrinsic(Memory->getIntrinsicID(), Types, Operands);
++      I->eraseFromParent();
+     } else {
+-      return false;
++      error(*I, "the address of a local is used in a way that is not supported");
+     }
+   }
+-  return true;
++  if (Failed)
++    return;
++  for (Instruction *I : OnStack)
++    if (!isa<AllocaInst>(I)) {
++      I->replaceAllUsesWith(PoisonValue::get(I->getType()));
++      I->eraseFromParent();
++    }
+ }
+ 
+ void MemoryModel::castLocals() {
+@@ -290,6 +302,7 @@ void MemoryModel::castLocals() {
+       if (isa<VAStartInst, VAArgInst>(I))
+         error(I, "variable arguments are not supported with -mcs51-ram");
+     }
++    SmallSetVector<Instruction *, 16> OnStack;
+     for (AllocaInst *Local : Locals) {
+       if (!Local->isStaticAlloca()) {
+         error(*Local, "a local of variable size is not supported");
+@@ -312,13 +325,11 @@ void MemoryModel::castLocals() {
+         Local->eraseFromParent();
+         continue;
+       }
+-      auto *Cast = new AddrSpaceCastInst(
+-          Local, Plain, "", std::next(Local->getIterator()));
+-      if (!usePlainPointer(Local, Cast))
+-        error(*Local, "a pointer to local '" + Local->getName() +
+-                          "' is used in a way that is not supported");
++      OnStack.insert(Local);
+     }
++    usePlainPointers(OnStack);
+   }
++  Converted.clear();
+ }
+ 
+ //===----------------------------------------------------------------------===//
+@@ -993,43 +1004,48 @@ void MemoryModel::placeLocals() {
+     }
+ }
+ 
+-// The address of Pointer in internal RAM. Its arithmetic is repeated in eight
+-// bits, back to the values that only exist as plain pointers.
+-Value *MemoryModel::narrow(Value *Pointer) {
+-  if (Value *Known = Narrow.lookup(Pointer))
++// Pointer in internal RAM or, for an address in the space of the stack, as a
++// plain pointer. Its arithmetic is repeated in the new space, back to the values
++// that only exist in the old one.
++Value *MemoryModel::convert(Value *Pointer, unsigned Space) {
++  auto Key = std::make_pair(Pointer, Space);
++  if (Value *Known = Converted.lookup(Key))
+     return Known;
+-  auto *Target = PointerType::get(C, IData);
++  auto *Target = PointerType::get(C, Space);
+   if (auto *Constant = dyn_cast<llvm::Constant>(Pointer)) {
+     if (Constant->isNullValue())
+       return ConstantPointerNull::get(Target);
+     if (auto *Address = dyn_cast<ConstantInt>(ConstantFoldConstant(
+-            ConstantExpr::getPtrToInt(Constant, Type::getInt16Ty(C)), DL)))
++            ConstantExpr::getPtrToInt(Constant, Type::getInt16Ty(C)), DL));
++        Address && Space == IData)
+       return ConstantExpr::getIntToPtr(
+           ConstantInt::get(Type::getInt8Ty(C), Address->getValue().trunc(8)),
+           Target);
+     return ConstantExpr::getAddrSpaceCast(Constant, Target);
+   }
+   if (auto *Cast = dyn_cast<AddrSpaceCastInst>(Pointer);
+-      Cast && Cast->getSrcAddressSpace() == IData)
++      Cast && Cast->getSrcTy() == Target)
+     return Cast->getPointerOperand();
+   if (auto *Phi = dyn_cast<PHINode>(Pointer)) {
+     auto *Result = PHINode::Create(Target, Phi->getNumIncomingValues(),
+                                    Phi->getName(), Phi->getIterator());
+-    Narrow[Pointer] = Result;
++    Converted[Key] = Result;
+     for (unsigned N = 0; N != Phi->getNumIncomingValues(); ++N)
+-      Result->addIncoming(narrow(Phi->getIncomingValue(N)),
++      Result->addIncoming(convert(Phi->getIncomingValue(N), Space),
+                           Phi->getIncomingBlock(N));
+     return Result;
+   }
+   Value *Result = nullptr;
+   if (auto *GEP = dyn_cast<GetElementPtrInst>(Pointer)) {
+-    Value *Base = narrow(GEP->getPointerOperand());
++    Value *Base = convert(GEP->getPointerOperand(), Space);
+     SmallVector<Value *, 4> Indices(GEP->indices());
+-    Result = IRBuilder<>(GEP).CreateGEP(GEP->getSourceElementType(), Base,
+-                                        Indices, GEP->getName());
++    // An offset that is in bounds with 16 bits can be negative with eight.
++    Result = IRBuilder<>(GEP).CreateGEP(
++        GEP->getSourceElementType(), Base, Indices, GEP->getName(),
++        Space == Default ? GEP->getNoWrapFlags() : GEPNoWrapFlags::none());
+   } else if (auto *Select = dyn_cast<SelectInst>(Pointer)) {
+-    Value *True = narrow(Select->getTrueValue());
+-    Value *False = narrow(Select->getFalseValue());
++    Value *True = convert(Select->getTrueValue(), Space);
++    Value *False = convert(Select->getFalseValue(), Space);
+     Result = IRBuilder<>(Select).CreateSelect(Select->getCondition(), True,
+                                               False, Select->getName());
+   } else {
+@@ -1040,13 +1056,13 @@ Value *MemoryModel::narrow(Value *Pointer) {
+       At = *cast<Instruction>(Pointer)->getInsertionPointAfterDef();
+     Result = new AddrSpaceCastInst(Pointer, Target, Pointer->getName(), At);
+   }
+-  Narrow[Pointer] = Result;
++  Converted[Key] = Result;
+   return Result;
+ }
+ 
+ Value *MemoryModel::inMemory(Value *Pointer, unsigned Memory, Instruction &At) {
+   if (Memory == IData)
+-    return narrow(Pointer);
++    return convert(Pointer, IData);
+   return IRBuilder<>(&At).CreateAddrSpaceCast(Pointer,
+                                               PointerType::get(C, Memory));
+ }
+@@ -1238,8 +1254,8 @@ void MemoryModel::rewriteCompares() {
+           IsInternal(Compare->getOperand(1)))
+         Compares.push_back(Compare);
+   for (ICmpInst *Compare : Compares) {
+-    Value *L = narrow(Compare->getOperand(0));
+-    Value *R = narrow(Compare->getOperand(1));
++    Value *L = convert(Compare->getOperand(0), IData);
++    Value *R = convert(Compare->getOperand(1), IData);
+     Compare->replaceAllUsesWith(
+         IRBuilder<>(Compare).CreateICmp(Compare->getPredicate(), L, R));
+     Compare->eraseFromParent();
+diff --git a/llvm/test/CodeGen/8051/memory-model-locals.ll b/llvm/test/CodeGen/8051/memory-model-locals.ll
+new file mode 100644
+index 000000000..be0c820c4
+--- /dev/null
++++ b/llvm/test/CodeGen/8051/memory-model-locals.ll
+@@ -0,0 +1,75 @@
++; RUN: llc -mtriple=mcs51 -mcs51-ram=xdata < %s | FileCheck %s --check-prefixes=CHECK,XDATA
++; RUN: llc -mtriple=mcs51 -mcs51-ram=idata < %s | FileCheck %s --check-prefixes=CHECK,IDATA
++
++; Optimizers join the addresses of locals before they become plain pointers.
++
++declare i8 @use(ptr)
++
++define i8 @chosen(i1 %c, i8 %v) {
++; CHECK-LABEL: chosen:
++; XDATA: __mcs51_locals
++; XDATA: movx @dptr, a
++; IDATA-NOT: movx
++; CHECK: ret
++  %a = alloca [2 x i8], align 1, addrspace(2)
++  %b = alloca [2 x i8], align 1, addrspace(2)
++  %q = addrspacecast ptr addrspace(2) %a to ptr
++  %r = addrspacecast ptr addrspace(2) %b to ptr
++  %x = call i8 @use(ptr %q)
++  %y = call i8 @use(ptr %r)
++  %p = select i1 %c, ptr addrspace(2) %a, ptr addrspace(2) %b
++  %f = getelementptr inbounds i8, ptr addrspace(2) %p, i8 1
++  store volatile i8 %v, ptr addrspace(2) %f
++  %l = load volatile i8, ptr addrspace(2) %p
++  ret i8 %l
++}
++
++; The phi and the address behind it depend on each other.
++define void @walked(i1 %c, i8 %v) {
++; CHECK-LABEL: walked:
++; XDATA: movx @dptr, a
++; IDATA-NOT: movx
++; CHECK: ret
++entry:
++  %a = alloca [4 x i8], align 1, addrspace(2)
++  %q = addrspacecast ptr addrspace(2) %a to ptr
++  %x = call i8 @use(ptr %q)
++  br label %loop
++loop:
++  %p = phi ptr addrspace(2) [ %a, %entry ], [ %next, %loop ]
++  store volatile i8 %v, ptr addrspace(2) %p
++  %next = getelementptr inbounds i8, ptr addrspace(2) %p, i8 1
++  %wide = addrspacecast ptr addrspace(2) %next to ptr
++  %y = call i8 @use(ptr %wide)
++  %more = icmp ne i8 %y, 0
++  br i1 %more, label %loop, label %done
++done:
++  ret void
++}
++
++define i1 @compared(i1 %c) {
++; CHECK-LABEL: compared:
++; CHECK: ret
++  %a = alloca [4 x i8], align 1, addrspace(2)
++  %q = addrspacecast ptr addrspace(2) %a to ptr
++  %x = call i8 @use(ptr %q)
++  %end = getelementptr inbounds i8, ptr addrspace(2) %a, i8 4
++  %from = select i1 %c, ptr addrspace(2) %a, ptr addrspace(2) null
++  %same = icmp eq ptr addrspace(2) %from, %end
++  ret i1 %same
++}
++
++; Two memories behind one address: each way gets its own access.
++define i8 @joined(i1 %c) {
++; CHECK-LABEL: joined:
++; XDATA: movx a, @dptr
++; XDATA: mov r0, #-112
++; CHECK: mov a, @r0
++; CHECK: ret
++  %a = alloca i8, addrspace(2)
++  %q = addrspacecast ptr addrspace(2) %a to ptr
++  %n = call i8 @use(ptr %q)
++  %p = select i1 %c, ptr addrspace(2) %a, ptr addrspace(2) inttoptr (i8 144 to ptr addrspace(2))
++  %x = load volatile i8, ptr addrspace(2) %p
++  ret i8 %x
++}

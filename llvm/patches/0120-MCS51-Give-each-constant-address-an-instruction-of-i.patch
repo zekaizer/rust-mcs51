@@ -1,0 +1,966 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Luke Lee <zekaizer@gmail.com>
+Date: Sun, 27 Dec 2026 04:36:13 +0900
+Subject: [PATCH] MCS51: Give each constant address an instruction of its own
+
+The optimizer makes one access of `match n { 0 => P1.read(), _ => P2.read() }`,
+with an address that the program computes. The address of a bit or a special
+function register is part of the instruction, as is an "i" operand of
+assembly, so instruction selection failed. MCS51SplitBitSelectAccess undid
+this for a select of pointers, but not for a phi, for a choice that
+CodeGenPrepare and InstCombine had made an integer or a sum, or for assembly.
+
+The new pass follows an address through all of these to the constants that it
+can be. Where the choice is made next to the access, each constant gets a copy
+of the access there; elsewhere the address is compared. Lower internal RAM can
+also be reached with @Ri, which takes over when the constants are not known.
+
+For an address that only the running program knows, the message names the
+function, the line and the reason instead of "Cannot select".
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ llvm/lib/Target/MCS51/CMakeLists.txt          |   1 +
+ .../Target/MCS51/MCS51ConstantOperands.cpp    | 439 ++++++++++++++++++
+ llvm/lib/Target/MCS51/MCS51TargetMachine.cpp  |  89 +---
+ llvm/lib/Target/MCS51/MCS51TargetMachine.h    |   1 +
+ llvm/test/CodeGen/8051/bit-variable-index.ll  |   4 +-
+ .../CodeGen/8051/constant-operands-errors.ll  |  72 +++
+ llvm/test/CodeGen/8051/constant-operands.ll   | 232 +++++++++
+ 7 files changed, 749 insertions(+), 89 deletions(-)
+ create mode 100644 llvm/lib/Target/MCS51/MCS51ConstantOperands.cpp
+ create mode 100644 llvm/test/CodeGen/8051/constant-operands-errors.ll
+ create mode 100644 llvm/test/CodeGen/8051/constant-operands.ll
+
+diff --git a/llvm/lib/Target/MCS51/CMakeLists.txt b/llvm/lib/Target/MCS51/CMakeLists.txt
+index d9710c1d9..94954def5 100644
+--- a/llvm/lib/Target/MCS51/CMakeLists.txt
++++ b/llvm/lib/Target/MCS51/CMakeLists.txt
+@@ -32,6 +32,7 @@ add_llvm_target(MCS51CodeGen
+   MCS51AsmOperands.cpp
+   MCS51AddressFolding.cpp
+   MCS51AsmPrinter.cpp
++  MCS51ConstantOperands.cpp
+   MCS51DptrValues.cpp
+   MCS51FrameLowering.cpp
+   MCS51CodeConstantEscape.cpp
+diff --git a/llvm/lib/Target/MCS51/MCS51ConstantOperands.cpp b/llvm/lib/Target/MCS51/MCS51ConstantOperands.cpp
+new file mode 100644
+index 000000000..421bdd965
+--- /dev/null
++++ b/llvm/lib/Target/MCS51/MCS51ConstantOperands.cpp
+@@ -0,0 +1,439 @@
++//===- MCS51ConstantOperands.cpp - operands inside of instructions --------===//
++//
++// Part of the LLVM Project, under the Apache License v2.0 with LLVM Exceptions.
++// See https://llvm.org/LICENSE.txt for license information.
++// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
++//
++//===----------------------------------------------------------------------===//
++//
++// The address of a bit or of a special function register is part of the
++// instruction, and so is an "i" operand of assembly. The optimizer joins
++// `if (c) P1 = v; else P2 = v;` into one store whose address is a select or a
++// phi, which no instruction can do. This pass gives each address an instruction
++// of its own again.
++//
++// It runs twice. Before CodeGenPrepare, the choices are still between pointers;
++// later they become integers, and `v & 2 ? 0xcd : 0xcb` the sum of 0xcb and
++// `v & 2`. The second run is the last pass that changes the control flow. It
++// undoes what was joined again, and reports an address that only the running
++// program knows.
++//
++//===----------------------------------------------------------------------===//
++
++#include "MCS51.h"
++#include "MCS51TargetMachine.h"
++#include "llvm/ADT/MapVector.h"
++#include "llvm/ADT/SetVector.h"
++#include "llvm/Analysis/ConstantFolding.h"
++#include "llvm/Demangle/Demangle.h"
++#include "llvm/IR/IRBuilder.h"
++#include "llvm/IR/InlineAsm.h"
++#include "llvm/IR/InstIterator.h"
++#include "llvm/Pass.h"
++#include "llvm/Transforms/Utils/BasicBlockUtils.h"
++#include "llvm/Transforms/Utils/Cloning.h"
++#include "llvm/Transforms/Utils/Local.h"
++#include "llvm/Transforms/Utils/SSAUpdater.h"
++#include "llvm/Transforms/Utils/ValueMapper.h"
++
++using namespace llvm;
++
++namespace {
++bool isOperation(const Instruction &I) {
++  return isa<CastInst, BinaryOperator, GetElementPtrInst>(I);
++}
++
++/// The operand that varies, of an operation with constants. Null for anything
++/// else.
++Use *variableOf(Instruction &I) {
++  if (!isOperation(I))
++    return nullptr;
++  Use *Variable = nullptr;
++  for (Use &U : I.operands())
++    if (!isa<Constant>(U)) {
++      if (Variable)
++        return nullptr;
++      Variable = &U;
++    }
++  return Variable;
++}
++
++/// The constants that a value can be.
++class Choices {
++  const DataLayout &DL;
++  SmallPtrSet<Value *, 16> Seen;
++  /// The operations whose result is being computed.
++  SmallVector<Value *, 4> Open;
++  unsigned Steps = 0;
++
++  bool collect(Value *V, SmallSetVector<Constant *, 8> &To,
++               SmallPtrSetImpl<Value *> &Joined) {
++    if (auto *C = dyn_cast<Constant>(V)) {
++      if (!isa<UndefValue>(C))
++        To.insert(C);
++      return true;
++    }
++    auto *I = dyn_cast<Instruction>(V);
++    if (!I || ++Steps == 1000)
++      return false;
++    IsTree &= Seen.insert(I).second;
++    if (isa<SelectInst, PHINode>(I)) {
++      if (!Joined.insert(I).second)
++        return true;
++      return all_of(drop_begin(I->operands(), isa<SelectInst>(I)),
++                    [&](Value *Of) { return collect(Of, To, Joined); });
++    }
++    Use *Of = variableOf(*I);
++    if (!Of || is_contained(Open, I))
++      return false;
++    SmallSetVector<Constant *, 8> Operands;
++    SmallPtrSet<Value *, 8> JoinedBelow;
++    Open.push_back(I);
++    bool Known = collect(*Of, Operands, JoinedBelow);
++    Open.pop_back();
++    if (!Known)
++      return false;
++    for (Constant *Operand : Operands) {
++      SmallVector<Constant *, 4> All;
++      for (Use &U : I->operands())
++        All.push_back(&U == Of ? Operand : cast<Constant>(U));
++      Constant *Result = ConstantFoldInstOperands(I, All, DL);
++      if (!Result)
++        return false;
++      if (!isa<UndefValue>(Result))
++        To.insert(Result);
++    }
++    return true;
++  }
++
++public:
++  SmallSetVector<Constant *, 8> Values;
++  /// Whether every choice leads to values of its own.
++  bool IsTree = true;
++  bool AreKnown;
++
++  Choices(Value *V, const DataLayout &DL) : DL(DL) {
++    SmallPtrSet<Value *, 8> Joined;
++    AreKnown = collect(V, Values, Joined);
++  }
++};
++
++class MCS51ConstantOperands final : public FunctionPass {
++  /// With more instructions than this before it, a copy for each value takes
++  /// more code than a comparison of the value.
++  static constexpr unsigned MaxCopied = 2;
++
++  const bool IsLast;
++  /// In reverse, so that the first access behind a phi moves away from between
++  /// the phi and the next one.
++  SmallVector<Instruction *, 8> Work;
++
++public:
++  static char ID;
++  explicit MCS51ConstantOperands(bool IsLast)
++      : FunctionPass(ID), IsLast(IsLast) {}
++
++  StringRef getPassName() const override { return "MCS-51 constant operands"; }
++
++  bool runOnFunction(Function &F) override {
++    for (Instruction &I : instructions(F))
++      if (findVariable(I))
++        Work.push_back(&I);
++    bool Changed = false;
++    std::reverse(Work.begin(), Work.end());
++    while (!Work.empty()) {
++      Instruction *I = Work.back();
++      Use *U = findVariable(*I);
++      if (U && split(*I, *U))
++        Changed = true;
++      else
++        Work.pop_back();
++    }
++    return Changed;
++  }
++
++private:
++  static bool isDirect(unsigned AddressSpace) {
++    return AddressSpace == MCS51::Bit || AddressSpace == MCS51::Data ||
++           AddressSpace == MCS51::SFR;
++  }
++
++  /// An operand that has to be a constant and is none.
++  static Use *findVariable(Instruction &I) {
++    if (Value *Address = getLoadStorePointerOperand(&I)) {
++      unsigned Space = Address->getType()->getPointerAddressSpace();
++      if (isa<Constant>(Address) || !isDirect(Space))
++        return nullptr;
++      return &I.getOperandUse(isa<LoadInst>(I)
++                                  ? LoadInst::getPointerOperandIndex()
++                                  : StoreInst::getPointerOperandIndex());
++    }
++    auto *Call = dyn_cast<CallInst>(&I);
++    if (!Call || !Call->isInlineAsm())
++      return nullptr;
++    unsigned Arg = 0;
++    for (const InlineAsm::ConstraintInfo &C :
++         cast<InlineAsm>(Call->getCalledOperand())->ParseConstraints()) {
++      if (!C.hasArg())
++        continue;
++      Use &U = Call->getArgOperandUse(Arg++);
++      if (!isa<Constant>(U) && all_of(C.Codes, [](StringRef Code) {
++            return Code == "i" || Code == "n" || Code == "s";
++          }))
++        return &U;
++    }
++    return nullptr;
++  }
++
++  /// Makes the operand a constant, in I and in each copy of it. False if that
++  /// remains to be done.
++  bool split(Instruction &I, Use &U) {
++    Choices Of(U, I.getDataLayout());
++    if (Of.AreKnown && Of.Values.empty()) {
++      U.set(Constant::getNullValue(U->getType()));
++      return true;
++    }
++    PHINode *Phi = nullptr;
++    if (Of.AreKnown && Of.IsTree) {
++      Value *Root = U;
++      while (Use *Next = variableOf(*cast<Instruction>(Root)))
++        Root = *Next;
++      Phi = dyn_cast<PHINode>(Root);
++      if (!Phi)
++        Phi = branch(I, U, *cast<SelectInst>(Root));
++      else if (Phi->getParent() != I.getParent() || !isShort(*Phi, I))
++        Phi = nullptr;
++    }
++    if (!Phi) {
++      bool IsData = isa<LoadInst, StoreInst>(I) &&
++                    U->getType()->getPointerAddressSpace() == MCS51::Data;
++      if (!IsLast && (IsData || !Of.AreKnown))
++        return false;
++      if (IsData) {
++        useIndirectAddress(I, U);
++        return true;
++      }
++      if (!Of.AreKnown) {
++        report(I, U);
++        U.set(Constant::getNullValue(U->getType()));
++        return true;
++      }
++      Phi = compare(I, U, Of.Values.getArrayRef());
++    }
++    copyForEachValue(I, *Phi);
++    return true;
++  }
++
++  /// Lower internal RAM can also be reached by an address in a register, in the
++  /// same way as all of internal RAM.
++  static void useIndirectAddress(Instruction &I, Use &Address) {
++    IRBuilder<> Builder(&I);
++    Value *Number = Builder.CreatePtrToInt(Address, Builder.getInt8Ty());
++    Address.set(
++        Builder.CreateIntToPtr(Number, Builder.getPtrTy(MCS51::IData)));
++  }
++
++  /// Whether the block can have a copy up to I for each value of the phi.
++  static bool isShort(PHINode &Phi, Instruction &I) {
++    unsigned Copied = 0;
++    SmallPtrSet<Value *, 4> Known = {&Phi};
++    for (Instruction &Before :
++         make_range(Phi.getParent()->getFirstNonPHIIt(), I.getIterator())) {
++      auto *Call = dyn_cast<CallBase>(&Before);
++      if (isa<AllocaInst>(Before) || (Call && Call->cannotDuplicate()))
++        return false;
++      if (Use *Of = variableOf(Before); Of && Known.contains(*Of))
++        Known.insert(&Before);
++      else
++        ++Copied;
++    }
++    return Copied <= MaxCopied;
++  }
++
++  /// Makes the select a phi at the head of the block of I.
++  static PHINode *branch(Instruction &I, Use &U, SelectInst &Select) {
++    Value *Condition = Select.getCondition();
++    Instruction *Then, *Else;
++    SplitBlockAndInsertIfThenElse(Condition, I.getIterator(), &Then, &Else);
++    BasicBlock *Join = I.getParent();
++    auto MakePhi = [&](SelectInst &Of) {
++      auto *Phi = PHINode::Create(Of.getType(), 2, "", Join->begin());
++      Phi->addIncoming(Of.getTrueValue(), Then->getParent());
++      Phi->addIncoming(Of.getFalseValue(), Else->getParent());
++      return Phi;
++    };
++    PHINode *Phi = MakePhi(Select);
++    Value *Old = U;
++    Use *At = &U;
++    Instruction *Before = &I;
++    while (*At != &Select) {
++      auto *Operation = cast<Instruction>(*At)->clone();
++      Operation->insertBefore(Before->getIterator());
++      At->set(Operation);
++      At = variableOf(*Operation);
++      Before = Operation;
++    }
++    At->set(Phi);
++    RecursivelyDeleteTriviallyDeadInstructions(Old);
++
++    // The same condition often chooses more, for the accesses behind this one.
++    SmallSetVector<SelectInst *, 4> Others;
++    if (!isa<Constant>(Condition))
++      for (User *Other : Condition->users())
++        if (auto *Same = dyn_cast<SelectInst>(Other))
++          Others.insert(Same);
++    for (SelectInst *Same : Others) {
++      bool IsAhead = none_of(Same->operands(), [&](Value *Of) {
++        auto *From = dyn_cast<Instruction>(Of);
++        return From && From->getParent() == Join;
++      });
++      bool IsBehind = all_of(Same->uses(), [&](Use &Of) {
++        auto *User = cast<Instruction>(Of.getUser());
++        auto *Merge = dyn_cast<PHINode>(User);
++        return (Merge ? Merge->getIncomingBlock(Of) : User->getParent()) ==
++               Join;
++      });
++      if (Same->getCondition() == Condition && IsAhead && IsBehind) {
++        Same->replaceAllUsesWith(MakePhi(*Same));
++        Same->eraseFromParent();
++      }
++    }
++    return Phi;
++  }
++
++  /// Makes the operand a phi at the head of the block of I, by comparing it.
++  static PHINode *compare(Instruction &I, Use &U, ArrayRef<Constant *> Values) {
++    BasicBlock *Head = I.getParent();
++    BasicBlock *Join = SplitBlock(Head, &I);
++    auto *Phi = PHINode::Create(U->getType(), Values.size(), "", Join->begin());
++    Head->getTerminator()->eraseFromParent();
++    IRBuilder<> Builder(Head);
++    Builder.SetCurrentDebugLocation(I.getDebugLoc());
++    for (Constant *Value : Values.drop_back()) {
++      auto *Next =
++          BasicBlock::Create(I.getContext(), "", I.getFunction(), Join);
++      Phi->addIncoming(Value, Builder.GetInsertBlock());
++      Builder.CreateCondBr(Builder.CreateICmpEQ(U, Value), Join, Next);
++      Builder.SetInsertPoint(Next);
++    }
++    Phi->addIncoming(Values.back(), Builder.GetInsertBlock());
++    Builder.CreateBr(Join);
++    U.set(Phi);
++    return Phi;
++  }
++
++  /// Gives each value of a phi at the head of the block of I a copy of the
++  /// block up to I.
++  void copyForEachValue(Instruction &I, PHINode &Phi) {
++    BasicBlock *Block = I.getParent();
++    BasicBlock *Rest = SplitBlock(Block, std::next(I.getIterator()));
++    const Use *Defined = find_if(Phi.incoming_values(), [](const Use &Value) {
++      return isa<Constant>(Value) && !isa<UndefValue>(Value);
++    });
++    MapVector<Value *, SmallSetVector<BasicBlock *, 4>> From;
++    for (auto [Value, Pred] : zip(Phi.incoming_values(), Phi.blocks())) {
++      if (isa<UndefValue>(Value) && Defined != Phi.op_end())
++        Value.set(*Defined);
++      From[Value.get()].insert(Pred);
++    }
++
++    SmallVector<BasicBlock *, 8> Blocks = {Block};
++    SmallVector<std::unique_ptr<ValueToValueMapTy>, 8> Maps;
++    for (const auto &Entry : drop_begin(From)) {
++      const SmallSetVector<BasicBlock *, 4> &Preds = Entry.second;
++      auto IsHere = [&](const PHINode &P, unsigned N) {
++        return Preds.contains(P.getIncomingBlock(N));
++      };
++      auto &Map = *Maps.emplace_back(std::make_unique<ValueToValueMapTy>());
++      BasicBlock *Copy =
++          CloneBasicBlock(Block, Map, "", Block->getParent());
++      Copy->moveAfter(Blocks.back());
++      remapInstructionsInBlocks(Copy, Map);
++      for (auto Phis : zip(Block->phis(), Copy->phis())) {
++        PHINode &Old = std::get<0>(Phis);
++        PHINode &New = std::get<1>(Phis);
++        // What comes from a later turn of a loop is not in this copy.
++        for (auto [OldValue, NewValue] :
++             zip(Old.incoming_values(), New.incoming_values()))
++          NewValue.set(OldValue);
++        New.removeIncomingValueIf(
++            [&](unsigned N) { return !IsHere(New, N); }, false);
++        Old.removeIncomingValueIf([&](unsigned N) { return IsHere(Old, N); },
++                                  false);
++      }
++      for (BasicBlock *Pred : Preds)
++        Pred->getTerminator()->replaceSuccessorWith(Block, Copy);
++      Blocks.push_back(Copy);
++    }
++
++    for (Instruction &Old : *Block) {
++      SmallVector<Use *, 8> Outside;
++      for (Use &U : Old.uses())
++        if (auto *User = cast<Instruction>(U.getUser());
++            isa<PHINode>(User) || User->getParent() != Block)
++          Outside.push_back(&U);
++      if (Outside.empty() && !Old.isUsedByMetadata())
++        continue;
++      SSAUpdater SSA;
++      SSA.Initialize(Old.getType(), Old.getName());
++      SSA.AddAvailableValue(Block, &Old);
++      for (auto [Copy, Map] : zip(drop_begin(Blocks), Maps))
++        SSA.AddAvailableValue(Copy, Map->lookup(&Old));
++      for (Use *U : Outside)
++        SSA.RewriteUse(*U);
++      SSA.UpdateDebugValues(&Old);
++    }
++
++    for (const auto &Map : reverse(Maps))
++      Work.push_back(cast<Instruction>(Map->lookup(&I)));
++    for (BasicBlock *Each : Blocks)
++      for (Instruction &Old : make_early_inc_range(*Each)) {
++        Value *New = nullptr;
++        if (auto *Merged = dyn_cast<PHINode>(&Old))
++          New = Merged->hasConstantValue();
++        else if (isOperation(Old))
++          New = ConstantFoldInstruction(&Old, Old.getDataLayout());
++        if (New) {
++          Old.replaceAllUsesWith(New);
++          Old.eraseFromParent();
++        }
++      }
++    // The next access behind a phi may be in the block after this one.
++    if (isa<UncondBrInst>(Rest->getFirstNonPHIIt()))
++      TryToSimplifyUncondBranchFromEmptyBlock(Rest);
++  }
++
++  static void report(const Instruction &I, const Use &U) {
++    std::string Message = "in '" + demangle(I.getFunction()->getName()) + "'";
++    if (const DebugLoc &Loc = I.getDebugLoc())
++      Message +=
++          (" (" + Loc->getFilename() + ":" + Twine(Loc.getLine()) + ")").str();
++    if (auto *Call = dyn_cast<CallInst>(&I)) {
++      auto *Asm = cast<InlineAsm>(Call->getCalledOperand());
++      unsigned Number = 0;
++      unsigned Arg = 0;
++      for (const InlineAsm::ConstraintInfo &C : Asm->ParseConstraints()) {
++        if (C.hasArg() && Arg++ == Call->getArgOperandNo(&U))
++          break;
++        ++Number;
++      }
++      Message += ": operand " + utostr(Number) + " of the assembly '" +
++                 Asm->getAsmString().split('\n').first.str() +
++                 "' must be constant, because it is part of an instruction";
++    } else {
++      Message += ": the address of ";
++      Message += U->getType()->getPointerAddressSpace() == MCS51::Bit
++                     ? "a bit"
++                     : "a special function register";
++      Message += " must be constant, because it is part of the instruction";
++    }
++    I.getContext().emitError(Message);
++  }
++};
++
++char MCS51ConstantOperands::ID = 0;
++} // namespace
++
++FunctionPass *llvm::createMCS51ConstantOperandsPass(bool IsLast) {
++  return new MCS51ConstantOperands(IsLast);
++}
+diff --git a/llvm/lib/Target/MCS51/MCS51TargetMachine.cpp b/llvm/lib/Target/MCS51/MCS51TargetMachine.cpp
+index d59d18574..8d47ee328 100644
+--- a/llvm/lib/Target/MCS51/MCS51TargetMachine.cpp
++++ b/llvm/lib/Target/MCS51/MCS51TargetMachine.cpp
+@@ -23,7 +23,6 @@
+ #include "llvm/IR/GlobalVariable.h"
+ #include "llvm/IR/IRBuilder.h"
+ #include "llvm/IR/InlineAsm.h"
+-#include "llvm/IR/InstIterator.h"
+ #include "llvm/IR/Instructions.h"
+ #include "llvm/IR/Module.h"
+ #include "llvm/MC/MCContext.h"
+@@ -39,7 +38,6 @@
+ #include "llvm/Transforms/Scalar.h"
+ #include "llvm/Transforms/InstCombine/InstCombine.h"
+ #include "llvm/Transforms/Utils.h"
+-#include "llvm/Transforms/Utils/BasicBlockUtils.h"
+ #include <optional>
+ #include <utility>
+ #include "llvm/ADT/Twine.h"
+@@ -862,88 +860,6 @@ public:
+ 
+ char MCS51SinkIdataConstantStore::ID = 0;
+ 
+-// Bit, DATA and SFR accesses are selected only when the address is an
+-// immediate (a global or a constant), because SETB/CLR/MOV C and the direct
+-// MOV forms encode the address in the instruction. The mid-level optimizer may
+-// merge two conditional accesses to different addresses into one access
+-// through a select of the two addresses (for example
+-// `if (c) P44 = 1; else P43 = 1;`), which no instruction can implement. Split
+-// such an access back into two accesses on separate paths, keeping
+-// volatility, ordering and metadata.
+-class MCS51SplitBitSelectAccess final : public FunctionPass {
+-public:
+-  static char ID;
+-  MCS51SplitBitSelectAccess() : FunctionPass(ID) {}
+-
+-  bool runOnFunction(Function &F) override {
+-    SmallVector<Instruction *, 4> Work;
+-    for (Instruction &I : instructions(F))
+-      if (getSelectAddress(&I))
+-        Work.push_back(&I);
+-    bool Changed = false;
+-    while (!Work.empty()) {
+-      Instruction *I = Work.pop_back_val();
+-      SelectInst *Sel = getSelectAddress(I);
+-      if (!Sel)
+-        continue;
+-      split(I, Sel, Work);
+-      Changed = true;
+-    }
+-    return Changed;
+-  }
+-
+-private:
+-  static SelectInst *getSelectAddress(Instruction *I) {
+-    Value *Ptr = nullptr;
+-    if (auto *LI = dyn_cast<LoadInst>(I))
+-      Ptr = LI->getPointerOperand();
+-    else if (auto *SI = dyn_cast<StoreInst>(I))
+-      Ptr = SI->getPointerOperand();
+-    else
+-      return nullptr;
+-    auto *Sel = dyn_cast<SelectInst>(Ptr);
+-    if (!Sel)
+-      return nullptr;
+-    switch (Sel->getType()->getPointerAddressSpace()) {
+-    case MCS51::Bit:
+-    case MCS51::Data:
+-    case MCS51::SFR:
+-      return Sel;
+-    default:
+-      return nullptr;
+-    }
+-  }
+-
+-  static void split(Instruction *I, SelectInst *Sel,
+-                    SmallVectorImpl<Instruction *> &Work) {
+-    Instruction *ThenTerm, *ElseTerm;
+-    SplitBlockAndInsertIfThenElse(Sel->getCondition(), I, &ThenTerm,
+-                                  &ElseTerm);
+-    unsigned PtrIdx = isa<LoadInst>(I) ? 0 : 1;
+-    Instruction *ThenI = I->clone();
+-    ThenI->setOperand(PtrIdx, Sel->getTrueValue());
+-    ThenI->insertBefore(ThenTerm->getIterator());
+-    Instruction *ElseI = I->clone();
+-    ElseI->setOperand(PtrIdx, Sel->getFalseValue());
+-    ElseI->insertBefore(ElseTerm->getIterator());
+-    if (isa<LoadInst>(I)) {
+-      PHINode *Phi = PHINode::Create(I->getType(), 2, "", I->getIterator());
+-      Phi->addIncoming(ThenI, ThenTerm->getParent());
+-      Phi->addIncoming(ElseI, ElseTerm->getParent());
+-      I->replaceAllUsesWith(Phi);
+-    }
+-    I->eraseFromParent();
+-    if (Sel->use_empty())
+-      Sel->eraseFromParent();
+-    // Either arm may itself be a select of bit addresses.
+-    for (Instruction *New : {ThenI, ElseI})
+-      if (getSelectAddress(New))
+-        Work.push_back(New);
+-  }
+-};
+-
+-char MCS51SplitBitSelectAccess::ID = 0;
+-
+ class MCS51AccCopyHoisting final : public MachineFunctionPass {
+   static bool isCopyToGPR8(const MachineInstr &MI, Register Source,
+                            const MachineRegisterInfo &MRI) {
+@@ -2986,6 +2902,7 @@ public:
+       addPass(createMCS51StackAddressLoweringPass());
+     }
+     addPass(new MCS51SinkIdataConstantStore());
++    addPass(createMCS51ConstantOperandsPass(/*IsLast=*/false));
+     TargetPassConfig::addIRPasses();
+     if (getOptLevel() == CodeGenOptLevel::None) {
+       addPass(new MCS51RemoveOptNone());
+@@ -3025,9 +2942,7 @@ public:
+       addPass(createInstructionCombiningPass());
+       addPass(createCFGSimplificationPass());
+     }
+-    // Keep this after the last CFG simplification: SimplifyCFG would merge
+-    // the split accesses back into a select of bit addresses.
+-    addPass(new MCS51SplitBitSelectAccess());
++    addPass(createMCS51ConstantOperandsPass(/*IsLast=*/true));
+     addPass(createMCS51AlignLocalsPass());
+     addPass(createMCS51AsmOperandsPass());
+     return false;
+diff --git a/llvm/lib/Target/MCS51/MCS51TargetMachine.h b/llvm/lib/Target/MCS51/MCS51TargetMachine.h
+index 53dbeffc4..c743d35bc 100644
+--- a/llvm/lib/Target/MCS51/MCS51TargetMachine.h
++++ b/llvm/lib/Target/MCS51/MCS51TargetMachine.h
+@@ -71,6 +71,7 @@ FunctionPass *createMCS51AlignLocalsPass();
+ FunctionPass *createMCS51AsmOperandsPass();
+ FunctionPass *createMCS51AddressFoldingPass();
+ FunctionPass *createMCS51DptrValuesPass();
++FunctionPass *createMCS51ConstantOperandsPass(bool IsLast);
+ FunctionPass *createMCS51GenericPointerLoweringPass();
+ FunctionPass *createMCS51StackAddressLoweringPass();
+ FunctionPass *createMCS51ClassicStackEscapeDiagnosticPass(bool HasAlias);
+diff --git a/llvm/test/CodeGen/8051/bit-variable-index.ll b/llvm/test/CodeGen/8051/bit-variable-index.ll
+index 16a2b32ff..6b7cb34ea 100644
+--- a/llvm/test/CodeGen/8051/bit-variable-index.ll
++++ b/llvm/test/CodeGen/8051/bit-variable-index.ll
+@@ -1,4 +1,4 @@
+-; RUN: not --crash llc -mtriple=mcs51 -O2 -o /dev/null %s 2>&1 | FileCheck %s
++; RUN: not llc -mtriple=mcs51 -O2 -o /dev/null %s 2>&1 | FileCheck %s
+ 
+ ; A bit has no register-indirect form: SETB/CLR/MOV C encode the bit address in
+ ; the instruction, so a bit index known only at run time cannot be selected.
+@@ -6,7 +6,7 @@
+ 
+ @bits = external addrspace(6) global [8 x i8]
+ 
+-; CHECK: LLVM ERROR: MCS-51 bit accesses need a constant or bit-addressed global address; a variable bit index is not supported
++; CHECK: error: in 'store_indexed': the address of a bit must be constant, because it is part of the instruction
+ define void @store_indexed(i8 %i) {
+   %p = getelementptr i8, ptr addrspace(6) @bits, i8 %i
+   store volatile i8 1, ptr addrspace(6) %p, align 1
+diff --git a/llvm/test/CodeGen/8051/constant-operands-errors.ll b/llvm/test/CodeGen/8051/constant-operands-errors.ll
+new file mode 100644
+index 000000000..ef11f5ab1
+--- /dev/null
++++ b/llvm/test/CodeGen/8051/constant-operands-errors.ll
+@@ -0,0 +1,72 @@
++; RUN: not llc -mtriple=mcs51 -O2 -o /dev/null %s 2>&1 | FileCheck %s
++; RUN: not llc -mtriple=mcs51 -O0 -o /dev/null %s 2>&1 | FileCheck %s
++
++; An address that only the running program knows, where an instruction has the
++; address in it. Each is reported, and nothing else happens.
++
++; CHECK-NOT: {{error|ERROR|crash}}
++
++@bits = external addrspace(6) global [8 x i8]
++
++; CHECK: error: in 'store_bit': the address of a bit must be constant, because it is part of the instruction
++define void @store_bit(i8 %i) {
++  %p = getelementptr i8, ptr addrspace(6) @bits, i8 %i
++  store volatile i8 1, ptr addrspace(6) %p, align 1
++  ret void
++}
++
++; CHECK-NEXT: error: in 'load_bit' (lib.rs:7): the address of a bit must be constant, because it is part of the instruction
++define i8 @load_bit(ptr addrspace(6) %p) !dbg !4 {
++  %v = load volatile i8, ptr addrspace(6) %p, align 1, !dbg !5
++  ret i8 %v
++}
++
++; CHECK-NEXT: error: in 'store_register': the address of a special function register must be constant, because it is part of the instruction
++define void @store_register(i8 %a, i8 %v) {
++  %p = inttoptr i8 %a to ptr addrspace(7)
++  store volatile i8 %v, ptr addrspace(7) %p
++  ret void
++}
++
++; One of two is known.
++; CHECK-NEXT: error: in 'load_register': the address of a special function register must be constant, because it is part of the instruction
++define i8 @load_register(i1 %c, ptr addrspace(7) %p) {
++  %q = select i1 %c, ptr addrspace(7) inttoptr (i8 u0x90 to ptr addrspace(7)), ptr addrspace(7) %p
++  %v = load volatile i8, ptr addrspace(7) %q
++  ret i8 %v
++}
++
++; The register after the last one.
++; CHECK-NEXT: error: in 'all_registers': the address of a special function register must be constant, because it is part of the instruction
++define void @all_registers() {
++entry:
++  br label %turn
++turn:
++  %a = phi i8 [ u0x80, %entry ], [ %next, %turn ]
++  %p = inttoptr i8 %a to ptr addrspace(7)
++  store volatile i8 0, ptr addrspace(7) %p
++  %next = add i8 %a, 1
++  %done = icmp eq i8 %next, 0
++  br i1 %done, label %end, label %turn
++end:
++  ret void
++}
++
++; CHECK-NEXT: error: in 'assembly': operand 1 of the assembly 'mov a, $1' must be constant, because it is part of an instruction
++define i8 @assembly(i8 %a) {
++  %v = call i8 asm sideeffect "mov a, $1", "={a},i"(i8 %a)
++  ret i8 %v
++}
++
++; CHECK-NOT: {{error|ERROR|crash}}
++
++!llvm.dbg.cu = !{!0}
++!llvm.module.flags = !{!2, !3}
++!0 = distinct !DICompileUnit(language: DW_LANG_Rust, file: !1, producer: "test", isOptimized: true, runtimeVersion: 0, emissionKind: FullDebug)
++!1 = !DIFile(filename: "lib.rs", directory: "/")
++!2 = !{i32 2, !"Dwarf Version", i32 4}
++!3 = !{i32 2, !"Debug Info Version", i32 3}
++!4 = distinct !DISubprogram(name: "load_bit", scope: !1, file: !1, line: 6, type: !6, spFlags: DISPFlagDefinition, unit: !0)
++!5 = !DILocation(line: 7, column: 3, scope: !4)
++!6 = !DISubroutineType(types: !7)
++!7 = !{null}
+diff --git a/llvm/test/CodeGen/8051/constant-operands.ll b/llvm/test/CodeGen/8051/constant-operands.ll
+new file mode 100644
+index 000000000..8140f5895
+--- /dev/null
++++ b/llvm/test/CodeGen/8051/constant-operands.ll
+@@ -0,0 +1,232 @@
++; RUN: llc -mtriple=mcs51 -O2 -verify-machineinstrs -o - %s | FileCheck %s
++; RUN: llc -mtriple=mcs51 -O0 -verify-machineinstrs -o - %s | FileCheck %s --check-prefix=O0
++
++; The address of a register or a bit is part of the instruction. The optimizer
++; joins accesses to several of them into one behind a select or a phi, and each
++; must get an instruction of its own again.
++
++; O0-LABEL: read:
++; O0-DAG: mov a, -118
++; O0-DAG: mov a, -117
++; O0-DAG: mov a, -116
++; CHECK-LABEL: read:
++; CHECK-DAG: mov a, -118
++; CHECK-DAG: mov a, -117
++; CHECK-DAG: mov a, -116
++; CHECK: .Lfunc_end
++define i8 @read(i8 %n) {
++  switch i8 %n, label %join [
++    i8 0, label %a
++    i8 1, label %b
++  ]
++a:
++  br label %join
++b:
++  br label %join
++join:
++  %p = phi ptr addrspace(7) [ inttoptr (i8 u0x8A to ptr addrspace(7)), %a ], [ inttoptr (i8 u0x8B to ptr addrspace(7)), %b ], [ inttoptr (i8 u0x8C to ptr addrspace(7)), %0 ]
++  %v = load volatile i8, ptr addrspace(7) %p
++  ret i8 %v
++}
++
++; Several accesses in a row go back to where they came from, in their order.
++; CHECK-LABEL: write_two:
++; CHECK: jz [[ELSE:.LBB[0-9_]+]]
++; CHECK: mov -118,
++; CHECK: mov -117,
++; CHECK: [[ELSE]]:
++; CHECK: mov -116,
++; CHECK: mov -115,
++; CHECK: .Lfunc_end
++define void @write_two(i8 %n, i8 %v, i8 %w) {
++  %c = icmp eq i8 %n, 0
++  br i1 %c, label %b, label %a
++a:
++  br label %join
++b:
++  br label %join
++join:
++  %p = phi ptr addrspace(7) [ inttoptr (i8 u0x8A to ptr addrspace(7)), %a ], [ inttoptr (i8 u0x8C to ptr addrspace(7)), %b ]
++  %q = phi ptr addrspace(7) [ inttoptr (i8 u0x8B to ptr addrspace(7)), %a ], [ inttoptr (i8 u0x8D to ptr addrspace(7)), %b ]
++  store volatile i8 %v, ptr addrspace(7) %p
++  store volatile i8 %w, ptr addrspace(7) %q
++  ret void
++}
++
++; Integers, as CodeGenPrepare makes them of a select of two pointers.
++; CHECK-LABEL: integers:
++; CHECK-DAG: mov a, -118
++; CHECK-DAG: mov a, -117
++; CHECK: .Lfunc_end
++define i8 @integers(i1 %c) {
++  %a = select i1 %c, i8 u0x8A, i8 u0x8B
++  %p = inttoptr i8 %a to ptr addrspace(7)
++  %v = load volatile i8, ptr addrspace(7) %p
++  ret i8 %v
++}
++
++; The addresses differ in the bit that the condition tests, which makes the
++; integer behind the select a sum.
++; CHECK-LABEL: same_bit:
++; CHECK-DAG: mov a, -53
++; CHECK-DAG: mov a, -51
++; CHECK: .Lfunc_end
++define i8 @same_bit(i8 %n) {
++  %bit = and i8 %n, 2
++  %c = icmp eq i8 %bit, 0
++  %p = select i1 %c, ptr addrspace(7) inttoptr (i8 u0xCB to ptr addrspace(7)), ptr addrspace(7) inttoptr (i8 u0xCD to ptr addrspace(7))
++  %v = load volatile i8, ptr addrspace(7) %p
++  ret i8 %v
++}
++
++; A constant distance from one of two bits.
++; CHECK-LABEL: offset:
++; CHECK-DAG: setb -109
++; CHECK-DAG: setb -93
++; CHECK: .Lfunc_end
++define void @offset(i1 %c) {
++  %a = select i1 %c, i8 u0x90, i8 u0xA0
++  %b = add i8 %a, 3
++  %p = inttoptr i8 %b to ptr addrspace(6)
++  store volatile i8 1, ptr addrspace(6) %p
++  ret void
++}
++
++; The choice is made before the loop.
++; CHECK-LABEL: loop:
++; CHECK-DAG: mov -111, c
++; CHECK-DAG: mov -110, c
++; CHECK-DAG: mov -109, c
++; CHECK: .Lfunc_end
++define void @loop(i8 %n, i8 %v) {
++  switch i8 %n, label %join [
++    i8 0, label %a
++    i8 1, label %b
++  ]
++a:
++  br label %join
++b:
++  br label %join
++join:
++  %p = phi ptr addrspace(6) [ inttoptr (i8 u0x91 to ptr addrspace(6)), %a ], [ inttoptr (i8 u0x92 to ptr addrspace(6)), %b ], [ inttoptr (i8 u0x93 to ptr addrspace(6)), %0 ]
++  br label %shift
++shift:
++  %i = phi i8 [ 0, %join ], [ %i.next, %shift ]
++  %rest = phi i8 [ %v, %join ], [ %rest.next, %shift ]
++  %bit = and i8 %rest, 1
++  store volatile i8 %bit, ptr addrspace(6) %p
++  %rest.next = lshr i8 %rest, 1
++  %i.next = add i8 %i, 1
++  %done = icmp eq i8 %i.next, 8
++  br i1 %done, label %end, label %shift
++end:
++  ret void
++}
++
++; The choice is made anew in each turn, or stays.
++; CHECK-LABEL: changes:
++; CHECK-DAG: mov a, -118
++; CHECK-DAG: mov a, -117
++; CHECK: .Lfunc_end
++define i8 @changes(i8 %n) {
++entry:
++  br label %turn
++turn:
++  %p = phi ptr addrspace(7) [ inttoptr (i8 u0x8A to ptr addrspace(7)), %entry ], [ %next, %turn ]
++  %sum = phi i8 [ 0, %entry ], [ %sum.next, %turn ]
++  %v = load volatile i8, ptr addrspace(7) %p
++  %sum.next = add i8 %sum, %v
++  %c = icmp eq i8 %v, %n
++  %next = select i1 %c, ptr addrspace(7) inttoptr (i8 u0x8B to ptr addrspace(7)), ptr addrspace(7) %p
++  %done = icmp eq i8 %sum.next, 0
++  br i1 %done, label %end, label %turn
++end:
++  ret i8 %sum.next
++}
++
++; The first turn of a loop of one block has an address of its own.
++; CHECK-LABEL: first_turn:
++; CHECK: mov a, -118
++; CHECK: mov a, -117
++; CHECK: .Lfunc_end
++define i8 @first_turn() {
++entry:
++  br label %turn
++turn:
++  %p = phi ptr addrspace(7) [ inttoptr (i8 u0x8A to ptr addrspace(7)), %entry ], [ inttoptr (i8 u0x8B to ptr addrspace(7)), %turn ]
++  %sum = phi i8 [ 0, %entry ], [ %sum.next, %turn ]
++  %v = load volatile i8, ptr addrspace(7) %p
++  %sum.next = add i8 %sum, %v
++  %done = icmp eq i8 %sum.next, 0
++  br i1 %done, label %end, label %turn
++end:
++  ret i8 %sum.next
++}
++
++; Assembly with an operand that is part of an instruction.
++; CHECK-LABEL: assembly:
++; CHECK-DAG: orl -118, a
++; CHECK-DAG: orl -117, a
++; CHECK: .Lfunc_end
++define void @assembly(i1 %c, i8 %v) {
++  %a = select i1 %c, i8 u0x8A, i8 u0x8B
++  call void asm sideeffect "orl $0, a", "i,a"(i8 %a, i8 %v)
++  ret void
++}
++
++; CHECK-LABEL: assembly_result:
++; CHECK-DAG: jbc -118, [[A:.Ltake[0-9]+]]
++; CHECK-DAG: [[A]]:
++; CHECK-DAG: jbc -117, [[B:.Ltake[0-9]+]]
++; CHECK-DAG: [[B]]:
++; CHECK: .Lfunc_end
++define i8 @assembly_result(i1 %c) {
++  %a = select i1 %c, i8 u0x8A, i8 u0x8B
++  %v = call i8 asm sideeffect "mov a, #1\0Ajbc $1, .Ltake${:uid}\0Aclr a\0A.Ltake${:uid}:", "={a},i"(i8 %a)
++  ret i8 %v
++}
++
++; Two operands of one instruction.
++; CHECK-LABEL: assembly_two:
++; CHECK-DAG: mov 48, #1
++; CHECK-DAG: mov 48, #2
++; CHECK-DAG: mov 49, #1
++; CHECK-DAG: mov 49, #2
++; CHECK: .Lfunc_end
++define void @assembly_two(i1 %c, i1 %d) {
++  %a = select i1 %c, i8 48, i8 49
++  %v = select i1 %d, i8 1, i8 2
++  call void asm sideeffect "mov $0, #$1", "i,i"(i8 %a, i8 %v)
++  ret void
++}
++
++; What is not part of an instruction may vary.
++; CHECK-LABEL: assembly_register:
++; CHECK: add a, r{{[0-7]}}
++; CHECK-NOT: add a,
++; CHECK: .Lfunc_end
++define i8 @assembly_register(i1 %c, i8 %v) {
++  %b = select i1 %c, i8 %v, i8 3
++  %r = call i8 asm "add a, $2", "={a},{a},r"(i8 %v, i8 %b)
++  ret i8 %r
++}
++
++; Lower internal RAM has instructions for an address at run time.
++@table = addrspace(1) global [4 x i8] zeroinitializer
++; CHECK-LABEL: element:
++; CHECK: mov a, @r{{[01]}}
++; CHECK: .Lfunc_end
++define i8 @element(i8 %i) {
++  %p = getelementptr i8, ptr addrspace(1) @table, i8 %i
++  %v = load i8, ptr addrspace(1) %p
++  ret i8 %v
++}
++
++; CHECK-LABEL: element_write:
++; CHECK: mov @r{{[01]}},
++; CHECK: mov @r{{[01]}},
++; CHECK: .Lfunc_end
++define void @element_write(ptr addrspace(1) %p, i16 %v) {
++  store volatile i16 %v, ptr addrspace(1) %p
++  ret void
++}

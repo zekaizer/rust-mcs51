@@ -1,4 +1,148 @@
-# Rust/C -> LLVM IR -> 8051 (t51)
+# Rust toolchain for the 8051
+
+Compiles Rust into firmware images for chips with an 8051 (MCS-51) core.
+
+## Goals
+
+- **A real target in `rustc`.** `mcs51` is a target of its own with an LLVM backend behind it, as AVR and MSP430 have.
+  `core` and `cargo build` work the usual way.
+- **Next to the stock toolchain.** It installs as one more rustup toolchain. A project picks it in
+  `rust-toolchain.toml`; the stock `rustc` stays the default.
+- **Many 8051 configurations, chosen by settings.** Size of the internal RAM, place of the stack and of the registers
+  the compiler keeps in RAM, XDATA or none, start and banks of the code, interrupt vectors. The compiler holds no value
+  that fits only one chip. An image that exceeds its memory does not link.
+- **Small code and little internal RAM come first**, before speed.
+- **Works with C from SDCC.** Rust can replace a C firmware one part at a time.
+- **Real firmware is the measure, not the purpose.** The RTL8188E and the MS2131 are reference cases for size, memory
+  and settings. The aim for size is at most 1.15 times SDCC. See `docs/requirements.md`.
+
+## Non-goals
+
+- **Going upstream.** The changes to LLVM stay here, as small patches on a pinned version. `rustc` is not changed.
+- **Speed for its own sake.** Timing counts only where it is fixed: interrupt handlers and delay loops.
+- **Firmware.** Code for a chip lives in the project that uses it. This repository has only the toolchain and its tests.
+- **`std`, threads and unwinding.** Programs use `core`, and a panic aborts.
+- **A C compiler.** C parts come from SDCC and are linked in.
+- **Other instruction sets** of the family, such as the 80251 and the 80C51XA.
+
+## Status
+
+The `mcs51` target builds images for chips with XDATA and for chips that have only internal RAM.
+`docs/adr/0002`, `0003` and `0004` decide the structure; `docs/interrupts.md` describes interrupts, and `docs/sdcc.md`
+how to link with C and assembly from SDCC. The older `t51`, a translator that borrows the msp430 target of the stock
+`rustc`, stays until its tests pass on the new target; the last part of this file describes it.
+
+## Build the toolchain
+
+On x86-64 Linux with CMake, Ninja, Clang and curl:
+
+```sh
+llvm/build.sh                                 # our LLVM, once
+rt/mcs51/build.sh                             # the runtime libraries, after each build of LLVM
+rust/build.sh                                 # makes the folder toolchain/; downloads rustc 1.100.1 (260 MB) once
+rustup toolchain link mcs51 "$PWD/toolchain"
+rust/test.py                                  # builds and tests two toolchains of its own; needs ucsim's s51
+```
+
+After a change of the toolchain, run `cargo clean` in the projects that use it: cargo does not see that it is another one.
+
+## Use it
+
+`examples/hello` is a complete project. Two files select the toolchain:
+
+```toml
+# rust-toolchain.toml
+[toolchain]
+channel = "mcs51"
+```
+
+```toml
+# .cargo/config.toml
+[build]
+target = "mcs51-unknown-none"
+```
+
+`cargo build --release` then writes to `target/mcs51-unknown-none/release`, `cargo build` to `debug` beside it:
+
+| File | |
+|---|---|
+| `hello.hex` | Intel HEX |
+| `hello.bin` | the same from the first byte of CODE on, gaps filled with 0xff |
+| `hello.elf`, `hello.map` | for tools and for reading addresses |
+| `hello.size` | how much of each memory is in use, the room for the stack, the calls that need most of it, and the functions with locals there |
+
+The crate `mcs51/` has registers, interrupts and the start of the program.
+
+### Run and test on the computer
+
+The toolchain has an emulator, `mcs51-emu`. With two more lines in `.cargo/config.toml`, `cargo run` starts the program in
+it and shows what it sends over the serial port:
+
+```toml
+[target.mcs51-unknown-none]
+runner = "mcs51-emu"
+```
+
+The emulator is also a library, for tests that `cargo test` runs on the computer: a test loads the image into a machine,
+connects models of the hardware around it, and looks at what the program does. `examples/hello/tests` shows how, and
+`mcs51-emu/README.md` says how to write a model and what a test in an emulator cannot tell about the chip.
+
+### The profile of the chip
+
+The linker takes the memories of the chip from a file `mcs51.toml`. Without one it assumes a plain 8052 with 64 KiB of
+CODE and 64 KiB of XDATA. `mcs51-ld/default.toml` describes every key; a profile has only those that differ:
+
+```toml
+[code]
+ranges = [[0x0000, 0x7fff]]
+
+[xdata]
+ranges = [[0x0000, 0x1fcf], [0x2000, 0x7fff]]   # a hole for the registers of the chip
+
+[budget]
+code = 0x6000
+```
+
+A chip with 128 bytes of RAM and nothing else needs three lines. References then mean internal RAM, and locals are on the
+stack:
+
+```toml
+ram = "idata"
+[iram]
+size = 128
+```
+
+The compiler uses 24 bytes of internal RAM like registers. `registers = { first = 0x08, count = 8 }` in `[iram]` puts them
+at another place and gives 16 of them back to the program. The code gets larger, in `corpus/cases/ctest` by 2.3 % with 8
+and by 0.1 % with 16.
+
+Machine code from our LLVM that goes into the link, such as an object from `llc`, must have been compiled for the same
+`ram` and `registers`. Otherwise the build fails and names the object.
+
+The build fails when a stack is too small for the calls and the interrupt handlers on it, and names the chain of calls.
+The program has one stack and each task has another (`docs/contexts.md`). The linker makes the stacks of the tasks as
+large as they must be and puts them behind the variables; the program gets the rest. `hello.size` shows them all.
+
+The linker follows the machine code of the whole image for that, so it covers assembly and the startup code too. It
+cannot tell the depth of a recursion, of code outside of the image such as a ROM, or of code that moves the stack
+pointer to a place it has computed. Such a program needs `[stack] size` in the profile, and such a task `[tasks.NAME]
+size`. A call through a pointer counts as a call of every function with the same signature whose address the program
+takes, but not of the function that a task begins with. Two things go unnoticed: a function pointer that the program
+makes from a number at run time, and what an interrupt entry outside of the image saves before it calls a function in it.
+
+The file is beside the `Cargo.toml` of the crate of the chip, or of the firmware if there is no such crate, and a
+`build.rs` there says so, as other embedded crates do for `memory.x`:
+
+```rust
+fn main() {
+    println!("cargo::rustc-link-search={}", env!("CARGO_MANIFEST_DIR"));
+    println!("cargo::rerun-if-changed=mcs51.toml");
+}
+```
+
+A program that does not fit, an unknown key or a second profile is an error.
+
+## t51
 
 `t51` translates LLVM IR (from stock rustc or clang, msp430 target: 16-bit
 pointers) into sdas8051 assembly. No LLVM fork; links against LLVM 22 or 23.

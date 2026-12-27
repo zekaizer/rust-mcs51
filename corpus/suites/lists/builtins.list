@@ -1,0 +1,56 @@
+# compiler-rt/test/builtins/Unit, in the LLVM that this toolchain is built from: the tests of the operations for which our
+# compiler calls its runtime library, see support/builtins.c.
+# origin: llvm/pin.sh
+# version: 23.1.6-mcs51-20261120
+# licence: Apache-2.0 WITH LLVM-exception
+# source: llvm
+pass,pass     addsf3_test.c
+pass,pass     addsf3new_test.c
+pass,pass     ashldi3_test.c
+pass,reject   ashlti3_test.c #  # a frame too large for the stack
+pass,pass     ashrdi3_test.c
+pass,reject   ashrti3_test.c #  # a frame too large for the stack
+pass,pass     comparesf2_test.c
+pass,pass     comparesf2new_test.c
+pass,pass     divdi3_test.c
+pass,pass     divmodsi4_test.c
+reject,reject divmodti4_test.c # needs more stack than there is # needs more stack than there is
+pass,pass     divsf3_test.c
+pass,pass     divsi3_test.c
+reject,reject divti3_test.c # needs more stack than there is # needs more stack than there is
+pass,pass     fixsfdi_test.c
+pass,pass     fixsfdinew_test.c
+pass,pass     fixsfsinew_test.c
+pass,pass     fixunssfdi_test.c
+pass,pass     fixunssfdinew_test.c
+pass,pass     fixunssfsi_test.c
+pass,pass     fixunssfsinew_test.c
+pass,pass     floatdisf_test.c
+pass,pass     floatdisfnew_test.c
+pass,pass     floatsisfnew_test.c
+pass,pass     floatundisf_test.c
+pass,pass     floatundisfnew_test.c
+pass,pass     floatunsisfnew_test.c
+pass,pass     lshrdi3_test.c
+pass,reject   lshrti3_test.c #  # a frame too large for the stack
+pass,pass     moddi3_test.c
+pass,pass     modsi3_test.c
+reject,reject modti3_test.c # needs more stack than there is # needs more stack than there is
+pass,pass     muldi3_test.c
+pass,pass     mulodi4_test.c
+pass,pass     mulosi4_test.c
+reject,reject muloti4_test.c # needs more stack than there is # a frame too large for the stack
+pass,pass     mulsf3_test.c
+pass,pass     mulsi3_test.c
+reject,reject multi3_test.c # needs more stack than there is # needs more stack than there is
+pass,pass     powisf2_test.c
+pass,pass     subsf3_test.c
+pass,pass     udivdi3_test.c
+n/a           udivmoddi4_test.c # does not link with support/libc.c: llvm-link: [20592 x [4 x llvm-link: error: linked module is broken!
+pass,pass     udivmodsi4_test.c
+n/a           udivmodti4_test.c # clang: clang frontend command failed due to signal (use -v to see invocation)
+pass,pass     udivsi3_test.c
+reject,reject udivti3_test.c # needs more stack than there is # needs more stack than there is
+pass,pass     umoddi3_test.c
+pass,pass     umodsi3_test.c
+reject,reject umodti3_test.c # needs more stack than there is # needs more stack than there is

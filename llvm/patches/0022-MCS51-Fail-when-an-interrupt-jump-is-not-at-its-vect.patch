@@ -1,0 +1,82 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Luke Lee <zekaizer@gmail.com>
+Date: Sat, 26 Dec 2026 15:30:28 +0900
+Subject: [PATCH] MCS51: Fail when an interrupt jump is not at its vector
+
+A linker script without the slot .mcs51.vector.N put the jump behind the
+other code, and a second handler for one interrupt landed behind the first.
+In both cases the program linked and the interrupt went wrong.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ lld/ELF/Arch/MCS51.cpp                | 10 +++++++
+ lld/test/ELF/mcs51-interrupt-vector.s | 39 +++++++++++++++++++++++++++
+ 2 files changed, 49 insertions(+)
+ create mode 100644 lld/test/ELF/mcs51-interrupt-vector.s
+
+diff --git a/lld/ELF/Arch/MCS51.cpp b/lld/ELF/Arch/MCS51.cpp
+index 571d48220..fc05fa029 100644
+--- a/lld/ELF/Arch/MCS51.cpp
++++ b/lld/ELF/Arch/MCS51.cpp
+@@ -598,6 +598,16 @@ void MCS51::relocate(uint8_t *loc, const Relocation &rel, uint64_t val) const {
+ }
+ 
+ void MCS51::relocateAlloc(InputSection &sec, uint8_t *buf) const {
++  // The processor calls a fixed address for each interrupt. The linker script
++  // knows it; a jump without a slot there, or behind another one, runs never.
++  if (StringRef(sec.name).starts_with(".mcs51.vector.")) {
++    if (is_contained(ctx.script->orphanSections, &sec))
++      Err(ctx) << &sec << ": the linker script has no place for this vector";
++    for (InputSectionBase *other : ctx.inputSections)
++      if (other != &sec && other->isLive() && other->name == sec.name)
++        Err(ctx) << &sec << ": there is another handler for this interrupt in "
++                 << other->file;
++  }
+   if (isMCS51XDataInitSection(sec.name)) {
+     StringRef outName = sec.getOutputSection()->name;
+     auto hasDefinition = [&](StringRef name) {
+diff --git a/lld/test/ELF/mcs51-interrupt-vector.s b/lld/test/ELF/mcs51-interrupt-vector.s
+new file mode 100644
+index 000000000..c065032eb
+--- /dev/null
++++ b/lld/test/ELF/mcs51-interrupt-vector.s
+@@ -0,0 +1,39 @@
++# RUN: rm -rf %t && split-file %s %t && cd %t
++# RUN: llvm-mc -filetype=obj -triple=mcs51 a.s -o a.o
++# RUN: llvm-mc -filetype=obj -triple=mcs51 b.s -o b.o
++# RUN: ld.lld -T slots.ld --gc-sections a.o -o a.elf
++# RUN: llvm-objdump -s -j .vector1 a.elf | FileCheck %s
++# RUN: not ld.lld -T slots.ld a.o b.o -o /dev/null 2>&1 | FileCheck %s --check-prefix=TWO
++# RUN: not ld.lld -T none.ld --gc-sections a.o -o /dev/null 2>&1 | FileCheck %s --check-prefix=NONE
++# RUN: not ld.lld a.o -o /dev/null 2>&1 | FileCheck %s --check-prefix=NONE
++
++## The jump of a handler needs the slot of its interrupt for itself. Where the
++## slots are is up to the script: a boot ROM can pass interrupts on to a table
++## at another address.
++
++# CHECK: 200b 022100
++# TWO: error: a.o:(.mcs51.vector.1): there is another handler for this interrupt in b.o
++# NONE: error: a.o:(.mcs51.vector.1): the linker script has no place for this vector
++
++#--- a.s
++.text
++.globl _start
++_start:
++  ret
++.section .mcs51.vector.1,"axR",@progbits
++  ljmp _start
++
++#--- b.s
++.section .mcs51.vector.1,"axR",@progbits
++  ljmp _start
++
++#--- slots.ld
++SECTIONS {
++  .vector1 0x200b : { *(.mcs51.vector.1) }
++  .text 0x2100 : { *(.text) }
++}
++
++#--- none.ld
++SECTIONS {
++  .text 0x0100 : { *(.text) }
++}

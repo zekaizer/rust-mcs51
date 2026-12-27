@@ -1,0 +1,65 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Luke Lee <zekaizer@gmail.com>
+Date: Sat, 26 Dec 2026 15:41:37 +0900
+Subject: [PATCH] MCS51: Do not reuse a result in A across another use of A
+
+MachineCSE dropped the second of two equal copies to A when no instruction
+between them defined A. It did not see that a virtual register of the class
+{A} was defined there. The register allocator then gave that one A as well,
+and a comparison read the constant instead of the value that was stored
+before it.
+
+The generic pass has no way to tell it about such classes. The look-ahead of
+0 stops it from removing instructions with live physical registers, which
+here are always A, C, R0 or DPTR.
+
+corpus/cases/ctest: 26103 bytes of code before and after.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ llvm/lib/Target/MCS51/MCS51InstrInfo.h        |  3 +++
+ llvm/test/CodeGen/8051/idata-store-compare.ll | 21 +++++++++++++++++++
+ 2 files changed, 24 insertions(+)
+ create mode 100644 llvm/test/CodeGen/8051/idata-store-compare.ll
+
+diff --git a/llvm/lib/Target/MCS51/MCS51InstrInfo.h b/llvm/lib/Target/MCS51/MCS51InstrInfo.h
+index 373a38ce1..01b0267c2 100644
+--- a/llvm/lib/Target/MCS51/MCS51InstrInfo.h
++++ b/llvm/lib/Target/MCS51/MCS51InstrInfo.h
+@@ -30,6 +30,9 @@ public:
+                             Register VReg, unsigned SubReg,
+                             MachineInstr::MIFlag Flags) const override;
+   bool expandPostRAPseudo(MachineInstr &MI) const override;
++  // Common subexpressions must not extend the life of A or R0. A virtual
++  // register that can only be one of these is not seen as a conflict.
++  unsigned getMachineCSELookAheadLimit() const override { return 0; }
+   int getSPAdjust(const MachineInstr &MI) const override;
+   bool analyzeBranch(MachineBasicBlock &MBB, MachineBasicBlock *&TBB,
+                      MachineBasicBlock *&FBB,
+diff --git a/llvm/test/CodeGen/8051/idata-store-compare.ll b/llvm/test/CodeGen/8051/idata-store-compare.ll
+new file mode 100644
+index 000000000..11765f8a5
+--- /dev/null
++++ b/llvm/test/CodeGen/8051/idata-store-compare.ll
+@@ -0,0 +1,21 @@
++; RUN: llc -mtriple=mcs51 < %s | FileCheck %s
++
++; The value that was stored is compared, not the constant that A gets between
++; the two.
++
++define i8 @f(ptr addrspace(2) %p, i8 %v) {
++; CHECK-LABEL: f:
++; CHECK: mov @r0, a
++; CHECK: mov a, r6
++; CHECK-NEXT: xrl a, #128
++  store i8 %v, ptr addrspace(2) %p
++  %positive = icmp sgt i8 %v, -1
++  br i1 %positive, label %a, label %b
++a:
++  %x = call i8 @g(i8 1)
++  ret i8 %x
++b:
++  %y = call i8 @g(i8 2)
++  ret i8 %y
++}
++declare i8 @g(i8)
