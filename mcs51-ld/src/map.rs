@@ -69,6 +69,11 @@ impl Names {
         Names(names)
     }
 
+    /// Names a function that the map does not have. If it has one there, messages use that.
+    pub fn add(&mut self, address: u16, name: String) {
+        self.0.entry(address.into()).or_default().insert(0, name);
+    }
+
     /// The places that have this name.
     pub fn find(&self, name: &str) -> impl Iterator<Item = u16> {
         self.0.iter().filter(move |(_, names)| names.iter().any(|other| other == name)).map(|(at, _)| *at as u16)
@@ -129,6 +134,13 @@ mod tests {
         for name in ["demo::parse::<u8, 3>", "alias"] {
             assert_eq!(names.find(name).collect::<Vec<_>>(), [0x06]);
         }
+    }
+
+    #[test]
+    fn a_name_that_the_map_does_not_have() {
+        let mut names = Names::parse("      18       18        3     1 CODE                         delay");
+        [0x18, 0x4400].into_iter().for_each(|address| names.add(address, "a ROM".into()));
+        assert_eq!([0x18, 0x43ff, 0x4400].map(|address| names.at(address)), ["delay", "delay", "a ROM"]);
     }
 
     #[test]

@@ -27,7 +27,7 @@ use std::{env, fs};
 
 use elf::Elf;
 use map::Names;
-use profile::{Profile, Ram};
+use profile::{Address, Profile, Ram};
 use report::{Overlay, Usage};
 use script::Step;
 use sdcc::{FIXED_CODE, Layout, Objects, Places, Wish};
@@ -162,7 +162,7 @@ fn run_linker(
             linked = Some(elf);
             continue;
         }
-        let mut need = Need::of(&elf, &names(output)?, profile, &objects.layout(&elf, &places)?)?;
+        let mut need = Need::of(&elf, &names(output, profile)?, profile, &objects.layout(&elf, &places)?)?;
         need.warnings.extend(warnings);
 
         let all = startup.len();
@@ -225,7 +225,7 @@ fn grow_stacks(tasks: &mut BTreeMap<String, u32>, need: &Need, elf: &Elf, profil
 fn print_stack(file: &Path, directories: &[String]) -> Result<(), String> {
     let (profile, _) = find_profile(values(directories, "-L"))?;
     let elf = Elf::parse(&read(file)?).ok_or("this is not a 32-bit ELF file")?;
-    let need = Need::of(&elf, &names(file)?, &profile, &Layout::default())?;
+    let need = Need::of(&elf, &names(file, &profile)?, &profile, &Layout::default())?;
     let mut unknown = Vec::new();
     for (context, bytes) in need.stacks() {
         match bytes {
@@ -243,9 +243,13 @@ fn print_stack(file: &Path, directories: &[String]) -> Result<(), String> {
     if unknown.is_empty() { Ok(()) } else { Err(unknown.join("\nerror: ")) }
 }
 
-/// The names of the functions in the program `file`.
-fn names(file: &Path) -> Result<Names, String> {
-    Ok(Names::parse(&String::from_utf8_lossy(&read(&file.with_extension("map"))?)))
+/// The names of the functions in the program `file`, and of those that the profile lists outside of it.
+fn names(file: &Path, profile: &Profile) -> Result<Names, String> {
+    let mut names = Names::parse(&String::from_utf8_lossy(&read(&file.with_extension("map"))?));
+    for Address(at) in profile.stack.outside.keys() {
+        names.add(*at, format!("{at:#06x} outside of the image"));
+    }
+    Ok(names)
 }
 
 /// `ld.lld` names only the section and the region. This names the variables behind them.

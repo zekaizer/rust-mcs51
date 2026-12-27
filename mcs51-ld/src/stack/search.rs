@@ -450,6 +450,14 @@ impl Walk {
                     break;
                 }
 
+                if let Some(bytes) = search.records.outside.get(&at) {
+                    self.reach(state.sp + i16::from(*bytes), at, &calls, None);
+                    let (high, low) = (state.pop(), state.pop());
+                    state.leave_image();
+                    self.back(search, at, state, &calls, high, low)?;
+                    break;
+                }
+
                 let base = calls.last().map_or(0, |call| call.sp + RETURN_ADDRESS);
                 let caller = Caller { base, is_program: self.kind == Kind::Program && calls.is_empty() };
                 let next = match state.step(&search.machine, &caller).map_err(unknown)? {
@@ -1134,6 +1142,22 @@ mod tests {
         assert_eq!(search(jumps).unwrap_err().why, Why::Growth);
         let chain = search(&jumps.replace("c0 e0 80 fc ", "00 00 00 22 ")).unwrap();
         assert_eq!(links(&chain), [(0x00, 2), (0x0a, 4)]);
+    }
+
+    #[test]
+    fn a_function_outside_of_the_image_takes_what_the_profile_says() {
+        let outside = Records { outside: HashMap::from([(0x4400, 7)]), ..Records::default() };
+        let search = |text: &str| search_with(&outside, 0xffff, text, |s| s.function(0));
+        // 00: push acc; lcall 4400; pop acc; ret
+        assert_eq!(links(&search("c0 e0 12 44 00 d0 e0 22").unwrap()), [(0x02, 3), (0x4400, 9)]);
+        // 00: lcall 04; ret; 04: push acc; pop acc; ljmp 4400
+        assert_eq!(links(&search("12 00 04 22 c0 e0 d0 e0 02 44 00").unwrap()), [(0x00, 2), (0x4400, 9)]);
+        // The count is in a virtual register, which only our compiler uses: 00: mov 30, #3; 03: push acc; lcall 4400;
+        // djnz 30, 03; pop acc; pop acc; pop acc; ret
+        let counted = "75 30 03 c0 e0 12 44 00 d5 30 f8 d0 e0 d0 e0 d0 e0 22";
+        assert_eq!(links(&search(counted).unwrap()), [(0x05, 5), (0x4400, 9)]);
+        // The same with the count in r2, which the function can change.
+        assert_eq!(search("7a 03 c0 e0 12 44 00 da f9 d0 e0 d0 e0 d0 e0 22").unwrap_err().why, Why::Growth);
     }
 
     #[test]

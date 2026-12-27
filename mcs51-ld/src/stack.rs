@@ -16,7 +16,7 @@ use std::fmt::{self, Write};
 
 use crate::elf::Elf;
 use crate::map::Names;
-use crate::profile::Profile;
+use crate::profile::{Address, Profile};
 use crate::script;
 use crate::sdcc::Layout;
 use conflicts::Contexts;
@@ -128,7 +128,16 @@ impl Need {
         let mut labels = machine.labels(&elf.address_taken);
         // Assembly can have a table of functions.
         labels.retain(|label| !names.has(*label));
-        let records = calls::read(elf, &labels)?;
+        let mut records = calls::read(elf, &labels)?;
+        for (Address(at), bytes) in &profile.stack.outside {
+            if machine.byte(*at).is_ok() {
+                return Err(format!(
+                    "[stack.outside] {at:#06x} is within the program, in {}: the linker computes what that needs",
+                    names.at(*at)
+                ));
+            }
+            records.outside.insert(*at, *bytes);
+        }
         let search = |detours| {
             let mut search = Search::new(machine, elf.entry, &records);
             search.detours = detours;
@@ -176,7 +185,7 @@ impl Need {
                 chains.push((name, chain));
             }
             // One handler interrupts another of a lower priority, and any that has let others in.
-            let runs_alone = chains.len() == in_image && profile.starts_at_reset();
+            let runs_alone = chains.len() == in_image && profile.starts_at_reset() && profile.stack.outside.is_empty();
             let is_followed = !search.has_lost_switch && contexts.values().all(Result::is_ok);
             let (mut at_once, mut reason) = priorities(profile, search.sets_priority, names, runs_alone, is_followed);
             at_once += lets_in.len();
@@ -352,7 +361,10 @@ fn explain(unknown: &Unknown, names: &Names) -> String {
                 path.join(" -> ")
             );
         }
-        Why::NoProgram => format!("the program goes to {at:#06x}, where the image has nothing"),
+        Why::NoProgram => format!(
+            "the program goes to {at:#06x}, where the image has nothing. If there is a function, in a ROM for example, \
+             [stack.outside] in mcs51.toml can say what it needs"
+        ),
         Why::NoInstruction => format!("the byte at {at:#06x} in {name} is no instruction"),
         Why::StackPointer => {
             format!("{name} sets the stack pointer at {at:#06x} to a value that the code does not show")
@@ -407,6 +419,16 @@ mod tests {
     }
 
     fn need_with(swap: &[u8], profile: &str, f: &[u8], handlers: &[(u8, u32)], records: &[(u8, &str)]) -> Need {
+        need_or_error(swap, profile, f, handlers, records).unwrap()
+    }
+
+    fn need_or_error(
+        swap: &[u8],
+        profile: &str,
+        f: &[u8],
+        handlers: &[(u8, u32)],
+        records: &[(u8, &str)],
+    ) -> Result<Need, String> {
         let chunk = |address, bytes: &[u8]| Chunk { address, bytes: bytes.to_vec() };
         let code = vec![
             chunk(0x00, &[0x75, 0x81, 0x47]),             // mov sp, #47
@@ -424,7 +446,7 @@ mod tests {
         let calls =
             records.iter().flat_map(|(address, text)| [&[*address, 0], text.as_bytes(), &[0]].concat()).collect();
         let elf = Elf { code, sections, calls, ..Elf::default() };
-        Need::of(&elf, &Names::parse(MAP), &Profile::parse(profile).unwrap(), &Layout::default()).unwrap()
+        Need::of(&elf, &Names::parse(MAP), &Profile::parse(profile).unwrap(), &Layout::default())
     }
 
     /// The bytes for each context, by its name.
@@ -696,12 +718,32 @@ mod tests {
     }
 
     #[test]
+    fn functions_outside_of_the_image() {
+        const CALLS: [u8; 4] = [0x12, 0x44, 0x00, 0x22]; // lcall 4400; ret
+        let outside = "[stack.outside]\n0x4400 = 7";
+        assert_eq!(program(&need_on(outside, &CALLS, &[], &[])), Ok(2 + 2 + 7));
+        // Such a function can set priorities.
+        let two = [(1, 0x20), (2, 0x30)];
+        assert_eq!(program(&need_on(outside, &CALLS, &two, &[])), Ok(2 + 2 + 7 + 3 + 2));
+        let one = format!("[interrupts]\npriorities = 1\n{outside}");
+        assert_eq!(program(&need_on(&one, &CALLS, &two, &[])), Ok(2 + 2 + 7 + 3));
+        // Another one is an error as before.
+        assert!(program(&need_on("[stack.outside]\n0x4401 = 7", &CALLS, &[], &[])).is_err());
+
+        for at in ["0x0010", "0x0013"] {
+            let error = need_or_error(&[], &format!("[stack.outside]\n{at} = 7"), &CALLS, &[], &[]).err().unwrap();
+            assert!(error.contains(&format!("{at} is within the program, in app::f")), "{error}");
+        }
+    }
+
+    #[test]
     fn a_program_without_a_known_depth_says_why() {
         for (f, reason) in [
             (&[0x12, 0x00, 0x10, 0x22][..], "a function calls itself: app::f -> app::f"),
             (
                 &[0x02, 0x44, 0x00],
-                "the program goes to 0x4400, where the image has nothing (calls: .mcs51.start.stack -> app::f)",
+                "the program goes to 0x4400, where the image has nothing. If there is a function, in a ROM for example, \
+                 [stack.outside] in mcs51.toml can say what it needs (calls: .mcs51.start.stack -> app::f)",
             ),
             (
                 &[0x73],

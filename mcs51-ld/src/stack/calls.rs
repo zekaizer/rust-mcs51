@@ -27,6 +27,9 @@ pub struct Records {
     pub locals: BTreeSet<(u16, u16, String)>,
     /// The functions that a call without a record can reach. The code of SDCC has only such calls.
     pub unlisted: BTreeSet<u16>,
+    /// The functions outside of the image that the profile lists, with the bytes that each needs besides its return
+    /// address.
+    pub outside: HashMap<u16, u8>,
 }
 
 /// Code without records can call the functions with this signature. All others need our calling convention.

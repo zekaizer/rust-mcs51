@@ -10,6 +10,8 @@
 - Loops with a fixed number of rounds are written out only where that makes the code no larger.
 - A function whose last act is a call, or that never returns, jumps there and takes no return address on the stack. The
   deepest interrupt handler of a firmware in Rust needs 51 bytes instead of 57.
+- `[stack.outside]` in a profile says how much stack each function in a ROM takes, by address. The linker then computes
+  the stack of a program that calls them, which needed `[stack] size` before and had no check.
 
 ## 0.1.1 - 2026-12-27
 

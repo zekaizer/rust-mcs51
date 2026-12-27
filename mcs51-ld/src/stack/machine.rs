@@ -482,6 +482,15 @@ impl State {
         self.carry = None;
     }
 
+    /// Goes on after a function that is not in the image. It knows nothing of the places that the compiler uses like
+    /// registers, so it does not change them.
+    pub fn leave_image(&mut self) {
+        let before = self.direct;
+        self.resume(None);
+        let registers = self.registers.start as usize..self.registers.end as usize;
+        self.direct[registers.clone()].copy_from_slice(&before[registers]);
+    }
+
     /// A pointer writes to some place in the stack.
     fn scatter_stack(&mut self) {
         self.stack.values_mut().for_each(|byte| *byte = byte.stacked());

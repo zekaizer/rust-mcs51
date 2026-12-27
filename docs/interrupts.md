@@ -53,10 +53,10 @@ and after a reset all have the same. So the deepest handler alone counts, unless
 to a register for priorities (`[interrupts] priority_registers`). Then the deepest handlers count, one for each priority
 that the chip has (`[interrupts] priorities`).
 
-They also do when the linker cannot be sure: the profile does not name the registers, code outside of the image starts it
-or calls a function in `.mcs51.interrupt.NAME`, or a part of the program has no known depth. A handler that executes
-`reti` in a function it calls and then goes on counts in addition to these, once. The report `name.size` says how many
-count and why.
+They also do when the linker cannot be sure: the profile does not name the registers or lists functions outside of the
+image, code outside of the image starts it or calls a function in `.mcs51.interrupt.NAME`, or a part of the program has
+no known depth. A handler that executes `reti` in a function it calls and then goes on counts in addition to these,
+once. The report `name.size` says how many count and why.
 
 ## What the program must do
 

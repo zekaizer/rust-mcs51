@@ -900,6 +900,32 @@ class Linking(unittest.TestCase):
                       (folder / 'app.size').read_text())
         self.assertEqual(results(folder / 'app.hex'), b'\3\2\1\1\2\3')
 
+    def test_the_stack_of_a_function_outside_of_the_image(self):
+        # push acc; push acc; push acc; mov dptr, #0x9000; mov a, sp; movx @dptr, a; pop acc; pop acc; pop acc; ret
+        rom = bytes.fromhex('c0e0 c0e0 c0e0 909000 e581 f0 d0e0 d0e0 d0e0 22')
+        items = '''
+            fn rom() { unsafe { core::mem::transmute::<usize, extern "C" fn()>(0x8000)() } }
+            #[inline(never)] fn outer() { rom(); out(1); }
+            #[inline(never)] fn last() { out(2); rom(); }'''
+        body = 'last(); outer(); out(3);'
+        memories = '[code]\nranges = [[0, 0x7fff]]\n[xdata]\nranges = [[0, 0x7fff]]\n'
+        message = self.project(memories, body, items).rejected()
+        self.assertIn('the program goes to 0x8000, where the image has nothing', message)
+        self.assertIn('[stack.outside] in mcs51.toml', message)
+        message = self.project(memories + '[stack.outside]\n0x8000 = 3\n0x0003 = 3', body, items).rejected()
+        self.assertIn('[stack.outside] 0x0003 is within the program, in .mcs51.start', message)
+
+        folder = self.project(memories + '[stack.outside]\n0x8000 = 3', body, items).build()
+        needs, chains = self.report(folder)
+        self.assertEqual(chains['program']['0x8000 outside of the image'], 2 + 3)
+        image = folder / 'app.hex'
+        record = bytes([len(rom), 0x80, 0x00, 0x00]) + rom
+        checksum = bytes([-sum(record) & 0xff])
+        image.write_text(f':{(record + checksum).hex()}\n' + image.read_text())
+        self.assertEqual(results(image), b'\2\1\3')
+        first = int(re.search(r'(?m)^stack: \d+ bytes, (0x..) to', (folder / 'app.size').read_text())[1], 16)
+        self.assertEqual(simulate(image, 0x9000, 1)[0] - first + 1, needs)
+
     def test_the_stack_of_calls_through_pointers(self):
         items = '''
             #[allow(dead_code)]
