@@ -7,6 +7,7 @@
 - `for x in ARRAY` over the elements of an array in memory is as small as a loop with `at(i)`, and loops over several
   arrays with `zip` or `enumerate` share one index. They get a third smaller. An array of elements without a size gives
   every element now, where it gave none.
+- Loops with a fixed number of rounds are written out only where that makes the code no larger.
 
 ## 0.1.1 - 2026-12-27
 
