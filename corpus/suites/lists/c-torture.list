@@ -1075,7 +1075,7 @@ pass,pass     pr28403.c
 pass,pass     pr28651.c
 pass,pass     pr28778.c
 n/a           pr28865.c # clang: initialization of flexible array member is not allowed
-reject,pass   pr28982a.c # needs more stack than there is
+pass,pass     pr28982a.c
 n/a           pr28982b.c # clang: array is too large (65'536 elements)
 pass,pass     pr29006.c
 pass,pass     pr29156.c

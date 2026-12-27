@@ -1881,7 +1881,7 @@ n/a           generics/issue-1112.rs # needs more than 16 bits in usize
 pass,pass     generics/issue-2936.rs
 pass,pass     generics/issue-32498.rs
 pass,pass     generics/issue-333.rs
-pass,reject   generics/issue-94923.rs #  # code does not fit in 64 KiB
+pass,n/a      generics/issue-94923.rs #  # the IR ends the same way without the backend: undefined behaviour: Invalid memory access with a poison pointer.
 pass,pass     generics/mid-path-type-params.rs
 n/a           generics/newtype-with-generics.rs # needs an allocator
 n/a           generics/type-params-in-for-each.rs # needs an allocator
@@ -2069,7 +2069,7 @@ pass,pass     iterators/iter-cloned-type-inference.rs
 n/a           iterators/iter-count-overflow-debug.rs # only for 32bit
 n/a           iterators/iter-count-overflow-ndebug.rs # only for 32bit
 n/a           iterators/iter-filter-count-debug-check.rs # needs unwinding
-pass,reject   iterators/iter-map-fold-type-length.rs #  # needs more stack than there is
+pass,pass     iterators/iter-map-fold-type-length.rs
 n/a           iterators/iter-position-overflow-debug.rs # only for 32bit
 n/a           iterators/iter-position-overflow-ndebug.rs # only for 32bit
 pass,pass     iterators/iter-range.rs

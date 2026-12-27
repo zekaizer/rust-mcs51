@@ -329,7 +329,7 @@ n/a           hash/mod.rs:5:use_std::rc::Rc # needs an allocator
 n/a           hash/sip.rs:135:test_siphash_2_4 # needs an allocator
 n/a           hash/sip.rs:306:test_write_short_works # needs more than 16 bits in usize
 n/a           hash/sip.rs:41:test_siphash_1_3 # needs an allocator
-reject,pass   hash::sip::test_hash_idempotent # needs more stack than there is
+pass,pass     hash::sip::test_hash_idempotent
 reject,pass   hash::sip::test_hash_no_bytes_dropped_32 # needs more stack than there is
 reject,pass   hash::sip::test_hash_no_bytes_dropped_64 # needs more stack than there is
 reject,reject hash::sip::test_hash_no_concat_alias # needs more stack than there is # a pointer into two memories
@@ -499,7 +499,7 @@ pass,pass     iter::adapters::filter_map::test_double_ended_filter_map
 pass,reject   iter::adapters::filter_map::test_filter_map_fold #  # a pointer into two memories
 pass,pass     iter::adapters::filter_map::test_filter_map_try_folds
 pass,reject   iter::adapters::flat_map::test_double_ended_flat_map #  # a pointer into two memories
-pass,reject   iter::adapters::flat_map::test_flat_map_try_folds #  # needs more stack than there is
+pass,pass     iter::adapters::flat_map::test_flat_map_try_folds
 pass,reject   iter::adapters::flat_map::test_iterator_flat_map #  # a pointer into two memories
 pass,reject   iter::adapters::flat_map::test_iterator_flat_map_fold #  # a pointer into two memories
 pass,reject   iter::adapters::flatten::test_double_ended_flatten #  # a pointer into two memories
@@ -1349,7 +1349,7 @@ pass,reject   num::i128::test_carrying_mul_add #  # a frame too large for the st
 pass,reject   num::i128::test_checked_next_multiple_of #  # needs more stack than there is
 pass,pass     num::i128::test_count_ones
 pass,pass     num::i128::test_count_zeros
-pass,reject   num::i128::test_div_ceil #  # needs more stack than there is
+pass,pass     num::i128::test_div_ceil
 pass,pass     num::i128::test_div_exact
 pass,pass     num::i128::test_div_floor
 pass,reject   num::i128::test_from_str #  # a pointer into two memories
@@ -1363,10 +1363,10 @@ pass,pass     num::i128::test_le
 pass,pass     num::i128::test_leading_trailing_ones
 pass,pass     num::i128::test_lowest_one
 pass,pass     num::i128::test_midpoint
-pass,reject   num::i128::test_next_multiple_of #  # needs more stack than there is
+pass,pass     num::i128::test_next_multiple_of
 pass,reject   num::i128::test_num #  # needs more stack than there is
 pass,pass     num::i128::test_overflows
-pass,reject   num::i128::test_pow #  # needs more stack than there is
+pass,pass     num::i128::test_pow
 pass,pass     num::i128::test_rem_euclid
 pass,pass     num::i128::test_rotate
 pass,pass     num::i128::test_saturating_abs
@@ -1455,7 +1455,7 @@ pass,pass     num::i64::test_be
 pass,pass     num::i64::test_bitwise_operators
 pass,pass     num::i64::test_borrowing_sub
 pass,pass     num::i64::test_carrying_add
-pass,reject   num::i64::test_carrying_mul #  # needs more stack than there is
+pass,pass     num::i64::test_carrying_mul
 pass,pass     num::i64::test_carrying_mul_add
 pass,pass     num::i64::test_checked_next_multiple_of
 pass,pass     num::i64::test_count_ones
@@ -1577,9 +1577,9 @@ pass,reject   num::ops::test_neg_defined #  # no runtime function for an operati
 pass,pass     num::ops::test_not_defined_bool
 pass,reject   num::ops::test_rem_assign_defined #  # no runtime function for an operation
 pass,reject   num::ops::test_rem_defined #  # no runtime function for an operation
-pass,reject   num::ops::test_shl_assign_defined #  # code does not fit in 64 KiB
+pass,pass     num::ops::test_shl_assign_defined
 pass,reject   num::ops::test_shl_defined #  # code does not fit in 64 KiB
-pass,reject   num::ops::test_shr_assign_defined #  # code does not fit in 64 KiB
+pass,pass     num::ops::test_shr_assign_defined
 pass,reject   num::ops::test_shr_defined #  # code does not fit in 64 KiB
 pass,reject   num::ops::test_sub_assign_defined #  # no runtime function for an operation
 pass,reject   num::ops::test_sub_defined #  # no runtime function for an operation
@@ -1811,14 +1811,14 @@ pass,pass     num::u128::test_isolate_lowest_one
 pass,reject   num::u128::test_isqrt #  # a pointer into two memories
 pass,pass     num::u128::test_le
 pass,pass     num::u128::test_leading_trailing_ones
-reject,reject num::u128::test_lots_of_isqrt # needs more stack than there is # a pointer into two memories
+fail,reject   num::u128::test_lots_of_isqrt # does not halt in 2.5 * 10^9 clocks # a pointer into two memories
 pass,pass     num::u128::test_lowest_one
 pass,pass     num::u128::test_midpoint
 pass,pass     num::u128::test_next_multiple_of
 pass,reject   num::u128::test_num #  # needs more stack than there is
 pass,pass     num::u128::test_overflows
 pass,reject   num::u128::test_parse_bytes #  # a pointer into two memories
-pass,reject   num::u128::test_pow #  # needs more stack than there is
+pass,pass     num::u128::test_pow
 pass,pass     num::u128::test_reverse_bits
 pass,pass     num::u128::test_rotate
 pass,pass     num::u128::test_swap_bytes
@@ -1999,7 +1999,7 @@ pass,pass     num::wrapping::test_wrapping_i32
 pass,pass     num::wrapping::test_wrapping_i64
 pass,pass     num::wrapping::test_wrapping_i8
 pass,pass     num::wrapping::test_wrapping_isize
-pass,reject   num::wrapping::test_wrapping_u128 #  # needs more stack than there is
+pass,pass     num::wrapping::test_wrapping_u128
 pass,pass     num::wrapping::test_wrapping_u16
 pass,pass     num::wrapping::test_wrapping_u32
 pass,pass     num::wrapping::test_wrapping_u64
@@ -2403,8 +2403,8 @@ n/a           time.rs:421:debug_formatting_precision_two # needs an allocator
 n/a           time.rs:445:debug_formatting_padding # needs an allocator
 n/a           time.rs:473:debug_formatting_precision_high # needs an allocator
 n/a           time.rs:482:debug_formatting_round_to_even # needs an allocator
-pass,reject   time::abs_diff #  # needs more stack than there is
-pass,reject   time::add #  # needs more stack than there is
+pass,pass     time::abs_diff
+pass,pass     time::add
 pass,pass     time::checked_add
 pass,pass     time::checked_div
 pass,pass     time::checked_mul
@@ -2414,7 +2414,7 @@ pass,pass     time::constructor_hours
 pass,pass     time::constructor_minutes
 pass,pass     time::constructor_weeks
 pass,pass     time::correct_sum
-pass,reject   time::creation #  # needs more stack than there is
+pass,pass     time::creation
 pass,pass     time::div
 pass,pass     time::duration_const
 pass,reject   time::duration_fp_boundaries #  # a pointer for code outside the program
@@ -2443,9 +2443,9 @@ pass,pass     time::saturating_add
 pass,pass     time::saturating_mul
 pass,pass     time::saturating_sub
 pass,pass     time::secs
-pass,reject   time::sub #  # needs more stack than there is
-pass,reject   time::sub_bad1 #  # needs more stack than there is
-pass,reject   time::sub_bad2 #  # needs more stack than there is
+pass,pass     time::sub
+pass,pass     time::sub_bad1
+pass,pass     time::sub_bad2
 n/a           tuple.rs:53:test_show # needs an allocator
 pass,pass     tuple::test_clone
 pass,pass     tuple::test_ord
