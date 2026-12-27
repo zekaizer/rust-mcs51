@@ -24,19 +24,19 @@ constants in bytes, the ratio to SDCC behind it. The backend of this repository,
 
 | RTL8188E program | SDCC | C with memory spaces | all pointers XDATA |
 |---|---|---|---|
-| normal | 15,265 | 14,253 (0.93) | 15,101 (0.99) |
-| reduced: without Wi-Fi Direct and init offload | 12,307 | 11,421 (0.93) | 11,902 (0.97) |
-| reduced, with waking the host | 15,497 | 14,191 (0.92) | 14,708 (0.95) |
+| normal | 15,265 | 14,081 (0.92) | 14,952 (0.98) |
+| reduced: without Wi-Fi Direct and init offload | 12,307 | 11,251 (0.91) | 11,757 (0.96) |
+| reduced, with waking the host | 15,497 | 13,913 (0.90) | 14,502 (0.94) |
 
 - The last column starts from the same LLVM IR as t51, the way Rust reaches the backend. This IR has the special
   function registers, the variables in internal RAM and the constants in XDATA, too. No program has locals there.
-- Only SDCC has the code of the critical sections, about 200 bytes. With as much added, the last column is at 0.96 to
-  1.00.
-- With 16 virtual registers only the last program grows, to 14,766 bytes. With 8 they take 15,500 (1.02), 12,248 (1.00)
-  and 15,407 (0.99).
+- Only SDCC has the code of the critical sections, about 200 bytes. With as much added, the last column is at 0.95 to
+  0.99.
+- With 16 virtual registers only the last program grows, to 14,582 bytes. With 8 they take 15,345 (1.01), 12,088 (0.98)
+  and 15,196 (0.98).
 - The reduced program with waking does not fit the budget of 15,271 bytes with SDCC. With this backend it does, with 200
-  bytes for the critical sections as well, but not with 8 virtual registers.
-- The receive path was also written in Rust. It takes 920 bytes, 956 with 16 virtual registers and 1172 with 8. Behind
+  bytes for the critical sections as well. With 8 virtual registers there is no room for those.
+- The receive path was also written in Rust. It takes 923 bytes, 959 with 16 virtual registers and 1160 with 8. Behind
   that come 90, 78 and no bytes for the functions that save registers, which the whole program shares. SDCC takes 1036
   for the C source.
 - Nothing here was run. These are sizes.
