@@ -8,6 +8,10 @@
   takes 8 % more cycles, and a program can need two or three more bytes of stack. `opt-level = "s"` leaves the code
   where it is, and so does inline assembly, `delay::cycles` included, for the code around it.
 - Shifts and rotations of 32 bits by a constant do without a loop, and shifts of 8 bits take at most four instructions.
+- Calls and jumps take two bytes instead of three where the target is near enough, and the linker puts functions that call
+  each other close together. The reference firmware gets 3.1 to 3.8 % smaller and takes as long as before. In
+  assembly write `call` and `jmp` for that: `lcall` and `ljmp` always keep their three bytes, for tables of jumps and
+  code that is patched. Calls in SDCC objects do not change either.
 
 ## 0.1.0 - 2026-12-27
 
