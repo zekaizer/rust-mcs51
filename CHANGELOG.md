@@ -20,6 +20,8 @@
   did not save the flags.
 - Internal RAM at a constant address below `0x80`, such as an `Idata` made from a number, is read and written with a
   direct address, `mov a, 0x4E`. That leaves R0 and R1 free. Variables that the linker places do not change.
+- A change of such a byte by a constant takes one instruction, `inc`, `dec`, `anl`, `orl` or `xrl`, where the result is
+  not used again. Special function registers keep their separate read and write.
 
 ## 0.1.1 - 2026-12-27
 
