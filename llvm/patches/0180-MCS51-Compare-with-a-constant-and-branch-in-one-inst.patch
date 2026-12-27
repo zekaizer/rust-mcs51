@@ -1,0 +1,294 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Luke Lee <zekaizer@gmail.com>
+Date: Sun, 27 Dec 2026 16:17:13 +0900
+Subject: [PATCH] MCS51: Compare with a constant and branch in one instruction
+
+XRL A,#n and JNZ take four bytes, and one more to load A from a register.
+CJNE takes three for both. It has no reversed form, so it is only made
+behind branch relaxation, for the branch that is taken if the values differ.
+DEC A and INC A are a byte shorter than XRL with 1 and 255 for either branch.
+
+CJNE changes the carry. An interrupt handler has its saves by then, so a
+function gets a CJNE only if another instruction in it changes the carry.
+
+Code of the reference firmware: 12678 to 12580 bytes. At opt-level z, parser
+776 to 767.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ llvm/lib/Target/MCS51/MCS51TargetMachine.cpp  | 63 +++++++++++--
+ .../CodeGen/8051/compare-branch-liveness.mir  | 52 +++++++++++
+ llvm/test/CodeGen/8051/compare-branch.ll      | 92 +++++++++++++++++++
+ 3 files changed, 201 insertions(+), 6 deletions(-)
+
+diff --git a/llvm/lib/Target/MCS51/MCS51TargetMachine.cpp b/llvm/lib/Target/MCS51/MCS51TargetMachine.cpp
+index 3f38f4af4..6acc0aaaa 100644
+--- a/llvm/lib/Target/MCS51/MCS51TargetMachine.cpp
++++ b/llvm/lib/Target/MCS51/MCS51TargetMachine.cpp
+@@ -1653,7 +1653,7 @@ public:
+ char MCS51PostRAPeephole::ID = 0;
+ 
+ /// Joins a test with the branch on its outcome. Runs behind branch relaxation,
+-/// because JB and JNB cannot be reversed. Every form is shorter than what
++/// because CJNE, JB and JNB cannot be reversed. Every form is shorter than what
+ /// it replaces, so all targets stay in reach.
+ class MCS51CompareBranches final : public MachineFunctionPass {
+ public:
+@@ -1663,6 +1663,8 @@ public:
+   bool runOnMachineFunction(MachineFunction &MF) override {
+     MCS51DebugInstrLift Lift(MF);
+     TII = MF.getSubtarget().getInstrInfo();
++    const TargetRegisterInfo *TRI = MF.getSubtarget().getRegisterInfo();
++    ChangesCarry = false;
+     for (const MachineBasicBlock &MBB : MF)
+       for (const MachineInstr &MI : MBB) {
+         // The saves of an interrupt handler do not look at the flags.
+@@ -1674,6 +1676,7 @@ public:
+               return MO.isImm() && MO.getImm() >= 0xD0 && MO.getImm() <= 0xD7;
+             }))
+           return false;
++        ChangesCarry |= !MI.isCall() && MI.modifiesRegister(MCS51::C, TRI);
+       }
+     bool Changed = false;
+     for (MachineBasicBlock &MBB : MF) {
+@@ -1688,6 +1691,8 @@ public:
+ 
+ private:
+   const TargetInstrInfo *TII;
++  /// Whether an instruction that was here before changes the carry.
++  bool ChangesCarry;
+ 
+   void branchOnBit(MachineBasicBlock &MBB, MachineInstr &Branch, unsigned Bit,
+                    bool IfSet) {
+@@ -1705,13 +1710,59 @@ private:
+         isLiveAfter(Branch, MCS51::A))
+       return false;
+     MachineInstr &Test = *Branch.getPrevNode();
+-    if (Test.getOpcode() != MCS51::ANL_A_IMM || !Test.getOperand(1).isImm())
+-      return false;
+-    uint8_t Mask = Test.getOperand(1).getImm();
+-    if (!isPowerOf2_32(Mask))
++    MachineInstr *Before = Test.getPrevNode();
++    bool CarryIsFree = !isLiveAfter(Branch, MCS51::C);
++    // The saves of an interrupt handler are in place, so the first change of
++    // the carry must not come from here.
++    bool CanCompare = !IfZero && CarryIsFree && ChangesCarry;
++    auto Compare = [&](unsigned Opcode, const MachineOperand &With) {
++      return BuildMI(MBB, Branch, Branch.getDebugLoc(), TII->get(Opcode))
++          .add(With);
++    };
++    switch (Test.getOpcode()) {
++    default:
+       return false;
+-    branchOnBit(MBB, Branch, Log2_32(Mask), !IfZero);
++    case MCS51::ANL_A_IMM: {
++      if (!Test.getOperand(1).isImm())
++        return false;
++      uint8_t Mask = Test.getOperand(1).getImm();
++      if (!isPowerOf2_32(Mask))
++        return false;
++      branchOnBit(MBB, Branch, Log2_32(Mask), !IfZero);
++      Test.eraseFromParent();
++      return true;
++    }
++    case MCS51::XRL_A_IMM: {
++      if (!Test.getOperand(1).isImm())
++        return false;
++      uint8_t Value = Test.getOperand(1).getImm();
++      if (CanCompare && Before && Before->getOpcode() == MCS51::MOV_A_RN) {
++        Compare(MCS51::CJNE_RN, Before->getOperand(0))
++            .addImm(Value)
++            .add(Branch.getOperand(0));
++        Before->eraseFromParent();
++        break;
++      }
++      if (Value == 1 || Value == 0xff) {
++        BuildMI(MBB, Test, Test.getDebugLoc(),
++                TII->get(Value == 1 ? MCS51::DEC_A : MCS51::INC_A));
++        Test.eraseFromParent();
++        return true;
++      }
++      if (!CanCompare)
++        return false;
++      Compare(MCS51::CJNE_A_IMM, Test.getOperand(1)).add(Branch.getOperand(0));
++      break;
++    }
++    case MCS51::XRL_A_DIRECT:
++      if (!CanCompare)
++        return false;
++      Compare(MCS51::CJNE_A_DIRECT, Test.getOperand(1))
++          .add(Branch.getOperand(0));
++      break;
++    }
+     Test.eraseFromParent();
++    Branch.eraseFromParent();
+     return true;
+   }
+ };
+diff --git a/llvm/test/CodeGen/8051/compare-branch-liveness.mir b/llvm/test/CodeGen/8051/compare-branch-liveness.mir
+index 9e1974431..42e48246f 100644
+--- a/llvm/test/CodeGen/8051/compare-branch-liveness.mir
++++ b/llvm/test/CodeGen/8051/compare-branch-liveness.mir
+@@ -7,6 +7,8 @@
+ --- |
+   define void @bit() { ret void }
+   define void @masked_byte_in_successor() { ret void }
++  define void @difference_in_successor() { ret void }
++  define void @carry_in_successor() { ret void }
+ ...
+ 
+ # CHECK-LABEL: bit:
+@@ -49,3 +51,53 @@ body:             |
+     $r0 = MOV_RN_IMM 2
+     RET_NOA
+ ...
++
++# CHECK-LABEL: difference_in_successor:
++# CHECK:       mov a, r7
++# CHECK-NEXT:  xrl a, #4
++# CHECK-NEXT:  jnz
++---
++name:            difference_in_successor
++tracksRegLiveness: true
++body:             |
++  bb.0:
++    liveins: $r7
++    CLR_C implicit-def dead $c
++    MOV_A_RN $r7, implicit-def $a
++    $a = XRL_A_IMM 4, implicit-def $a, implicit $a
++    JNZ %bb.2, implicit $a
++  bb.1:
++    liveins: $a
++    $r0 = MOV_RN_A implicit $a
++    RET_NOA
++  bb.2:
++    $r0 = MOV_RN_IMM 1
++    RET_NOA
++...
++
++# CJNE would change the carry.
++# CHECK-LABEL: carry_in_successor:
++# CHECK:       mov a, r7
++# CHECK-NEXT:  xrl a, #4
++# CHECK-NEXT:  jnz
++---
++name:            carry_in_successor
++tracksRegLiveness: true
++body:             |
++  bb.0:
++    liveins: $r6, $r7
++    MOV_A_RN $r6, implicit-def $a
++    $a = ADD_A_IMM 7, implicit-def $a, implicit-def $c, implicit $a
++    $r0 = MOV_RN_A implicit $a
++    MOV_A_RN $r7, implicit-def $a
++    $a = XRL_A_IMM 4, implicit-def $a, implicit $a
++    JNZ %bb.2, implicit $a
++  bb.1:
++    liveins: $r0, $c
++    CLR_A implicit-def $a
++    $a = ADDC_A_IMM 0, implicit-def $a, implicit-def $c, implicit $a, implicit $c
++    RET_NOA implicit $a
++  bb.2:
++    $r0 = MOV_RN_IMM 1
++    RET_NOA
++...
+diff --git a/llvm/test/CodeGen/8051/compare-branch.ll b/llvm/test/CodeGen/8051/compare-branch.ll
+index 332e0a493..620ada6bd 100644
+--- a/llvm/test/CodeGen/8051/compare-branch.ll
++++ b/llvm/test/CodeGen/8051/compare-branch.ll
+@@ -74,3 +74,95 @@ f:
+   tail call void @no()
+   ret void
+ }
++
++; CHECK-LABEL: equal:
++; CHECK: mov direct, a
++; CHECK-NEXT: cjne r7, #5, [[NO:.LBB[0-9_]+]]
++; CHECK: lcall yes
++; CHECK: [[NO]]:
++; CHECK: lcall no
++define void @equal(i8 %x, i8 %y) {
++  %s = add i8 %x, %y
++  store volatile i8 %s, ptr addrspace(1) @direct
++  %c = icmp eq i8 %x, 5
++  br i1 %c, label %t, label %f
++t:
++  tail call void @yes()
++  ret void
++f:
++  tail call void @no()
++  ret void
++}
++@direct = external addrspace(1) global i8
++
++; CHECK-LABEL: loaded_equal:
++; CHECK: movx a, @dptr
++; CHECK-NEXT: cjne a, #100, {{.LBB[0-9_]+}}
++define void @loaded_equal(ptr addrspace(4) %p, i8 %y) {
++  %s = add i8 %y, 3
++  store volatile i8 %s, ptr addrspace(1) @direct
++  %x = load volatile i8, ptr addrspace(4) %p
++  %c = icmp eq i8 %x, 100
++  br i1 %c, label %t, label %f
++t:
++  tail call void @yes()
++  ret void
++f:
++  tail call void @no()
++  ret void
++}
++
++; The branch is for an equal value, which CJNE has not.
++; CHECK-LABEL: branch_if_one:
++; CHECK: mov direct, a
++; CHECK-NEXT: mov a, r7
++; CHECK-NEXT: dec a
++; CHECK-NEXT: jz
++define void @branch_if_one(i8 %x, i8 %y) {
++  %s = add i8 %x, %y
++  store volatile i8 %s, ptr addrspace(1) @direct
++  %c = icmp eq i8 %x, 1
++  br i1 %c, label %t, label %f, !prof !0
++t:
++  tail call void @yes()
++  ret void
++f:
++  tail call void @no()
++  ret void
++}
++!0 = !{!"branch_weights", i32 1, i32 1000}
++
++; CJNE changes the carry, and nothing else in the handler does: it does not
++; save PSW.
++; CHECK-LABEL: handler:
++; CHECK-NOT: push 208
++; CHECK: xrl a, #5
++; CHECK-NEXT: jnz
++; CHECK: reti
++define void @handler() "interrupt"="1" {
++  %x = load volatile i8, ptr addrspace(1) @direct
++  %c = icmp eq i8 %x, 5
++  br i1 %c, label %t, label %f
++t:
++  store volatile i8 1, ptr addrspace(1) @direct
++  ret void
++f:
++  ret void
++}
++
++; CHECK-LABEL: handler_that_adds:
++; CHECK: push 208
++; CHECK: cjne a, #5, {{.LBB[0-9_]+}}
++; CHECK: reti
++define void @handler_that_adds() "interrupt"="2" {
++  %x = load volatile i8, ptr addrspace(1) @direct
++  %c = icmp eq i8 %x, 5
++  br i1 %c, label %t, label %f
++t:
++  %y = load volatile i8, ptr addrspace(1) @direct
++  %s = add i8 %y, 3
++  store volatile i8 %s, ptr addrspace(1) @direct
++  ret void
++f:
++  ret void
++}

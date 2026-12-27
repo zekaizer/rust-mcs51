@@ -1,0 +1,317 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Luke Lee <zekaizer@gmail.com>
+Date: Sun, 27 Dec 2026 16:56:53 +0900
+Subject: [PATCH] MCS51: Test at the end of a loop that counts
+
+Where the least size is wanted, LLVM leaves the test of a loop at its top,
+because a copy of it in front of the loop costs bytes. Each round then takes
+one more jump, and the counter has one more value: 257 for 256 rounds. If the
+test is all that the top has, and the first round is sure to run, the test goes
+to the end without a copy. A loop whose rounds hand on values that are used
+behind it stays as it is: sha256 in C grew by 106 bytes with the test at the
+end.
+
+Code of the kernels in Rust at opt-level z: 7998 to 7869 bytes, crc16 alone 190
+to 156. Code of the reference firmware: 12852 to 12813 bytes for the Rust one,
+12297 to 12265 for the C one.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ llvm/lib/Target/MCS51/MCS51NarrowCounters.cpp |  71 ++++++++-
+ llvm/test/CodeGen/8051/narrow-counters.ll     | 142 +++++++++++++++++-
+ llvm/test/CodeGen/8051/unroll-wide-ops.c      |   2 +-
+ 3 files changed, 203 insertions(+), 12 deletions(-)
+
+diff --git a/llvm/lib/Target/MCS51/MCS51NarrowCounters.cpp b/llvm/lib/Target/MCS51/MCS51NarrowCounters.cpp
+index 616e4c0b8..469397625 100644
+--- a/llvm/lib/Target/MCS51/MCS51NarrowCounters.cpp
++++ b/llvm/lib/Target/MCS51/MCS51NarrowCounters.cpp
+@@ -15,12 +15,20 @@
+ //===----------------------------------------------------------------------===//
+ 
+ #include "MCS51TargetMachine.h"
++#include "llvm/Analysis/AssumptionCache.h"
++#include "llvm/Analysis/InstructionSimplify.h"
+ #include "llvm/Analysis/LoopInfo.h"
+ #include "llvm/Analysis/ScalarEvolution.h"
++#include "llvm/Analysis/TargetTransformInfo.h"
+ #include "llvm/IR/DebugInfo.h"
++#include "llvm/IR/Dominators.h"
+ #include "llvm/IR/IRBuilder.h"
+ #include "llvm/IR/PatternMatch.h"
+ #include "llvm/Pass.h"
++#include "llvm/Transforms/Utils.h"
++#include "llvm/Transforms/Utils/BasicBlockUtils.h"
++#include "llvm/Transforms/Utils/LoopRotationUtils.h"
++#include "llvm/Transforms/Utils/LoopUtils.h"
+ 
+ using namespace llvm;
+ using namespace llvm::PatternMatch;
+@@ -36,17 +44,39 @@ public:
+   StringRef getPassName() const override { return "MCS-51 counters in bytes"; }
+ 
+   void getAnalysisUsage(AnalysisUsage &AU) const override {
+-    AU.setPreservesCFG();
++    AU.addRequired<AssumptionCacheTracker>();
++    AU.addRequired<DominatorTreeWrapperPass>();
++    AU.addRequiredID(LoopSimplifyID);
+     AU.addRequired<LoopInfoWrapperPass>();
+     AU.addRequired<ScalarEvolutionWrapperPass>();
++    AU.addRequired<TargetTransformInfoWrapperPass>();
+   }
+ 
+   bool runOnFunction(Function &F) override {
++    auto &LI = getAnalysis<LoopInfoWrapperPass>().getLoopInfo();
+     auto &SE = getAnalysis<ScalarEvolutionWrapperPass>().getSE();
++    auto &DT = getAnalysis<DominatorTreeWrapperPass>().getDomTree();
+     bool Changed = false;
++    for (Loop *L : LI.getLoopsInPreorder()) {
++      if (!startsWithTest(*L) || shiftsValuesOut(*L))
++        continue;
++      // Only for this loop: more PHI nodes in others change their registers.
++      Changed |= formLCSSARecursively(*L, DT, &LI, &SE);
++      Changed |= LoopRotation(
++          L, &LI, &getAnalysis<TargetTransformInfoWrapperPass>().getTTI(F),
++          &getAnalysis<AssumptionCacheTracker>().getAssumptionCache(F), &DT,
++          &SE, /*MSSAU=*/nullptr, SimplifyQuery(F.getDataLayout()),
++          /*RotationOnly=*/true, /*Threshold=*/16, /*IsUtilMode=*/true);
++      // The PHI nodes that this leaves hide the step of the counter, and take
++      // registers of their own behind the loop.
++      SmallVector<BasicBlock *, 8> Blocks(L->blocks());
++      L->getUniqueExitBlocks(Blocks);
++      for (BasicBlock *BB : Blocks)
++        if (BB->getSinglePredecessor())
++          Changed |= FoldSingleEntryPHINodes(BB);
++    }
+     // Outer loops first: their counters are where inner ones start.
+-    for (Loop *L :
+-         getAnalysis<LoopInfoWrapperPass>().getLoopInfo().getLoopsInPreorder())
++    for (Loop *L : LI.getLoopsInPreorder())
+       for (PHINode &Counter : make_early_inc_range(L->getHeader()->phis()))
+         Changed |= narrow(Counter, *L, SE);
+     return Changed;
+@@ -80,6 +110,41 @@ private:
+                : nullptr;
+   }
+ 
++  // Whether values that each round hands on, as in `h = g; g = f`, are used
++  // behind the loop. With the test at its end, the last round hands them on
++  // outside, and both sets need registers.
++  static bool shiftsValuesOut(const Loop &L) {
++    const BasicBlock *Header = L.getHeader(), *Latch = L.getLoopLatch();
++    return !Latch || any_of(Header->phis(), [&](const PHINode &Value) {
++      auto *Next = dyn_cast<PHINode>(Value.getIncomingValueForBlock(Latch));
++      return Next && Next->getParent() == Header &&
++             any_of(Value.users(), [&](const User *U) {
++               return !L.contains(cast<Instruction>(U));
++             });
++    });
++  }
++
++  // Whether the loop starts with nothing but a test of a counter, which lets
++  // the first round pass. At the end of the loop such a test needs no jump
++  // around it, and does not see the first value.
++  static bool startsWithTest(const Loop &L) {
++    const BasicBlock *Header = L.getHeader(), *Preheader = L.getLoopPreheader();
++    auto *Test = dyn_cast<ICmpInst>(&*Header->getFirstNonPHIIt());
++    auto *Branch = dyn_cast<CondBrInst>(Header->getTerminator());
++    if (!Preheader || !L.isLoopExiting(Header) || !Test || !Branch ||
++        Branch->getCondition() != Test ||
++        &*std::next(Test->getIterator()) != Branch)
++      return false;
++    auto *Counter = dyn_cast<PHINode>(Test->getOperand(0));
++    const APInt *First, *Limit;
++    return Counter && Counter->getParent() == Header &&
++           match(Counter->getIncomingValueForBlock(Preheader),
++                 m_APInt(First)) &&
++           match(Test->getOperand(1), m_APInt(Limit)) &&
++           L.contains(Branch->getSuccessor(
++               !ICmpInst::compare(*First, *Limit, Test->getPredicate())));
++  }
++
+   static bool narrow(PHINode &Counter, Loop &L, ScalarEvolution &SE) {
+     auto *Type = dyn_cast<IntegerType>(Counter.getType());
+     BasicBlock *Latch = L.getLoopLatch();
+diff --git a/llvm/test/CodeGen/8051/narrow-counters.ll b/llvm/test/CodeGen/8051/narrow-counters.ll
+index f68b0131d..d857f591c 100644
+--- a/llvm/test/CodeGen/8051/narrow-counters.ll
++++ b/llvm/test/CodeGen/8051/narrow-counters.ll
+@@ -8,14 +8,15 @@
+ declare void @use(i16)
+ declare i1 @more()
+ 
+-; The loop of `for i in 0..100 { table[i] = f(i) }`. The value behind the last
+-; one is compared too.
++; The loop of `for i in 0..100 { table[i] = f(i) }`. The first round is sure to
++; run, so the test goes to the end.
+ ; CHECK-LABEL: index:
+-; CHECK: mov a, [[N:r[0-7]]]
+-; CHECK-NEXT: xrl a, #100
+-; CHECK-NEXT: jz
+-; CHECK: inc [[N]]
+-; CHECK-NEXT: sjmp
++; CHECK: .LBB0_1:
++; CHECK-NOT: j{{n?z}}
++; CHECK: movx @dptr, a
++; CHECK: inc [[N:r[0-7]]]
++; CHECK-NEXT: mov a, [[N]]
++; CHECK-NEXT: jnz .LBB0_1
+ ; CHECK: ret
+ ; IR-LABEL: define void @index(
+ ; IR: phi i8
+@@ -62,11 +63,29 @@ exit:
+   ret void
+ }
+ 
+-; With the test at the top there are 257 values.
+ ; IR-LABEL: define void @one_more_than_a_byte(
+ ; IR: phi i16
+ define void @one_more_than_a_byte() {
+   br label %head
++head:
++  %i = phi i16 [ 0, %0 ], [ %next, %body ]
++  %end = icmp eq i16 %i, 257
++  br i1 %end, label %exit, label %body
++body:
++  call void @use(i16 %i)
++  %next = add nuw nsw i16 %i, 1
++  br label %head
++exit:
++  ret void
++}
++
++; 256 rounds with the test at the top.
++; IR-LABEL: define void @test_at_the_top(
++; IR: phi i8
++; IR-NOT: phi i16
++; IR: ret void
++define void @test_at_the_top() {
++  br label %head
+ head:
+   %i = phi i16 [ 0, %0 ], [ %next, %body ]
+   %end = icmp eq i16 %i, 256
+@@ -79,6 +98,113 @@ exit:
+   ret void
+ }
+ 
++; A sum may leave the loop from its end.
++; IR-LABEL: define i8 @sum_out(
++; IR-NEXT: br label %body
++; IR-NOT: br label
++; IR: br i1 {{.*}}, label %exit, label %body
++; IR: exit:
++; IR-NEXT: ret i8 %sum
++define i8 @sum_out() {
++  br label %head
++head:
++  %i = phi i8 [ 0, %0 ], [ %next, %body ]
++  %a = phi i8 [ 0, %0 ], [ %sum, %body ]
++  %end = icmp eq i8 %i, 100
++  br i1 %end, label %exit, label %body
++body:
++  %v = load volatile i8, ptr addrspace(4) @port
++  %sum = add i8 %a, %v
++  %next = add nuw nsw i8 %i, 1
++  br label %head
++exit:
++  ret i8 %a
++}
++
++; From the end of the loop, %a and %b would leave it in other registers than
++; the next round has them in: the test stays where it is.
++; IR-LABEL: define i8 @hands_on(
++; IR: head:
++; IR: br i1 {{.*}}, label %exit, label %body
++; IR: body:
++; IR: br label %head
++define i8 @hands_on() {
++  br label %head
++head:
++  %i = phi i8 [ 0, %0 ], [ %next, %body ]
++  %a = phi i8 [ 0, %0 ], [ %v, %body ]
++  %b = phi i8 [ 0, %0 ], [ %a, %body ]
++  %end = icmp eq i8 %i, 100
++  br i1 %end, label %exit, label %body
++body:
++  %v = load volatile i8, ptr addrspace(4) @port
++  %next = add nuw nsw i8 %i, 1
++  br label %head
++exit:
++  %r = xor i8 %a, %b
++  ret i8 %r
++}
++
++; The first round may not run: the test stays where it is.
++; IR-LABEL: define void @maybe_no_round(
++; IR: br label %head
++; IR: head:
++; IR: br i1 {{.*}}, label %exit, label %body
++; IR: body:
++; IR: br label %head
++define void @maybe_no_round(i8 %first) {
++  %start = zext i8 %first to i16
++  br label %head
++head:
++  %i = phi i16 [ %start, %0 ], [ %next, %body ]
++  %end = icmp eq i16 %i, 0
++  br i1 %end, label %exit, label %body
++body:
++  call void @use(i16 %i)
++  %next = add nsw i16 %i, -1
++  br label %head
++exit:
++  ret void
++}
++
++; The test ends this loop before the first round.
++; IR-LABEL: define void @no_round(
++; IR-NOT: call void @use
++; IR: ret void
++define void @no_round() {
++  br label %head
++head:
++  %i = phi i16 [ 7, %0 ], [ %next, %body ]
++  %end = icmp eq i16 %i, 7
++  br i1 %end, label %exit, label %body
++body:
++  call void @use(i16 %i)
++  %next = add nuw nsw i16 %i, 1
++  br label %head
++exit:
++  ret void
++}
++
++; A read in front of the test runs once more than the rest.
++; IR-LABEL: define void @more_than_a_test(
++; IR: head:
++; IR: load volatile
++; IR: br i1 {{.*}}, label %exit, label %body
++define void @more_than_a_test() {
++  br label %head
++head:
++  %i = phi i16 [ 0, %0 ], [ %next, %body ]
++  %v = load volatile i8, ptr addrspace(4) @port
++  %end = icmp eq i16 %i, 100
++  br i1 %end, label %exit, label %body
++body:
++  call void @use(i16 %i)
++  %next = add nuw nsw i16 %i, 1
++  br label %head
++exit:
++  ret void
++}
++
+ ; Something else than a comparison sees that value.
+ ; IR-LABEL: define i16 @word_behind_the_loop(
+ ; IR: phi i16
+diff --git a/llvm/test/CodeGen/8051/unroll-wide-ops.c b/llvm/test/CodeGen/8051/unroll-wide-ops.c
+index d8c8c5813..eb9d86c08 100644
+--- a/llvm/test/CodeGen/8051/unroll-wide-ops.c
++++ b/llvm/test/CodeGen/8051/unroll-wide-ops.c
+@@ -14,5 +14,5 @@ void crc_byte(unsigned char value) {
+ }
+ 
+ // CHECK-LABEL: crc_byte:
+-// CHECK: in Loop: Header=
++// CHECK: Inner Loop Header:
+ // CHECK-NOT: .LBB0_40:

@@ -1,0 +1,691 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Luke Lee <zekaizer@gmail.com>
+Date: Sun, 27 Dec 2026 16:30:52 +0900
+Subject: [PATCH] MCS51: Shift by a variable amount without range checks
+
+A shift of a byte or a word by a variable tested the amount for 0 and for the
+width, in blocks of its own, and kept the value in B between the rounds: about
+47 bytes. A valid amount is below the width, or below 32 if the shift was one
+of an int that only its low byte is left of, and the loop gives the right
+result for these as well. It now counts one more than the amount and starts at
+the DJNZ, with a byte in A: 7 or 8 bytes and what sets up the operands.
+
+Code of the reference firmware: 12442 to 12345 bytes.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ llvm/lib/Target/MCS51/MCS51AsmPrinter.cpp   |  49 +++-
+ llvm/lib/Target/MCS51/MCS51ISelLowering.cpp | 275 +++-----------------
+ llvm/lib/Target/MCS51/MCS51InstrInfo.td     |  17 ++
+ llvm/test/CodeGen/8051/add-i8.c             |  24 +-
+ llvm/test/CodeGen/8051/arithmetic-i32.c     |   3 -
+ llvm/test/CodeGen/8051/shift-variable.ll    | 112 ++++++++
+ llvm/test/CodeGen/8051/variable-shift-i8.ll |   9 +-
+ 7 files changed, 221 insertions(+), 268 deletions(-)
+ create mode 100644 llvm/test/CodeGen/8051/shift-variable.ll
+
+diff --git a/llvm/lib/Target/MCS51/MCS51AsmPrinter.cpp b/llvm/lib/Target/MCS51/MCS51AsmPrinter.cpp
+index 852467cce..a9e9849a6 100644
+--- a/llvm/lib/Target/MCS51/MCS51AsmPrinter.cpp
++++ b/llvm/lib/Target/MCS51/MCS51AsmPrinter.cpp
+@@ -461,7 +461,13 @@ public:
+     case MCS51::ROR32_LOOP:
+     case MCS51::SHL8_LOOP:
+     case MCS51::SRL8_LOOP:
+-    case MCS51::SRA8_LOOP: {
++    case MCS51::SRA8_LOOP:
++    case MCS51::SHL16_VAR:
++    case MCS51::SRL16_VAR:
++    case MCS51::SRA16_VAR:
++    case MCS51::SHL8_VAR:
++    case MCS51::SRL8_VAR:
++    case MCS51::SRA8_VAR: {
+       auto Emit = [&](unsigned Opcode, ArrayRef<MCOperand> Operands) {
+         MCInst Inst;
+         Inst.setOpcode(Opcode);
+@@ -475,13 +481,21 @@ public:
+           Opcode == MCS51::ROL32_LOOP || Opcode == MCS51::ROR32_LOOP;
+       bool IsLong = IsRotate || Opcode == MCS51::SHL32_LOOP ||
+                     Opcode == MCS51::SRL32_LOOP || Opcode == MCS51::SRA32_LOOP;
+-      bool IsWord = Opcode == MCS51::SHL16_LOOP || Opcode == MCS51::SRL16_LOOP ||
+-                    Opcode == MCS51::SRA16_LOOP;
++      bool IsInA = Opcode == MCS51::SHL8_VAR || Opcode == MCS51::SRL8_VAR ||
++                   Opcode == MCS51::SRA8_VAR;
++      bool CanBeZero = IsInA || Opcode == MCS51::SHL16_VAR ||
++                       Opcode == MCS51::SRL16_VAR || Opcode == MCS51::SRA16_VAR;
++      bool IsWord = Opcode == MCS51::SHL16_LOOP ||
++                    Opcode == MCS51::SRL16_LOOP ||
++                    Opcode == MCS51::SRA16_LOOP || (CanBeZero && !IsInA);
+       bool IsLeft = Opcode == MCS51::SHL16_LOOP || Opcode == MCS51::SHL8_LOOP ||
+-                    Opcode == MCS51::SHL32_LOOP || Opcode == MCS51::ROL32_LOOP;
+-      bool IsArithmetic = Opcode == MCS51::SRA16_LOOP ||
+-                          Opcode == MCS51::SRA8_LOOP ||
+-                          Opcode == MCS51::SRA32_LOOP;
++                    Opcode == MCS51::SHL32_LOOP ||
++                    Opcode == MCS51::ROL32_LOOP || Opcode == MCS51::SHL16_VAR ||
++                    Opcode == MCS51::SHL8_VAR;
++      bool IsArithmetic =
++          Opcode == MCS51::SRA16_LOOP || Opcode == MCS51::SRA8_LOOP ||
++          Opcode == MCS51::SRA32_LOOP || Opcode == MCS51::SRA16_VAR ||
++          Opcode == MCS51::SRA8_VAR;
+       // The bytes of the value from least to most significant.
+       SmallVector<int64_t, 4> Bytes;
+       Register Count;
+@@ -501,6 +515,9 @@ public:
+       } else if (IsWord) {
+         AddPair(MI->getOperand(0).getReg());
+         Count = MI->getOperand(1).getReg();
++      } else if (IsInA) {
++        Bytes.push_back(0);
++        Count = MI->getOperand(0).getReg();
+       } else {
+         Bytes.push_back(
+             MCS51::getDirectAddress(*TRI, MI->getOperand(0).getReg()));
+@@ -508,12 +525,22 @@ public:
+       }
+       MCSymbol *Loop = OutContext.createTempSymbol("mcs51_shift_loop", true);
+       auto Mov = [&](int64_t Address) {
+-        Emit(MCS51::MOV_A_DIRECT,
+-             {MCOperand::createReg(MCS51::A), MCOperand::createImm(Address)});
++        if (!IsInA)
++          Emit(MCS51::MOV_A_DIRECT,
++               {MCOperand::createReg(MCS51::A), MCOperand::createImm(Address)});
+       };
+       auto Store = [&](int64_t Address) {
+-        Emit(MCS51::MOV_DIRECT_A, {MCOperand::createImm(Address)});
++        if (!IsInA)
++          Emit(MCS51::MOV_DIRECT_A, {MCOperand::createImm(Address)});
+       };
++      MCSymbol *Test = nullptr;
++      if (CanBeZero) {
++        Test = OutContext.createTempSymbol("mcs51_shift_test", true);
++        Emit(MCS51::INC_RN,
++             {MCOperand::createReg(Count), MCOperand::createReg(Count)});
++        Emit(MCS51::SJMP, {MCOperand::createExpr(
++                              MCSymbolRefExpr::create(Test, OutContext))});
++      }
+       OutStreamer->emitLabel(Loop);
+       if (IsRotate) {
+         Mov(IsLeft ? Bytes.back() : Bytes.front());
+@@ -542,6 +569,8 @@ public:
+           Store(Address);
+         }
+       }
++      if (Test)
++        OutStreamer->emitLabel(Test);
+       Emit(MCS51::DJNZ_RN,
+            {MCOperand::createReg(Count), MCOperand::createReg(Count),
+             MCOperand::createExpr(MCSymbolRefExpr::create(Loop, OutContext))});
+diff --git a/llvm/lib/Target/MCS51/MCS51ISelLowering.cpp b/llvm/lib/Target/MCS51/MCS51ISelLowering.cpp
+index 4b31c78b1..e82765d94 100644
+--- a/llvm/lib/Target/MCS51/MCS51ISelLowering.cpp
++++ b/llvm/lib/Target/MCS51/MCS51ISelLowering.cpp
+@@ -4085,11 +4085,8 @@ MachineBasicBlock *MCS51TargetLowering::emitCustomInserter(
+   if (MI.getOpcode() == MCS51::SRL16 || MI.getOpcode() == MCS51::SHL16 ||
+       MI.getOpcode() == MCS51::SRA16) {
+     // 16-bit shifts over the two bytes of the operand. Constant amounts are
+-    // resolved here; variable amounts also range-check the count. Loops keep
+-    // both bytes and the count in virtual registers, so nothing depends on
+-    // DPTR, B or the accumulator surviving a block boundary.
+-    MachineFunction &MF = *MBB->getParent();
+-    MachineRegisterInfo &MRI = MF.getRegInfo();
++    // resolved here.
++    MachineRegisterInfo &MRI = MBB->getParent()->getRegInfo();
+     bool IsLeft = MI.getOpcode() == MCS51::SHL16;
+     bool IsArithmetic = MI.getOpcode() == MCS51::SRA16;
+     Register Dst = MI.getOperand(0).getReg();
+@@ -4161,30 +4158,6 @@ MachineBasicBlock *MCS51TargetLowering::emitCustomInserter(
+       }
+       return std::make_pair(NewLo, NewHi);
+     };
+-    // Shifts the bytes by a constant 1..7 in MBB, with a loop when that is
+-    // shorter than repeating the step. Returns the final bytes; the caller's
+-    // MBB is replaced by the returned block.
+-    auto Finish = [&](MachineBasicBlock *Block, Register Lo, Register Hi) {
+-      buildWord(*Block, Block->getFirstNonPHI(), DL, TII, Dst, Lo, Hi);
+-      MI.eraseFromParent();
+-      return Block;
+-    };
+-    auto SplitTail = [&]() {
+-      MachineBasicBlock *Tail = MBB->splitAt(MI);
+-      if (Tail == MBB) {
+-        // The pseudo was the last instruction, so there was nothing to split
+-        // off. Give the loop blocks a real tail to branch to.
+-        Tail = MF.CreateMachineBasicBlock(MBB->getBasicBlock());
+-        MF.insert(std::next(MBB->getIterator()), Tail);
+-        Tail->transferSuccessorsAndUpdatePHIs(MBB);
+-        MBB->addSuccessor(Tail);
+-      }
+-      return Tail;
+-    };
+-    auto ClearSuccessors = [](MachineBasicBlock *Block) {
+-      while (!Block->succ_empty())
+-        Block->removeSuccessor(Block->succ_begin());
+-    };
+     // Emits the counting loop pseudo on a byte or a word and returns the
+     // register that holds the shifted value.
+     auto EmitLoop = [&](MachineBasicBlock &Block,
+@@ -4286,69 +4259,20 @@ MachineBasicBlock *MCS51TargetLowering::emitCustomInserter(
+       return MBB;
+     }
+ 
+-    // Variable amount: values of 16 or more clear the result.
+-    MachineBasicBlock *Tail = SplitTail();
+-    MachineBasicBlock *CheckLow = MF.CreateMachineBasicBlock(MBB->getBasicBlock());
+-    MachineBasicBlock *LoadCount = MF.CreateMachineBasicBlock(MBB->getBasicBlock());
+-    MachineBasicBlock *ZeroBB = MF.CreateMachineBasicBlock(MBB->getBasicBlock());
+-    MF.insert(Tail->getIterator(), CheckLow);
+-    MF.insert(Tail->getIterator(), LoadCount);
+-    MF.insert(Tail->getIterator(), ZeroBB);
+-    Register SrcLo = SubByte(*MBB, MBB->end(), Src, MCS51::sub_lo);
+-    Register SrcHi = SubByte(*MBB, MBB->end(), Src, MCS51::sub_hi);
+-    ClearSuccessors(MBB);
+-    BuildMI(*MBB, MBB->end(), DL, TII.get(TargetOpcode::COPY), MCS51::A)
+-        .addReg(Amount, RegState{}, MCS51::sub_hi);
+-    BuildMI(*MBB, MBB->end(), DL, TII.get(MCS51::JNZ)).addMBB(ZeroBB);
+-    BuildMI(*MBB, MBB->end(), DL, TII.get(MCS51::LJMP)).addMBB(CheckLow);
+-    MBB->addSuccessor(ZeroBB);
+-    MBB->addSuccessor(CheckLow);
+-    BuildMI(*CheckLow, CheckLow->end(), DL, TII.get(TargetOpcode::COPY),
+-            MCS51::A)
+-        .addReg(Amount, RegState{}, MCS51::sub_lo);
+-    BuildMI(*CheckLow, CheckLow->end(), DL, TII.get(MCS51::CLR_C));
+-    BuildMI(*CheckLow, CheckLow->end(), DL, TII.get(MCS51::SUBB_A_IMM),
+-            MCS51::A)
+-        .addImm(16);
+-    BuildMI(*CheckLow, CheckLow->end(), DL, TII.get(MCS51::JNC)).addMBB(ZeroBB);
+-    BuildMI(*CheckLow, CheckLow->end(), DL, TII.get(MCS51::LJMP))
+-        .addMBB(LoadCount);
+-    CheckLow->addSuccessor(ZeroBB);
+-    CheckLow->addSuccessor(LoadCount);
++    // Variable amount, below 32 also if the shift was one of a wider type.
+     Register Count = MRI.createVirtualRegister(&MCS51::MCS51GPR8RegClass);
+-    BuildMI(*LoadCount, LoadCount->end(), DL, TII.get(TargetOpcode::COPY),
+-            Count)
++    BuildMI(*MBB, MII, DL, TII.get(TargetOpcode::COPY), Count)
+         .addReg(Amount, RegState{}, MCS51::sub_lo);
+-    BuildMI(*LoadCount, LoadCount->end(), DL, TII.get(MCS51::MOV_A_RN))
++    BuildMI(*MBB, MII, DL,
++            TII.get(IsLeft         ? MCS51::SHL16_VAR
++                    : IsArithmetic ? MCS51::SRA16_VAR
++                                   : MCS51::SRL16_VAR),
++            Dst)
++        .addDef(MRI.createVirtualRegister(&MCS51::MCS51GPR8RegClass))
++        .addReg(Src)
+         .addReg(Count);
+-    // A zero count leaves the value unchanged.
+-    BuildMI(*LoadCount, LoadCount->end(), DL, TII.get(MCS51::JZ)).addMBB(Tail);
+-    LoadCount->addSuccessor(Tail);
+-    MachineBasicBlock *Loop = MF.CreateMachineBasicBlock(MBB->getBasicBlock());
+-    MF.insert(Tail->getIterator(), Loop);
+-    LoadCount->addSuccessor(Loop);
+-    BuildMI(*LoadCount, LoadCount->end(), DL, TII.get(MCS51::LJMP)).addMBB(Loop);
+-    Register LoopWord = MRI.createVirtualRegister(&MCS51::MCS51GPR16RegClass);
+-    buildWord(*Loop, Loop->end(), DL, TII, LoopWord, SrcLo, SrcHi);
+-    Register Shifted = EmitLoop(*Loop, Loop->end(), LoopWord, Count, true);
+-    Register LoFinal = SubByte(*Loop, Loop->end(), Shifted, MCS51::sub_lo);
+-    Register HiFinal = SubByte(*Loop, Loop->end(), Shifted, MCS51::sub_hi);
+-    Loop->addSuccessor(Tail);
+-    Register ZeroLo = IsArithmetic ? SignOf(*ZeroBB, ZeroBB->end(), SrcHi)
+-                                   : Zero(*ZeroBB, ZeroBB->end());
+-    Register ZeroHi = IsArithmetic ? ZeroLo : Zero(*ZeroBB, ZeroBB->end());
+-    BuildMI(*ZeroBB, ZeroBB->end(), DL, TII.get(MCS51::LJMP)).addMBB(Tail);
+-    ZeroBB->addSuccessor(Tail);
+-    Register TailLo = NewByte(), TailHi = NewByte();
+-    BuildMI(*Tail, Tail->begin(), DL, TII.get(TargetOpcode::PHI), TailHi)
+-        .addReg(SrcHi).addMBB(LoadCount)
+-        .addReg(HiFinal).addMBB(Loop)
+-        .addReg(ZeroHi).addMBB(ZeroBB);
+-    BuildMI(*Tail, Tail->begin(), DL, TII.get(TargetOpcode::PHI), TailLo)
+-        .addReg(SrcLo).addMBB(LoadCount)
+-        .addReg(LoFinal).addMBB(Loop)
+-        .addReg(ZeroLo).addMBB(ZeroBB);
+-    return Finish(Tail, TailLo, TailHi);
++    MI.eraseFromParent();
++    return MBB;
+   }
+   if (MI.getOpcode() == MCS51::BUILDPAIR16) {
+     // A byte that comes out of A or a register of a call and goes nowhere else
+@@ -5023,7 +4947,8 @@ MachineBasicBlock *MCS51TargetLowering::emitCustomInserter(
+       MI.getOpcode() == MCS51::SRA8rrReg ||
+       MI.getOpcode() == MCS51::SRL8rrReg ||
+       MI.getOpcode() == MCS51::SHL8rrReg) {
+-    MachineFunction &MF = *MBB->getParent();
++    // A valid amount is below 32, also if the shift was one of a wider type, so
++    // the loop needs no check.
+     bool IsNarrowCount = MI.getOpcode() == MCS51::SRA8rrReg ||
+                          MI.getOpcode() == MCS51::SRL8rrReg ||
+                          MI.getOpcode() == MCS51::SHL8rrReg;
+@@ -5031,157 +4956,29 @@ MachineBasicBlock *MCS51TargetLowering::emitCustomInserter(
+                         MI.getOpcode() == MCS51::SRA8rrReg;
+     bool IsLeft = MI.getOpcode() == MCS51::SHL8rr ||
+                   MI.getOpcode() == MCS51::SHL8rrReg;
+-    Register Dst = MI.getOperand(0).getReg();
+-    Register Src = MI.getOperand(1).getReg();
+-    Register Amount = MI.getOperand(2).getReg();
+-    MachineBasicBlock *Tail = MBB->splitAt(MI);
+-    if (Tail == MBB) {
+-      // The pseudo was the last instruction, so there was nothing to split
+-      // off. Give the loop blocks a real tail to branch to.
+-      MachineFunction &TailMF = *MBB->getParent();
+-      Tail = TailMF.CreateMachineBasicBlock(MBB->getBasicBlock());
+-      TailMF.insert(std::next(MBB->getIterator()), Tail);
+-      Tail->transferSuccessorsAndUpdatePHIs(MBB);
+-      MBB->addSuccessor(Tail);
+-    }
+-    MachineBasicBlock *CheckLow = IsNarrowCount
+-                                      ? nullptr
+-                                      : MF.CreateMachineBasicBlock(
+-                                            MBB->getBasicBlock());
+-    MachineBasicBlock *CheckCount =
+-        MF.CreateMachineBasicBlock(MBB->getBasicBlock());
+-    MachineBasicBlock *Saturate =
+-        MF.CreateMachineBasicBlock(MBB->getBasicBlock());
+-    MachineBasicBlock *StartShift =
+-        MF.CreateMachineBasicBlock(MBB->getBasicBlock());
+-    MachineBasicBlock *ShiftLoop =
+-        MF.CreateMachineBasicBlock(MBB->getBasicBlock());
+-    MachineBasicBlock *ShiftDone =
+-        MF.CreateMachineBasicBlock(MBB->getBasicBlock());
+-    MachineBasicBlock *ZeroShift =
+-        MF.CreateMachineBasicBlock(MBB->getBasicBlock());
+-    if (CheckLow)
+-      MF.insert(Tail->getIterator(), CheckLow);
+-    for (MachineBasicBlock *Block : {CheckCount, StartShift, ShiftLoop,
+-                                     ShiftDone, ZeroShift, Saturate})
+-      MF.insert(Tail->getIterator(), Block);
+-
+-    if (IsNarrowCount) {
+-      BuildMI(*MBB, MBB->end(), DL, TII.get(MCS51::MOV_A_RN))
+-          .addReg(Amount);
+-      BuildMI(*MBB, MBB->end(), DL, TII.get(MCS51::MOV_DIRECT_A))
+-          .addImm(0xF0);
+-      BuildMI(*MBB, MBB->end(), DL, TII.get(MCS51::CLR_C));
+-      BuildMI(*MBB, MBB->end(), DL, TII.get(MCS51::SUBB_A_IMM), MCS51::A)
+-          .addImm(8);
+-      BuildMI(*MBB, MBB->end(), DL, TII.get(MCS51::JNC)).addMBB(Saturate);
+-    } else {
+-      BuildMI(*MBB, MBB->end(), DL, TII.get(TargetOpcode::COPY), MCS51::A)
+-          .addReg(Amount, RegState{}, MCS51::sub_hi);
+-      BuildMI(*MBB, MBB->end(), DL, TII.get(MCS51::JNZ)).addMBB(Saturate);
+-      BuildMI(*CheckLow, CheckLow->end(), DL, TII.get(TargetOpcode::COPY),
+-              MCS51::A)
+-          .addReg(Amount, RegState{}, MCS51::sub_lo);
+-      BuildMI(*CheckLow, CheckLow->end(), DL, TII.get(MCS51::CLR_C));
+-      BuildMI(*CheckLow, CheckLow->end(), DL,
+-              TII.get(MCS51::SUBB_A_IMM), MCS51::A)
+-          .addImm(8);
+-      BuildMI(*CheckLow, CheckLow->end(), DL, TII.get(MCS51::JNC))
+-          .addMBB(Saturate);
+-    }
+-
+-    if (IsNarrowCount) {
+-      BuildMI(*CheckCount, CheckCount->end(), DL,
+-              TII.get(MCS51::MOV_A_DIRECT), MCS51::A)
+-          .addImm(0xF0);
+-    } else {
+-      BuildMI(*CheckCount, CheckCount->end(), DL, TII.get(TargetOpcode::COPY),
+-              MCS51::A)
+-          .addReg(Amount, RegState{}, MCS51::sub_lo);
+-      BuildMI(*CheckCount, CheckCount->end(), DL,
+-              TII.get(MCS51::MOV_DIRECT_A))
+-          .addImm(0xF0);
+-      BuildMI(*CheckCount, CheckCount->end(), DL,
+-              TII.get(MCS51::MOV_A_DIRECT), MCS51::A)
+-          .addImm(0xF0);
+-    }
+-    BuildMI(*CheckCount, CheckCount->end(), DL, TII.get(MCS51::JZ))
+-        .addMBB(ZeroShift);
+-
+-    BuildMI(*StartShift, StartShift->end(), DL, TII.get(MCS51::MOV_A_RN))
+-        .addReg(Src);
+-    if (IsLeft)
+-      BuildMI(*ShiftLoop, ShiftLoop->end(), DL, TII.get(MCS51::CLR_C));
+-    else if (IsArithmetic)
+-      BuildMI(*ShiftLoop, ShiftLoop->end(), DL, TII.get(MCS51::MOV_C_BIT))
+-          .addImm(0xE7)
+-        .addReg(MCS51::A, RegState::Implicit);
++    MachineRegisterInfo &MRI = MBB->getParent()->getRegInfo();
++    Register Count = MRI.createVirtualRegister(&MCS51::MCS51GPR8RegClass);
++    Register CountOut = MRI.createVirtualRegister(&MCS51::MCS51GPR8RegClass);
++    BuildMI(*MBB, MII, DL, TII.get(TargetOpcode::COPY), Count)
++        .addReg(MI.getOperand(2).getReg(), RegState{},
++                IsNarrowCount ? 0 : unsigned(MCS51::sub_lo));
++    // Mostly 1, which needs no other register.
++    const MachineInstr *Value = MRI.getVRegDef(MI.getOperand(1).getReg());
++    if (Value->getOpcode() == MCS51::MOV_RN_IMM)
++      BuildMI(*MBB, MII, DL, TII.get(MCS51::MOV_A_IMM), MCS51::A)
++          .add(Value->getOperand(1));
+     else
+-      BuildMI(*ShiftLoop, ShiftLoop->end(), DL, TII.get(MCS51::CLR_C));
+-    BuildMI(*ShiftLoop, ShiftLoop->end(), DL,
+-            TII.get(IsLeft ? MCS51::RLC_A : MCS51::RRC_A));
+-    BuildMI(*ShiftLoop, ShiftLoop->end(), DL, TII.get(MCS51::DJNZ_DIRECT))
+-        .addImm(0xF0)
+-        .addMBB(ShiftLoop)
+-        .addReg(MCS51::A, RegState::Implicit);
+-    BuildMI(*ShiftDone, ShiftDone->end(), DL, TII.get(MCS51::LJMP))
+-        .addMBB(Tail)
+-        .addReg(MCS51::A, RegState::Implicit);
+-
+-    BuildMI(*ZeroShift, ZeroShift->end(), DL, TII.get(MCS51::MOV_A_RN))
+-        .addReg(Src);
+-    BuildMI(*ZeroShift, ZeroShift->end(), DL, TII.get(MCS51::LJMP))
+-        .addMBB(Tail)
+-        .addReg(MCS51::A, RegState::Implicit);
+-
+-    if (IsArithmetic) {
+-      BuildMI(*Saturate, Saturate->end(), DL, TII.get(MCS51::MOV_A_RN))
+-          .addReg(Src);
+-      BuildMI(*Saturate, Saturate->end(), DL, TII.get(MCS51::MOV_C_BIT))
+-          .addImm(0xE7)
+-          .addReg(MCS51::A, RegState::Implicit);
+-      BuildMI(*Saturate, Saturate->end(), DL, TII.get(MCS51::CLR_A));
+-      BuildMI(*Saturate, Saturate->end(), DL, TII.get(MCS51::SUBB_A_IMM),
+-              MCS51::A)
+-          .addImm(0);
+-    } else {
+-      BuildMI(*Saturate, Saturate->end(), DL, TII.get(MCS51::CLR_A));
+-    }
+-    BuildMI(*Saturate, Saturate->end(), DL, TII.get(MCS51::LJMP))
+-        .addMBB(Tail)
+-        .addReg(MCS51::A, RegState::Implicit);
+-
+-    auto ClearSuccessors = [](MachineBasicBlock *Block) {
+-      while (!Block->succ_empty())
+-        Block->removeSuccessor(Block->succ_begin());
+-    };
+-    ClearSuccessors(MBB);
+-    MBB->addSuccessor(IsNarrowCount ? CheckCount : CheckLow);
+-    MBB->addSuccessor(Saturate);
+-    if (CheckLow) {
+-      CheckLow->addSuccessor(CheckCount);
+-      CheckLow->addSuccessor(Saturate);
+-    }
+-    CheckCount->addSuccessor(ZeroShift);
+-    CheckCount->addSuccessor(StartShift);
+-    if (IsNarrowCount)
+-      CheckCount->addLiveIn(MCS51::B);
+-    StartShift->addSuccessor(ShiftLoop);
+-    ShiftLoop->addSuccessor(ShiftLoop);
+-    ShiftLoop->addSuccessor(ShiftDone);
+-    ShiftLoop->addLiveIn(MCS51::A);
+-    ShiftLoop->addLiveIn(MCS51::B);
+-    StartShift->addLiveIn(MCS51::B);
+-    ShiftDone->addSuccessor(Tail);
+-    ShiftDone->addLiveIn(MCS51::A);
+-    ZeroShift->addSuccessor(Tail);
+-    Saturate->addSuccessor(Tail);
+-    Tail->addLiveIn(MCS51::A);
+-
+-    BuildMI(*Tail, Tail->getFirstNonPHI(), DL, TII.get(MCS51::MOV_RN_A))
+-        .addReg(Dst, RegState::Define);
++      BuildMI(*MBB, MII, DL, TII.get(MCS51::MOV_A_RN))
++          .addReg(MI.getOperand(1).getReg());
++    BuildMI(*MBB, MII, DL,
++            TII.get(IsLeft         ? MCS51::SHL8_VAR
++                    : IsArithmetic ? MCS51::SRA8_VAR
++                                   : MCS51::SRL8_VAR),
++            CountOut)
++        .addReg(Count);
++    BuildMI(*MBB, MII, DL, TII.get(MCS51::MOV_RN_A), MI.getOperand(0).getReg());
+     MI.eraseFromParent();
+-    return Tail;
++    return MBB;
+   }
+   if (MI.getOpcode() == MCS51::SHL8ri || MI.getOpcode() == MCS51::SRL8ri ||
+       MI.getOpcode() == MCS51::SRA8ri) {
+diff --git a/llvm/lib/Target/MCS51/MCS51InstrInfo.td b/llvm/lib/Target/MCS51/MCS51InstrInfo.td
+index 1d4af6ec0..5f1333dc1 100644
+--- a/llvm/lib/Target/MCS51/MCS51InstrInfo.td
++++ b/llvm/lib/Target/MCS51/MCS51InstrInfo.td
+@@ -2077,6 +2077,16 @@ class MCS51ShiftLoop8<int size> : Instruction {
+   let Size = size;
+   let Constraints = "$dst = $src, $cntout = $cnt";
+ }
++// Shifts A by a count that may be 0.
++class MCS51ShiftVariable8<int size> : Instruction {
++  let Namespace = "MCS51";
++  let OutOperandList = (outs MCS51GPR8:$cntout);
++  let InOperandList = (ins MCS51GPR8:$cnt);
++  let AsmString = "";
++  let Size = size;
++  let Uses = [A];
++  let Constraints = "$cntout = $cnt";
++}
+ // $skip bytes at the end that zeros or signs come in from are left alone: they
+ // hold nothing else.
+ class MCS51ShiftLoop32<int size> : Instruction {
+@@ -2111,6 +2121,13 @@ def SHR4_32 : MCS51NibbleShift32<23>;
+ def SHL16_LOOP : MCS51ShiftLoop16<13>;
+ def SRL16_LOOP : MCS51ShiftLoop16<13>;
+ def SRA16_LOOP : MCS51ShiftLoop16<14>;
++// The count may be 0: INC count; SJMP to the DJNZ.
++def SHL16_VAR : MCS51ShiftLoop16<16>;
++def SRL16_VAR : MCS51ShiftLoop16<16>;
++def SRA16_VAR : MCS51ShiftLoop16<17>;
++def SHL8_VAR : MCS51ShiftVariable8<7>;
++def SRL8_VAR : MCS51ShiftVariable8<7>;
++def SRA8_VAR : MCS51ShiftVariable8<8>;
+ def SHL8_LOOP : MCS51ShiftLoop8<8>;
+ def SRL8_LOOP : MCS51ShiftLoop8<8>;
+ def SRA8_LOOP : MCS51ShiftLoop8<9>;
+diff --git a/llvm/test/CodeGen/8051/add-i8.c b/llvm/test/CodeGen/8051/add-i8.c
+index a1e43bbc5..9fd8e5398 100644
+--- a/llvm/test/CodeGen/8051/add-i8.c
++++ b/llvm/test/CodeGen/8051/add-i8.c
+@@ -95,36 +95,36 @@ signed char arithmetic_shift_one(signed char value) { return value >> 1; }
+ signed char arithmetic_shift_two(signed char value) { return value >> 2; }
+ 
+ // CHECK-LABEL: arithmetic_shift_variable:
+-// CHECK: mov a, r6
+-// CHECK-NEXT: mov 240, a
+-// CHECK-NEXT: add a, #248
++// CHECK: mov a, r7
++// CHECK-NEXT: inc r6
++// CHECK-NEXT: sjmp
+ // CHECK: mov c, 231
+-// CHECK: djnz 240
++// CHECK: djnz r6,
+ signed char arithmetic_shift_variable(signed char value,
+                                        unsigned char amount) {
+   return value >> amount;
+ }
+ 
+ // CHECK-LABEL: logical_shift_variable:
+-// CHECK: mov a, r6
+-// CHECK-NEXT: mov 240, a
+-// CHECK-NEXT: add a, #248
++// CHECK: mov a, r7
++// CHECK-NEXT: inc r6
++// CHECK-NEXT: sjmp
+ // CHECK: clr c
+ // CHECK: rrc a
+-// CHECK: djnz 240
++// CHECK: djnz r6,
+ unsigned char logical_shift_variable(unsigned char value,
+                                      unsigned char amount) {
+   return value >> amount;
+ }
+ 
+ // CHECK-LABEL: left_shift_variable:
+-// CHECK: mov a, r6
+-// CHECK-NEXT: mov 240, a
+-// CHECK-NEXT: add a, #248
++// CHECK: mov a, r7
++// CHECK-NEXT: inc r6
++// CHECK-NEXT: sjmp
+ // CHECK: clr c
+ // CHECK: rlc a
+ // CHECK-NOT: mov b, a
+-// CHECK: djnz 240
++// CHECK: djnz r6,
+ unsigned char left_shift_variable(unsigned char value, unsigned char amount) {
+   return value << amount;
+ }
+diff --git a/llvm/test/CodeGen/8051/arithmetic-i32.c b/llvm/test/CodeGen/8051/arithmetic-i32.c
+index e27a37d0d..ab8d76a85 100644
+--- a/llvm/test/CodeGen/8051/arithmetic-i32.c
++++ b/llvm/test/CodeGen/8051/arithmetic-i32.c
+@@ -93,19 +93,16 @@ unsigned char less_than_signed_long(long lhs, long rhs) {
+ // CHECK: lcall __ashrsi3
+ // CHECK: ret
+ // CHECK-LABEL: shift_right_word:
+-// CHECK: ret
+ // CHECK: rrc a
+ // CHECK: rrc a
+ // CHECK: djnz
+ // CHECK: ret
+ // CHECK-LABEL: shift_left_word:
+-// CHECK: ret
+ // CHECK: rlc a
+ // CHECK: rlc a
+ // CHECK: djnz
+ // CHECK: ret
+ // CHECK-LABEL: shift_right_signed_word:
+-// CHECK: ret
+ // CHECK: mov c, 231
+ // CHECK: rrc a
+ // CHECK: rrc a
+diff --git a/llvm/test/CodeGen/8051/shift-variable.ll b/llvm/test/CodeGen/8051/shift-variable.ll
+new file mode 100644
+index 000000000..4f0bd9645
+--- /dev/null
++++ b/llvm/test/CodeGen/8051/shift-variable.ll
+@@ -0,0 +1,112 @@
++; RUN: llc -mtriple=mcs51 -O2 -verify-machineinstrs < %s | FileCheck %s
++
++; A shift of a byte or a word by a variable counts one more than the amount and
++; starts at the test. An amount that is too large is undefined, so nothing looks
++; for one.
++
++; CHECK-LABEL: one_bit:
++; CHECK: mov [[N:r[0-7]]], a
++; CHECK-NEXT: mov a, #1
++; CHECK-NEXT: inc [[N]]
++; CHECK-NEXT: sjmp [[TEST:.L[a-z0-9_]+]]
++; CHECK-NEXT: [[LOOP:.L[a-z0-9_]+]]:
++; CHECK-NEXT: clr c
++; CHECK-NEXT: rlc a
++; CHECK-NEXT: [[TEST]]:
++; CHECK-NEXT: djnz [[N]], [[LOOP]]
++; CHECK-NEXT: ret
++define i8 @one_bit(i8 %n) {
++  %in = and i8 %n, 7
++  %r = shl i8 1, %in
++  ret i8 %r
++}
++
++; The low byte of a shifted word: the amount can be 8 to 15.
++; CHECK-LABEL: low_byte_of_word:
++; CHECK: mov a, r7
++; CHECK-NEXT: inc [[N:r[0-7]]]
++; CHECK-NOT: j{{n?[zc]}}
++; CHECK: clr c
++; CHECK-NEXT: rlc a
++; CHECK-NEXT: .L{{.*}}:
++; CHECK-NEXT: djnz [[N]],
++; CHECK-NEXT: ret
++define i8 @low_byte_of_word(i8 %x, i16 %n) {
++  %w = zext i8 %x to i16
++  %s = shl i16 %w, %n
++  %r = trunc i16 %s to i8
++  ret i8 %r
++}
++
++; CHECK-LABEL: lshr_byte:
++; CHECK: clr c
++; CHECK-NEXT: rrc a
++; CHECK-NEXT: .L{{.*}}:
++; CHECK-NEXT: djnz
++define i8 @lshr_byte(i8 %x, i8 %n) {
++  %r = lshr i8 %x, %n
++  ret i8 %r
++}
++
++; CHECK-LABEL: ashr_byte:
++; CHECK: mov c, 231
++; CHECK-NEXT: rrc a
++; CHECK-NEXT: .L{{.*}}:
++; CHECK-NEXT: djnz
++define i8 @ashr_byte(i8 %x, i8 %n) {
++  %r = ashr i8 %x, %n
++  ret i8 %r
++}
++
++; CHECK-LABEL: shl_word:
++; CHECK: mov [[N:r[0-7]]], 50
++; CHECK-NEXT: inc [[N]]
++; CHECK-NEXT: sjmp [[TEST:.L[a-z0-9_]+]]
++; CHECK-NEXT: [[LOOP:.L[a-z0-9_]+]]:
++; CHECK-NEXT: clr c
++; CHECK-NEXT: mov a, 48
++; CHECK-NEXT: rlc a
++; CHECK-NEXT: mov 48, a
++; CHECK-NEXT: mov a, 49
++; CHECK-NEXT: rlc a
++; CHECK-NEXT: mov 49, a
++; CHECK-NEXT: [[TEST]]:
++; CHECK-NEXT: djnz [[N]], [[LOOP]]
++; CHECK-NEXT: ret
++define i16 @shl_word(i16 %x, i16 %n) {
++  %r = shl i16 %x, %n
++  ret i16 %r
++}
++
++; CHECK-LABEL: lshr_word:
++; CHECK: inc r
++; CHECK: mov a, 49
++; CHECK-NEXT: clr c
++; CHECK-NEXT: rrc a
++; CHECK: djnz
++define i16 @lshr_word(i16 %x, i16 %n) {
++  %r = lshr i16 %x, %n
++  ret i16 %r
++}
++
++; CHECK-LABEL: ashr_word:
++; CHECK: inc r
++; CHECK: mov a, 49
++; CHECK-NEXT: mov c, 231
++; CHECK-NEXT: rrc a
++; CHECK: djnz
++define i16 @ashr_word(i16 %x, i16 %n) {
++  %r = ashr i16 %x, %n
++  ret i16 %r
++}
++
++; Value and amount live on.
++; CHECK-LABEL: both_live_on:
++; CHECK: djnz
++; CHECK: ret
++define i16 @both_live_on(i16 %x, i16 %n) {
++  %r = shl i16 %x, %n
++  %s = add i16 %r, %x
++  %t = xor i16 %s, %n
++  ret i16 %t
++}
+diff --git a/llvm/test/CodeGen/8051/variable-shift-i8.ll b/llvm/test/CodeGen/8051/variable-shift-i8.ll
+index cf0396d3d..73c266655 100644
+--- a/llvm/test/CodeGen/8051/variable-shift-i8.ll
++++ b/llvm/test/CodeGen/8051/variable-shift-i8.ll
+@@ -9,7 +9,7 @@ entry:
+ ; CHECK-LABEL: left_shift_byte:
+ ; CHECK: clr c
+ ; CHECK: rlc a
+-; CHECK: djnz 240
++; CHECK: djnz r6,
+ 
+ define i8 @left_shift_byte_wide_amount(i8 %value, i16 %amount) {
+ entry:
+@@ -20,6 +20,7 @@ entry:
+ }
+ 
+ ; CHECK-LABEL: left_shift_byte_wide_amount:
+-; CHECK: mov a, 49
+-; CHECK: jnz
+-; CHECK: djnz 240
++; CHECK-NOT: 49
++; CHECK-NOT: jnz
++; CHECK: mov [[N:r[0-7]]], 48
++; CHECK: djnz [[N]],
