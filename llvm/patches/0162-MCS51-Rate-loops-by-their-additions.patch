@@ -1,0 +1,216 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Luke Lee <zekaizer@gmail.com>
+Date: Sun, 27 Dec 2026 09:48:00 +0900
+Subject: [PATCH] MCS51: Rate loops by their additions
+
+Loop strength reduction counted registers first and took any offset of an
+address for free. It replaced pointers that move by one index, which costs an
+addition of 16 bits for every access in every round. Now it counts
+instructions first, knows that only a constant address has free offsets, and
+keeps the loop when its own solution is not better.
+
+Corpus: 1574214 to 1572318 bytes. Reference firmware, columns A to D:
+normal 15101 14473 14253 15101 to 14952 14358 14081 14952, reduced with wake
+14708 14587 14191 14708 to 14502 14406 13913 14502. strncat in XDATA: 146 to
+99 bytes, strncpy 130 to 91, strlen 41 to 43. The loops of
+payload-copy-loop.c and xdata-pointer-spill.c keep their 72 bytes, with one
+index instead of two pointers.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ .../Target/MCS51/MCS51TargetTransformInfo.h   | 25 ++++++
+ .../test/CodeGen/8051/loop-strength-reduce.ll | 89 +++++++++++++++++++
+ llvm/test/CodeGen/8051/payload-copy-loop.c    | 19 ++--
+ llvm/test/CodeGen/8051/xdata-pointer-spill.c  | 14 +--
+ 4 files changed, 130 insertions(+), 17 deletions(-)
+ create mode 100644 llvm/test/CodeGen/8051/loop-strength-reduce.ll
+
+diff --git a/llvm/lib/Target/MCS51/MCS51TargetTransformInfo.h b/llvm/lib/Target/MCS51/MCS51TargetTransformInfo.h
+index 406c35ab6..d549c3fe9 100644
+--- a/llvm/lib/Target/MCS51/MCS51TargetTransformInfo.h
++++ b/llvm/lib/Target/MCS51/MCS51TargetTransformInfo.h
+@@ -46,6 +46,31 @@ public:
+     return MinSize ? 0 : 1;
+   }
+ 
++  // For loop strength reduction. Every address goes through DPTR or R0/R1: only
++  // a constant one takes an offset for free, and a register added to a constant
++  // costs no more than a pointer of its own.
++  bool isLegalAddressingMode(Type *Ty, GlobalValue *BaseGV, int64_t BaseOffset,
++                             bool HasBaseReg, int64_t Scale, unsigned AddrSpace,
++                             Instruction *I = nullptr,
++                             int64_t ScalableOffset = 0) const override {
++    if (ScalableOffset || (Scale && (Scale != 1 || HasBaseReg)))
++      return false;
++    return BaseGV || !BaseOffset || (!Scale && !HasBaseReg);
++  }
++
++  // An addition of 16 bits costs as much as another pointer that moves, so what
++  // counts first is how many of both a loop has.
++  bool isLSRCostLess(const TargetTransformInfo::LSRCost &C1,
++                     const TargetTransformInfo::LSRCost &C2) const override {
++    if (C1.Insns != C2.Insns)
++      return C1.Insns < C2.Insns;
++    return BaseT::isLSRCostLess(C1, C2);
++  }
++
++  bool isNumRegsMajorCostOfLSR() const override { return false; }
++
++  bool shouldDropLSRSolutionIfLessProfitable() const override { return true; }
++
+   // An address from a table is of no use for an instruction with the address in
+   // it.
+   bool shouldBuildLookupTablesForConstant(Constant *C) const override {
+diff --git a/llvm/test/CodeGen/8051/loop-strength-reduce.ll b/llvm/test/CodeGen/8051/loop-strength-reduce.ll
+new file mode 100644
+index 000000000..2491c0454
+--- /dev/null
++++ b/llvm/test/CodeGen/8051/loop-strength-reduce.ll
+@@ -0,0 +1,89 @@
++; RUN: llc -mtriple=mcs51 -mcs51-ram=xdata -stop-after=loop-reduce < %s | FileCheck %s
++
++; An addition of 16 bits in every round costs as much as another pointer that
++; moves. Two pointers and a counter are better than one index with two additions
++; and a comparison of two registers.
++
++define ptr @copy(ptr %to, ptr %from, i16 %count) {
++; CHECK-LABEL: @copy(
++; CHECK:     phi ptr
++; CHECK:     phi i16
++; CHECK:     phi ptr
++; CHECK-NOT: getelementptr {{.*}}, i16 %
++; CHECK:     ret ptr %to
++entry:
++  br label %head
++
++head:
++  %source = phi ptr [ %from, %entry ], [ %source.next, %body ]
++  %left = phi i16 [ %count, %entry ], [ %left.next, %body ]
++  %target = phi ptr [ %to, %entry ], [ %target.next, %body ]
++  %none = icmp eq i16 %left, 0
++  br i1 %none, label %end, label %test
++
++test:
++  %byte = load i8, ptr %source
++  %last = icmp eq i8 %byte, 0
++  br i1 %last, label %end, label %body
++
++body:
++  %source.next = getelementptr inbounds nuw i8, ptr %source, i16 1
++  %target.next = getelementptr inbounds nuw i8, ptr %target, i16 1
++  store i8 %byte, ptr %target
++  %left.next = add i16 %left, -1
++  br label %head
++
++end:
++  ret ptr %to
++}
++
++; With variables, one index does for any number of them: their addresses are
++; constants, and an offset costs nothing there.
++@a = global [40 x i8] zeroinitializer
++@b = global [40 x i8] zeroinitializer
++
++define void @variables(i16 %count) {
++; CHECK-LABEL: @variables(
++; CHECK:     phi i16
++; CHECK-NOT: phi
++; CHECK:     ret void
++entry:
++  br label %loop
++
++loop:
++  %index = phi i16 [ 0, %entry ], [ %next, %loop ]
++  %from = getelementptr inbounds nuw i8, ptr @a, i16 %index
++  %byte = load i8, ptr %from
++  %to = getelementptr inbounds nuw i8, ptr @b, i16 %index
++  store i8 %byte, ptr %to
++  %next = add nuw nsw i16 %index, 1
++  %last = icmp eq i16 %next, %count
++  br i1 %last, label %end, label %loop
++
++end:
++  ret void
++}
++
++; A loop that needs only its pointer keeps it, although the length is wanted
++; behind the loop.
++define i16 @length(ptr %text) {
++; CHECK-LABEL: @length(
++; CHECK:     phi ptr
++; CHECK-NOT: phi i16
++; CHECK:     ret i16
++entry:
++  br label %loop
++
++loop:
++  %end = phi ptr [ %text, %entry ], [ %next, %loop ]
++  %byte = load i8, ptr %end
++  %last = icmp eq i8 %byte, 0
++  %next = getelementptr inbounds nuw i8, ptr %end, i16 1
++  br i1 %last, label %exit, label %loop
++
++exit:
++  %a = ptrtoint ptr %end to i16
++  %b = ptrtoint ptr %text to i16
++  %length = sub i16 %a, %b
++  ret i16 %length
++}
+diff --git a/llvm/test/CodeGen/8051/payload-copy-loop.c b/llvm/test/CodeGen/8051/payload-copy-loop.c
+index e1d6e1ab0..6a646c115 100644
+--- a/llvm/test/CodeGen/8051/payload-copy-loop.c
++++ b/llvm/test/CodeGen/8051/payload-copy-loop.c
+@@ -23,19 +23,16 @@ static uint8_t copy_payload(void) {
+ 
+ void main(void) { result = copy_payload(); }
+ 
+-// The XDATA cursors live in pairs of direct bytes for the whole loop: they
+-// are loaded from symbols once and only stepped inside it, with no frame slots.
++// One index for both arrays lives in a pair of direct bytes for the whole loop:
++// it is only stepped inside it, with no frame slots.
+ // CHECK-LABEL: main:
+-// CHECK: mov 48, #xlo8(output)
+-// CHECK: mov 49, #xhi8(output)
+-// CHECK: mov 50, #xlo8(packet+2)
+-// CHECK: mov 51, #xhi8(packet+2)
++// CHECK: mov 48, #2
++// CHECK: mov 49, #0
+ // CHECK-NOT: @r1
+-// CHECK: mov 130, 50
+-// CHECK: mov 131, 51
++// CHECK: mov a, 48
++// CHECK-NEXT: add a, #xlo8(packet)
+ // CHECK: movx a, @dptr
+-// CHECK: mov 130, 48
+-// CHECK: mov 131, 49
++// CHECK: mov a, 48
++// CHECK-NEXT: add a, #xlo8(output-2)
+ // CHECK: movx @dptr, a
+-// CHECK: inc 50
+ // CHECK: inc 48
+diff --git a/llvm/test/CodeGen/8051/xdata-pointer-spill.c b/llvm/test/CodeGen/8051/xdata-pointer-spill.c
+index 67f955cbe..2784726e8 100644
+--- a/llvm/test/CodeGen/8051/xdata-pointer-spill.c
++++ b/llvm/test/CodeGen/8051/xdata-pointer-spill.c
+@@ -19,13 +19,15 @@ static uint8_t copy_payload(void) {
+ 
+ void main(void) { result = copy_payload(); }
+ 
+-// Pointers live in pairs of direct bytes, so the copy loop moves them into
+-// DPTR for each access without spilling anything through the stack.
++// The index lives in a pair of direct bytes, so the copy loop computes DPTR for
++// each access without spilling anything through the stack.
+ // CHECK-LABEL: main:
+ // CHECK-NOT: @r1
+-// CHECK: mov 130, 50
+-// CHECK: mov 131, 51
++// CHECK: mov a, 48
++// CHECK-NEXT: add a, #xlo8(packet)
++// CHECK-NEXT: mov 130, a
+ // CHECK: movx a, @dptr
+-// CHECK: mov 130, 48
+-// CHECK: mov 131, 49
++// CHECK: mov a, 48
++// CHECK-NEXT: add a, #xlo8(output-2)
++// CHECK-NEXT: mov 130, a
+ // CHECK: movx @dptr, a
