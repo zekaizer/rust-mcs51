@@ -6,6 +6,7 @@
 #   lib/rustlib/<host>/codegen-backends/   the codegen backend (rust/backend)
 #   lib/rustlib/<host>/bin/mcs51-ld        the linker that rustc calls (mcs51-ld/)
 #   lib/rustlib/mcs51-unknown-none/        target.json, the prebuilt core, startup code, runtime library, our ld.lld
+#   lib/rustlib/mcs51-unknown-none/version the version of all this and what it is made of (docs/versions.md)
 #   bin/{cargo,rustc,rustdoc,clippy-driver}
 #                                          rust/launcher.rs, which starts the programs of the same name in libexec/
 #   bin/mcs51-emu                          the emulator that `cargo run` starts (mcs51-emu/)
@@ -91,6 +92,11 @@ cp "$work/$backend" "$out/$hostlib/codegen-backends/"
 cp "$work/host/release/mcs51-ld" "$out/$hostlib/bin/"
 cp "$work/host/release/mcs51-emu" "$out/bin/"
 cp "$rust/target.json" "$out/$ourlib/"
+version=$("$work/host/release/mcs51-ld" --version)
+head=$(git -C "$repo" describe --always --dirty --exclude '*' 2> /dev/null || echo "unknown commit")
+patches=("$here"/patches/*.patch)
+printf '%s\n' "rust-mcs51 ${version#mcs51-ld } ($head)" "${found%%$'\n'*}" "llvm $LLVM_TAG with ${#patches[@]} patches" \
+  > "$out/$ourlib/version"
 cp "$work/startup.o" "$out/$ourlib/lib/self-contained/"
 # What the crate `mcs51` cannot say in Rust. It stays bitcode, so that ld.lld inlines it.
 "$BUILD/bin/llvm-as" "$repo/rt/mcs51/intrinsics.ll" -o "$work/intrinsics.bc"

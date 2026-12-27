@@ -4,6 +4,8 @@ version = "0.1.0"
 edition = "2024"
 rust-version = "1.100"
 description = "Registers, memories, interrupts and start-up of the 8051 (MCS-51)"
+license = "MIT OR Apache-2.0"
+repository = "https://github.com/zekaizer/rust-mcs51"
 
 [workspace]
 members = ["macros", "examples", "sim-tests", "misuse"]

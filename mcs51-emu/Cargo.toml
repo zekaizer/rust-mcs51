@@ -3,6 +3,8 @@ name = "mcs51-emu"
 version = "0.1.0"
 edition = "2024"
 description = "An 8051 (MCS-51) on the computer, with models of the peripherals written in Rust"
+license = "MIT OR Apache-2.0"
+repository = "https://github.com/zekaizer/rust-mcs51"
 publish = false
 
 # It has tests, which cargo leaves out of examples otherwise.

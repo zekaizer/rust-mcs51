@@ -39,6 +39,10 @@ fn main() -> ExitCode {
     let args = env::args().skip(1).collect::<Vec<_>>();
     let result = match &args[..] {
         [option, elf, directories @ ..] if option == "--stack" => print_stack(Path::new(elf), directories),
+        [option] if option == "--version" => {
+            println!("mcs51-ld {}", env!("CARGO_PKG_VERSION"));
+            Ok(())
+        }
         _ => link(args),
     };
     match result {
