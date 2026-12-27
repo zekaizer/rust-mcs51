@@ -25,7 +25,7 @@ size = 256
 # Default: 0x08 to the end.
 ranges = [[0x08, 0xff]]
 # Bytes that the compiler uses like registers: 8, 16 or 24, next to each other and below 0x80. Fewer of them leave more
-# internal RAM to the program and make most programs larger. With 8, 128-bit integers cannot be multiplied, divided or
+# internal RAM to the program and can make its code larger. With 8, 128-bit integers cannot be multiplied, divided or
 # shifted.
 registers = { first = 0x30, count = 24 }
 

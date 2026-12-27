@@ -1,0 +1,36 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Luke Lee <zekaizer@gmail.com>
+Date: Sun, 27 Dec 2026 19:13:07 +0900
+Subject: [PATCH] MCS51: Expect the long calls of the CC2530 startup code
+
+It is written with LJMP and LCALL, which keep their three bytes. The test
+expected the short forms and passed only with a startup object from before that
+rule, which the build does not replace unless the target mcs51-runtime is built.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ llvm/test/CodeGen/8051/cc2530-firmware.c | 4 ++--
+ 1 file changed, 2 insertions(+), 2 deletions(-)
+
+diff --git a/llvm/test/CodeGen/8051/cc2530-firmware.c b/llvm/test/CodeGen/8051/cc2530-firmware.c
+index 44887622b..6171a3e3a 100644
+--- a/llvm/test/CodeGen/8051/cc2530-firmware.c
++++ b/llvm/test/CodeGen/8051/cc2530-firmware.c
+@@ -41,7 +41,7 @@ int main(void) {
+ // MAP-DAG: Value: 0x8000
+ 
+ // DIS-LABEL: <reset>:
+-// DIS: ajmp
++// DIS: ljmp
+ // DIS-LABEL: <__mcs51_start>:
+ // DIS: mov 129, #127
+ // DIS: mov dptr, #0
+@@ -59,7 +59,7 @@ int main(void) {
+ // DIS-NEXT: mov r0, #255
+ // DIS-NEXT: mov @r0, #0
+ // DIS-NEXT: djnz r0,
+-// DIS: acall
++// DIS: lcall
+ // DIS: movc a, @a+dptr
+ // DIS-LABEL: <main>:
+ // DIS: mov dptr, #0

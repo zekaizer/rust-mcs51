@@ -22,7 +22,7 @@ fn main() -> ! {
 }
 ```
 
-This is 33 bytes of code besides the start-up. `examples/` has three more programs: a timer interrupt that shares its
+This is 16 bytes of code besides the start-up. `examples/` has three more programs: a timer interrupt that shares its
 count with the main loop, output to the serial port, and both at once as two tasks.
 
 ## Registers
@@ -173,8 +173,7 @@ more code.
 - `delay::cycles::<N>()` takes exactly `N` machine cycles. `Delay<CYCLES>` has milliseconds.
 - `power::idle()`, `power::idle_until()` and `power::power_down()`.
 - A panic needs one of: the feature `panic-halt`; `panic_code!(P1 = 0xEE);`, which shows a code first; or a
-  `#[panic_handler]`. An index that has to be checked takes 26 bytes in the first program that has one, handler
-  included; `get` takes 10.
+  `#[panic_handler]`. The first index that has to be checked takes 18 bytes, handler included; `get` takes 6.
 
 ## Features
 
