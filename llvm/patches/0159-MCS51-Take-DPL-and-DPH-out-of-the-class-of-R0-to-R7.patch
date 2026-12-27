@@ -1,0 +1,169 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Luke Lee <zekaizer@gmail.com>
+Date: Sun, 27 Dec 2026 10:32:25 +0900
+Subject: [PATCH] MCS51: Take DPL and DPH out of the class of R0 to R7
+
+The coalescer joins a virtual register with a reserved physical one that its
+class contains. MCS51GPR8 contained the halves of DPTR, so a byte copied from or
+to one of them could become that half, in instructions that have a place for R0
+to R7 only. Two steps, one behind instruction selection and one behind the pass
+that computes addresses in DPTR, moved such bytes to a second class without the
+halves, MCS51WorkingReg.
+
+MCS51GPR8 is R0 to R7 now, which makes this impossible, and the second class and
+both steps go. The halves stay members of MCS51Byte, the class for any byte,
+so that they are byte subregisters of a word.
+
+No function changes in 2426 modules of the corpus, of the generators, of
+gcc-torture and c-testsuite, and of the reference firmware.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ llvm/lib/Target/MCS51/MCS51AddressFolding.cpp | 23 ++-----------------
+ llvm/lib/Target/MCS51/MCS51ISelLowering.cpp   | 16 -------------
+ llvm/lib/Target/MCS51/MCS51ISelLowering.h     |  1 -
+ llvm/lib/Target/MCS51/MCS51InstrInfo.cpp      |  6 ++---
+ llvm/lib/Target/MCS51/MCS51RegisterInfo.td    | 18 +++++++--------
+ 5 files changed, 12 insertions(+), 52 deletions(-)
+
+diff --git a/llvm/lib/Target/MCS51/MCS51AddressFolding.cpp b/llvm/lib/Target/MCS51/MCS51AddressFolding.cpp
+index 63329c2a6..1859961ab 100644
+--- a/llvm/lib/Target/MCS51/MCS51AddressFolding.cpp
++++ b/llvm/lib/Target/MCS51/MCS51AddressFolding.cpp
+@@ -71,33 +71,14 @@ public:
+       for (MachineInstr &MI : make_early_inc_range(MBB))
+         Changed |= foldFixedCopy(MI);
+     }
+-    if (Changed) {
++    if (Changed)
+       for (MCRegister Reg : {MCS51::A, MCS51::B, MCS51::C, MCS51::DPL,
+                              MCS51::DPH, MCS51::DPTR})
+         MRI->clearKillFlags(Reg);
+-      for (MachineBasicBlock &MBB : MF)
+-        for (MachineInstr &MI : MBB)
+-          keepOutOfDptr(MI);
+-    }
+     return Changed;
+   }
+ 
+ private:
+-  /// Gives a byte that \p MI copies from or to a half of DPTR one of R0 to R7.
+-  /// A register of MCS51GPR8 could become that half, in instructions that have
+-  /// no encoding for it.
+-  void keepOutOfDptr(MachineInstr &MI) {
+-    if (!MI.isCopy())
+-      return;
+-    for (unsigned I : {0, 1}) {
+-      Register Half = MI.getOperand(I).getReg();
+-      Register Byte = MI.getOperand(1 - I).getReg();
+-      if ((Half == MCS51::DPL || Half == MCS51::DPH) && Byte.isVirtual() &&
+-          MRI->getRegClass(Byte) == &MCS51::MCS51GPR8RegClass)
+-        MRI->setRegClass(Byte, &MCS51::MCS51WorkingRegRegClass);
+-    }
+-  }
+-
+   bool isDirectByte(Register Reg) const {
+     return Reg.isVirtual() &&
+            MRI->getRegClass(Reg) == &MCS51::MCS51Imag8RegClass;
+@@ -582,7 +563,7 @@ private:
+     MRI->clearKillFlags(From.Reg);
+     buildCopy(Use, To, From.Reg, From.SubReg);
+     if (IsForR0)
+-      MRI->setRegClass(From.Reg, &MCS51::MCS51WorkingRegRegClass);
++      MRI->setRegClass(From.Reg, &MCS51::MCS51GPR8RegClass);
+     return true;
+   }
+ 
+diff --git a/llvm/lib/Target/MCS51/MCS51ISelLowering.cpp b/llvm/lib/Target/MCS51/MCS51ISelLowering.cpp
+index d2e8c3d56..bfd5d4f55 100644
+--- a/llvm/lib/Target/MCS51/MCS51ISelLowering.cpp
++++ b/llvm/lib/Target/MCS51/MCS51ISelLowering.cpp
+@@ -2504,22 +2504,6 @@ MachineBasicBlock *MCS51TargetLowering::EmitInstrWithCustomInserter(
+   return Result;
+ }
+ 
+-void MCS51TargetLowering::finalizeLowering(MachineFunction &MF) const {
+-  MachineRegisterInfo &MRI = MF.getRegInfo();
+-  for (MachineBasicBlock &MBB : MF)
+-    for (MachineInstr &MI : MBB) {
+-      if (!MI.isCopy())
+-        continue;
+-      Register Dest = MI.getOperand(0).getReg();
+-      Register Src = MI.getOperand(1).getReg();
+-      if (Src == MCS51::DPL && Dest.isVirtual())
+-        MRI.constrainRegClass(Dest, &MCS51::MCS51WorkingRegRegClass);
+-      else if (Dest == MCS51::DPL && Src.isVirtual())
+-        MRI.constrainRegClass(Src, &MCS51::MCS51WorkingRegRegClass);
+-    }
+-  TargetLowering::finalizeLowering(MF);
+-}
+-
+ MachineBasicBlock *MCS51TargetLowering::emitCustomInserter(
+     MachineInstr &MI, MachineBasicBlock *MBB) const {
+   struct PhysicalLiveInLowering {
+diff --git a/llvm/lib/Target/MCS51/MCS51ISelLowering.h b/llvm/lib/Target/MCS51/MCS51ISelLowering.h
+index 0fb38d64c..f896a66b3 100644
+--- a/llvm/lib/Target/MCS51/MCS51ISelLowering.h
++++ b/llvm/lib/Target/MCS51/MCS51ISelLowering.h
+@@ -90,7 +90,6 @@ public:
+ 
+   MachineBasicBlock *EmitInstrWithCustomInserter(
+       MachineInstr &MI, MachineBasicBlock *MBB) const override;
+-  void finalizeLowering(MachineFunction &MF) const override;
+ 
+ private:
+   MachineBasicBlock *emitCustomInserter(MachineInstr &MI,
+diff --git a/llvm/lib/Target/MCS51/MCS51InstrInfo.cpp b/llvm/lib/Target/MCS51/MCS51InstrInfo.cpp
+index c3a506a42..853509275 100644
+--- a/llvm/lib/Target/MCS51/MCS51InstrInfo.cpp
++++ b/llvm/lib/Target/MCS51/MCS51InstrInfo.cpp
+@@ -254,8 +254,7 @@ void MCS51InstrInfo::storeRegToStackSlot(
+     MachineBasicBlock &MBB, MachineBasicBlock::iterator MI, Register SrcReg,
+     bool IsKill, int FrameIndex, const TargetRegisterClass *RC, Register,
+     MachineInstr::MIFlag Flags) const {
+-  bool IsByte = RC == &MCS51::MCS51GPR8RegClass ||
+-                RC == &MCS51::MCS51WorkingRegRegClass;
++  bool IsByte = RC == &MCS51::MCS51GPR8RegClass;
+   bool IsImagByte = MCS51::MCS51Imag8RegClass.hasSubClassEq(RC);
+   bool IsIndirectByte = RC == &MCS51::MCS51Indirect8RegClass;
+   bool IsAccumulator = RC == &MCS51::MCS51ARegRegClass;
+@@ -289,8 +288,7 @@ void MCS51InstrInfo::loadRegFromStackSlot(
+     MachineBasicBlock &MBB, MachineBasicBlock::iterator MI, Register DestReg,
+     int FrameIndex, const TargetRegisterClass *RC, Register, unsigned SubReg,
+     MachineInstr::MIFlag Flags) const {
+-  bool IsByte = RC == &MCS51::MCS51GPR8RegClass ||
+-                RC == &MCS51::MCS51WorkingRegRegClass;
++  bool IsByte = RC == &MCS51::MCS51GPR8RegClass;
+   bool IsImagByte = MCS51::MCS51Imag8RegClass.hasSubClassEq(RC);
+   bool IsIndirectByte = RC == &MCS51::MCS51Indirect8RegClass;
+   bool IsAccumulator = RC == &MCS51::MCS51ARegRegClass;
+diff --git a/llvm/lib/Target/MCS51/MCS51RegisterInfo.td b/llvm/lib/Target/MCS51/MCS51RegisterInfo.td
+index 4d3b5f08d..342412ef4 100644
+--- a/llvm/lib/Target/MCS51/MCS51RegisterInfo.td
++++ b/llvm/lib/Target/MCS51/MCS51RegisterInfo.td
+@@ -104,17 +104,15 @@ def IP10 : MCS51ImagPair<10, IM20, IM21>;
+ def IP11 : MCS51ImagPair<11, IM22, IM23>;
+ def MCS51Imag8 : RegisterClass<"MCS51", [i8], 8, (sequence "IM%d", 0, 23)>;
+ 
+-// DPL and DPH are members so that the halves of DPTR count as byte
+-// subregisters of a word; they are reserved and never allocated to bytes.
+-def MCS51GPR8 : RegisterClass<"MCS51", [i8], 8,
+-                              (add R0, R1, R2, R3, R4, R5, R6, R7, DPL, DPH)>;
+-// Either kind of byte: lets an operand accept a byte already held in an
+-// imaginary register without copying it into an R register first.
++// DPL and DPH are not members: the coalescer would put them into instructions
++// whose encoding has a place for R0 to R7 only.
++def MCS51GPR8 : RegisterClass<"MCS51", [i8], 8, (sequence "R%d", 0, 7)>;
++// Any kind of byte: lets an operand accept a byte already held in an
++// imaginary register without copying it into an R register first. DPL and DPH
++// are members so that the halves of DPTR count as byte subregisters of a word;
++// they are reserved and never allocated.
+ def MCS51Byte : RegisterClass<"MCS51", [i8], 8,
+-                              (add MCS51Imag8, MCS51GPR8)>;
+-// Copies from and to DPL are in this class. In MCS51GPR8 the coalescer would put
+-// DPL into instructions whose encoding has a place for R0 to R7 only.
+-def MCS51WorkingReg : RegisterClass<"MCS51", [i8], 8, (sequence "R%d", 0, 7)>;
++                              (add MCS51Imag8, MCS51GPR8, DPL, DPH)>;
+ def MCS51Indirect8 : RegisterClass<"MCS51", [i8], 8, (add R0, R1)>;
+ def MCS51AReg : RegisterClass<"MCS51", [i8], 8, (add A)>;
+ // Only for copies of the arguments and results of SDCC.
