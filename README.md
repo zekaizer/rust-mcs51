@@ -1,36 +1,49 @@
-# Rust toolchain for the 8051
+<img src="docs/logo.svg" width="96" alt="">
 
-Compiles Rust into firmware images for chips with an 8051 (MCS-51) core.
+# rust-mcs51
 
-## Goals
+Rust for the 8051. It adds the target `mcs51-unknown-none` to the stock `rustc`, with an LLVM backend, a linker and an
+emulator, and it links with C from SDCC.
 
-- **A real target in `rustc`.** `mcs51` is a target of its own with an LLVM backend behind it, as AVR and MSP430 have.
-  `core` and `cargo build` work the usual way.
-- **Next to the stock toolchain.** It installs as one more rustup toolchain. A project picks it in
-  `rust-toolchain.toml`; the stock `rustc` stays the default.
-- **Many 8051 configurations, chosen by settings.** Size of the internal RAM, place of the stack and of the registers
-  the compiler keeps in RAM, XDATA or none, start and banks of the code, interrupt vectors. The compiler holds no value
-  that fits only one chip. An image that exceeds its memory does not link.
-- **Small code and little internal RAM come first**, before speed.
-- **Works with C from SDCC.** Rust can replace a C firmware one part at a time.
-- **Real firmware is the measure, not the purpose.** The RTL8188E and the MS2131 are reference cases for size, memory
-  and settings. The aim for size is at most 1.15 times SDCC. See `docs/requirements.md`.
+```rust
+#![no_std]
+#![no_main]
 
-## Non-goals
+use mcs51::reg51::*;
 
-- **Going upstream.** The changes to LLVM stay here, as small patches on a pinned version. `rustc` is not changed.
-- **Speed for its own sake.** Timing counts only where it is fixed: interrupt handlers and delay loops.
-- **Firmware.** Code for a chip lives in the project that uses it. This repository has only the toolchain and its tests.
-- **`std`, threads and unwinding.** Programs use `core`, and a panic aborts.
-- **A C compiler.** C parts come from SDCC and are linked in.
-- **Other instruction sets** of the family, such as the 80251 and the 80C51XA.
+#[mcs51::entry]
+fn main() -> ! {
+    TMOD.write(0x20); // timer 1 reloads itself
+    TH1.write(0xFD); // 9600 baud with a crystal of 11.0592 MHz
+    SCON.write(0x40);
+    TR1.set();
+    for letter in b"Hello, 8051!\r\n" {
+        SBUF.write(*letter);
+        while !TI.take() {}
+    }
+    loop {}
+}
+```
 
-## Status
+The complete project is `examples/hello`. Its image has 125 bytes, and `cargo run` starts it in the emulator:
 
-The `mcs51` target builds images for chips with XDATA and for chips that have only internal RAM.
-`docs/adr/0002`, `0003` and `0004` decide the structure; `docs/interrupts.md` describes interrupts, and `docs/sdcc.md`
-how to link with C and assembly from SDCC. The older `t51`, a translator that borrows the msp430 target of the stock
-`rustc`, stays until its tests pass on the new target; the last part of this file describes it.
+```console
+$ cargo run --release
+Hello, 8051!
+```
+
+> **Experimental.** The tests run in emulators. No image of this backend has run on a chip yet.
+
+## What you get
+
+- **The usual `cargo build`.** `rustc` and `cargo` 1.100.1 are the released programs. The toolchain sits next to your
+  others in rustup, and a project picks it in `rust-toolchain.toml`.
+- **Any 8051, described in one file.** `mcs51.toml` has the memories of the chip, from 128 bytes of internal RAM to
+  64 KiB each of CODE and XDATA. An image that does not fit does not link.
+- **A checked stack.** The linker follows every call in the machine code. The build fails when the stack is too small,
+  and names the chain of calls.
+- **C and assembly from SDCC.** Both sides can call each other, so a firmware can move to Rust one part at a time.
+- **Tests without hardware.** `mcs51-emu` runs images under `cargo test`, with models of your peripherals in Rust.
 
 ## Build the toolchain
 
@@ -142,92 +155,72 @@ fn main() {
 
 A program that does not fit, an unknown key or a second profile is an error.
 
-## t51
+## Code size
 
-`t51` translates LLVM IR (from stock rustc or clang, msp430 target: 16-bit
-pointers) into sdas8051 assembly. No LLVM fork; links against LLVM 22 or 23.
+An open Wi-Fi firmware in C, compiled by SDCC 4.5.0 and by this backend on the path that Rust takes, in bytes:
 
-## Toolchain
-- `LLVM` selects the LLVM install (absolute path, default `/usr/lib/llvm-23`:
-  `llvm-23-dev`, `llvm-23` and `clang-23` from apt.llvm.org) for `cargo build`
-  and every script, e.g. `LLVM=/usr/lib/llvm-22 cargo build`. The `t51` package's build
-  script compiles `t51/t51.cpp` against it; `target/debug/t51` runs the result.
-  The scripts use that binary with `$LLVM/bin/clang`, so run `cargo build`
-  with the same `LLVM` first.
-- Rust firmware lives in the `firmware/` workspace, pinned to
-  `nightly-2026-09-26`, the last nightly before Rust 1.100 branched (LLVM 23
-  bitcode). msp430-none-elf is a tier 3 target without a prebuilt `core`, so
-  firmware builds `core` with cargo's unstable `build-std`. LLVM guarantees
-  only that t51 reads bitcode from its own LLVM or older, so build t51 against
-  LLVM 23 (the default). A t51 built against LLVM 22 passed the firmware tests
-  with this nightly, but nothing promises it.
-- `cargo build` in the root builds `t51` and `t51-ld`, the linker of the
-  firmware bins. Then `cargo build` (or `--release`) inside
-  `firmware/` links every bin of `firmware/images` into an Intel HEX image at
-  `firmware/target/msp430-none-elf/<profile>/<bin>`; t51, sdas8051 and sdcc
-  intermediates stay in `.../deps/<bin>-<hash>.t51/`. Each image's C harness,
-  t51 hooks and DATA start are declared in `firmware/images/build.rs`
-  (`t51_image::Image::bin`). See `docs/adr/0001-build-firmware-images-with-cargo.md`.
-- `rt/rt51.bc` is LLVM 22 bitcode, readable by both.
-- The scripts call the simulator as `s51`; SDCC 4.5 packages name it
-  `ucsim_51`, so put an `s51` symlink on `PATH`.
+| Program | SDCC | rust-mcs51 | Ratio |
+|---|---|---|---|
+| normal | 15,265 | 14,952 | 0.98 |
+| reduced | 12,307 | 11,757 | 0.96 |
+| reduced, with waking the host | 15,497 | 14,502 | 0.94 |
 
-## Code generator (`t51/t51.cpp`)
-- Memory model: values <= 4 bytes live in DATA frames, wider values (i64,
-  i128, double) in XDATA frames and are staged through DATA scratch. Frames are
-  static: call-DAG overlay + liveness-based slot sharing. If DATA exceeds
-  `-data-limit=N` (default 100 bytes) the largest frames move to XDATA.
-- Pointers are 16-bit XDATA addresses. Constant globals that are only loaded go
-  to CODE (MOVC). With `-code-window=0xC000` every constant goes to CODE (area
-  `T51C`, link with `-Wl-bT51C=0xC000`) and pointers of unknown origin pick
-  MOVC/MOVX at run time by their high byte. Fixed addresses (inttoptr) are XDATA.
-- Integers of any width (i128 tested): wide ops through loop helpers
-  (@r0/@r1), shared mul/udiv helpers, ctlz/cttz/ctpop, saturating ops.
-- Recursion: recursive call-graph SCCs share a frame base; intra-SCC calls push
-  and pop the caller frame on an XDATA soft stack (`SSTK`, 1 KB).
-- Dynamic alloca / VLA / alloca in recursive functions: soft stack, with
-  stacksave/stackrestore; released on return.
-- Function pointers: `_ind` entries, `jmp @a+dptr` trampoline.
-- float/double: FP instructions are lowered to compiler-rt soft-float calls;
-  pass `-rt=rt/rt51.bc` (built by `rt/build.sh <compiler-rt/lib/builtins>`,
-  includes saturating conversions, fmod/fmodf, sqrt/sqrtf (correctly rounded),
-  floor/ceil/trunc/round/rint/nearbyint/roundeven). Bit-exact vs host IEEE,
-  including NaN/inf/subnormals.
-- `-f32=sdcc`: f32 add/sub/div and int<->f32 conversions use SDCC's hand-written
-  libfloat (about 2.5x smaller ROM). Exact for finite normal values; differs
-  from IEEE for NaN/inf/subnormals and on exact rounding ties. f32 mul and all
-  comparisons stay on compiler-rt.
-- Stack checks: soft-stack growth traps at `__t51_trap_sstk` (`-sstack=N`
-  bytes, default 1024); a recursive call with less than `-hw-margin=N` (default
-  32) bytes of hardware stack left traps at `__t51_trap_hwstk`.
-- Vectors: element-wise ops are scalarized (LLVM Scalarizer); vector values,
-  constant-index insert/extract and shuffles are byte copies.
-- Atomics: atomicrmw/cmpxchg/atomic load-store and libatomic calls
-  (`__atomic_*`) run with EA cleared and restored; fences are dropped (single core).
-- Inline asm (8051 syntax): "r" operands are DATA addresses of byte 0 (use
-  `($N+1)` for the next byte), "i"/"n" become `#value`, `$$` is a literal `$`.
-- `-hook=fn`: register/PSW/DPTR-preserving entry `_fn_entry`, stack estimate.
+About 200 bytes of critical sections are in the SDCC column only. With as much added, the ratios are 0.95 to 0.99.
+`docs/requirements.md` says how this was measured.
 
-## Tests
-- `cargo test` (root): builds `firmware/` with the fresh `t51-ld` and runs
-  every image in ucsim: `hook` against its required mailbox bytes,
-  `hook_shim` additionally for register preservation, and `xt_u128`,
-  `xt_recursion`, `xt_f32`, `xt_f64` against the host `xtcore::run_case` on
-  fixed and seeded inputs. Needs rustup (it installs the pinned nightly), SDCC and `s51`.
-- `ctest/run.sh N` (1..19): C programs, clang->t51 vs SDCC.
-- `htest/run.sh file.c`: clang->t51 vs the same C built for the host
-  (vla, dem, cptr, misc, fp/fp32/fp64, fstress, mathf32/mathf64).
-  `EXTRA`/`LDX` pass t51/link flags. `htest/ovf.sh` checks the stack traps.
-- `fuzz/fuzz.sh A B`: random UB-free C programs vs an expected-value oracle
-  (`EXTRA=-data-limit=30` stresses XDATA frames).
+## Goals
 
-## Limits
-- ROM: compiler-rt soft-float is large (f32 test ~38 KB, f64 ~32 KB); with
-  `-f32=sdcc` both fit in one image (~50 KB).
-- Hardware-stack check covers recursive calls only (non-recursive depth is
-  static; `-hook` reports it).
-- With `-code-window`, XDATA above the window is reachable only through fixed
-  (inttoptr) addresses, not through computed pointers.
-- Not handled: transcendental libm (sin, exp, log, ...), half/x87/fp128,
-  i1 vectors and variable-index vector element access, inline asm memory
-  operands and multiple outputs, exceptions/unwinding.
+- **A real target in `rustc`.** `mcs51` is a target of its own with an LLVM backend behind it, as AVR and MSP430 have.
+  `core` and `cargo build` work the usual way.
+- **Next to the stock toolchain.** It installs as one more rustup toolchain. A project picks it in
+  `rust-toolchain.toml`; the stock `rustc` stays the default.
+- **Many 8051 configurations, chosen by settings.** Size of the internal RAM, place of the stack and of the registers
+  the compiler keeps in RAM, XDATA or none, start and banks of the code, interrupt vectors. The compiler holds no value
+  that fits only one chip. An image that exceeds its memory does not link.
+- **Small code and little internal RAM come first**, before speed.
+- **Works with C from SDCC.** Rust can replace a C firmware one part at a time.
+- **Real firmware is the measure, not the purpose.** The RTL8188E and the MS2131 are reference cases for size, memory
+  and settings. The aim for size is at most 1.15 times SDCC. See `docs/requirements.md`.
+
+## Non-goals
+
+- **Going upstream.** The changes to LLVM stay here, as small patches on a pinned version. `rustc` is not changed.
+- **Speed for its own sake.** Timing counts only where it is fixed: interrupt handlers and delay loops.
+- **Firmware.** Code for a chip lives in the project that uses it. This repository has only the toolchain and its tests.
+- **`std`, threads and unwinding.** Programs use `core`, and a panic aborts.
+- **A C compiler.** C parts come from SDCC and are linked in.
+- **Other instruction sets** of the family, such as the 80251 and the 80C51XA.
+
+## What differs from the stock Rust
+
+`rustc` and `cargo` are not modified. This project adds a codegen backend, a linker, the target and its prebuilt `core`,
+which has a small patch (`rust/core.patch`). LLVM is a patched build of
+[llvm-mcs51](https://github.com/devbis/llvm-mcs51); the patches are in `llvm/patches`.
+
+This is an independent project. It is not part of the Rust Project, and neither the Rust Project nor the Rust Foundation
+has reviewed or endorsed it.
+
+## Documents
+
+| | |
+|---|---|
+| `mcs51/README.md` | the crate: registers, memories, start of the program |
+| `mcs51-emu/README.md` | the emulator and models of peripherals |
+| `docs/interrupts.md`, `docs/contexts.md` | interrupt handlers, tasks, and what they share |
+| `docs/sdcc.md` | linking with C and assembly from SDCC |
+| `mcs51-ld/default.toml` | every key of the profile |
+| `docs/requirements.md`, `docs/adr` | what the toolchain must do, and why it is built this way |
+
+The folders `t51`, `t51-image`, `firmware`, `ctest`, `htest` and `fuzz` belong to `t51`, an older translator that borrows
+the msp430 target of the stock `rustc`. It stays until its tests pass on the new target. `t51/README.md` describes it.
+
+## Versions
+
+One number covers the whole repository, see `docs/versions.md` and `CHANGELOG.md`.
+
+## Licence
+
+MIT or Apache-2.0, as you choose (`LICENSE-MIT`, `LICENSE-APACHE`). `llvm/` and `rt/` are under the licence of LLVM,
+Apache-2.0 WITH LLVM-exception (`llvm/LICENSE.TXT`, `rt/LICENSE.TXT`). `rt/fmod.c` follows musl and has its notice.
+
+Contributions are under the same licences, without any additional terms.

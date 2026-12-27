@@ -1,0 +1,11 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" role="img" aria-label="A ceramic chip with a round window">
+  <g fill="#C79A3B">
+    <rect x="68" y="92" width="70" height="44" rx="8"/><rect x="68" y="186" width="70" height="44" rx="8"/>
+    <rect x="68" y="280" width="70" height="44" rx="8"/><rect x="68" y="374" width="70" height="44" rx="8"/>
+    <rect x="374" y="92" width="70" height="44" rx="8"/><rect x="374" y="186" width="70" height="44" rx="8"/>
+    <rect x="374" y="280" width="70" height="44" rx="8"/><rect x="374" y="374" width="70" height="44" rx="8"/>
+  </g>
+  <path fill="#6F667F" d="M148 40H216A40 40 0 0 0 296 40H364A24 24 0 0 1 388 64V448A24 24 0 0 1 364 472H148A24 24 0 0 1 124 448V64A24 24 0 0 1 148 40Z"/>
+  <circle cx="256" cy="274" r="96" fill="#C2451E"/>
+  <rect x="212" y="230" width="88" height="88" rx="10" fill="#F6E3C0"/>
+</svg>
