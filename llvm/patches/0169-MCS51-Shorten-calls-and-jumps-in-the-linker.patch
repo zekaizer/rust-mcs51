@@ -1,0 +1,476 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Luke Lee <zekaizer@gmail.com>
+Date: Sun, 27 Dec 2026 16:29:08 +0900
+Subject: [PATCH] MCS51: Shorten calls and jumps in the linker
+
+LCALL and LJMP take three bytes. ACALL and AJMP take two if the target is in
+the 2 KiB of the next instruction, and SJMP if it is near. Only the linker knows
+the places, and the assembler already left it R_8051_RELAX at each of them. The
+time is the same.
+
+Shortening moves code, so a target can also leave the page of its call. After
+eight rounds instructions only get longer, which ends in a state where every
+short one reaches its target. The rounds are in one call of relaxOnce, so that
+a region counts as full only if the short code does not fit.
+
+The linker now also learns the size of a section that lost bytes. Before, the
+code behind INC DPTR in place of MOV DPTR stayed where it was.
+
+Interrupt vectors, trampolines between banks, other banks and addresses outside
+of the image keep the long form. --no-relax turns it off.
+
+Reference firmware, bytes: 13647 12885 10739 10325 13160 12716 to 13476 12702
+10564 10130 12977 12515. 13 kernels in C against SDCC: 1.130 to 1.111.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ lld/ELF/Arch/MCS51.cpp                        |  94 +++++++--
+ lld/test/ELF/mcs51-short-calls.s              | 198 ++++++++++++++++++
+ llvm/test/CodeGen/8051/call-indirect-void.ll  |   2 +-
+ llvm/test/CodeGen/8051/call-indirect.c        |   4 +-
+ .../8051/cc2530-banked-indirect-call.c        |   2 +-
+ llvm/test/CodeGen/8051/cc2530-firmware.c      |   4 +-
+ 6 files changed, 285 insertions(+), 19 deletions(-)
+ create mode 100644 lld/test/ELF/mcs51-short-calls.s
+
+diff --git a/lld/ELF/Arch/MCS51.cpp b/lld/ELF/Arch/MCS51.cpp
+index d9697c85d..042edbc35 100644
+--- a/lld/ELF/Arch/MCS51.cpp
++++ b/lld/ELF/Arch/MCS51.cpp
+@@ -189,6 +189,9 @@ public:
+ 
+ private:
+   void markAddressTaken();
++  uint8_t getShortOpcode(const InputSection &sec, const Relocation &rel,
++                         uint32_t removed) const;
++  bool relaxSections(bool isFirst, bool mayShorten) const;
+   // The symbols that markAddressTaken made.
+   SmallVector<Defined *, 0> addressTaken;
+ };
+@@ -436,9 +439,52 @@ void MCS51::checkMemories() const {
+   }
+ }
+ 
+-bool MCS51::relaxOnce(int Pass) const {
++// The opcode of the instruction with two bytes that can replace the LCALL or
++// LJMP with the address `rel`, once `removed` bytes before it in the section
++// are gone. 0 if there is none. AJMP and ACALL stay in the 2 KiB of the
++// instruction behind them.
++uint8_t MCS51::getShortOpcode(const InputSection &sec, const Relocation &rel,
++                              uint32_t removed) const {
++  // Linker scripts count on the size of a vector, and relocateAlloc on the
++  // instructions of a trampoline between banks.
++  auto isFixed = [](const InputSection &s) {
++    return s.name.starts_with(".mcs51.vector.") ||
++           s.name.starts_with(".text.bankthunks.") ||
++           s.name.starts_with(".text.autobankthunks.");
++  };
++  auto *target = dyn_cast<Defined>(rel.sym);
++  auto *targetSec =
++      target ? dyn_cast_or_null<InputSection>(target->section) : nullptr;
++  if (!targetSec || isFixed(sec) || isFixed(*targetSec) ||
++      getMCS51CodeBank(sec.getOutputSection()) !=
++          getMCS51CodeBank(targetSec->getOutputSection()))
++    return 0;
++  uint64_t next = sec.getVA() + rel.offset - removed + 1;
++  uint64_t dest = target->getVA(ctx, rel.addend);
++  bool isCall = sec.content()[rel.offset - 1] == 0x12;
++  if (!isCall && isInt<8>(static_cast<int64_t>(dest - next)))
++    return 0x80; // SJMP
++  if (dest >> 11 != next >> 11)
++    return 0;
++  return isCall ? 0x11 : 0x01; // ACALL, AJMP
++}
++
++// Each byte that goes moves code, so a target can leave the 2 KiB of a call or
++// come into them. Some rounds look for a state in which many are short. In the
++// rounds after these, instructions only get longer. That comes to an end, and
++// then every short one reaches its target.
++bool MCS51::relaxOnce(int pass) const {
+   if (!ctx.arg.relax)
+     return false;
++  int round = 0;
++  while (relaxSections(pass + round == 0, pass + round < 8)) {
++    ctx.script->assignAddresses();
++    ++round;
++  }
++  return round;
++}
++
++bool MCS51::relaxSections(bool isFirst, bool mayShorten) const {
+   SmallVector<InputSection *, 0> Storage;
+   bool Changed = false;
+   for (OutputSection *OSec : ctx.outputSections) {
+@@ -446,7 +492,7 @@ bool MCS51::relaxOnce(int Pass) const {
+       continue;
+     for (InputSection *Sec : getInputSections(*OSec, Storage)) {
+       MutableArrayRef<Relocation> Relocs = Sec->relocs();
+-      if (Pass == 0) {
++      if (isFirst) {
+         bool HasRelaxable = llvm::any_of(
+             Relocs, [](const Relocation &R) { return R.type == R_8051_RELAX; });
+         if (!HasRelaxable)
+@@ -479,6 +525,7 @@ bool MCS51::relaxOnce(int Pass) const {
+ 
+       RelaxAux &Aux = *Sec->relaxAux;
+       uint32_t Delta = 0;
++      uint32_t PreviousOldDelta = 0;
+       uint64_t PreviousTarget = 0;
+       uint64_t PreviousRelocOffset = 0;
+       bool PreviousIsFunction = false;
+@@ -487,8 +534,17 @@ bool MCS51::relaxOnce(int Pass) const {
+       ArrayRef<SymbolAnchor> Anchors = ArrayRef(Aux.anchors);
+       for (auto [I, R] : llvm::enumerate(Relocs)) {
+         uint32_t Remove = 0;
+-        if (R.type == R_8051_DPTR16 || R.type == R_8051_DPTR16_XDATA ||
+-            R.type == R_8051_DPTR16_CODE) {
++        // Only an assembler that kept every reference spanning this
++        // instruction symbolic marks it relaxable; deleting bytes under
++        // an assembler-resolved branch would retarget that branch.
++        bool Relaxable = I + 1 < Relocs.size() &&
++                         Relocs[I + 1].type == R_8051_RELAX &&
++                         Relocs[I + 1].offset == R.offset;
++        if (R.type == R_8051_16_BE) {
++          if (Relaxable && getShortOpcode(*Sec, R, Delta))
++            Remove = 1;
++        } else if (R.type == R_8051_DPTR16 || R.type == R_8051_DPTR16_XDATA ||
++                   R.type == R_8051_DPTR16_CODE) {
+           if (R.offset == 0 || R.offset >= Sec->content().size() ||
+               Sec->content().size() - R.offset < 2) {
+             Err(ctx) << Sec->getLocation(R.offset)
+@@ -522,12 +578,6 @@ bool MCS51::relaxOnce(int Pass) const {
+                   OpcodeOffset - (PreviousRelocOffset + 2));
+               Safe = preservesDPTR(Between);
+             }
+-            // Only an assembler that kept every reference spanning this
+-            // instruction symbolic marks it relaxable; deleting bytes under
+-            // an assembler-resolved branch would retarget that branch.
+-            bool Relaxable = I + 1 < Relocs.size() &&
+-                             Relocs[I + 1].type == R_8051_RELAX &&
+-                             Relocs[I + 1].offset == R.offset;
+             if (Safe && Relaxable && CanTrackDPTR && IsDataAddress &&
+                 !PreviousIsFunction &&
+                 Target == static_cast<uint16_t>(PreviousTarget + 1)) {
+@@ -556,6 +606,9 @@ bool MCS51::relaxOnce(int Pass) const {
+           else
+             A.d->value = A.offset - Delta;
+         }
++        if (!mayShorten && Aux.relocDeltas[I] == PreviousOldDelta)
++          Remove = 0;
++        PreviousOldDelta = Aux.relocDeltas[I];
+         Delta += Remove;
+         if (Aux.relocDeltas[I] != Delta) {
+           Aux.relocDeltas[I] = Delta;
+@@ -568,6 +621,7 @@ bool MCS51::relaxOnce(int Pass) const {
+         else
+           A.d->value = A.offset - Delta;
+       }
++      Sec->bytesDropped = Delta; // For assignAddresses.
+     }
+   }
+   return Changed;
+@@ -602,16 +656,30 @@ void MCS51::finalizeRelax(int Passes) const {
+         size_t CopySize = OpcodeOffset - Src;
+         std::memcpy(New + Dst, Old.data() + Src, CopySize);
+         Dst += CopySize;
+-        New[Dst++] = 0xa3; // INC DPTR replaces MOV DPTR,#symbol.
+         Src = R.offset + 2;
+-        R.type = R_8051_NONE;
++        if (R.type == R_8051_16_BE) {
++          uint8_t Opcode = getShortOpcode(*Sec, R, Delta - RemovedHere);
++          New[Dst++] = Opcode;
++          New[Dst++] = 0;
++          if (Opcode == 0x80) {
++            R.type = R_8051_PCREL8;
++            R.expr = R_PC;
++            --R.addend; // The distance is from the byte behind it.
++          } else {
++            R.type = R_8051_11;
++            --R.offset; // The opcode has three bits of the address.
++          }
++        } else {
++          New[Dst++] = 0xa3; // INC DPTR replaces MOV DPTR,#symbol.
++          R.type = R_8051_NONE;
++        }
+         if (I + 1 < Relocs.size() && Relocs[I + 1].type == R_8051_RELAX)
+           Relocs[I + 1].type = R_8051_NONE;
+       }
+       std::memcpy(New + Dst, Old.data() + Src, Old.size() - Src);
+       Sec->content_ = New;
+       Sec->size = Old.size() - TotalRemoved;
+-      Sec->bytesDropped = TotalRemoved;
++      Sec->bytesDropped = 0;
+ 
+       uint32_t Delta = 0;
+       for (size_t I = 0; I < Relocs.size(); ++I) {
+diff --git a/lld/test/ELF/mcs51-short-calls.s b/lld/test/ELF/mcs51-short-calls.s
+new file mode 100644
+index 000000000..fdba81fef
+--- /dev/null
++++ b/lld/test/ELF/mcs51-short-calls.s
+@@ -0,0 +1,198 @@
++## A call or jump whose size is up to the linker takes two bytes if its target is
++## in the 2 KiB of the next instruction. A jump also does if it is near.
++# RUN: rm -rf %t && split-file %s %t && cd %t
++# RUN: llvm-mc -triple=mcs51 -filetype=obj a.s -o a.o
++# RUN: ld.lld -m elf32-mcs51 -T a.ld --defsym=rom=0x140 a.o -o a
++# RUN: llvm-objdump -d a | FileCheck %s
++# RUN: llvm-objdump -s -j .rodata a | FileCheck %s --check-prefix=TABLE
++# RUN: llvm-readelf -s a | FileCheck %s --check-prefix=SYM
++# RUN: llvm-dwarfdump --debug-line a | FileCheck %s --check-prefix=LINE
++# RUN: ld.lld -m elf32-mcs51 -T a.ld --defsym=rom=0x140 a.o -o a.long --no-relax
++# RUN: llvm-objdump -d a.long | FileCheck %s --check-prefix=LONG
++# RUN: llvm-mc -triple=mcs51 -filetype=obj cycle.s -o cycle.o
++# RUN: ld.lld -m elf32-mcs51 -Ttext=0x7f0 -e start cycle.o -o cycle
++# RUN: llvm-objdump -d cycle | FileCheck %s --check-prefix=CYCLE
++# RUN: llvm-mc -triple=mcs51 -filetype=obj banks.s -o banks.o
++# RUN: ld.lld -m elf32-mcs51 -T banks.ld banks.o -o banks
++# RUN: llvm-objdump -d banks | FileCheck %s --check-prefix=BANKS
++# RUN: llvm-mc -triple=mcs51 -filetype=obj regions.s -o regions.o
++# RUN: ld.lld -m elf32-mcs51 -T regions.ld --enable-non-contiguous-regions regions.o -o regions
++# RUN: llvm-objdump -d regions | FileCheck %s --check-prefix=REGIONS
++
++#--- a.s
++        .section .mcs51.vector.0,"axR",@progbits
++        jmp     _start
++
++        .text
++        .file   1 "a.c"
++        .globl  _start
++        .type   _start,@function
++_start:
++        .loc    1 1
++        jz      .Lend
++        call    helper
++        call    far
++        .loc    1 2
++        jmp     .Lend
++        nop
++.Lend:
++        .loc    1 3
++        ret
++        .size   _start, .-_start
++
++        .type   helper,@function
++helper:
++        lcall   _start
++        call    rom
++        jnz     helper
++        ret
++        .size   helper, .-helper
++.Lhelper_end:
++
++        .section .text.pages,"ax",@progbits
++        .space  0x5e3
++        jmp     near
++        jmp     distant
++        call    far
++        call    far
++far:
++        ret
++near:
++        ret
++        .space  0x80
++distant:
++        jmp     far
++        ret
++
++        .section .rodata,"a"
++        .short  .Lend, helper, far
++
++#--- a.ld
++SECTIONS {
++  .vector 3 : { *(.mcs51.vector.0) }
++  .text 0x200 : { *(.text) *(.text.pages) }
++  .rodata : { *(.rodata) }
++}
++
++## A script gives a vector three bytes. An address outside of the image, and an
++## instruction that the assembly made long, stay too.
++# CHECK:            3: 02 02 00 ljmp 512
++# CHECK-LABEL: <_start>:
++# CHECK-NEXT:     200: 60 08 jz 522
++# CHECK-NEXT:     202: 51 0b acall 523
++# CHECK-NEXT:     204: 12 08 01 lcall 2049
++# CHECK-NEXT:     207: 80 01 sjmp 522
++# CHECK-NEXT:     209: 00 nop
++# CHECK:          20a: 22 ret
++# CHECK-LABEL: <helper>:
++# CHECK-NEXT:     20b: 12 02 00 lcall 512
++# CHECK-NEXT:     20e: 12 01 40 lcall 320
++# CHECK-NEXT:     211: 70 f8 jnz 523
++# CHECK-NEXT:     213: 22 ret
++## Into the next 2 KiB. The second call is the last instruction of its own.
++# CHECK:          7f7: 80 09 sjmp 2050
++# CHECK-NEXT:     7f9: 02 08 83 ljmp 2179
++# CHECK-NEXT:     7fc: 12 08 01 lcall 2049
++# CHECK-NEXT:     7ff: 11 01 acall 2049
++# CHECK-LABEL: <far>:
++# CHECK-NEXT:     801: 22 ret
++# CHECK-LABEL: <near>:
++# CHECK-NEXT:     802: 22 ret
++# CHECK-LABEL: <distant>:
++# CHECK-NEXT:     883: 01 01 ajmp 2049
++# CHECK-NEXT:     885: 22 ret
++
++# TABLE: 0a020b02 0108
++
++# SYM-DAG: 0000020b 9 FUNC LOCAL DEFAULT 2 helper
++# SYM-DAG: 00000200 11 FUNC GLOBAL DEFAULT 2 _start
++
++# LINE:      0x0000000000000200 1 0 1
++# LINE-NEXT: 0x0000000000000207 2 0 1
++# LINE-NEXT: 0x000000000000020a 3 0 1
++# LINE-NEXT: 0x0000000000000214 3 0 1 {{.*}} end_sequence
++
++# LONG-NOT: {{acall|ajmp|sjmp}}
++
++## Either the jump or the two calls can be short. A short jump moves `f` out of
++## the page of its calls, and long calls move `end` out of the reach of the jump.
++#--- cycle.s
++        .text
++        .globl  start
++start:
++        .space  13
++        jmp     end
++f:
++        ret
++        call    f
++        call    f
++        .space  121
++end:
++        ret
++
++# CYCLE-LABEL: <start>:
++# CYCLE:          7fd: 02 08 7e ljmp 2174
++# CYCLE-LABEL: <f>:
++# CYCLE-NEXT:     800: 22 ret
++# CYCLE-NEXT:     801: 11 00 acall 2048
++# CYCLE-NEXT:     803: 11 00 acall 2048
++# CYCLE-LABEL: <end>:
++# CYCLE-NEXT:     87e: 22 ret
++
++## The two banks have the same addresses.
++#--- banks.s
++        .section .bank1.a,"ax"
++        .globl  _start
++_start:
++        call    same
++        call    other
++        ret
++same:
++        ret
++        .section .bank2.a,"ax"
++other:
++        ret
++
++#--- banks.ld
++SECTIONS {
++  .bank1 0x8000 : { *(.bank1.*) }
++  .bank2 0x8000 : AT(0x10000) { *(.bank2.*) }
++}
++
++# BANKS-LABEL: <_start>:
++# BANKS-NEXT:    8000: 11 06 acall 32774
++# BANKS-NEXT:    8002: 12 80 00 lcall 32768
++
++## The first region has room for the short instructions, so nothing has to go to
++## the second.
++#--- regions.s
++        .section .text.a,"ax"
++        .globl  _start
++_start:
++        call    second
++        call    second
++        ret
++        .section .text.b,"ax"
++second:
++        call    third
++        ret
++        .section .text.c,"ax"
++third:
++        ret
++
++#--- regions.ld
++MEMORY {
++  FIRST : ORIGIN = 0x100, LENGTH = 9
++  SECOND : ORIGIN = 0x8000, LENGTH = 5
++}
++SECTIONS {
++  .text : { *(.text.*) } > FIRST
++  .text.1 : { *(.text.*) } > SECOND
++  /DISCARD/ : { *(.text) }
++}
++
++# REGIONS-LABEL: <_start>:
++# REGIONS-NEXT:   100: 31 05 acall 261
++# REGIONS-NEXT:   102: 31 05 acall 261
++# REGIONS-LABEL: <second>:
++# REGIONS-NEXT:   105: 31 08 acall 264
+diff --git a/llvm/test/CodeGen/8051/call-indirect-void.ll b/llvm/test/CodeGen/8051/call-indirect-void.ll
+index d3beb6239..d6f616e68 100644
+--- a/llvm/test/CodeGen/8051/call-indirect-void.ll
++++ b/llvm/test/CodeGen/8051/call-indirect-void.ll
+@@ -19,7 +19,7 @@ entry:
+ ; CHECK: jmp @a+dptr
+ 
+ ; DIS-LABEL: <call_void>:
+-; DIS: lcall
++; DIS: acall
+ ; DIS: ret
+ ; DIS: clr a
+ ; DIS: jmp @a+dptr
+diff --git a/llvm/test/CodeGen/8051/call-indirect.c b/llvm/test/CodeGen/8051/call-indirect.c
+index 6180fa40c..7f76c196f 100644
+--- a/llvm/test/CodeGen/8051/call-indirect.c
++++ b/llvm/test/CodeGen/8051/call-indirect.c
+@@ -34,12 +34,12 @@ u8 call_indirect_with_stack_arg(u8 (*fn)(u8, u8, u8, u8, u8), u8 a, u8 b,
+ // CHECK: jmp @a+dptr
+ 
+ // DIS-LABEL: <call_indirect>:
+-// DIS: lcall {{[0-9]+}}
++// DIS: acall {{[0-9]+}}
+ // DIS: ret
+ // DIS: clr a
+ // DIS: jmp @a+dptr
+ // DIS-LABEL: <call_indirect_with_arg>:
+-// DIS: lcall {{[0-9]+}}
++// DIS: acall {{[0-9]+}}
+ // DIS: ret
+ // DIS: clr a
+ // DIS: jmp @a+dptr
+diff --git a/llvm/test/CodeGen/8051/cc2530-banked-indirect-call.c b/llvm/test/CodeGen/8051/cc2530-banked-indirect-call.c
+index 8fdb4fe1a..f3a93046e 100644
+--- a/llvm/test/CodeGen/8051/cc2530-banked-indirect-call.c
++++ b/llvm/test/CodeGen/8051/cc2530-banked-indirect-call.c
+@@ -53,7 +53,7 @@ int main(void) { return banked_global_pointer_caller(0); }
+ // LINK: mov 159, #2
+ // LINK: lcall 32768
+ // LINK-LABEL: <invoke_function_pointer>:
+-// LINK: lcall
++// LINK: acall
+ // LINK: jmp @a+dptr
+ // LINK-LABEL: <banked_pointer_caller>:
+ // LINK: mov 48, #
+diff --git a/llvm/test/CodeGen/8051/cc2530-firmware.c b/llvm/test/CodeGen/8051/cc2530-firmware.c
+index 6171a3e3a..44887622b 100644
+--- a/llvm/test/CodeGen/8051/cc2530-firmware.c
++++ b/llvm/test/CodeGen/8051/cc2530-firmware.c
+@@ -41,7 +41,7 @@ int main(void) {
+ // MAP-DAG: Value: 0x8000
+ 
+ // DIS-LABEL: <reset>:
+-// DIS: ljmp
++// DIS: ajmp
+ // DIS-LABEL: <__mcs51_start>:
+ // DIS: mov 129, #127
+ // DIS: mov dptr, #0
+@@ -59,7 +59,7 @@ int main(void) {
+ // DIS-NEXT: mov r0, #255
+ // DIS-NEXT: mov @r0, #0
+ // DIS-NEXT: djnz r0,
+-// DIS: lcall
++// DIS: acall
+ // DIS: movc a, @a+dptr
+ // DIS-LABEL: <main>:
+ // DIS: mov dptr, #0

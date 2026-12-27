@@ -1,0 +1,317 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Luke Lee <zekaizer@gmail.com>
+Date: Sun, 27 Dec 2026 16:29:08 +0900
+Subject: [PATCH] MCS51: Place functions near their callers in the linker
+
+A call is short only if its target is in the same 2 KiB, and the order of the
+input has nothing to do with who calls whom. The linker now fills page after
+page with the function that has the largest part of its calls to and from the
+page. In a model of the firmware no other score did clearly better.
+
+Only sections .text.* that one pattern of the linker script takes change their
+order, so a program needs a section for each function, as rustc and LTO make
+them. SORT, --sort-section, --symbol-ordering-file and --shuffle-sections keep
+the order that they ask for, and --no-relax that of the input.
+
+Reference firmware with -function-sections, bytes: 13476 12702 10564 10130 12977
+12515 to 13223 12400 10384 9999 12690 12256. Programs below 2 KiB do not change;
+sha256 with 3 KB gets 7 bytes larger at opt-level z and 1 smaller at s.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ lld/ELF/Arch/MCS51.cpp              | 116 +++++++++++++++++++++++---
+ lld/test/ELF/mcs51-function-order.s | 121 ++++++++++++++++++++++++++++
+ 2 files changed, 227 insertions(+), 10 deletions(-)
+ create mode 100644 lld/test/ELF/mcs51-function-order.s
+
+diff --git a/lld/ELF/Arch/MCS51.cpp b/lld/ELF/Arch/MCS51.cpp
+index 042edbc35..1a0bd99e9 100644
+--- a/lld/ELF/Arch/MCS51.cpp
++++ b/lld/ELF/Arch/MCS51.cpp
+@@ -192,6 +192,7 @@ private:
+   uint8_t getShortOpcode(const InputSection &sec, const Relocation &rel,
+                          uint32_t removed) const;
+   bool relaxSections(bool isFirst, bool mayShorten) const;
++  void placeFunctions() const;
+   // The symbols that markAddressTaken made.
+   SmallVector<Defined *, 0> addressTaken;
+ };
+@@ -439,23 +440,31 @@ void MCS51::checkMemories() const {
+   }
+ }
+ 
++// Linker scripts count on the size of a vector, and relocateAlloc on the
++// instructions of a trampoline between banks.
++static bool hasFixedSize(const InputSection &sec) {
++  return sec.name.starts_with(".mcs51.vector.") ||
++         sec.name.starts_with(".text.bankthunks.") ||
++         sec.name.starts_with(".text.autobankthunks.");
++}
++
++// Whether `relocs[i]` is the address of an LCALL or LJMP that may get shorter.
++static bool isRelaxableCall(ArrayRef<Relocation> relocs, size_t i) {
++  return relocs[i].type == R_8051_16_BE && i + 1 < relocs.size() &&
++         relocs[i + 1].type == R_8051_RELAX &&
++         relocs[i + 1].offset == relocs[i].offset;
++}
++
+ // The opcode of the instruction with two bytes that can replace the LCALL or
+ // LJMP with the address `rel`, once `removed` bytes before it in the section
+ // are gone. 0 if there is none. AJMP and ACALL stay in the 2 KiB of the
+ // instruction behind them.
+ uint8_t MCS51::getShortOpcode(const InputSection &sec, const Relocation &rel,
+                               uint32_t removed) const {
+-  // Linker scripts count on the size of a vector, and relocateAlloc on the
+-  // instructions of a trampoline between banks.
+-  auto isFixed = [](const InputSection &s) {
+-    return s.name.starts_with(".mcs51.vector.") ||
+-           s.name.starts_with(".text.bankthunks.") ||
+-           s.name.starts_with(".text.autobankthunks.");
+-  };
+   auto *target = dyn_cast<Defined>(rel.sym);
+   auto *targetSec =
+       target ? dyn_cast_or_null<InputSection>(target->section) : nullptr;
+-  if (!targetSec || isFixed(sec) || isFixed(*targetSec) ||
++  if (!targetSec || hasFixedSize(sec) || hasFixedSize(*targetSec) ||
+       getMCS51CodeBank(sec.getOutputSection()) !=
+           getMCS51CodeBank(targetSec->getOutputSection()))
+     return 0;
+@@ -469,6 +478,89 @@ uint8_t MCS51::getShortOpcode(const InputSection &sec, const Relocation &rel,
+   return isCall ? 0x11 : 0x01; // ACALL, AJMP
+ }
+ 
++// Put functions that call each other into the same 2 KiB. The next one is
++// always the function with the largest part of its calls, out and in, to and
++// from the functions already in the page, or else the next in the order of the
++// input.
++//
++// This only orders .text.* among what one pattern of the linker script takes,
++// and nothing if the script or an option asks for an order. Others keep theirs,
++// as pieces of startup code run one after the other.
++void MCS51::placeFunctions() const {
++  if (!ctx.arg.symbolOrderingFile.empty() || !ctx.arg.shuffleSections.empty() ||
++      ctx.arg.sortSection != SortSectionPolicy::Default)
++    return;
++  for (OutputSection *osec : ctx.outputSections) {
++    if (!(osec->flags & SHF_EXECINSTR))
++      continue;
++    uint64_t saved = 0;
++    for (SectionCommand *cmd : osec->commands) {
++      auto *isd = dyn_cast<InputSectionDescription>(cmd);
++      if (!isd || isd->sections.empty() ||
++          llvm::any_of(isd->sectionPatterns, [](const SectionPattern &p) {
++            return p.sortOuter != SortSectionPolicy::Default;
++          }))
++        continue;
++      SmallVector<InputSection *, 0> input = isd->sections;
++      DenseMap<const SectionBase *, size_t> indices;
++      for (auto [i, sec] : llvm::enumerate(input))
++        if (sec->name.starts_with(".text.") && !hasFixedSize(*sec))
++          indices[sec] = i;
++
++      struct Function {
++        SmallVector<size_t, 0> calls; // Those to and from other functions.
++        uint32_t inside = 0;          // The number of those to itself.
++        uint32_t near = 0;            // How many of `calls` are in the page.
++        bool isPlaced = false;
++      };
++      SmallVector<Function, 0> functions(input.size());
++      for (auto [from, sec] : llvm::enumerate(input)) {
++        if (!indices.contains(sec))
++          continue;
++        ArrayRef<Relocation> relocs = sec->relocs();
++        for (size_t i = 0; i != relocs.size(); ++i) {
++          auto *target = dyn_cast<Defined>(relocs[i].sym);
++          if (!target || !isRelaxableCall(relocs, i))
++            continue;
++          auto to = indices.find(target->section);
++          if (to == indices.end())
++            continue;
++          if (to->second == from) {
++            ++functions[from].inside;
++          } else {
++            functions[from].calls.push_back(to->second);
++            functions[to->second].calls.push_back(from);
++          }
++        }
++      }
++
++      uint64_t pc = input.front()->getVA() - saved;
++      for (InputSection *&place : isd->sections) {
++        Function *best = nullptr;
++        for (Function &f : functions) {
++          if (f.isPlaced)
++            continue;
++          if (!best || (f.near && !best->near) ||
++              uint64_t(f.near) * best->calls.size() >
++                  uint64_t(best->near) * f.calls.size())
++            best = &f;
++        }
++        size_t index = best - functions.begin();
++        place = input[index];
++        best->isPlaced = true;
++        uint64_t page = pc >> 11;
++        pc += place->getSize() - best->near - best->inside;
++        saved += best->near + best->inside;
++        if (pc >> 11 != page)
++          for (Function &f : functions)
++            f.near = 0;
++        for (size_t i : best->calls)
++          ++functions[i].near;
++      }
++    }
++  }
++}
++
+ // Each byte that goes moves code, so a target can leave the 2 KiB of a call or
+ // come into them. Some rounds look for a state in which many are short. In the
+ // rounds after these, instructions only get longer. That comes to an end, and
+@@ -476,6 +568,10 @@ uint8_t MCS51::getShortOpcode(const InputSection &sec, const Relocation &rel,
+ bool MCS51::relaxOnce(int pass) const {
+   if (!ctx.arg.relax)
+     return false;
++  if (pass == 0) {
++    placeFunctions();
++    ctx.script->assignAddresses();
++  }
+   int round = 0;
+   while (relaxSections(pass + round == 0, pass + round < 8)) {
+     ctx.script->assignAddresses();
+@@ -540,8 +636,8 @@ bool MCS51::relaxSections(bool isFirst, bool mayShorten) const {
+         bool Relaxable = I + 1 < Relocs.size() &&
+                          Relocs[I + 1].type == R_8051_RELAX &&
+                          Relocs[I + 1].offset == R.offset;
+-        if (R.type == R_8051_16_BE) {
+-          if (Relaxable && getShortOpcode(*Sec, R, Delta))
++        if (isRelaxableCall(Relocs, I)) {
++          if (getShortOpcode(*Sec, R, Delta))
+             Remove = 1;
+         } else if (R.type == R_8051_DPTR16 || R.type == R_8051_DPTR16_XDATA ||
+                    R.type == R_8051_DPTR16_CODE) {
+diff --git a/lld/test/ELF/mcs51-function-order.s b/lld/test/ELF/mcs51-function-order.s
+new file mode 100644
+index 000000000..e9fb2fe0d
+--- /dev/null
++++ b/lld/test/ELF/mcs51-function-order.s
+@@ -0,0 +1,121 @@
++## Functions that call each other go into the same 2 KiB, where calls are short.
++## What the user or the linker script orders stays, and only .text.* moves.
++# RUN: rm -rf %t && split-file %s %t && cd %t
++# RUN: llvm-mc -triple=mcs51 -filetype=obj a.s -o a.o
++# RUN: ld.lld -m elf32-mcs51 -T a.ld a.o -o a
++# RUN: llvm-nm -n a | FileCheck %s
++# RUN: llvm-objdump -d --disassemble-symbols=start a | FileCheck %s --check-prefix=SHORT
++# RUN: ld.lld -m elf32-mcs51 -T a.ld a.o -o a.long --no-relax
++# RUN: llvm-nm -n a.long | FileCheck %s --check-prefix=INPUT
++# RUN: echo unrelated > order.txt
++# RUN: ld.lld -m elf32-mcs51 -T a.ld a.o -o a.order --symbol-ordering-file=order.txt
++# RUN: llvm-nm -n a.order | FileCheck %s --check-prefix=FILE
++# RUN: ld.lld -m elf32-mcs51 -T name.ld a.o -o name
++# RUN: llvm-nm -n name | FileCheck %s --check-prefix=NAME
++# RUN: ld.lld -m elf32-mcs51 -T two.ld a.o -o two
++# RUN: llvm-nm -n two | FileCheck %s --check-prefix=TWO
++
++## After `start` and `mostly`, three of the four calls of `leaf` are to or from the
++## page, but one of three of `other`.
++# CHECK:      T init_a
++# CHECK-NEXT: T init_b
++# CHECK-NEXT: T init_c
++# CHECK-NEXT: T start
++# CHECK-NEXT: T mostly
++# CHECK-NEXT: T leaf
++# CHECK-NEXT: T other
++# CHECK-NEXT: T rarely
++# CHECK-NEXT: T unrelated
++# CHECK-NEXT: T table
++
++# SHORT:      acall
++# SHORT-NEXT: sjmp
++
++# INPUT:      T init_a
++# INPUT-NEXT: T init_b
++# INPUT-NEXT: T init_c
++# INPUT-NEXT: T start
++# INPUT-NEXT: T unrelated
++# INPUT-NEXT: T table
++# INPUT-NEXT: T other
++# INPUT-NEXT: T rarely
++# INPUT-NEXT: T mostly
++# INPUT-NEXT: T leaf
++
++# FILE:      T unrelated
++# FILE-NEXT: T start
++# FILE-NEXT: T table
++# FILE-NEXT: T other
++# FILE-NEXT: T rarely
++# FILE-NEXT: T mostly
++# FILE-NEXT: T leaf
++
++# NAME:      T leaf
++# NAME-NEXT: T mostly
++# NAME-NEXT: T other
++# NAME-NEXT: T rarely
++# NAME-NEXT: T start
++# NAME-NEXT: T unrelated
++# NAME-NEXT: T table
++
++# TWO:      T start
++# TWO-NEXT: T unrelated
++# TWO-NEXT: T table
++
++#--- a.s
++        .macro  function name
++        .section .text.\name,"ax",@progbits
++        .globl  \name
++\name:
++        .endm
++
++## These run one after the other.
++        .section .init.a,"ax",@progbits
++        .globl  init_a
++init_a:
++        call    init_c
++        .section .init.b,"ax",@progbits
++        .globl  init_b
++init_b:
++        nop
++        .section .init.c,"ax",@progbits
++        .globl  init_c
++init_c:
++        nop
++
++        function start
++        call    leaf
++        jmp     mostly
++        function unrelated
++        .space  0x700
++        ret
++        .section .rodata.table,"a",@progbits
++        .globl  table
++table:
++        .byte   1
++        function other
++        .space  0x200
++        ret
++        function rarely
++        call    other
++        call    other
++        jmp     leaf
++        function mostly
++        call    other
++        call    leaf
++        jmp     leaf
++        function leaf
++        ret
++
++#--- a.ld
++SECTIONS {
++  .text : { *(.init.*) *(.text.* .rodata.*) }
++}
++#--- name.ld
++SECTIONS {
++  .text : { *(.init.*) *(SORT_BY_NAME(.text.*)) *(.rodata.*) }
++}
++#--- two.ld
++SECTIONS {
++  .text : { *(.init.*) *(.text.start) *(.text.unrelated) *(.text.* .rodata.*) }
++}

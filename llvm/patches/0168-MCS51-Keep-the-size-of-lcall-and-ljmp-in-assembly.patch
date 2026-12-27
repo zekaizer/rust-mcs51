@@ -1,0 +1,254 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Luke Lee <zekaizer@gmail.com>
+Date: Sun, 27 Dec 2026 15:57:05 +0900
+Subject: [PATCH] MCS51: Keep the size of lcall and ljmp in assembly
+
+The linker is about to shorten calls and jumps. That is wrong where a program
+counts on their three bytes, as the entries of a table of jumps do, or a place
+that is patched. An instruction written as `lcall` or `ljmp` now stays as it is.
+`call` and `jmp` with an address leave the size to the linker, as the compiler
+does.
+
+Code in front of an alignment or .org stays as well, because the padding there
+counts on its size.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ lld/test/ELF/mcs51-dptr-relax-branches.s      |  1 -
+ .../Target/MCS51/AsmParser/MCS51AsmParser.cpp |  3 +
+ llvm/lib/Target/MCS51/MCS51InstrInfo.td       |  4 ++
+ .../MCS51/MCTargetDesc/MCS51AsmBackend.cpp    | 22 ++++++
+ .../MCS51/MCTargetDesc/MCS51MCCodeEmitter.cpp |  7 +-
+ .../MCS51/MCTargetDesc/MCS51MCTargetDesc.h    |  6 ++
+ llvm/test/MC/MCS51/call-jmp-size.s            | 67 +++++++++++++++++++
+ .../MC/MCS51/code-transfer-relax-branches.s   |  4 +-
+ llvm/test/MC/MCS51/debug-relocations.s        |  4 +-
+ 9 files changed, 110 insertions(+), 8 deletions(-)
+ create mode 100644 llvm/test/MC/MCS51/call-jmp-size.s
+
+diff --git a/lld/test/ELF/mcs51-dptr-relax-branches.s b/lld/test/ELF/mcs51-dptr-relax-branches.s
+index a456b5044..c540cc7bf 100644
+--- a/lld/test/ELF/mcs51-dptr-relax-branches.s
++++ b/lld/test/ELF/mcs51-dptr-relax-branches.s
+@@ -41,7 +41,6 @@ b:      .byte   0
+ # RELOC-NEXT:   0x7 R_8051_RELAX - 0x0
+ # RELOC-NEXT:   0xB R_8051_PCREL8 .Lback 0xFFFFFFFF
+ # RELOC-NEXT:   0xD R_8051_16_BE .Lend 0x0
+-# RELOC-NEXT:   0xD R_8051_RELAX - 0x0
+ # RELOC-NEXT: }
+ # RELOC:      .rela.rodata {
+ # RELOC-NEXT:   0x0 R_8051_16 .Lend 0x0
+diff --git a/llvm/lib/Target/MCS51/AsmParser/MCS51AsmParser.cpp b/llvm/lib/Target/MCS51/AsmParser/MCS51AsmParser.cpp
+index 25f706be8..560472c4a 100644
+--- a/llvm/lib/Target/MCS51/AsmParser/MCS51AsmParser.cpp
++++ b/llvm/lib/Target/MCS51/AsmParser/MCS51AsmParser.cpp
+@@ -309,6 +309,9 @@ class MCS51AsmParser final : public MCTargetAsmParser {
+       else if (Address.AddressSpaceTag == 2)
+         Inst.setOpcode(MCS51::MOV_DPTR_CODE_IMM);
+     }
++    StringRef Name = static_cast<MCS51Operand &>(*Operands[0]).getToken();
++    if (Name.equals_insensitive("ljmp") || Name.equals_insensitive("lcall"))
++      Inst.setFlags(MCS51::KeepsSize);
+     Out.emitInstruction(Inst, getSTI());
+     return false;
+   }
+diff --git a/llvm/lib/Target/MCS51/MCS51InstrInfo.td b/llvm/lib/Target/MCS51/MCS51InstrInfo.td
+index 95466b3e3..fcf7c42ac 100644
+--- a/llvm/lib/Target/MCS51/MCS51InstrInfo.td
++++ b/llvm/lib/Target/MCS51/MCS51InstrInfo.td
+@@ -1549,6 +1549,10 @@ def : Pat<(MCS51call (i16 texternalsym:$addr)),
+           (LCALL texternalsym:$addr)>;
+ def : Pat<(MCS51call (i16 timm:$addr)), (LCALL timm:$addr)>;
+ 
++// The linker may shorten these. LJMP and LCALL in assembly keep their size.
++def : InstAlias<"jmp $addr", (LJMP MCS51Addr16BE:$addr), 0>;
++def : InstAlias<"call $addr", (LCALL MCS51Imm16BE:$addr), 0>;
++
+ class MCS51WideCall<SDPatternOperator Call> : Instruction {
+   let Namespace = "MCS51";
+   let OutOperandList = (outs);
+diff --git a/llvm/lib/Target/MCS51/MCTargetDesc/MCS51AsmBackend.cpp b/llvm/lib/Target/MCS51/MCTargetDesc/MCS51AsmBackend.cpp
+index 69408de72..73011aa7e 100644
+--- a/llvm/lib/Target/MCS51/MCTargetDesc/MCS51AsmBackend.cpp
++++ b/llvm/lib/Target/MCS51/MCTargetDesc/MCS51AsmBackend.cpp
+@@ -37,6 +37,26 @@ class MCS51AsmBackend final : public MCAsmBackend {
+     return !Res.getSubSym();
+   }
+ 
++  // The layout order of the last fragment of LastFixedSection whose size or
++  // place depends on the size of the code before it.
++  const MCSection *LastFixedSection = nullptr;
++  unsigned LastFixed = 0;
++
++  // Only the linker knows how many bytes it removes, but it has no relocation
++  // for the padding in front of an aligned place.
++  bool isBeforeFixedPlace(const MCFragment &F) {
++    if (LastFixedSection != F.getParent()) {
++      LastFixedSection = F.getParent();
++      LastFixed = 0;
++      for (const MCFragment &Other : *LastFixedSection)
++        if (Other.getKind() == MCFragment::FT_Org ||
++            (Other.getKind() == MCFragment::FT_Align &&
++             Other.getAlignment() > 1))
++          LastFixed = Other.getLayoutOrder();
++    }
++    return F.getLayoutOrder() < LastFixed;
++  }
++
+   // Records A - B, which only the linker can compute, as an ADD and a SUB at
+   // the same place. False when the fixup has no such relocations.
+   bool addDifferenceReloc(const MCFragment &F, const MCFixup &Fixup,
+@@ -132,6 +152,8 @@ public:
+       IsResolved = isPCRelFixupResolved(Target.getAddSym(), F);
+     if (NeedsRelax) {
+       Asm->getWriter().recordRelocation(F, Fixup, Target, Value);
++      if (isBeforeFixedPlace(F))
++        return;
+       MCFixup RelaxFixup =
+           MCFixup::create(Fixup.getOffset(), nullptr, ELF::R_8051_RELAX);
+       MCValue RelaxTarget = MCValue::get(nullptr);
+diff --git a/llvm/lib/Target/MCS51/MCTargetDesc/MCS51MCCodeEmitter.cpp b/llvm/lib/Target/MCS51/MCTargetDesc/MCS51MCCodeEmitter.cpp
+index 97d3ec5fb..22ee5cb52 100644
+--- a/llvm/lib/Target/MCS51/MCTargetDesc/MCS51MCCodeEmitter.cpp
++++ b/llvm/lib/Target/MCS51/MCTargetDesc/MCS51MCCodeEmitter.cpp
+@@ -200,11 +200,12 @@ class MCS51MCCodeEmitter final : public MCCodeEmitter {
+                     : IsDPTRLoad ? MCS51::fixup_dptr16 : MCS51::fixup_16_be);
+       // With +relax the linker may shrink a MOV DPTR,#sym+1 that follows
+       // MOV DPTR,#sym to INC DPTR.
+-      // LLD may also shrink LCALL/LJMP to ACALL/AJMP. Keep their fragments
++      // LLD may also shrink LCALL/LJMP to ACALL/AJMP/SJMP. Keep their fragments
+       // linker-relaxable so local PC-relative branches spanning them remain
+       // relocations and can be adjusted after the instruction is shortened.
+-      bool IsCodeTransfer = MI.getOpcode() == MCS51::LCALL ||
+-                            MI.getOpcode() == MCS51::LJMP;
++      bool IsCodeTransfer =
++          (MI.getOpcode() == MCS51::LCALL || MI.getOpcode() == MCS51::LJMP) &&
++          !(MI.getFlags() & MCS51::KeepsSize);
+       if ((IsDPTRLoad && STI.hasFeature(MCS51::FeatureRelax)) ||
+           IsCodeTransfer)
+         Fixup.setLinkerRelaxable();
+diff --git a/llvm/lib/Target/MCS51/MCTargetDesc/MCS51MCTargetDesc.h b/llvm/lib/Target/MCS51/MCTargetDesc/MCS51MCTargetDesc.h
+index bdae0c658..40582f3b2 100644
+--- a/llvm/lib/Target/MCS51/MCTargetDesc/MCS51MCTargetDesc.h
++++ b/llvm/lib/Target/MCS51/MCTargetDesc/MCS51MCTargetDesc.h
+@@ -31,6 +31,12 @@ unsigned getDirectAddress(const MCRegisterInfo &MRI, MCRegister Reg);
+ /// The address of the first imaginary register, or 0 if the linker decides,
+ /// with the symbol __mcs51_registers.
+ unsigned getFirstRegister();
++
++/// Flags of an MCInst.
++enum : unsigned {
++  /// The program counts on the size of this LJMP or LCALL.
++  KeepsSize = 1,
++};
+ } // namespace MCS51
+ 
+ MCInstrInfo *createMCS51MCInstrInfo();
+diff --git a/llvm/test/MC/MCS51/call-jmp-size.s b/llvm/test/MC/MCS51/call-jmp-size.s
+new file mode 100644
+index 000000000..ae00746b4
+--- /dev/null
++++ b/llvm/test/MC/MCS51/call-jmp-size.s
+@@ -0,0 +1,67 @@
++# `ljmp` and `lcall` have three bytes, as their names say: the entries of a table
++# of jumps, or a place that the program patches. `jmp` and `call` leave the size
++# to the linker, as the compiler does, and R_8051_RELAX tells it so.
++# RUN: split-file %s %t
++# RUN: llvm-mc -triple=mcs51 -filetype=obj %t/a.s -o %t.o
++# RUN: llvm-readobj -r %t.o | FileCheck %s
++# RUN: llvm-objdump -d %t.o | FileCheck %s --check-prefix=DIS
++# RUN: llvm-mc -triple=mcs51 -show-encoding %t/a.s | FileCheck %s --check-prefix=ENC
++# RUN: llvm-mc -triple=mcs51 -filetype=obj %t/b.s -o %t.b.o
++# RUN: llvm-readobj -r %t.b.o | FileCheck %s --check-prefix=FIXED
++
++#--- a.s
++        .section .text.fixed,"ax"
++.Lback:
++        ljmp    other
++        lcall   other
++        LJMP    other
++        jz      .Lback
++
++        .section .text.flexible,"ax"
++        jmp     other
++        call    other
++        jmp     0x1234
++        call    0x1234
++        jmp     @a+dptr
++
++# CHECK:      .rela.text.fixed {
++# CHECK-NEXT:   0x1 R_8051_16_BE other 0x0
++# CHECK-NEXT:   0x4 R_8051_16_BE other 0x0
++# CHECK-NEXT:   0x7 R_8051_16_BE other 0x0
++# CHECK-NEXT: }
++# CHECK:      .rela.text.flexible {
++# CHECK-NEXT:   0x1 R_8051_16_BE other 0x0
++# CHECK-NEXT:   0x1 R_8051_RELAX - 0x0
++# CHECK-NEXT:   0x4 R_8051_16_BE other 0x0
++# CHECK-NEXT:   0x4 R_8051_RELAX - 0x0
++# CHECK-NEXT: }
++
++# DIS:      9: 60 f5 jz 0
++# DIS:      0: 02 00 00 ljmp 0
++# DIS-NEXT: 3: 12 00 00 lcall 0
++# DIS-NEXT: 6: 02 12 34 ljmp 4660
++# DIS-NEXT: 9: 12 12 34 lcall 4660
++# DIS-NEXT: c: 73 jmp @a+dptr
++
++# ENC: ljmp other ; encoding: [0x02,A,A]
++# ENC: ljmp other ; encoding: [0x02,A,A]
++# ENC: lcall other ; encoding: [0x12,A,A]
++
++## The padding in front of an aligned place counts on the size of the code
++## before it. The branch behind the last such place may still move.
++#--- b.s
++        .text
++        jmp     other
++        .p2align 4
++        nop
++        jmp     other
++        .org    0x20
++        nop
++        jmp     other
++
++# FIXED:      .rela.text {
++# FIXED-NEXT:   0x1 R_8051_16_BE other 0x0
++# FIXED-NEXT:   0x12 R_8051_16_BE other 0x0
++# FIXED-NEXT:   0x22 R_8051_16_BE other 0x0
++# FIXED-NEXT:   0x22 R_8051_RELAX - 0x0
++# FIXED-NEXT: }
+diff --git a/llvm/test/MC/MCS51/code-transfer-relax-branches.s b/llvm/test/MC/MCS51/code-transfer-relax-branches.s
+index aadd45e04..fab3be460 100644
+--- a/llvm/test/MC/MCS51/code-transfer-relax-branches.s
++++ b/llvm/test/MC/MCS51/code-transfer-relax-branches.s
+@@ -6,9 +6,9 @@
+ entry:
+ .Lloop:
+         jz      .Ldone
+-        lcall   .Lhelper
++        call    .Lhelper
+         sjmp    .Lloop
+-        ljmp    .Ldone
++        jmp     .Ldone
+ .Lhelper:
+         ret
+ .Ldone:
+diff --git a/llvm/test/MC/MCS51/debug-relocations.s b/llvm/test/MC/MCS51/debug-relocations.s
+index 1616c85f1..28c655141 100644
+--- a/llvm/test/MC/MCS51/debug-relocations.s
++++ b/llvm/test/MC/MCS51/debug-relocations.s
+@@ -1,4 +1,4 @@
+-# Offsets between debug sections are 32 bits wide. A distance across an LCALL,
++# Offsets between debug sections are 32 bits wide. A distance across a call,
+ # which the linker may shorten, is left to the linker as an ADD and a SUB.
+ # RUN: llvm-mc -triple=mcs51 -filetype=obj %s -o %t.o
+ # RUN: llvm-readobj -r %t.o | FileCheck %s
+@@ -11,7 +11,7 @@ begin:
+         nop
+         .loc    1 2
+ fixed:
+-        lcall   callee
++        call    callee
+         .loc    1 3
+         ret
+ end:
