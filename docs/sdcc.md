@@ -140,7 +140,9 @@ SDCC does not compare the declarations of two files, but the linker does so for 
 
 SDCC has no calls through pointers with more than one argument unless the type is `__reentrant`. Rust does the same:
 there, all arguments but the first are on the stack. Never take the address of a C function that has more parameters and
-is not `__reentrant` in C; Rust can, and the compiler then makes a second entrance for it.
+is not `__reentrant` in C. SDCC lets a `__reentrant` pointer have it. The linker warns, even if the program only compares
+the address, but not for a `static` function. Rust can take such an address, and the compiler then makes a second
+entrance for the function.
 
 A function in Rust with such variables is not reentrant for C: C code that a handler runs and C code that `main` runs
 must not both call it. The link fails if they do, see "Contexts". Direct calls in Rust do not use the variables.

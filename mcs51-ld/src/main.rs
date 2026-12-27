@@ -147,7 +147,7 @@ fn run_linker(
             return Err(problem + &note);
         }
         let elf = Elf::parse(&read(output)?).ok_or("ld.lld wrote a file that is not a 32-bit ELF file")?;
-        let warning = objects.check(&elf, &given)?;
+        let warnings = objects.check(&elf, &given)?;
         if linked.is_none() {
             wish.taken = script::taken(profile, &elf);
         }
@@ -159,7 +159,7 @@ fn run_linker(
             continue;
         }
         let mut need = Need::of(&elf, &names(output)?, profile, &objects.layout(&elf, &places)?)?;
-        need.warnings.extend(warning);
+        need.warnings.extend(warnings);
 
         let all = startup.len();
         startup.retain(|step| step.is_needed(&elf));

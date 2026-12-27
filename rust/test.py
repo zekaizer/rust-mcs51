@@ -1880,7 +1880,7 @@ class Sdcc(unittest.TestCase):
 
     def called(self, caller, callee, options=((), ()), model='small', libraries='', call='add(3, 4)'):
         """`main.c` calls `add` of `part.c`, which each of them declares in its own way."""
-        p = self.project({}, {'main.c': """__xdata unsigned char seen[2];
+        p = self.project({}, {'main.c': """__xdata unsigned char seen[2]; __sfr __at (0xf7) PSBANK;
             extern unsigned char add(%s;
             volatile int three = 3, product;
             void main(void) { seen[0] = %s; product = three * three; seen[1] = product; while (1); }""" % (caller, call),
@@ -1888,7 +1888,7 @@ class Sdcc(unittest.TestCase):
         for name, extra in zip(['main.c', 'part.c'], options):
             self.compile(p, name, f'--model-{model}', *extra)
         folder = SDCC_LIBRARIES / (libraries or model)
-        r = self.link(p, 'main.rel', 'part.rel', '-L', folder, '-l', 'int', '-l', 'sdcc')
+        r = self.link(p, 'main.rel', 'part.rel', '-L', folder, '-l', 'int', '-l', 'sdcc', '-l', 'mcs51')
         return p, r
 
     HOW = ('\nThe declaration of a function in C has to say __reentrant where the definition does, and only there. '
@@ -1902,6 +1902,8 @@ class Sdcc(unittest.TestCase):
             for name, caller, callee, options, libraries in [
                     ('variables', fixed, fixed, ([], []), ''),
                     ('stack', reentrant, reentrant, ([], []), ''),
+                    ('variables, __banked', fixed + ' __banked', fixed + ' __banked', ([], []), ''),
+                    ('stack, __banked', reentrant + ' __banked', reentrant + ' __banked', ([], []), ''),
                     ('--stack-auto', fixed, fixed, (auto, auto), '-stack-auto'),
                     ('--stack-auto and __reentrant', fixed, reentrant, (auto, []), '-stack-auto')]:
                 with self.subTest(name, model=model):
@@ -1911,13 +1913,14 @@ class Sdcc(unittest.TestCase):
 
             arithmetic_of = rf'  main\.rel calls __mulint in .*/{model}/libint\.lib\(_mulint\.rel\)\n'
             add = r'  main\.rel calls _add in part\.rel\n'
-            for name, caller, options, calls in [
-                    ('__reentrant', reentrant, ([], []), add),
-                    ('variable arguments', 'unsigned char a, ...)', ([], []), add),
-                    ('--stack-auto', fixed, (auto, []), arithmetic_of + add),
-                    ('--int-long-reent', fixed, (arithmetic, []), arithmetic_of)]:
+            for name, caller, callee, options, calls in [
+                    ('__reentrant', reentrant, fixed, ([], []), add),
+                    ('__reentrant and __banked', reentrant + ' __banked', fixed + ' __banked', ([], []), add),
+                    ('variable arguments', 'unsigned char a, ...)', fixed, ([], []), add),
+                    ('--stack-auto', fixed, fixed, (auto, []), arithmetic_of + add),
+                    ('--int-long-reent', fixed, fixed, (arithmetic, []), arithmetic_of)]:
                 with self.subTest(name, model=model):
-                    p, r = self.called(caller, fixed, options, model)
+                    p, r = self.called(caller, callee, options, model)
                     self.assertRegex(r.stderr, r'^error: C passes arguments on the stack to functions that take them from '
                                                r'variables:\n' + calls + re.escape(self.HOW[1:]) + '$')
                     self.assertFalse((p.path / 'app.hex').exists())
@@ -2006,6 +2009,30 @@ class Sdcc(unittest.TestCase):
                        '  main.rel calls _add in part.rel\nTheir declaration needs all parameters of the definition, and '
                        '__reentrant only if the definition has it\n'))
                 self.assertTrue((p.path / 'app.hex').exists())
+
+    def test_a_pointer_in_c_to_a_function_with_arguments_in_variables(self):
+        pointer = 'unsigned char (*%s)(unsigned char, unsigned char) __reentrant'
+        for how in '', '__reentrant':
+            add = f'unsigned char add(unsigned char a, unsigned char b) {how}'
+            body = '{ return a + b; }'
+            for name, head, part, call, place in [
+                    ('a variable', f'extern {add}; {pointer % "p"};', add + body, 'p = add; seen = p(3, 4);', 'part.rel'),
+                    ('a table', f'extern {add}; {pointer % "__code p[2]"} = {{add, add}};', add + body, 'seen = p[1](3, 4);',
+                     'part.rel'),
+                    ('the same file', f'{add} {body} {pointer % "p"};', '', 'p = add; seen = p(3, 4);', 'main.rel'),
+                    ('a direct call as well', f'extern {add}; {pointer % "p"};', add + body, 'p = add; seen = p(3, add(4, 0));',
+                     'part.rel')]:
+                with self.subTest(name, how=how):
+                    main = f'__xdata unsigned char seen; {head} void main(void) {{ {call} while (1); }}'
+                    p = self.project({'main.c': main, 'part.c': part + 'void part(void) {}'})
+                    r = self.link(p, 'main.rel', 'part.rel', '-L', SDCC_LIBRARIES / 'small', '-l', 'sdcc')
+                    self.assertEqual(r.returncode, 0, r.stderr)
+                    if how:
+                        self.assertEqual((r.stderr, simulate_symbol(p.path / 'app.hex', '_seen', 1)), ('', b'\7'))
+                    else:
+                        self.assertEqual(r.stderr, 'warning: C takes the address of functions that take their arguments from '
+                                                   'variables, but a call through a pointer passes them on the stack:\n'
+                                                   f'  main.rel uses _add in {place}\nDeclare them as __reentrant\n')
 
     def test_c_objects_that_call_a_function_of_rust_in_different_ways(self):
         source = self.MIXED.replace('unsafe extern "C" {', 'unsafe extern "C" { fn other(x: u8) -> u8;')

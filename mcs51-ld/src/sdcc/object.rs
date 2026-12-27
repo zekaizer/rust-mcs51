@@ -36,9 +36,16 @@ pub struct Facts {
     pub is_c: bool,
     /// The sections, in the order of the ELF file.
     pub parts: Vec<Part>,
-    /// The functions of other objects that code in C calls: the index of the section with the call, the function, and whether
-    /// it has arguments on the stack.
-    pub calls: Vec<(usize, String, bool)>,
+    /// What C does with functions, and with other symbols: the index of the section that does it, and the name.
+    pub functions: Vec<(usize, String, Use)>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Use {
+    /// A call or a jump, and whether it has arguments on the stack.
+    Call(bool),
+    /// The address, for a pointer.
+    Address,
 }
 
 impl Facts {
@@ -49,7 +56,7 @@ impl Facts {
     }
 
     /// The functions that other objects can call.
-    pub fn functions(&self) -> impl Iterator<Item = &str> {
+    pub fn defined_functions(&self) -> impl Iterator<Item = &str> {
         let code = self.parts.iter().filter(|part| part.memory == Memory::Code);
         code.flat_map(|part| part.symbols.iter().map(|(_, name)| &**name))
     }
@@ -102,7 +109,7 @@ pub fn convert(module: &Module, file: &str, number: usize) -> Result<Object, Pro
     let table = converter.symbols(file)?;
     converter.facts.parts = (0..converter.pieces.len()).map(|index| converter.part(index)).collect();
     if converter.facts.is_c {
-        converter.facts.calls = (0..converter.pieces.len()).flat_map(|index| converter.calls(index)).collect();
+        converter.facts.functions = (0..converter.pieces.len()).flat_map(|index| converter.functions(index)).collect();
     }
     let pieces = converter.pieces.iter();
     let sections = pieces.map(|piece| converter.section(piece, &table)).collect::<Result<Vec<_>, _>>()?;
@@ -435,35 +442,47 @@ impl Converter<'_> {
         }
     }
 
-    /// The calls in the code of a section, with its index.
-    fn calls(&self, index: usize) -> Vec<(usize, String, bool)> {
+    /// What a section does with functions, and its index.
+    fn functions(&self, index: usize) -> Vec<(usize, String, Use)> {
         let piece = &self.pieces[index];
-        if piece.flags & EXECUTE == 0 {
-            return Vec::new();
-        }
+        let has_code = piece.flags & EXECUTE != 0;
         let range = piece.range.start as usize..piece.range.end as usize;
-        let code = self.module.areas[piece.contents].bytes[range].iter().map(|b| b.unwrap_or(0)).collect::<Vec<_>>();
+        let bytes = self.module.areas[piece.contents].bytes[range].iter().map(|b| b.unwrap_or(0)).collect::<Vec<_>>();
         // These two are registers for the compiler, and functions save them as such.
         let variables = self.relocations(piece).filter(|r| match r.target {
             Target::Area(area) => self.module.areas[area].name != "BIT_BANK",
             Target::Symbol(symbol) => self.module.symbols[symbol].name != "_bp",
         });
         let variables = variables.map(|r| r.offset - piece.range.start).collect::<HashSet<_>>();
-        let on_stack = calls::with_arguments_on_the_stack(&code, |at| variables.contains(&at));
-        let calls = self.relocations(piece).filter_map(|relocation| {
-            let at = relocation.offset - piece.range.start;
-            let is_call = match relocation.field {
-                Field::Word => at.checked_sub(1).is_some_and(|before| matches!(code[before as usize], LJMP | LCALL)),
-                field => field == Field::Jump11,
-            };
-            match relocation.target {
-                Target::Symbol(symbol) if is_call => {
-                    Some((index, self.module.symbols[symbol].name.clone(), on_stack.contains(&at)))
-                }
-                _ => None,
-            }
+        let on_stack = match has_code {
+            true => calls::with_arguments_on_the_stack(&bytes, |at| variables.contains(&at)),
+            false => BTreeSet::new(),
+        };
+        let banked = self.relocations(piece).filter(|r| match r.target {
+            Target::Area(_) => false,
+            Target::Symbol(symbol) => self.module.symbols[symbol].name == "__sdcc_banked_call",
         });
-        calls.collect()
+        let banked = banked.map(|r| r.offset - piece.range.start).collect::<HashSet<_>>();
+        let functions = self.relocations(piece).filter_map(|relocation| {
+            let at = relocation.offset - piece.range.start;
+            let before = at.checked_sub(1).map(|before| bytes[before as usize]);
+            let call = match relocation.field {
+                Field::Word if has_code && matches!(before, Some(LJMP | LCALL)) => Some(at),
+                Field::Jump11 => Some(at),
+                // `mov r0,#_f`, `mov r1,#(_f >> 8)`, `mov r2,#(_f >> 16)`, `lcall __sdcc_banked_call`. The last byte is 0.
+                _ => [at + 6, at + 4].into_iter().find(|call| banked.contains(call)),
+            };
+            let how = call.map_or(Use::Address, |call| Use::Call(on_stack.contains(&call)));
+            let symbol = match relocation.target {
+                Target::Symbol(symbol) => &self.module.symbols[symbol],
+                Target::Area(area) => {
+                    let place = Place::Area(area, u32::try_from(relocation.addend).ok()?);
+                    self.module.symbols.iter().find(|symbol| symbol.place == place && !is_debug(symbol))?
+                }
+            };
+            Some((index, symbol.name.clone(), how))
+        });
+        functions.collect()
     }
 
     fn relocations(&self, piece: &Piece) -> impl Iterator<Item = &Relocation> {
@@ -759,16 +778,32 @@ mod tests {
 
     #[test]
     fn code_in_c_shows_what_it_calls_and_how() {
-        // f(x, 0): `push acc`, `lcall _f`, `dec sp`. Then g(x).
-        let areas = ["A HOME size 1 flags 20 addr 0", "A CSEG size d flags 20 addr 0"];
-        let code = "T 00 00 00 E4 C0 E0 12 00 00 15 81 12 00 00 22 00";
+        // f(x, 0): `push acc`, `lcall _f`, `dec sp`. Then g(x), and `mov dptr,#_h`.
+        let areas = ["A HOME size 1 flags 20 addr 0", "A CSEG size 10 flags 20 addr 0\nS _h Def00000F"];
+        let code = "T 00 00 00 E4 C0 E0 12 00 00 15 81 12 00 00 90 00 0F";
         let symbols = ["S _f Ref000000", "S _g Ref000000"];
-        let mut module = module(&symbols, &areas, &[code, "R 00 00 00 01 02 07 00 00 02 0C 00 01"]);
-        let calls = |module: &Module| convert(module, "a.rel", 7).unwrap().facts.calls;
-        assert_eq!(calls(&module), [(1, "_f".into(), true), (1, "_g".into(), false)]);
+        let mut module = module(&symbols, &areas, &[code, "R 00 00 00 01 02 07 00 00 02 0C 00 01 00 0F 00 01"]);
+        let functions = |module: &Module| convert(module, "a.rel", 7).unwrap().facts.functions;
+        let expected = [("_f", Use::Call(true)), ("_g", Use::Call(false)), ("_h", Use::Address)];
+        assert_eq!(functions(&module), expected.map(|(name, how)| (1, name.into(), how)));
         // Assembly has its own ways.
         module.options.1.clear();
-        assert_eq!(calls(&module), []);
+        assert_eq!(functions(&module), []);
+    }
+
+    #[test]
+    fn a_call_of_a_banked_function_is_no_use_of_its_address() {
+        // `clr a`, `push acc`, the address of f in r0 to r2, `lcall __sdcc_banked_call`, `dec sp`.
+        let areas = ["A HOME size 0 flags 20 addr 0", "A CSEG size 10 flags 20 addr 0"];
+        let symbols = ["S _f Ref000000", "S __sdcc_banked_call Ref000000"];
+        let code = [
+            "T 00 00 00 E4 C0 E0 78 00 00 00 79 00 00 00",
+            "R 00 00 00 01 F1 03 07 00 00 F1 83 0B 00 00",
+            "T 00 00 07 7A 00 00 00 12 00 00 15 81",
+            "R 00 00 00 01 F3 03 04 00 00 02 08 00 01",
+        ];
+        let functions = converted(&symbols, &areas, &code).facts.functions;
+        assert_eq!(functions, ["_f", "_f", "__sdcc_banked_call"].map(|name| (0, name.into(), Use::Call(true))));
     }
 
     #[test]
