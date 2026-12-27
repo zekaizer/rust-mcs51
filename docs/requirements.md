@@ -17,10 +17,33 @@ their numbers; R15 to R18 come from the RTL8188E.
 | Reference | open C source, built with SDCC 4.5.0 | stock firmware, built with Keil C51 |
 | Budget | 15,271 bytes for compiled code (1111 bytes are assembly). The reduced C source takes 12,307 with SDCC | the stock firmware takes 63,958 of 64,512 bytes |
 
-## Code size: the gate
+## Code size
 
 Measured with whole programs from the same C source, kept alive from every function the assembly calls. Code and
-constants in bytes, the ratio to SDCC behind it:
+constants in bytes, the ratio to SDCC behind it. The backend of this repository, with 24 bytes of virtual registers:
+
+| RTL8188E program | SDCC | C with memory spaces | all pointers XDATA |
+|---|---|---|---|
+| normal | 15,265 | 14,253 (0.93) | 15,101 (0.99) |
+| reduced: without Wi-Fi Direct and init offload | 12,307 | 11,421 (0.93) | 11,902 (0.97) |
+| reduced, with waking the host | 15,497 | 14,191 (0.92) | 14,708 (0.95) |
+
+- The last column starts from the same LLVM IR as t51, the way Rust reaches the backend. This IR has the special
+  function registers, the variables in internal RAM and the constants in XDATA, too. No program has locals there.
+- Only SDCC has the code of the critical sections, about 200 bytes. With as much added, the last column is at 0.96 to
+  1.00.
+- With 16 virtual registers only the last program grows, to 14,766 bytes. With 8 they take 15,500 (1.02), 12,248 (1.00)
+  and 15,407 (0.99).
+- The reduced program with waking does not fit the budget of 15,271 bytes with SDCC. With this backend it does, with 200
+  bytes for the critical sections as well, but not with 8 virtual registers.
+- The receive path was also written in Rust. It takes 920 bytes, 956 with 16 virtual registers and 1172 with 8. Behind
+  that come 90, 78 and no bytes for the functions that save registers, which the whole program shares. SDCC takes 1036
+  for the C source.
+- Nothing here was run. These are sizes.
+
+### The gate
+
+These were the numbers for the choice of the code generator (`docs/adr/0002`):
 
 | RTL8188E program | SDCC | t51 | LLVM fork, C with memory spaces | LLVM fork, all pointers XDATA |
 |---|---|---|---|---|
@@ -31,15 +54,12 @@ constants in bytes, the ratio to SDCC behind it:
 - The fork is `devbis/llvm-mcs51` 23.1.6, a backend for the 8051. The last column starts from the same LLVM IR as t51,
   the way Rust would reach it. Without that change to the pointers the reduced program takes 21,825 bytes, because the
   backend loads a constant address through two registers in RAM.
-- The columns differ a little in what they hold: about 229 bytes of t51 are stand-ins for the ROM functions, and only
-  SDCC has the code of the critical sections, about 200 bytes.
+- About 229 bytes of t51 are stand-ins for the ROM functions.
 - Fixed internal RAM: 71 bytes with t51, 24 with the fork, R0 to R7 not included. t51 needs at least 23; limited to 30,
   the reduced program takes 57.9 kB. The fork with 8 bytes in place of 24 takes 13,175 (1.07) for the reduced program
   and 16,700 (1.08) with waking. With its critical sections the former takes 13,717 (1.115).
-- The reduced program with waking does not fit the budget of 15,271 bytes, not even with SDCC. Something else has to go.
-- Nothing here was run. These are sizes of C code. The receive path was also written in Rust: with t51 it takes 2262
-  bytes against 2247 for the C source. With the fork and references into internal RAM (an experiment) it takes 1114
-  bytes with 24 bytes of registers in RAM, 1131 with 16 and 1335 with 8. SDCC takes 1036 for the C source.
+- The receive path in Rust took 2262 bytes with t51, against 2247 for the C source. With the fork and references into
+  internal RAM (an experiment) it took 1114 bytes with 24 bytes of registers in RAM, 1131 with 16 and 1335 with 8.
 
 | Target | Needed |
 |---|---|
