@@ -268,8 +268,7 @@ macro_rules! writable {
             /// The places of the elements, in order.
             #[inline(always)]
             pub fn iter(self) -> $iter<T> {
-                let start = unsafe { self.cast::<T>() };
-                $iter { next: start, end: unsafe { start.add(N) } }
+                $iter { first: unsafe { self.cast() }, index: 0, len: N }
             }
         }
 
@@ -284,20 +283,22 @@ macro_rules! writable {
 
         #[doc = concat!("The places of the elements of an array in [`", stringify!($name), "`].")]
         pub struct $iter<T> {
-            next: $name<T>,
-            end: $name<T>,
+            first: $name<T>,
+            // Not the next address and the last one: loops over several arrays share one index.
+            index: usize,
+            len: usize,
         }
 
         impl<T> Iterator for $iter<T> {
             type Item = $name<T>;
-            // Always inline: otherwise the iterator, two addresses, lives in memory.
+            // Always inline: otherwise the iterator lives in memory.
             #[inline(always)]
             fn next(&mut self) -> Option<$name<T>> {
-                if self.next.0 == self.end.0 {
+                if self.index == self.len {
                     return None;
                 }
-                let item = self.next;
-                self.next = unsafe { item.add(1) };
+                let item = unsafe { self.first.add(self.index) };
+                self.index += 1;
                 Some(item)
             }
         }
@@ -333,8 +334,7 @@ impl<T: Copy, const N: usize> Code<[T; N]> {
     /// place in program memory than to read it.
     #[inline(always)]
     pub fn iter(self) -> CodeIter<T> {
-        let start = unsafe { self.cast::<T>() };
-        CodeIter { next: start, end: unsafe { start.add(N) } }
+        CodeIter { first: unsafe { self.cast() }, index: 0, len: N }
     }
 }
 
@@ -349,19 +349,20 @@ impl<T: Copy, const N: usize> IntoIterator for Code<[T; N]> {
 
 /// The elements of an array in [`Code`].
 pub struct CodeIter<T> {
-    next: Code<T>,
-    end: Code<T>,
+    first: Code<T>,
+    index: usize,
+    len: usize,
 }
 
 impl<T: Copy> Iterator for CodeIter<T> {
     type Item = T;
     #[inline(always)]
     fn next(&mut self) -> Option<T> {
-        if self.next.0 == self.end.0 {
+        if self.index == self.len {
             return None;
         }
-        let item = self.next;
-        self.next = unsafe { item.add(1) };
+        let item = unsafe { self.first.add(self.index) };
+        self.index += 1;
         Some(item.read())
     }
 }
@@ -494,6 +495,23 @@ mod tests {
         assert!(device(5) == device(5) && device(5) != device(6));
         assert_eq!(text(5), text(5));
         assert_ne!(text(5), text(6));
+    }
+
+    #[test]
+    fn an_iterator_gives_every_element_once() {
+        crate::place! { static A: Xdata<[u16; 3]>; static B: Idata<[u8; 0]>; static C: Code<[u16; 3]> = [4, 5, 6]; }
+        assert!(A.iter().eq([A.at(0), A.at(1), A.at(2)]));
+        assert_eq!(B.iter().count(), 0);
+        assert!(C.iter().eq([4, 5, 6]));
+
+        let mut places = A.iter();
+        assert_eq!(places.by_ref().count(), 3);
+        assert_eq!(places.next(), None);
+
+        const NOTHING: Xdata<[[u8; 0]; 3]> = unsafe { Xdata::new(0) };
+        assert_eq!(NOTHING.iter().count(), 3);
+        const PAGE: Idata<[u8; 256]> = unsafe { Idata::new(0) };
+        assert!(PAGE.iter().map(Idata::address).eq(0..=255));
     }
 
     #[test]

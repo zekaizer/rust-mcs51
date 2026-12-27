@@ -2,6 +2,12 @@
 
 `docs/versions.md` says what the numbers mean.
 
+## Unreleased
+
+- `for x in ARRAY` over the elements of an array in memory is as small as a loop with `at(i)`, and loops over several
+  arrays with `zip` or `enumerate` share one index. They get a third smaller. An array of elements without a size gives
+  every element now, where it gave none.
+
 ## 0.1.1 - 2026-12-27
 
 The code of the reference programs is a fifth smaller. No project has to change. rustc 1.100.1, LLVM

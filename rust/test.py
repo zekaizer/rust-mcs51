@@ -435,6 +435,22 @@ class Crate(unittest.TestCase):
         last = [f'T{n}.at(ONE.read() as usize * {n - 1}).read()' for n in (3, 4, 8, 16, 32)]
         self.assertEqual(self.place('static ONE: Idata<u8> = 1;' + tables, last), bytes([5, 7, 15, 31, 63]))
 
+    def test_an_iterator_is_as_small_as_an_index(self):
+        source = '''use mcs51::*;
+            const A: MEMORY<[u8; 45]> = unsafe { MEMORY::new(0x90) };
+            #[allow(dead_code)] const B: Xdata<[u8; 45]> = unsafe { Xdata::new(0x700) };
+            #[mcs51::entry]
+            fn main() -> ! { LOOP loop {} }'''
+        for memory in 'Xdata', 'Idata':
+            for by_iterator, by_index in (
+                ('for a in A { a.write(0); }', 'for i in 0..45 { A.at(i).write(0); }'),
+                ('for (a, b) in A.iter().zip(B) { a.write(b.read()); }', 'for i in 0..45 { A.at(i).write(B.at(i).read()); }'),
+            ):
+                size = [len((self.project(source.replace('MEMORY', memory).replace('LOOP', loop)).build() / 'app.bin').read_bytes())
+                        for loop in (by_iterator, by_index)]
+                with self.subTest(memory=memory, loop=by_iterator):
+                    self.assertLessEqual(size[0], size[1] + 2)
+
     def test_an_interrupt_handler(self):
         folder = self.project('''use mcs51::reg51::*;
             #[mcs51::interrupt(TIMER0)]
