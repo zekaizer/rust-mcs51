@@ -13,6 +13,7 @@ use mcs51_emu::{Config, Image, Machine, sfr};
 
 const HELP: &str = "\
 usage: mcs51-emu FILE [--time SECONDS] [--dump]
+       mcs51-emu --version
 
 Runs the program in FILE, an ELF file or an Intel HEX file, on an 8052 at 12 MHz with nothing connected to it. What it
 sends over the serial port goes to stdout, everything else to stderr.
@@ -38,6 +39,10 @@ fn main() -> ExitCode {
         match argument.to_str() {
             Some("--help") => {
                 print!("{HELP}");
+                return ExitCode::SUCCESS;
+            }
+            Some("--version") => {
+                println!("mcs51-emu {}", env!("CARGO_PKG_VERSION"));
                 return ExitCode::SUCCESS;
             }
             Some("--time") => match arguments.next().as_ref().and_then(|time| seconds(time.to_str()?)) {

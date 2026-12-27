@@ -2483,6 +2483,39 @@ class Commands(unittest.TestCase):
                 self.assertEqual(r.returncode, 0, r.stderr)
 
 
+class Versions(unittest.TestCase):
+    """docs/versions.md"""
+    PACKAGES = ['mcs51', 'mcs51/macros', 'mcs51-ld', 'mcs51-emu']
+
+    @staticmethod
+    def version(package):
+        return re.search('^version = "(.*)"$', (REPO / package / 'Cargo.toml').read_text(), re.M)[1]
+
+    def test_one_number_for_all_packages(self):
+        versions = {package: self.version(package) for package in self.PACKAGES}
+        self.assertEqual(len(set(versions.values())), 1, versions)
+        changes = (REPO / 'CHANGELOG.md').read_text() if (REPO / 'CHANGELOG.md').exists() else ''
+        self.assertEqual(re.findall('^## ([0-9.]+)', changes, re.M)[:1], [self.version('mcs51')])
+
+    def test_the_programs_say_it(self):
+        tools = pathlib.Path(Project.toolchain)
+        for program in [tools / 'bin/mcs51-emu', *tools.glob('lib/rustlib/*/bin/mcs51-ld')]:
+            with self.subTest(program.name):
+                r = subprocess.run([program, '--version'], text=True, capture_output=True)
+                self.assertEqual((r.returncode, r.stdout), (0, f'{program.name} {self.version(program.name)}\n'), r.stderr)
+
+    def test_the_toolchain_names_its_parts(self):
+        file = pathlib.Path(Project.toolchain, 'lib/rustlib', TARGET, 'version')
+        self.assertTrue(file.exists(), file)
+        rustc = subprocess.run([f'{Project.toolchain}/bin/rustc', '-V'], text=True, capture_output=True).stdout
+        llvm = re.search('^LLVM_TAG=(.*)$', (REPO / 'llvm/pin.sh').read_text(), re.M)[1]
+        patches = len(list((REPO / 'llvm/patches').glob('*.patch')))
+        ours, theirs, backend = file.read_text().splitlines()
+        self.assertRegex(ours, rf'^rust-mcs51 {re.escape(self.version("mcs51-ld"))} \([0-9a-f]+(-dirty)?\)$')
+        self.assertEqual(theirs, rustc.strip())
+        self.assertEqual(backend, f'llvm {llvm} with {patches} patches')
+
+
 class Reproducible(unittest.TestCase):
     other: pathlib.Path | None = None
 
