@@ -1,0 +1,262 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Luke Lee <zekaizer@gmail.com>
+Date: Sun, 27 Dec 2026 15:22:12 +0900
+Subject: [PATCH] MCS51: Shift a byte by a constant with rotations
+
+A shift by two or more bits took two instructions for each bit. SWAP, RL or RR
+and a mask take at most four instructions for any count, and leave the carry
+alone.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ llvm/lib/Target/MCS51/MCS51ISelLowering.cpp   |  15 ++
+ llvm/test/CodeGen/8051/add-i8.c               |  14 +-
+ .../8051/register-allocation-shift-mask.ll    |   4 +-
+ llvm/test/CodeGen/8051/shift-i8-constant.ll   | 166 ++++++++++++++++++
+ 4 files changed, 190 insertions(+), 9 deletions(-)
+ create mode 100644 llvm/test/CodeGen/8051/shift-i8-constant.ll
+
+diff --git a/llvm/lib/Target/MCS51/MCS51ISelLowering.cpp b/llvm/lib/Target/MCS51/MCS51ISelLowering.cpp
+index 595997ddd..8e49b85e4 100644
+--- a/llvm/lib/Target/MCS51/MCS51ISelLowering.cpp
++++ b/llvm/lib/Target/MCS51/MCS51ISelLowering.cpp
+@@ -5030,6 +5030,21 @@ MachineBasicBlock *MCS51TargetLowering::emitCustomInserter(
+     BuildMI(*MBB, MII, DL, TII.get(MCS51::MOV_A_RN)).addReg(LHS);
+     if (!IsArithmetic && Amount >= 8) {
+       BuildMI(*MBB, MII, DL, TII.get(MCS51::CLR_A));
++    } else if (!IsArithmetic && Amount >= 2) {
++      // Turn the byte by at most two bits, or by four and at most one more,
++      // and clear the bits that came around.
++      bool IsLeft = MI.getOpcode() == MCS51::SHL8ri;
++      int Left = IsLeft ? Amount : 8 - Amount;
++      if (Left >= 3 && Left <= 5) {
++        BuildMI(*MBB, MII, DL, TII.get(MCS51::SWAP_A));
++        Left -= 4;
++      } else if (Left > 5) {
++        Left -= 8;
++      }
++      for (int I = 0; I != std::abs(Left); ++I)
++        BuildMI(*MBB, MII, DL, TII.get(Left > 0 ? MCS51::RL_A : MCS51::RR_A));
++      BuildMI(*MBB, MII, DL, TII.get(MCS51::ANL_A_IMM), MCS51::A)
++          .addImm(IsLeft ? 0xFF << Amount & 0xFF : 0xFF >> Amount);
+     } else {
+       unsigned RotateOpcode = MI.getOpcode() == MCS51::SHL8ri
+                                   ? MCS51::RLC_A
+diff --git a/llvm/test/CodeGen/8051/add-i8.c b/llvm/test/CodeGen/8051/add-i8.c
+index a7e472354..aa5c9507a 100644
+--- a/llvm/test/CodeGen/8051/add-i8.c
++++ b/llvm/test/CodeGen/8051/add-i8.c
+@@ -60,10 +60,9 @@ unsigned char toggle_low(unsigned char value) { return value ^ 15; }
+ 
+ // CHECK-LABEL: shift_left_two:
+ // CHECK: mov a, r7
+-// CHECK: clr c
+-// CHECK: rlc a
+-// CHECK: clr c
+-// CHECK: rlc a
++// CHECK-NEXT: rl a
++// CHECK-NEXT: rl a
++// CHECK-NEXT: anl a, #252
+ // CHECK: ret
+ unsigned char shift_left_two(unsigned char value) {
+   return (unsigned char)(value << 2);
+@@ -71,10 +70,9 @@ unsigned char shift_left_two(unsigned char value) {
+ 
+ // CHECK-LABEL: shift_right_two:
+ // CHECK: mov a, r7
+-// CHECK: clr c
+-// CHECK: rrc a
+-// CHECK: clr c
+-// CHECK: rrc a
++// CHECK-NEXT: rr a
++// CHECK-NEXT: rr a
++// CHECK-NEXT: anl a, #63
+ // CHECK: ret
+ unsigned char shift_right_two(unsigned char value) {
+   return (unsigned char)(value >> 2);
+diff --git a/llvm/test/CodeGen/8051/register-allocation-shift-mask.ll b/llvm/test/CodeGen/8051/register-allocation-shift-mask.ll
+index 30ba1dff7..f4ac74d06 100644
+--- a/llvm/test/CodeGen/8051/register-allocation-shift-mask.ll
++++ b/llvm/test/CodeGen/8051/register-allocation-shift-mask.ll
+@@ -10,6 +10,8 @@ entry:
+ 
+ ; CHECK-LABEL: mix:
+ ; CHECK: anl a, #3
+-; CHECK: rlc a
++; CHECK: rl a
++; CHECK-NEXT: rl a
++; CHECK-NEXT: anl a, #252
+ ; CHECK: orl a,
+ ; CHECK: ret
+diff --git a/llvm/test/CodeGen/8051/shift-i8-constant.ll b/llvm/test/CodeGen/8051/shift-i8-constant.ll
+new file mode 100644
+index 000000000..10bc2327e
+--- /dev/null
++++ b/llvm/test/CodeGen/8051/shift-i8-constant.ll
+@@ -0,0 +1,166 @@
++; RUN: llc -mtriple=mcs51 -mcs51-ram=xdata -verify-machineinstrs < %s | FileCheck %s
++
++; A shift of a byte turns it by at most two bits, or by four and at most one
++; more, and clears the bits that came around. By one bit the carry does it.
++
++; CHECK-LABEL: shl1:
++; CHECK: mov a, r7
++; CHECK-NEXT: clr c
++; CHECK-NEXT: rlc a
++; CHECK-NOT: {{r[lr]c? a|swap|clr}}
++; CHECK: ret
++define i8 @shl1(i8 %x) {
++  %r = shl i8 %x, 1
++  ret i8 %r
++}
++
++; CHECK-LABEL: shl2:
++; CHECK: mov a, r7
++; CHECK-NEXT: rl a
++; CHECK-NEXT: rl a
++; CHECK-NEXT: anl a, #252
++; CHECK-NOT: {{r[lr]c? a|swap|clr}}
++; CHECK: ret
++define i8 @shl2(i8 %x) {
++  %r = shl i8 %x, 2
++  ret i8 %r
++}
++
++; CHECK-LABEL: shl3:
++; CHECK: mov a, r7
++; CHECK-NEXT: swap a
++; CHECK-NEXT: rr a
++; CHECK-NEXT: anl a, #248
++; CHECK-NOT: {{r[lr]c? a|swap|clr}}
++; CHECK: ret
++define i8 @shl3(i8 %x) {
++  %r = shl i8 %x, 3
++  ret i8 %r
++}
++
++; CHECK-LABEL: shl4:
++; CHECK: mov a, r7
++; CHECK-NEXT: swap a
++; CHECK-NEXT: anl a, #240
++; CHECK-NOT: {{r[lr]c? a|swap|clr}}
++; CHECK: ret
++define i8 @shl4(i8 %x) {
++  %r = shl i8 %x, 4
++  ret i8 %r
++}
++
++; CHECK-LABEL: shl5:
++; CHECK: mov a, r7
++; CHECK-NEXT: swap a
++; CHECK-NEXT: rl a
++; CHECK-NEXT: anl a, #224
++; CHECK-NOT: {{r[lr]c? a|swap|clr}}
++; CHECK: ret
++define i8 @shl5(i8 %x) {
++  %r = shl i8 %x, 5
++  ret i8 %r
++}
++
++; CHECK-LABEL: shl6:
++; CHECK: mov a, r7
++; CHECK-NEXT: rr a
++; CHECK-NEXT: rr a
++; CHECK-NEXT: anl a, #192
++; CHECK-NOT: {{r[lr]c? a|swap|clr}}
++; CHECK: ret
++define i8 @shl6(i8 %x) {
++  %r = shl i8 %x, 6
++  ret i8 %r
++}
++
++; CHECK-LABEL: shl7:
++; CHECK: mov a, r7
++; CHECK-NEXT: rr a
++; CHECK-NEXT: anl a, #128
++; CHECK-NOT: {{r[lr]c? a|swap|clr}}
++; CHECK: ret
++define i8 @shl7(i8 %x) {
++  %r = shl i8 %x, 7
++  ret i8 %r
++}
++
++; CHECK-LABEL: lshr1:
++; CHECK: mov a, r7
++; CHECK-NEXT: clr c
++; CHECK-NEXT: rrc a
++; CHECK-NOT: {{r[lr]c? a|swap|clr}}
++; CHECK: ret
++define i8 @lshr1(i8 %x) {
++  %r = lshr i8 %x, 1
++  ret i8 %r
++}
++
++; CHECK-LABEL: lshr2:
++; CHECK: mov a, r7
++; CHECK-NEXT: rr a
++; CHECK-NEXT: rr a
++; CHECK-NEXT: anl a, #63
++; CHECK-NOT: {{r[lr]c? a|swap|clr}}
++; CHECK: ret
++define i8 @lshr2(i8 %x) {
++  %r = lshr i8 %x, 2
++  ret i8 %r
++}
++
++; CHECK-LABEL: lshr3:
++; CHECK: mov a, r7
++; CHECK-NEXT: swap a
++; CHECK-NEXT: rl a
++; CHECK-NEXT: anl a, #31
++; CHECK-NOT: {{r[lr]c? a|swap|clr}}
++; CHECK: ret
++define i8 @lshr3(i8 %x) {
++  %r = lshr i8 %x, 3
++  ret i8 %r
++}
++
++; CHECK-LABEL: lshr4:
++; CHECK: mov a, r7
++; CHECK-NEXT: swap a
++; CHECK-NEXT: anl a, #15
++; CHECK-NOT: {{r[lr]c? a|swap|clr}}
++; CHECK: ret
++define i8 @lshr4(i8 %x) {
++  %r = lshr i8 %x, 4
++  ret i8 %r
++}
++
++; CHECK-LABEL: lshr5:
++; CHECK: mov a, r7
++; CHECK-NEXT: swap a
++; CHECK-NEXT: rr a
++; CHECK-NEXT: anl a, #7
++; CHECK-NOT: {{r[lr]c? a|swap|clr}}
++; CHECK: ret
++define i8 @lshr5(i8 %x) {
++  %r = lshr i8 %x, 5
++  ret i8 %r
++}
++
++; CHECK-LABEL: lshr6:
++; CHECK: mov a, r7
++; CHECK-NEXT: rl a
++; CHECK-NEXT: rl a
++; CHECK-NEXT: anl a, #3
++; CHECK-NOT: {{r[lr]c? a|swap|clr}}
++; CHECK: ret
++define i8 @lshr6(i8 %x) {
++  %r = lshr i8 %x, 6
++  ret i8 %r
++}
++
++; CHECK-LABEL: lshr7:
++; CHECK: mov a, r7
++; CHECK-NEXT: rl a
++; CHECK-NEXT: anl a, #1
++; CHECK-NOT: {{r[lr]c? a|swap|clr}}
++; CHECK: ret
++define i8 @lshr7(i8 %x) {
++  %r = lshr i8 %x, 7
++  ret i8 %r
++}

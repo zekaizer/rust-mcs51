@@ -2,6 +2,10 @@
 
 `docs/versions.md` says what the numbers mean.
 
+## Unreleased
+
+- Shifts and rotations of 32 bits by a constant do without a loop, and shifts of 8 bits take at most four instructions.
+
 ## 0.1.0 - 2026-12-27
 
 The first public version. rustc 1.100.1, LLVM 23.1.6-mcs51-20261120 with 163 patches.
