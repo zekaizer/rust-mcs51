@@ -239,4 +239,44 @@ define void @__mcs51_delay24(i8 %lo, i8 %mid, i8 %hi) alwaysinline nounwind {
   ret void
 }
 
+; Calls of functions that take their arguments in registers of their own choice.
+
+; DPTR, A, B, R0 and R2 to R7.
+%registers = type { i16, i8, i8, i8, i8, i8, i8, i8, i8, i8 }
+
+; Calls the function at %at, which is constant, with %values in the registers, and stores in %returned what it leaves
+; there. A value that is not set takes no instruction, nor does one that nobody reads afterwards. The function keeps the
+; virtual registers, the bank and the stack pointer.
+; R1 gets %r1 if %has_r1. The instructions that reach the stack use R1, and one of them can come before the call. So the
+; value waits in another register, and what the function leaves in R1 is lost.
+define void @__mcs51_call(ptr %returned, i16 %at, ptr %values, i1 zeroext %has_r1, i8 %r1) alwaysinline nounwind {
+  %in = load %registers, ptr %values
+  %dptr = extractvalue %registers %in, 0
+  %a = extractvalue %registers %in, 1
+  %b = extractvalue %registers %in, 2
+  %r0 = extractvalue %registers %in, 3
+  %r2 = extractvalue %registers %in, 4
+  %r3 = extractvalue %registers %in, 5
+  %r4 = extractvalue %registers %in, 6
+  %r5 = extractvalue %registers %in, 7
+  %r6 = extractvalue %registers %in, 8
+  %r7 = extractvalue %registers %in, 9
+  br i1 %has_r1, label %with, label %without
+with:
+  %constant = call i1 @llvm.is.constant.i8(i8 %r1)
+  br i1 %constant, label %imm, label %reg
+without:
+  %x = call %registers asm sideeffect "lcall $10", "={dptr},={a},={b},={r0},={r2},={r3},={r4},={r5},={r6},={r7},i,{dptr},{a},{b},{r0},{r2},{r3},{r4},{r5},{r6},{r7},~{r1},~{psw},~{c},~{memory}"(i16 %at, i16 %dptr, i8 %a, i8 %b, i8 %r0, i8 %r2, i8 %r3, i8 %r4, i8 %r5, i8 %r6, i8 %r7)
+  store %registers %x, ptr %returned
+  ret void
+imm:
+  %y = call %registers asm sideeffect "mov r1, #$21\0Alcall $10", "={dptr},={a},={b},={r0},={r2},={r3},={r4},={r5},={r6},={r7},i,{dptr},{a},{b},{r0},{r2},{r3},{r4},{r5},{r6},{r7},i,~{r1},~{psw},~{c},~{memory}"(i16 %at, i16 %dptr, i8 %a, i8 %b, i8 %r0, i8 %r2, i8 %r3, i8 %r4, i8 %r5, i8 %r6, i8 %r7, i8 %r1)
+  store %registers %y, ptr %returned
+  ret void
+reg:
+  %z = call %registers asm sideeffect "mov r1, $21\0Alcall $10", "={dptr},={a},={b},={r0},={r2},={r3},={r4},={r5},={r6},={r7},i,{dptr},{a},{b},{r0},{r2},{r3},{r4},{r5},{r6},{r7},{im0},~{r1},~{psw},~{c},~{memory}"(i16 %at, i16 %dptr, i8 %a, i8 %b, i8 %r0, i8 %r2, i8 %r3, i8 %r4, i8 %r5, i8 %r6, i8 %r7, i8 %r1)
+  store %registers %z, ptr %returned
+  ret void
+}
+
 !0 = !{i8 0, i8 2}

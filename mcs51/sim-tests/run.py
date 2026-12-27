@@ -5,7 +5,7 @@ programs of misuse must not build.
 usage: run.py [-v] [-m xdata|idata|both] [NAME]...
        default: every program, with references to XDATA and with references to internal RAM; -v prints the size of each image
 
-A program says in comments what to expect:
+Assembly in support/NAME.s belongs to the program NAME. A program says in comments what to expect:
     // AT 20 ms: P1 = fe                    a register, after this time at 12 MHz
     // AT 20 ms: xdata 7c00 = 05 7f         bytes of XDATA (or `iram`)
     // AT 20 ms: state = Idle               what the processor does
@@ -46,7 +46,7 @@ def cargo(name, support, ram):
     """Builds the program `name`, where a reference means `ram`. Returns the messages of a build that failed."""
     link = ['-melf32-mcs51', RT, support / 'crt0.o', support / 'intrinsics.bc', f'-T{HERE}/support/sim.ld',
             '--gc-sections', '--no-check-sections', '--orphan-handling=error', '-mllvm', f'-mcs51-ram={ram}',
-            *os.environ.get('LINK_ARGS', '').split()]
+            *support.glob(f'{name}.o'), *os.environ.get('LINK_ARGS', '').split()]
     env = {**os.environ, 'RUSTC': str(RUSTC), 'RUSTC_BOOTSTRAP': '1', 'RUSTC_ICE': '0',
            'CARGO_TARGET_DIR': str(TARGET / ram), 'CARGO_TARGET_MCS51_UNKNOWN_NONE_LINKER': str(BIN / 'ld.lld'),
            'CARGO_TARGET_MCS51_UNKNOWN_NONE_RUSTFLAGS':
@@ -176,7 +176,8 @@ def main():
          env={**os.environ, 'RUSTC': str(RUSTC), 'CARGO_TARGET_DIR': str(TARGET)})
     with tempfile.TemporaryDirectory() as tmp, concurrent.futures.ThreadPoolExecutor(6) as pool:
         support = pathlib.Path(tmp)
-        tool(BIN / 'llvm-mc', '-triple=mcs51', '-filetype=obj', HERE / 'support/crt0.s', '-o', support / 'crt0.o')
+        for assembly in HERE.glob('support/*.s'):
+            tool(BIN / 'llvm-mc', '-triple=mcs51', '-filetype=obj', assembly, '-o', support / f'{assembly.stem}.o')
         tool(BIN / 'llvm-as', ROOT / 'rt/mcs51/intrinsics.ll', '-o', support / 'intrinsics.bc')
         todo = [(s, ram) for ram in ('xdata', 'idata') if a.m in (ram, 'both') for s in sources]
         work = [support / f'{s.stem}-{ram}' for s, ram in todo]

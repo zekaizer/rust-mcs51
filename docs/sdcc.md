@@ -85,6 +85,9 @@ runtime library of this toolchain, is behind functions of `core` such as `copy_n
 | `extern "C" fn(u8)`, `Option<extern "C" fn(u8)>` | `void (*)(unsigned char)` |
 | `extern "C" fn(u8, u8)` | `void (*)(unsigned char, unsigned char) __reentrant` |
 
+A function with a convention other than that of SDCC, such as one that C51 of Keil has compiled, is no `extern "C"`
+function. `mcs51::ffi::Registers` calls it at its address, with each argument in the register that you name.
+
 These are errors, with the name of the function and the reason: a structure, union or array by value, variable
 arguments, `f64`, `u128`, and a parameter that is a `__bit` in C. Pass a pointer to the structure.
 

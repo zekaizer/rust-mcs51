@@ -96,6 +96,22 @@ let data = [1, 2, 3];
 unsafe { send(data.as_ptr().into(), 3) }; // does not link if the array is not in XDATA
 ```
 
+`ffi::Registers` calls a function at an address with arguments in the registers that you name, such as one in the ROM of
+the chip or one that C51 of Keil has compiled. A register that is not set, or not read afterwards, takes no instruction.
+The profile needs a `[stack] size`, because the linker cannot see such a function.
+
+```no_run
+use mcs51::ffi::Registers;
+
+/// Writes a byte to the flash memory. False if that failed.
+fn program(address: u16, byte: u8) -> bool {
+    let program = Registers::new().r0(12).r1(2).dptr(address).a(byte);
+    // SAFETY: from the data sheet.
+    let returned = unsafe { program.call::<0xFFF0>() };
+    returned.a() == 0
+}
+```
+
 ## Interrupts
 
 ```no_run

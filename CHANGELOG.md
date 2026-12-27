@@ -12,6 +12,8 @@
   deepest interrupt handler of a firmware in Rust needs 51 bytes instead of 57.
 - `[stack.outside]` in a profile says how much stack each function in a ROM takes, by address. The linker then computes
   the stack of a program that calls them, which needed `[stack] size` before and had no check.
+- `mcs51::ffi::Registers` calls a function at an address with arguments in any registers, such as those in the ROM of many
+  chips: `Registers::new().dptr(address).a(byte).call::<0xFFF0>()`. No assembly is needed for them any more.
 - Fixed: the compiler stopped with an error of its own at an address whose two bytes are the same computed value. No Rust
   program for 0.1.1 is known that has one: `x * 0x101` is a multiplication.
 - Fixed: `"psw"` and `"c"` in the clobbers of inline assembly in C had no effect, so an interrupt handler with such assembly
