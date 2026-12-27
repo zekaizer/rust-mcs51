@@ -1,0 +1,29 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Luke Lee <zekaizer@gmail.com>
+Date: Sun, 27 Dec 2026 09:25:19 +0900
+Subject: [PATCH] MCS51: Drop a helper that nothing calls
+
+Its last caller went with "MCS51: Remove peepholes that never apply".
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ llvm/lib/Target/MCS51/MCS51TargetMachine.cpp | 6 ------
+ 1 file changed, 6 deletions(-)
+
+diff --git a/llvm/lib/Target/MCS51/MCS51TargetMachine.cpp b/llvm/lib/Target/MCS51/MCS51TargetMachine.cpp
+index 7f3960114..0ff7637b6 100644
+--- a/llvm/lib/Target/MCS51/MCS51TargetMachine.cpp
++++ b/llvm/lib/Target/MCS51/MCS51TargetMachine.cpp
+@@ -76,12 +76,6 @@ STATISTIC(NumCountedLoops, "Number of loops with DJNZ");
+ STATISTIC(NumGroups, "Number of groups of equal constants");
+ STATISTIC(NumIslands, "Number of branch islands shared");
+ 
+-static bool isMCS51DptrImmediateLoad(unsigned Opcode) {
+-  return Opcode == MCS51::MOV_DPTR_IMM ||
+-         Opcode == MCS51::MOV_DPTR_XDATA_IMM ||
+-         Opcode == MCS51::MOV_DPTR_CODE_IMM;
+-}
+-
+ // True when MI writes the SP SFR (0x81) through a direct-address form.
+ static bool writesSPDirect(const MachineInstr &MI) {
+   // Every direct destination in these instruction forms is operand 0. For
