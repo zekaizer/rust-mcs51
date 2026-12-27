@@ -17,7 +17,7 @@ the file `lib/rustlib/mcs51-unknown-none/version` of the toolchain says the rest
 
     rust-mcs51 0.1.0 (a1d97c7)
     rustc 1.100.1 (20ddd0171 2026-11-25)
-    llvm 23.1.6-mcs51-20261120 with 162 patches
+    llvm 23.1.6-mcs51-20261120 with 163 patches
 
 `-dirty` behind the commit means that files differed from it.
 

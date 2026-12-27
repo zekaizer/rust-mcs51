@@ -2,7 +2,7 @@
 
 ## 0.1.0 - unreleased
 
-The first public version. rustc 1.100.1, LLVM 23.1.6-mcs51-20261120 with 162 patches.
+The first public version. rustc 1.100.1, LLVM 23.1.6-mcs51-20261120 with 163 patches.
 
 ### Known limits
 

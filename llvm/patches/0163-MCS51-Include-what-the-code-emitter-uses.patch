@@ -1,0 +1,25 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Luke Lee <zekaizer@gmail.com>
+Date: Sun, 27 Dec 2026 13:14:30 +0900
+Subject: [PATCH] MCS51: Include what the code emitter uses
+
+dyn_cast is in llvm/Support/Casting.h. A build with clang had it from the
+precompiled headers; one with GCC, which has none, stopped here.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ llvm/lib/Target/MCS51/MCTargetDesc/MCS51MCCodeEmitter.cpp | 1 +
+ 1 file changed, 1 insertion(+)
+
+diff --git a/llvm/lib/Target/MCS51/MCTargetDesc/MCS51MCCodeEmitter.cpp b/llvm/lib/Target/MCS51/MCTargetDesc/MCS51MCCodeEmitter.cpp
+index 35ab39b23..97d3ec5fb 100644
+--- a/llvm/lib/Target/MCS51/MCTargetDesc/MCS51MCCodeEmitter.cpp
++++ b/llvm/lib/Target/MCS51/MCTargetDesc/MCS51MCCodeEmitter.cpp
+@@ -10,6 +10,7 @@
+ #include "llvm/MC/MCRegisterInfo.h"
+ #include "llvm/MC/MCSubtargetInfo.h"
+ #include "llvm/MC/MCSymbol.h"
++#include "llvm/Support/Casting.h"
+ #include "llvm/Support/ErrorHandling.h"
+ 
+ using namespace llvm;
