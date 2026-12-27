@@ -22,6 +22,8 @@ The reference firmware takes 11831, 9240 and 11272 bytes, a fifth less than with
   At `opt-level` 2 and 3 multiplications of 32 bits use a larger and faster routine.
 - Fixed: an interrupt handler that calls a naked function saved no registers.
 - Fixed: `--emit=asm` wrote moves such as `mov r2, @r1`, which the assembler refuses.
+- Fixed: a 16-bit value that moves between registers and the stack could lose one of its bytes. 0.1.0 has the fault too,
+  but no program is known that it compiles wrongly.
 
 ## 0.1.0 - 2026-12-27
 
