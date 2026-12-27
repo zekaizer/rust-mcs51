@@ -1,0 +1,130 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Luke Lee <zekaizer@gmail.com>
+Date: Sun, 27 Dec 2026 09:36:17 +0900
+Subject: [PATCH] MCS51: Read RAM through a plain pointer made of any generic
+ one
+
+A generic pointer of unknown origin made its plain pointer lead to "generic
+memory". An access right behind the conversion went by the tag, but one behind
+a step had lost it and read XDATA, with internal RAM as the plain memory as
+well. A plain pointer that could also lead to RAM was an error.
+
+A plain pointer has no room for the tag, so it leads to the RAM of -mcs51-ram,
+like any other whose origin is not known. Keeping the tag would cost two bytes
+more in each pointer and a call in each access. An access right behind the
+conversion shrinks from a call of __mcs51_gptrget8 to 7 bytes in XDATA and 3 in
+internal RAM.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ llvm/lib/Target/MCS51/MCS51PointsTo.cpp       |  6 +-
+ llvm/lib/Target/MCS51/README.md               |  6 ++
+ .../CodeGen/8051/memory-model-from-generic.ll | 60 +++++++++++++++++++
+ 3 files changed, 70 insertions(+), 2 deletions(-)
+ create mode 100644 llvm/test/CodeGen/8051/memory-model-from-generic.ll
+
+diff --git a/llvm/lib/Target/MCS51/MCS51PointsTo.cpp b/llvm/lib/Target/MCS51/MCS51PointsTo.cpp
+index 31c8f6246..4ba00e580 100644
+--- a/llvm/lib/Target/MCS51/MCS51PointsTo.cpp
++++ b/llvm/lib/Target/MCS51/MCS51PointsTo.cpp
+@@ -180,13 +180,15 @@ unsigned PointsTo::fixedObject(uint64_t Address, unsigned Space) {
+ }
+ 
+ // What From can point to after a cast to To. An address that belongs to no
+-// object only says by its space which memory it means.
++// object only says by its space which memory it means. A generic pointer says it
++// by the tag, which a plain one does not keep: that leads to RAM like all others.
+ PointerSet PointsTo::convert(const Value *From, const Type *To) {
+   PointerSet Set = get(From);
+   unsigned Space = From->getType()->isPointerTy()
+                        ? From->getType()->getPointerAddressSpace()
+                        : unsigned(Default);
+-  if (Space == Default || !To->isPointerTy() || To->getPointerAddressSpace())
++  if (Space == Default || Space == Generic || !To->isPointerTy() ||
++      To->getPointerAddressSpace())
+     return Set;
+   PointerSet Result;
+   for (auto [Id, At] : Set) {
+diff --git a/llvm/lib/Target/MCS51/README.md b/llvm/lib/Target/MCS51/README.md
+index dec4426a5..3f8055585 100644
+--- a/llvm/lib/Target/MCS51/README.md
++++ b/llvm/lib/Target/MCS51/README.md
+@@ -128,6 +128,12 @@ Conversions:
+ * From generic: take the low 16 bits (XDATA, CODE, plain) or the low 8 bits
+   (DATA, IDATA, PDATA). The tag is not checked, as in other MCS-51
+   compilers; converting to the wrong space is undefined.
++* From generic to plain, the tag is dropped. The plain pointer leads to the
++  object that the generic one was made of, in any memory, if the program shows
++  it, and otherwise to the RAM of `-mcs51-ram`. So a pointer into CODE that
++  comes from outside the program reads RAM at that address; a plain pointer
++  that kept its tag would read CODE, for four bytes in each pointer and a call
++  in each access. Read through the generic pointer instead.
+ * BIT and SFR addresses are not indirectly addressable and cannot be
+   converted to a generic pointer; the backend reports an error.
+ * Null is address 0 in every space and all four bytes zero for generic. A
+diff --git a/llvm/test/CodeGen/8051/memory-model-from-generic.ll b/llvm/test/CodeGen/8051/memory-model-from-generic.ll
+new file mode 100644
+index 000000000..7a19b6e20
+--- /dev/null
++++ b/llvm/test/CodeGen/8051/memory-model-from-generic.ll
+@@ -0,0 +1,60 @@
++; A plain pointer that is made of a generic one of unknown origin leads to the
++; RAM of -mcs51-ram, with and without a step before the access. No access asks
++; for the tag, which a plain pointer does not have.
++;
++; RUN: llc -mtriple=mcs51 -mcs51-ram=xdata -verify-machineinstrs < %s | FileCheck %s --check-prefixes=CHECK,XRAM --implicit-check-not=gptr
++; RUN: llc -mtriple=mcs51 -mcs51-ram=idata -verify-machineinstrs < %s | FileCheck %s --check-prefixes=CHECK,IRAM --implicit-check-not=gptr --implicit-check-not=movx
++target triple = "mcs51"
++
++; CHECK-LABEL: direct:
++; XRAM: movx a, @dptr
++; IRAM: mov a, @r0
++define i8 @direct(ptr addrspace(8) %g) {
++  %p = addrspacecast ptr addrspace(8) %g to ptr
++  %v = load i8, ptr %p
++  ret i8 %v
++}
++
++; CHECK-LABEL: behind:
++; XRAM: movx a, @dptr
++; IRAM: mov a, @r0
++define i8 @behind(ptr addrspace(8) %g) {
++  %p = addrspacecast ptr addrspace(8) %g to ptr
++  %q = getelementptr i8, ptr %p, i16 2
++  %v = load i8, ptr %q
++  ret i8 %v
++}
++
++; CHECK-LABEL: write_at:
++; XRAM: movx @dptr, a
++; IRAM: mov @r0
++define void @write_at(ptr addrspace(8) %g, i16 %at, i8 %v) {
++  %p = addrspacecast ptr addrspace(8) %g to ptr
++  %q = getelementptr i8, ptr %p, i16 %at
++  store i8 %v, ptr %q
++  ret void
++}
++
++; The pointer comes out of memory that the program does not own.
++; CHECK-LABEL: loaded:
++; XRAM: movx a, @dptr
++; IRAM: mov a, @r0
++define i8 @loaded(ptr %from) {
++  %g = load ptr addrspace(8), ptr %from
++  %p = addrspacecast ptr addrspace(8) %g to ptr
++  %v = load i8, ptr %p
++  ret i8 %v
++}
++
++; Generic again, it has the tag of that RAM.
++; CHECK-LABEL: again:
++; XRAM-NOT: #64
++; IRAM: #64
++; CHECK: lcall use
++define void @again(ptr addrspace(8) %g) {
++  %p = addrspacecast ptr addrspace(8) %g to ptr
++  %h = addrspacecast ptr %p to ptr addrspace(8)
++  call void @use(ptr addrspace(8) %h)
++  ret void
++}
++declare void @use(ptr addrspace(8))
