@@ -22,6 +22,9 @@
   direct address, `mov a, 0x4E`. That leaves R0 and R1 free. Variables that the linker places do not change.
 - A change of such a byte by a constant takes one instruction, `inc`, `dec`, `anl`, `orl` or `xrl`, where the result is
   not used again. Special function registers keep their separate read and write.
+- `to_be_bytes`, `from_be_bytes` and `swap_bytes` do not exchange the bytes of a word any more, they use each one where the
+  other would be. Writing a `u16` to a device with the high byte first takes as many bytes as with the low one first. The
+  high byte of a word is stored from where it is.
 
 ## 0.1.1 - 2026-12-27
 
