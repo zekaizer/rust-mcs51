@@ -13,6 +13,7 @@ GENERATOR   program                                  expected output from
     c       C without undefined behaviour            the generator itself; llubi while a case is reduced
     rust    safe Rust, as people write it            the same source, built by MCS51_RUSTC for the host
     ir      LLVM IR that the other two do not reach  llubi, the interpreter of LLVM that stops at undefined behaviour
+    words   LLVM IR that uses the bytes of words     llubi
     mixed   Rust and C of SDCC that call each other  the generator itself; the virtual registers are 0x08:8 by default,
                                                      which leaves room for the parameters of C
     mir     machine functions for the passes that    the same functions without these passes
@@ -48,7 +49,7 @@ import argparse, collections, concurrent.futures, os, pathlib, re, shlex, subpro
 import run
 
 sys.path.insert(0, str(run.ROOT / 'fuzz'))
-import gen, gen_ir, gen_mir, gen_mixed, gen_rust, reduce
+import gen, gen_ir, gen_mir, gen_mixed, gen_rust, gen_words, reduce
 
 VECTORS = bytes(gen.VA + gen.VB)
 STORE = run.HERE / 'cases/fuzz'
@@ -184,6 +185,11 @@ class IR:
         return re.sub(r"^; ModuleID.*\n|^source_filename.*\n|^target datalayout.*\n", '', small, flags=re.M).lstrip()
 
 
+class Words(IR):
+    def source(self, seed):
+        return gen_words.Program(seed).src
+
+
 class Mixed:
     suffix, levels, comment, registers = '.rs', 'z', '//', (0x08, 8)
     known = None
@@ -289,7 +295,7 @@ class MIR:
         return head + ''.join(lines)
 
 
-GENERATORS = {'c': C, 'rust': Rust, 'ir': IR, 'mixed': Mixed, 'mir': MIR}
+GENERATORS = {'c': C, 'rust': Rust, 'ir': IR, 'words': Words, 'mixed': Mixed, 'mir': MIR}
 
 
 def cause(message):
@@ -300,7 +306,7 @@ def cause(message):
     if not parts:
         return 'crash', (re.findall(r'SIG[A-Z]+', message) or [message])[0]
     text = parts[0]
-    kind = 'too large' if re.search(r'cannot fit in internal RAM|object in internal RAM can have|will not fit in region', text) else \
+    kind = 'too large' if re.search(r'cannot fit in internal RAM|do not fit below 0x80|object in internal RAM can have|will not fit in region', text) else \
         'registers' if run.TOO_FEW in text else \
         'crash' if re.search(r'LLVM ERROR|Assertion|UNREACHABLE', text) else \
         'two memories' if 'must have one memory' in text else 'rejected'
@@ -520,7 +526,7 @@ def keep(bench, name, seed, levels, jobs):
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument('-j', type=int, default=8)
-    ap.add_argument('-O', help='optimization levels; default: 0 and 2 for c and ir, z for rust')
+    ap.add_argument('-O', help='optimization levels; default: 0 and 2 for c, ir and words, z for rust')
     ap.add_argument('-m', choices=['xdata', 'idata'], default='xdata', help='what plain pointers mean')
     ap.add_argument('-r', type=run.registers, metavar='FIRST:COUNT', help='the virtual registers')
     ap.add_argument('--t51', action='store_true', help='build with t51; only for rust')
