@@ -108,6 +108,7 @@ class C:
         ptr = r'\(\(volatile XMEM uint8_t \*\)0x7[CD]00\)'
         text = re.sub(rf'#define IN {ptr}', '#define IN (OUT + 256)', text)
         text = re.sub(rf'#define OUT {ptr}', f'static volatile uint8_t OUT[{gen_ir.ROOM}];', text)
+        text = re.sub(r'#define AT\(high, low\) .*', '#define AT(high, low) IN[((uint16_t)(high) << 8 | (low)) - 0x7D00]', text)
         load = ''.join(f'  for (i = 0; i < 16; i++) IN[i] = vectors[{v}][i];\n  run_tests();\n' for v in (0, 1))
         rows = ', '.join('{' + ', '.join(map(str, VECTORS[k:k + 16])) + '}' for k in (0, 16))
         text += ('\nNOINLINE void result(uint8_t v) {}\nint main(void) {\n'

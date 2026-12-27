@@ -48,10 +48,14 @@ class Prog:
     def leaf(s, t):
         r = s.r.random()
         if s.depth_ok and r < 0.25:
-            k = s.r.choice(['ga', 'kt', 'hf'] + (['la'] if s.arr else []) + (['st'] if s.st else []))
+            k = s.r.choice(['ga', 'kt', 'hf', 'at'] + (['la'] if s.arr else []) + (['st'] if s.st else []))
             s.depth_ok = False   # keep memory reads from nesting deeply
             i = s.expr('uint8_t', 1)
             s.depth_ok = True
+            if k == 'at':
+                high = s.r.choice(['0x7D', 'page'])
+                return N(f'({t})AT({high}, (uint8_t)({i.c} & 15))',
+                         lambda e: conv(t, e['in'][conv('uint8_t', i.ev(e)) & 15]))
             if k == 'la':
                 return N(f'({t})la[(uint8_t){i.c} % 6]',
                          lambda e: conv(t, e['arr'][conv('uint8_t', i.ev(e)) % 6]))
@@ -145,12 +149,59 @@ class Prog:
         return N(f'({t})(({a.c} && {b.c}) || {c.c})',
                  lambda e: conv(t, int(bool(a.ev(e) and b.ev(e)) or bool(c.ev(e)))))
 
+    def params(s):
+        """The parameters of a function; in some functions more than registers hold. Those have parameters of which `address`
+        makes the two bytes of an address."""
+        if s.r.random() < 0.7:
+            return [(f'p{i}', s.r.choice(TYPES)) for i in range(s.r.randint(0, 3))], []
+        params = [(f'p{i}', s.r.choice(TYPES) if s.r.random() < 0.15 else 'uint8_t') for i in range(s.r.randint(7, 11))]
+        halves = []
+        for half in 'high', 'low':
+            halves += s.r.choice([[], [half], [f'{half}_x', f'{half}_y'], [f'{half}_if', f'{half}_else']])
+        order = params + [(n, 'uint8_t') for n in halves]
+        s.r.shuffle(order)
+        return order, halves
+
+    def address(s, halves):
+        """A read of IN. Nothing else reads the parameters `halves`, so their loads can become a part of the address."""
+        def half(name, other):
+            if name in halves:
+                return N(name, lambda e: e['v'][name])
+            if f'{name}_x' in halves:
+                return N(f'(uint8_t)({name}_x ^ {name}_y)', lambda e: e['v'][f'{name}_x'] ^ e['v'][f'{name}_y'])
+            if f'{name}_if' in halves:
+                c = s.expr('uint8_t', 1)
+                return N(f'({c.c} & 1 ? {name}_if : {name}_else)',
+                         lambda e: e['v'][f'{name}_if' if conv('uint8_t', c.ev(e)) & 1 else f'{name}_else'])
+            return other
+        x = s.expr('uint8_t', 1)
+        high = half('high', N(s.r.choice(['0x7D', 'page']), lambda e: 0x7D))
+        low = half('low', N(f'(uint8_t)({x.c} & 15)', lambda e: conv('uint8_t', x.ev(e)) & 15))
+        return N(f'AT({high.c}, {low.c})', lambda e: e['in'][(high.ev(e) << 8 | low.ev(e)) - 0x7D00])
+
+    def arguments(s, params):
+        """The arguments of a call. Those for `address` make an address of IN."""
+        args = {n: s.expr(t, 2 if len(params) < 4 else 1) for n, t in params}
+        def value(name):
+            if name == 'high':
+                return N('page', lambda e: 0x7D)
+            x = s.expr('uint8_t', 1)
+            return N(f'(uint8_t)({x.c} & 15)', lambda e: conv('uint8_t', x.ev(e)) & 15)
+        for name in 'high', 'low':
+            for n in name, f'{name}_if', f'{name}_else':
+                if n in args:
+                    args[n] = value(name)
+            if f'{name}_x' in args:
+                x, v = args[f'{name}_x'], value(name)
+                args[f'{name}_y'] = N(f'(uint8_t)({x.c} ^ {v.c})', lambda e, x=x, v=v: conv('uint8_t', x.ev(e) ^ v.ev(e)))
+        return list(args.values())
+
     def build(s):
         s.funs, text = [], []
         for f in range(s.r.randint(1, 3)):
             rt = s.r.choice(TYPES)
-            params = [(f'p{i}', s.r.choice(TYPES)) for i in range(s.r.randint(0, 3))]
-            s.vars = list(params)
+            params, halves = s.params()
+            s.vars = [p for p in params if p[0] not in halves]
             s.arr = s.st = False
             lines, steps = [], []
             if s.r.random() < 0.5:   # local array filled in a loop, then a pointer write
@@ -177,6 +228,11 @@ class Prog:
                 i, y = s.expr('uint8_t', 1), s.expr(s.gt, 2)
                 lines.append(f'    GA[(uint8_t){i.c} & 7] = {y.c};')
                 steps.append(('gset', i, y))
+            if halves:
+                x = s.address(halves)
+                lines.append(f'    uint8_t at = {x.c};')
+                steps.append(('set', 'at', 'uint8_t', x))
+                s.vars.append(('at', 'uint8_t'))
             for v in range(s.r.randint(1, 4)):
                 vt = s.r.choice(TYPES)
                 x = s.expr(vt, 3)
@@ -209,8 +265,7 @@ class Prog:
         s.calls = []
         for name, rt, params, steps, ret in s.funs:
             for _ in range(2):
-                args = [s.expr(t, 2) for _, t in params]
-                s.calls.append((name, args))
+                s.calls.append((name, s.arguments(params)))
         calls = [f'    put32((uint32_t){n}({", ".join(a.c for a in args)}));' for n, args in s.calls]
         glob = (f'static {s.gt} GA[8] = {{{", ".join(f"({s.gt})0x{v & 0xFFFFFFFF:X}UL" for v in s.ga0)}}};\n'
                 f'static const {s.ktt} KT[8] = {{{", ".join(f"({s.ktt})0x{v & 0xFFFFFFFF:X}UL" for v in s.kt)}}};\n')
@@ -272,6 +327,9 @@ PRELUDE = r'''#include <stdint.h>
 #endif
 #define IN ((volatile XMEM uint8_t *)0x7D00)
 #define OUT ((volatile XMEM uint8_t *)0x7C00)
+/* The compiler does not know the high byte of the address of IN if it is read from `page`. */
+#define AT(high, low) (*(volatile XMEM uint8_t *)((uint16_t)(high) << 8 | (low)))
+static volatile uint8_t page = 0x7D;
 static uint8_t pos;
 static void put8(uint8_t v) { OUT[pos++] = v; }
 static void put16(uint16_t v) { put8(v); put8(v >> 8); }
