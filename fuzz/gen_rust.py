@@ -1226,9 +1226,14 @@ class Program:
             return lines + [tail]
         return indent(self.within(self.globals + vars, write))
 
+    def many_params(self):
+        """More parameters than registers hold."""
+        vars = [Var(self.fresh('p'), self.ity(32) if self.p(.15) else 'u8') for _ in range(self.r.randint(8, 13))]
+        return [(v.place, v.ty, 'val', self.name(v.ty)) for v in vars], vars
+
     def make_fn(self):
         f = self.fresh('f')
-        params, vars = self.params()
+        params, vars = self.many_params() if self.p(.2) else self.params()
         ret = self.vty()
         body = self.body(vars, ret, self.r.randint(0, 3))
         inline = '#[inline(never)]\n' if self.p(.6) else ''

@@ -545,7 +545,10 @@ class Program:
     def make_function(self):
         name = f'@f{len(self.funs)}'
         ret = self.pick((f'i{self.width()}', 6), (self.r.choice(PAIRS), 5), ('void', 1))
-        params = [f'i{self.width()}' for _ in range(self.r.randint(1, 4))]
+        if self.p(.25):     # more than registers hold
+            params = [f'i{self.width(32) if self.p(.15) else 8}' for _ in range(self.r.randint(8, 13))]
+        else:
+            params = [f'i{self.width()}' for _ in range(self.r.randint(1, 4))]
         if self.p(.2) and self.rooms(8, True):
             params.append('ptr')
         names = [(self.name(), t) for t in params]
