@@ -18,6 +18,8 @@
   program for 0.1.1 is known that has one: `x * 0x101` is a multiplication.
 - Fixed: `"psw"` and `"c"` in the clobbers of inline assembly in C had no effect, so an interrupt handler with such assembly
   did not save the flags.
+- Internal RAM at a constant address below `0x80`, such as an `Idata` made from a number, is read and written with a
+  direct address, `mov a, 0x4E`. That leaves R0 and R1 free. Variables that the linker places do not change.
 
 ## 0.1.1 - 2026-12-27
 

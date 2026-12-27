@@ -3,7 +3,7 @@
 //! A Rust reference means the RAM that the profile of the chip names. Hardware registers in XDATA, single bytes of
 //! internal RAM at addresses that other code knows, and tables in program memory are reached through handles:
 //! [`Xdata`], [`Idata`] and [`Code`]. A handle is an address with a type. It is `Copy`, and it compiles to the one
-//! instruction that reaches its memory: `movx`, `mov @r0` or `movc`. It names that memory whatever a reference means,
+//! instruction that reaches its memory: `movx`, `mov` or `movc`. It names that memory whatever a reference means,
 //! so a driver with handles works with any profile.
 //!
 //! # At an address
@@ -216,7 +216,8 @@ macro_rules! handle {
 /// A place in XDATA, the memory of `movx`.
 pub struct Xdata<T>(*mut u8, PhantomData<*mut T>);
 
-/// A place in internal RAM, reached through `@r0` or `@r1`: `0x00` to `0x7F`, and up to `0xFF` where the chip has it.
+/// A place in internal RAM: `0x00` to `0x7F`, and up to `0xFF` where the chip has it. A constant address below `0x80`
+/// is part of the instruction, `mov a, 0x4E`. Any other one is reached through `@r0` or `@r1`.
 pub struct Idata<T>(*mut u8, PhantomData<*mut T>);
 
 /// A place in program memory, the memory of `movc`.

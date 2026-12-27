@@ -1,0 +1,402 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Luke Lee <zekaizer@gmail.com>
+Date: Mon, 28 Dec 2026 01:26:26 +0900
+Subject: [PATCH] MCS51: Use direct addresses for constant ones in internal RAM
+
+A byte at a constant address of internal RAM was reached through R0 or R1.
+Below 0x80 the address fits into the instruction. That saves loading the
+register, which is then free for something else, and an interrupt handler
+need not save it. From 0x80 on a direct address means a special function
+register, so an access that reaches it keeps R0 or R1.
+
+One function decides the operand for this address space and for the one of
+direct addresses.
+
+The firmware in Rust: 11542, 8686 and 10388 bytes before, 11470, 8655 and
+10357 after. The C firmware does not change if upstream LLVM optimizes it
+first: 11730, 9177 and 11188. Optimized by this LLVM it gets 5, 1 and 2
+bytes larger, from 11333, 8958 and 10970. The corpus: 812548 to 812522 bytes
+with variables in internal RAM, 838148 to 838122 with variables in XDATA.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ llvm/lib/Target/MCS51/MCS51ISelDAGToDAG.cpp   | 143 ++++++++-------
+ .../test/CodeGen/8051/idata-direct-address.ll | 164 ++++++++++++++++++
+ llvm/test/CodeGen/8051/memory-model-idata.ll  |   3 +-
+ 3 files changed, 234 insertions(+), 76 deletions(-)
+ create mode 100644 llvm/test/CodeGen/8051/idata-direct-address.ll
+
+diff --git a/llvm/lib/Target/MCS51/MCS51ISelDAGToDAG.cpp b/llvm/lib/Target/MCS51/MCS51ISelDAGToDAG.cpp
+index 7b73ff0e5..3d08b4995 100644
+--- a/llvm/lib/Target/MCS51/MCS51ISelDAGToDAG.cpp
++++ b/llvm/lib/Target/MCS51/MCS51ISelDAGToDAG.cpp
+@@ -60,6 +60,25 @@ static SDValue getMCS51AbsoluteAddress(SelectionDAG &DAG, SDValue Addr,
+   return SDValue();
+ }
+ 
++// The operand for an instruction with a direct address, or null if N cannot be
++// one. In internal RAM that is an access to bytes below 0x80: from there on a
++// direct address is a special function register.
++static SDValue getDirectAddress(SelectionDAG &DAG, const MemSDNode &N) {
++  SDLoc DL(&N);
++  SDValue Addr = N.getBasePtr();
++  bool IsDirect =
++      N.getAddressSpace() == MCS51::Data || N.getAddressSpace() == MCS51::SFR;
++  if (auto *C = dyn_cast<ConstantSDNode>(Addr)) {
++    uint64_t End = C->getZExtValue() + N.getMemoryVT().getStoreSize();
++    if (IsDirect || (N.getAddressSpace() == MCS51::IData && End <= 0x80))
++      return DAG.getTargetConstant(C->getZExtValue(), DL, MVT::i8);
++  }
++  if (auto *GA = dyn_cast<GlobalAddressSDNode>(Addr); GA && IsDirect)
++    return DAG.getTargetGlobalAddress(GA->getGlobal(), DL, MVT::i8,
++                                      GA->getOffset(), GA->getTargetFlags());
++  return SDValue();
++}
++
+ namespace {
+ static bool getFrameAddress(SDValue Ptr, int &FI, int64_t &Offset) {
+   Offset = 0;
+@@ -377,18 +396,10 @@ public:
+         auto *LD = dyn_cast<LoadSDNode>(Op.getNode());
+         if (!LD || Op.getResNo() != 0 || !Op.hasOneUse() ||
+             LD->isIndexed() || LD->getExtensionType() != ISD::NON_EXTLOAD ||
+-            LD->getMemoryVT() != MVT::i8 ||
+-            (LD->getAddressSpace() != MCS51::Data &&
+-             LD->getAddressSpace() != MCS51::SFR))
++            LD->getMemoryVT() != MVT::i8)
+           continue;
+-        SDValue Addr = LD->getBasePtr();
+-        if (auto *GA = dyn_cast<GlobalAddressSDNode>(Addr))
+-          Addr = CurDAG->getTargetGlobalAddress(GA->getGlobal(), DL, MVT::i8,
+-                                                GA->getOffset(),
+-                                                GA->getTargetFlags());
+-        else if (auto *C = dyn_cast<ConstantSDNode>(Addr))
+-          Addr = CurDAG->getTargetConstant(C->getZExtValue(), DL, MVT::i8);
+-        else
++        SDValue Addr = getDirectAddress(*CurDAG, *LD);
++        if (!Addr)
+           continue;
+         SDValue LoadOps[] = {Addr, LD->getChain()};
+         SDNode *Load = CurDAG->getMachineNode(
+@@ -574,6 +585,23 @@ bool MCS51DAGToDAGISel::selectXDataMemory(SDNode *N) {
+   SDLoc DL(N);
+   if (N->getOpcode() == ISD::LOAD) {
+     auto *LD = cast<LoadSDNode>(N);
++    if (SDValue Addr = getDirectAddress(*CurDAG, *LD)) {
++      unsigned Opcode;
++      if (LD->getMemoryVT() == MVT::i8)
++        Opcode = MCS51::LOADDIRECT8;
++      else if (LD->getMemoryVT() == MVT::i16)
++        Opcode = MCS51::LOADDIRECT16;
++      else
++        report_fatal_error("unsupported MCS-51 direct memory load width");
++      SDValue Ops[] = {Addr, LD->getChain()};
++      SDNode *Res = CurDAG->getMachineNode(Opcode, DL,
++                                           N->getVTList(), Ops);
++      CurDAG->setNodeMemRefs(cast<MachineSDNode>(Res), {LD->getMemOperand()});
++      ReplaceUses(SDValue(N, 0), SDValue(Res, 0));
++      ReplaceUses(SDValue(N, 1), SDValue(Res, 1));
++      CurDAG->RemoveDeadNode(N);
++      return true;
++    }
+     unsigned AS = LD->getAddressSpace();
+     if (AS == MCS51::IData && LD->getMemoryVT() == MVT::i8) {
+       SDValue Addr = LD->getBasePtr();
+@@ -673,31 +701,6 @@ bool MCS51DAGToDAGISel::selectXDataMemory(SDNode *N) {
+       CurDAG->RemoveDeadNode(N);
+       return true;
+     }
+-    if (AS == MCS51::Data || AS == MCS51::SFR) {
+-      unsigned Opcode;
+-      if (LD->getMemoryVT() == MVT::i8)
+-        Opcode = MCS51::LOADDIRECT8;
+-      else if (LD->getMemoryVT() == MVT::i16)
+-        Opcode = MCS51::LOADDIRECT16;
+-      else
+-        report_fatal_error("unsupported MCS-51 direct memory load width");
+-      SDValue Addr = LD->getBasePtr();
+-      if (auto *GA = dyn_cast<GlobalAddressSDNode>(Addr))
+-        Addr = CurDAG->getTargetGlobalAddress(
+-            GA->getGlobal(), DL, MVT::i8, GA->getOffset(), GA->getTargetFlags());
+-      else if (auto *C = dyn_cast<ConstantSDNode>(Addr))
+-        Addr = CurDAG->getTargetConstant(C->getZExtValue(), DL, MVT::i8);
+-      else if (Addr.getOpcode() != ISD::TargetGlobalAddress)
+-        return false;
+-      SDValue Ops[] = {Addr, LD->getChain()};
+-      SDNode *Res = CurDAG->getMachineNode(Opcode, DL,
+-                                           N->getVTList(), Ops);
+-      CurDAG->setNodeMemRefs(cast<MachineSDNode>(Res), {LD->getMemOperand()});
+-      ReplaceUses(SDValue(N, 0), SDValue(Res, 0));
+-      ReplaceUses(SDValue(N, 1), SDValue(Res, 1));
+-      CurDAG->RemoveDeadNode(N);
+-      return true;
+-    }
+     SDValue Base = LD->getBasePtr();
+     if (AS == MCS51::IData && LD->getMemoryVT() == MVT::i16 &&
+         (isa<GlobalAddressSDNode>(Base) || isa<ConstantSDNode>(Base) ||
+@@ -836,6 +839,36 @@ bool MCS51DAGToDAGISel::selectXDataMemory(SDNode *N) {
+   }
+ 
+   auto *ST = cast<StoreSDNode>(N);
++  if (SDValue Addr = getDirectAddress(*CurDAG, *ST)) {
++    unsigned Opcode;
++    if (ST->getMemoryVT() == MVT::i8)
++      Opcode = MCS51::STOREDIRECT8;
++    else if (ST->getMemoryVT() == MVT::i16)
++      Opcode = MCS51::STOREDIRECT16;
++    else
++      report_fatal_error("unsupported MCS-51 direct memory store width");
++    if (ST->getMemoryVT() == MVT::i8)
++      if (auto *C = dyn_cast<ConstantSDNode>(ST->getValue())) {
++        SDValue Ops[] = {
++            Addr,
++            CurDAG->getTargetConstant(C->getZExtValue(), DL, MVT::i8),
++            ST->getChain()};
++        SDNode *Res = CurDAG->getMachineNode(MCS51::MOV_DIRECT_IMM, DL,
++                                             MVT::Other, Ops);
++        CurDAG->setNodeMemRefs(cast<MachineSDNode>(Res),
++                               {ST->getMemOperand()});
++        ReplaceUses(SDValue(N, 0), SDValue(Res, 0));
++        CurDAG->RemoveDeadNode(N);
++        return true;
++      }
++    SDValue Ops[] = {Addr, ST->getValue(), ST->getChain()};
++    SDNode *Res = CurDAG->getMachineNode(Opcode, DL,
++                                         MVT::Other, Ops);
++    CurDAG->setNodeMemRefs(cast<MachineSDNode>(Res), {ST->getMemOperand()});
++    ReplaceUses(SDValue(N, 0), SDValue(Res, 0));
++    CurDAG->RemoveDeadNode(N);
++    return true;
++  }
+   unsigned AS = ST->getAddressSpace();
+   if (AS == MCS51::Bit && ST->getMemoryVT() == MVT::i8) {
+     SDValue ToggleLoadValue = getBitToggleLoad(ST->getValue());
+@@ -1043,44 +1076,6 @@ bool MCS51DAGToDAGISel::selectXDataMemory(SDNode *N) {
+     CurDAG->RemoveDeadNode(N);
+     return true;
+   }
+-  if (AS == MCS51::Data || AS == MCS51::SFR) {
+-    unsigned Opcode;
+-    if (ST->getMemoryVT() == MVT::i8)
+-      Opcode = MCS51::STOREDIRECT8;
+-    else if (ST->getMemoryVT() == MVT::i16)
+-      Opcode = MCS51::STOREDIRECT16;
+-    else
+-      report_fatal_error("unsupported MCS-51 direct memory store width");
+-    SDValue Addr = ST->getBasePtr();
+-    if (auto *GA = dyn_cast<GlobalAddressSDNode>(Addr))
+-      Addr = CurDAG->getTargetGlobalAddress(
+-          GA->getGlobal(), DL, MVT::i8, GA->getOffset(), GA->getTargetFlags());
+-    else if (auto *C = dyn_cast<ConstantSDNode>(Addr))
+-      Addr = CurDAG->getTargetConstant(C->getZExtValue(), DL, MVT::i8);
+-    else if (Addr.getOpcode() != ISD::TargetGlobalAddress)
+-      return false;
+-    if (ST->getMemoryVT() == MVT::i8)
+-      if (auto *C = dyn_cast<ConstantSDNode>(ST->getValue())) {
+-        SDValue Ops[] = {
+-            Addr,
+-            CurDAG->getTargetConstant(C->getZExtValue(), DL, MVT::i8),
+-            ST->getChain()};
+-        SDNode *Res = CurDAG->getMachineNode(MCS51::MOV_DIRECT_IMM, DL,
+-                                             MVT::Other, Ops);
+-        CurDAG->setNodeMemRefs(cast<MachineSDNode>(Res),
+-                               {ST->getMemOperand()});
+-        ReplaceUses(SDValue(N, 0), SDValue(Res, 0));
+-        CurDAG->RemoveDeadNode(N);
+-        return true;
+-      }
+-    SDValue Ops[] = {Addr, ST->getValue(), ST->getChain()};
+-    SDNode *Res = CurDAG->getMachineNode(Opcode, DL,
+-                                         MVT::Other, Ops);
+-    CurDAG->setNodeMemRefs(cast<MachineSDNode>(Res), {ST->getMemOperand()});
+-    ReplaceUses(SDValue(N, 0), SDValue(Res, 0));
+-    CurDAG->RemoveDeadNode(N);
+-    return true;
+-  }
+   if ((AS == MCS51::XData || AS == MCS51::Default) &&
+       (ST->getMemoryVT() == MVT::i8 || ST->getMemoryVT() == MVT::i16)) {
+     bool IsGlobal = false;
+diff --git a/llvm/test/CodeGen/8051/idata-direct-address.ll b/llvm/test/CodeGen/8051/idata-direct-address.ll
+new file mode 100644
+index 000000000..19f62d50f
+--- /dev/null
++++ b/llvm/test/CodeGen/8051/idata-direct-address.ll
+@@ -0,0 +1,164 @@
++; RUN: llc -mtriple=mcs51 -mcs51-ram=xdata -verify-machineinstrs < %s | FileCheck %s
++; RUN: llc -mtriple=mcs51 -mcs51-ram=idata -verify-machineinstrs < %s | FileCheck %s
++
++; Internal RAM at a constant address. Below 0x80 the address is part of the
++; instruction. From 0x80 on it would be that of a special function register, so
++; these bytes need R0 or R1.
++
++; CHECK-LABEL: load8_7f:
++; CHECK:       ; %bb.0:
++; CHECK-NEXT:    mov a, 127
++; CHECK-NEXT:    ret
++define i8 @load8_7f() {
++  %v = load volatile i8, ptr addrspace(2) inttoptr (i8 127 to ptr addrspace(2))
++  ret i8 %v
++}
++
++; CHECK-LABEL: load8_80:
++; CHECK:       ; %bb.0:
++; CHECK-NEXT:    mov r0, #-128
++; CHECK-NEXT:    mov a, @r0
++; CHECK-NEXT:    ret
++define i8 @load8_80() {
++  %v = load volatile i8, ptr addrspace(2) inttoptr (i8 128 to ptr addrspace(2))
++  ret i8 %v
++}
++
++; CHECK-LABEL: load16_7e:
++; CHECK:       ; %bb.0:
++; CHECK-NEXT:    mov {{4[89]|5[01]}}, 126
++; CHECK-NEXT:    mov {{4[89]|5[01]}}, 127
++; CHECK-NEXT:    ret
++define i16 @load16_7e() {
++  %v = load volatile i16, ptr addrspace(2) inttoptr (i8 126 to ptr addrspace(2))
++  ret i16 %v
++}
++
++; CHECK-LABEL: load16_7f:
++; CHECK:       ; %bb.0:
++; CHECK-NEXT:    mov r0, #127
++; CHECK-NEXT:    mov a, @r0
++; CHECK-NEXT:    mov {{4[89]|5[01]}}, a
++; CHECK-NEXT:    inc r0
++; CHECK-NEXT:    mov a, @r0
++; CHECK-NEXT:    mov {{4[89]|5[01]}}, a
++; CHECK-NEXT:    ret
++define i16 @load16_7f() {
++  %v = load volatile i16, ptr addrspace(2) inttoptr (i8 127 to ptr addrspace(2))
++  ret i16 %v
++}
++
++; CHECK-LABEL: load32_7c:
++; CHECK:       ; %bb.0:
++; CHECK-NEXT:    mov {{4[89]|5[01]}}, 124
++; CHECK-NEXT:    mov {{4[89]|5[01]}}, 125
++; CHECK-NEXT:    mov {{4[89]|5[01]}}, 126
++; CHECK-NEXT:    mov {{4[89]|5[01]}}, 127
++; CHECK-NEXT:    ret
++define i32 @load32_7c() {
++  %v = load volatile i32, ptr addrspace(2) inttoptr (i8 124 to ptr addrspace(2))
++  ret i32 %v
++}
++
++; CHECK-LABEL: load32_7e:
++; CHECK:       ; %bb.0:
++; CHECK-NEXT:    mov {{4[89]|5[01]}}, 126
++; CHECK-NEXT:    mov {{4[89]|5[01]}}, 127
++; CHECK-NEXT:    mov r0, #-128
++; CHECK-NEXT:    mov a, @r0
++; CHECK-NEXT:    mov {{4[89]|5[01]}}, a
++; CHECK-NEXT:    inc r0
++; CHECK-NEXT:    mov a, @r0
++; CHECK-NEXT:    mov {{4[89]|5[01]}}, a
++; CHECK-NEXT:    ret
++define i32 @load32_7e() {
++  %v = load volatile i32, ptr addrspace(2) inttoptr (i8 126 to ptr addrspace(2))
++  ret i32 %v
++}
++
++; CHECK-LABEL: store8_7f:
++; CHECK:       ; %bb.0:
++; CHECK-NEXT:    mov 127, #5
++; CHECK-NEXT:    mov a, r7
++; CHECK-NEXT:    mov 127, a
++; CHECK-NEXT:    ret
++define void @store8_7f(i8 %v) {
++  store volatile i8 5, ptr addrspace(2) inttoptr (i8 127 to ptr addrspace(2))
++  store volatile i8 %v, ptr addrspace(2) inttoptr (i8 127 to ptr addrspace(2))
++  ret void
++}
++
++; CHECK-LABEL: store8_80:
++; CHECK:       ; %bb.0:
++; CHECK-NEXT:    mov r0, #-128
++; CHECK-NEXT:    mov @r0, #5
++; CHECK-NEXT:    mov a, r7
++; CHECK-NEXT:    mov @r0, a
++; CHECK-NEXT:    ret
++define void @store8_80(i8 %v) {
++  store volatile i8 5, ptr addrspace(2) inttoptr (i8 128 to ptr addrspace(2))
++  store volatile i8 %v, ptr addrspace(2) inttoptr (i8 128 to ptr addrspace(2))
++  ret void
++}
++
++; CHECK-LABEL: store16_7e:
++; CHECK:       ; %bb.0:
++; CHECK-NEXT:    mov 126, {{4[89]|5[01]}}
++; CHECK-NEXT:    mov 127, {{4[89]|5[01]}}
++; CHECK-NEXT:    ret
++define void @store16_7e(i16 %v) {
++  store volatile i16 %v, ptr addrspace(2) inttoptr (i8 126 to ptr addrspace(2))
++  ret void
++}
++
++; CHECK-LABEL: store16_7f:
++; CHECK:       ; %bb.0:
++; CHECK-NEXT:    mov a, {{4[89]|5[01]}}
++; CHECK-NEXT:    mov r0, #127
++; CHECK-NEXT:    mov @r0, a
++; CHECK-NEXT:    inc r0
++; CHECK-NEXT:    mov a, {{4[89]|5[01]}}
++; CHECK-NEXT:    mov @r0, a
++; CHECK-NEXT:    ret
++define void @store16_7f(i16 %v) {
++  store volatile i16 %v, ptr addrspace(2) inttoptr (i8 127 to ptr addrspace(2))
++  ret void
++}
++
++; CHECK-LABEL: store32_7c:
++; CHECK:       ; %bb.0:
++; CHECK-NEXT:    mov 124, {{4[89]|5[01]}}
++; CHECK-NEXT:    mov 125, {{4[89]|5[01]}}
++; CHECK-NEXT:    mov 126, {{4[89]|5[01]}}
++; CHECK-NEXT:    mov 127, {{4[89]|5[01]}}
++; CHECK-NEXT:    ret
++define void @store32_7c(i32 %v) {
++  store volatile i32 %v, ptr addrspace(2) inttoptr (i8 124 to ptr addrspace(2))
++  ret void
++}
++
++; CHECK-LABEL: store32_7e:
++; CHECK:       ; %bb.0:
++; CHECK-NEXT:    mov 126, {{4[89]|5[01]}}
++; CHECK-NEXT:    mov 127, {{4[89]|5[01]}}
++; CHECK-NEXT:    mov a, {{4[89]|5[01]}}
++; CHECK-NEXT:    mov r0, #-128
++; CHECK-NEXT:    mov @r0, a
++; CHECK-NEXT:    inc r0
++; CHECK-NEXT:    mov a, {{4[89]|5[01]}}
++; CHECK-NEXT:    mov @r0, a
++; CHECK-NEXT:    ret
++define void @store32_7e(i32 %v) {
++  store volatile i32 %v, ptr addrspace(2) inttoptr (i8 126 to ptr addrspace(2))
++  ret void
++}
++
++; A handler that only stores to such a byte has no register to save.
++; CHECK-LABEL: handler:
++; CHECK:       ; %bb.0:
++; CHECK-NEXT:    mov 78, #1
++; CHECK-NEXT:    reti
++define void @handler() "interrupt"="1" {
++  store volatile i8 1, ptr addrspace(2) inttoptr (i8 78 to ptr addrspace(2))
++  ret void
++}
+diff --git a/llvm/test/CodeGen/8051/memory-model-idata.ll b/llvm/test/CodeGen/8051/memory-model-idata.ll
+index 6889446d5..81c9b155a 100644
+--- a/llvm/test/CodeGen/8051/memory-model-idata.ll
++++ b/llvm/test/CodeGen/8051/memory-model-idata.ll
+@@ -66,8 +66,7 @@ define i8 @behind() {
+ ; A fixed address in internal RAM.
+ define i8 @fixed() {
+ ; CHECK-LABEL: fixed:
+-; CHECK: mov r0, #127
+-; CHECK: mov a, @r0
++; CHECK: mov a, 127
+ ; CHECK: ret
+   %v = load volatile i8, ptr inttoptr (i16 127 to ptr)
+   ret i8 %v
