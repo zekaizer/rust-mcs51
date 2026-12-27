@@ -1,0 +1,788 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Luke Lee <zekaizer@gmail.com>
+Date: Sun, 27 Dec 2026 15:37:16 +0900
+Subject: [PATCH] MCS51: Share repeated code of functions for the least size
+
+The machine outliner runs for functions with minsize. A sequence that ends
+with RET is reached by a jump, and one that ends with a call jumps to the
+callee, so neither takes more of the stack than before. Any other needs two
+bytes for the return address. Sequences that save less than four bytes stay,
+and so does all code of a basic block with assembly, which can be there to
+take an exact time.
+
+Code of the CC2530 is not shared, because its functions go to banks of their
+own. The outliner visits functions without a caller, which get no code, so
+they are removed before.
+
+The passes after a module pass start when it is done. The e_flags for the
+linker were written before the pass that finds the memory model of SDCC, and
+are now written at the end of the file.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ llvm/lib/Target/MCS51/MCS51AsmPrinter.cpp     |  14 +-
+ llvm/lib/Target/MCS51/MCS51InstrInfo.cpp      | 128 +++++++++++++
+ llvm/lib/Target/MCS51/MCS51InstrInfo.h        |  19 ++
+ llvm/lib/Target/MCS51/MCS51InstrInfo.td       |   8 +
+ llvm/lib/Target/MCS51/MCS51TargetMachine.cpp  |   6 +
+ .../8051/memory-model-library-pointers.ll     |   8 +-
+ .../8051/memory-model-library-strings.ll      |  33 ++--
+ llvm/test/CodeGen/8051/memory-model.ll        |   2 +-
+ llvm/test/CodeGen/8051/outline-asm.ll         |  41 +++++
+ .../CodeGen/8051/outline-stack-pointer.ll     |  37 ++++
+ llvm/test/CodeGen/8051/outline.ll             | 171 ++++++++++++++++++
+ llvm/test/CodeGen/8051/sdcc-aliases.ll        |   4 +-
+ llvm/test/CodeGen/8051/sdcc-pointers.ll       |  14 +-
+ llvm/test/CodeGen/8051/stack-arg-i16.c        |   2 +-
+ llvm/test/CodeGen/8051/stack-overlay.ll       |   6 +
+ .../CodeGen/8051/xdata-i32-compare-outline.c  |   4 +-
+ .../CodeGen/8051/xdata-i32-sentinel-compare.c |   4 +-
+ 17 files changed, 463 insertions(+), 38 deletions(-)
+ create mode 100644 llvm/test/CodeGen/8051/outline-asm.ll
+ create mode 100644 llvm/test/CodeGen/8051/outline-stack-pointer.ll
+ create mode 100644 llvm/test/CodeGen/8051/outline.ll
+
+diff --git a/llvm/lib/Target/MCS51/MCS51AsmPrinter.cpp b/llvm/lib/Target/MCS51/MCS51AsmPrinter.cpp
+index 885fceab9..852467cce 100644
+--- a/llvm/lib/Target/MCS51/MCS51AsmPrinter.cpp
++++ b/llvm/lib/Target/MCS51/MCS51AsmPrinter.cpp
+@@ -43,7 +43,8 @@ using namespace llvm;
+ 
+ namespace {
+ static bool isMCS51LongCallOpcode(unsigned Opcode) {
+-  return Opcode == MCS51::LCALL;
++  return Opcode == MCS51::LCALL || Opcode == MCS51::CALL_SHARED ||
++         Opcode == MCS51::JUMP_SHARED;
+ }
+ 
+ static bool isMCS51IndirectCallOpcode(unsigned Opcode) {
+@@ -108,8 +109,9 @@ public:
+     return false;
+   }
+ 
+-  // e_flags hold the settings that the code depends on, for the linker.
+-  void emitStartOfAsmFile(Module &M) override {
++  // e_flags hold the settings that the code depends on, for the linker. At the
++  // start of the file, the passes that find the model of SDCC may not have run.
++  void emitEndOfAsmFile(Module &M) override {
+     if (all_of(M, [](const Function &F) { return F.isDeclarationForLinker(); }))
+       return;
+     unsigned First = MCS51::getFirstRegister();
+@@ -675,8 +677,10 @@ public:
+     }
+ 
+     MCInst Inst;
+-    Inst.setOpcode(isMCS51LongCallOpcode(MI->getOpcode()) ? MCS51::LCALL
+-                                                          : MI->getOpcode());
++    Inst.setOpcode(MI->getOpcode() == MCS51::JUMP_SHARED ? MCS51::LJMP
++                   : isMCS51LongCallOpcode(MI->getOpcode())
++                       ? MCS51::LCALL
++                       : MI->getOpcode());
+     for (const MachineOperand &MO : MI->operands()) {
+       if (MO.isReg())
+         Inst.addOperand(MCOperand::createReg(MO.getReg()));
+diff --git a/llvm/lib/Target/MCS51/MCS51InstrInfo.cpp b/llvm/lib/Target/MCS51/MCS51InstrInfo.cpp
+index 853509275..42ebdf362 100644
+--- a/llvm/lib/Target/MCS51/MCS51InstrInfo.cpp
++++ b/llvm/lib/Target/MCS51/MCS51InstrInfo.cpp
+@@ -5,6 +5,8 @@
+ #include "llvm/CodeGen/MachineInstrBuilder.h"
+ #include "llvm/CodeGen/MachineFrameInfo.h"
+ #include "llvm/CodeGen/MachineFunction.h"
++#include "llvm/IR/Module.h"
++#include "llvm/CodeGen/MachineOutliner.h"
+ #include "llvm/MC/MCAsmInfo.h"
+ #include "llvm/Target/TargetMachine.h"
+ #include "llvm/Support/MathExtras.h"
+@@ -692,3 +694,129 @@ void MCS51InstrInfo::insertIndirectBranch(MachineBasicBlock &MBB,
+                                          RegScavenger *) const {
+   BuildMI(&MBB, DL, get(MCS51::LJMP)).addMBB(&NewDestBB);
+ }
++
++// Shared code is reached by a call and returns, unless it ends as the code that
++// it replaces does: then nothing more is on the stack than before.
++enum SharedEnd {
++  SharedReturns, // A RET follows the code.
++  SharedCall,    // The last instruction is a call, which becomes a jump.
++  SharedReturn,  // The last instruction is RET. A jump reaches the code.
++};
++
++// A call and its RET take four machine cycles. Fewer bytes are not worth them.
++static constexpr unsigned LeastSharedGain = 4;
++
++static bool isReturn(const MachineInstr &MI) {
++  return MI.getOpcode() == MCS51::RET || MI.getOpcode() == MCS51::RET_NOA;
++}
++
++// Whether MI depends on what is on the stack. It can name SP by its address.
++static bool usesStack(const MachineInstr &MI) {
++  const TargetRegisterInfo *TRI = MI.getMF()->getSubtarget().getRegisterInfo();
++  return MI.readsRegister(MCS51::SP, TRI) ||
++         MI.modifiesRegister(MCS51::SP, TRI) ||
++         any_of(MI.operands(), [](const MachineOperand &MO) {
++           return MO.isImm() && uint8_t(MO.getImm()) == 0x81;
++         });
++}
++
++bool MCS51InstrInfo::isFunctionSafeToOutlineFrom(
++    MachineFunction &MF, bool OutlineFromLinkOnceODRs) const {
++  const Function &F = MF.getFunction();
++  // Shared code would be in another section, and with that in another bank.
++  return (OutlineFromLinkOnceODRs || !F.hasLinkOnceODRLinkage()) &&
++         !F.hasSection() &&
++         !MF.getTarget().getTargetCPU().equals_insensitive("cc2530");
++}
++
++// Assembly can be there to take time, as a delay between two writes to a port.
++// A call or a RET next to it would add to that.
++bool MCS51InstrInfo::isMBBSafeToOutlineFrom(MachineBasicBlock &MBB,
++                                            unsigned &Flags) const {
++  return TargetInstrInfo::isMBBSafeToOutlineFrom(MBB, Flags) &&
++         none_of(MBB, [](const MachineInstr &MI) { return MI.isInlineAsm(); });
++}
++
++bool MCS51InstrInfo::shouldOutlineFromFunctionByDefault(
++    MachineFunction &MF) const {
++  return MF.getFunction().hasMinSize();
++}
++
++outliner::InstrType
++MCS51InstrInfo::getOutliningTypeImpl(const MachineModuleInfo &,
++                                     MachineBasicBlock::iterator &MIT,
++                                     unsigned) const {
++  MachineInstr &MI = *MIT;
++  // The routine of a restore returns itself if RET is the next instruction.
++  if (MI.getOpcode() == MCS51::CSR_RESTORE)
++    return outliner::InstrType::Illegal;
++  if (isReturn(MI)) {
++    bool IsPartOfRestore =
++        MIT != MI.getParent()->begin() &&
++        prev_nodbg(MIT, MI.getParent()->begin())->getOpcode() ==
++            MCS51::CSR_RESTORE;
++    return IsPartOfRestore ? outliner::InstrType::Illegal
++                           : outliner::InstrType::LegalTerminator;
++  }
++  // The callee finds its arguments on the stack if a jump follows the call of
++  // the shared code.
++  if (MI.getOpcode() == MCS51::LCALL)
++    return outliner::InstrType::LegalTerminator;
++  if (MI.isTerminator() || MI.isPosition() || MI.isCall())
++    return outliner::InstrType::Illegal;
++  if (!usesStack(MI))
++    return outliner::InstrType::Legal;
++  // A jump can reach what a function ends with, all the way to its RET.
++  auto End = MI.getParent()->end();
++  auto Next = std::next(MIT);
++  while (Next != End && !isReturn(*Next) &&
++         (Next->isDebugInstr() || (usesStack(*Next) && !Next->isCall() &&
++                                   Next->getOpcode() != MCS51::CSR_RESTORE)))
++    ++Next;
++  return Next != End && isReturn(*Next) ? outliner::InstrType::Legal
++                                        : outliner::InstrType::Illegal;
++}
++
++std::optional<std::unique_ptr<outliner::OutlinedFunction>>
++MCS51InstrInfo::getOutliningCandidateInfo(
++    const MachineModuleInfo &,
++    std::vector<outliner::Candidate> &RepeatedSequenceLocs, unsigned) const {
++  outliner::Candidate &First = RepeatedSequenceLocs.front();
++  const MachineInstr &Last = First.back();
++  SharedEnd End = isReturn(Last)                      ? SharedReturn
++                  : Last.getOpcode() == MCS51::LCALL ? SharedCall
++                                                     : SharedReturns;
++  unsigned Size = 0;
++  for (const MachineInstr &MI : First) {
++    if (End != SharedReturn && !MI.isCall() && usesStack(MI))
++      return std::nullopt;
++    Size += getInstSizeInBytes(MI);
++  }
++  for (outliner::Candidate &C : RepeatedSequenceLocs)
++    C.setCallInfo(End, get(MCS51::CALL_SHARED).getSize());
++  auto Shared = std::make_unique<outliner::OutlinedFunction>(
++      RepeatedSequenceLocs, Size,
++      End == SharedReturns ? get(MCS51::RET).getSize() : 0, End);
++  if (Shared->getBenefit() < LeastSharedGain)
++    return std::nullopt;
++  return Shared;
++}
++
++void MCS51InstrInfo::buildOutlinedFrame(
++    MachineBasicBlock &MBB, MachineFunction &,
++    const outliner::OutlinedFunction &OF) const {
++  if (OF.FrameConstructionID == SharedReturns)
++    BuildMI(&MBB, DebugLoc(), get(MCS51::RET));
++  else if (OF.FrameConstructionID == SharedCall)
++    MBB.back().setDesc(get(MCS51::JUMP_SHARED));
++}
++
++MachineBasicBlock::iterator MCS51InstrInfo::insertOutlinedCall(
++    Module &M, MachineBasicBlock &MBB, MachineBasicBlock::iterator &It,
++    MachineFunction &MF, outliner::Candidate &C) const {
++  unsigned Opcode = C.CallConstructionID == SharedReturn ? MCS51::JUMP_SHARED
++                                                         : MCS51::CALL_SHARED;
++  It = MBB.insert(It, BuildMI(MF, DebugLoc(), get(Opcode))
++                          .addGlobalAddress(M.getNamedValue(MF.getName())));
++  return It;
++}
+diff --git a/llvm/lib/Target/MCS51/MCS51InstrInfo.h b/llvm/lib/Target/MCS51/MCS51InstrInfo.h
+index 06fd08e2e..8bc3c44aa 100644
+--- a/llvm/lib/Target/MCS51/MCS51InstrInfo.h
++++ b/llvm/lib/Target/MCS51/MCS51InstrInfo.h
+@@ -64,6 +64,25 @@ public:
+                             MachineBasicBlock &RestoreBB,
+                             const DebugLoc &DL, int64_t BrOffset,
+                             RegScavenger *RS = nullptr) const override;
++  bool isFunctionSafeToOutlineFrom(MachineFunction &MF,
++                                   bool OutlineFromLinkOnceODRs) const override;
++  bool isMBBSafeToOutlineFrom(MachineBasicBlock &MBB,
++                              unsigned &Flags) const override;
++  bool shouldOutlineFromFunctionByDefault(MachineFunction &MF) const override;
++  std::optional<std::unique_ptr<outliner::OutlinedFunction>>
++  getOutliningCandidateInfo(
++      const MachineModuleInfo &MMI,
++      std::vector<outliner::Candidate> &RepeatedSequenceLocs,
++      unsigned MinRepeats) const override;
++  outliner::InstrType getOutliningTypeImpl(const MachineModuleInfo &MMI,
++                                           MachineBasicBlock::iterator &MIT,
++                                           unsigned Flags) const override;
++  void buildOutlinedFrame(MachineBasicBlock &MBB, MachineFunction &MF,
++                          const outliner::OutlinedFunction &OF) const override;
++  MachineBasicBlock::iterator
++  insertOutlinedCall(Module &M, MachineBasicBlock &MBB,
++                     MachineBasicBlock::iterator &It, MachineFunction &MF,
++                     outliner::Candidate &C) const override;
+ 
+ private:
+   const MCS51RegisterInfo RI;
+diff --git a/llvm/lib/Target/MCS51/MCS51InstrInfo.td b/llvm/lib/Target/MCS51/MCS51InstrInfo.td
+index 52c88d8ac..95466b3e3 100644
+--- a/llvm/lib/Target/MCS51/MCS51InstrInfo.td
++++ b/llvm/lib/Target/MCS51/MCS51InstrInfo.td
+@@ -1537,6 +1537,14 @@ def LCALL : MCS51Abs16Inst<0x12, "lcall", MCS51Imm16BE> {
+   let Pattern = [(MCS51call (i16 tglobaladdr:$addr))];
+ }
+ 
++// To code that several functions share. LCALL would say that it changes the
++// registers of our convention; the outliner adds those that the code changes.
++let isCodeGenOnly = 1, Defs = [SP], Uses = [SP], isCall = 1 in {
++def CALL_SHARED : MCS51Abs16Inst<0x12, "lcall", MCS51Imm16BE>;
++let isReturn = 1, isTerminator = 1 in
++def JUMP_SHARED : MCS51Abs16Inst<0x02, "ljmp", MCS51Imm16BE>;
++}
++
+ def : Pat<(MCS51call (i16 texternalsym:$addr)),
+           (LCALL texternalsym:$addr)>;
+ def : Pat<(MCS51call (i16 timm:$addr)), (LCALL timm:$addr)>;
+diff --git a/llvm/lib/Target/MCS51/MCS51TargetMachine.cpp b/llvm/lib/Target/MCS51/MCS51TargetMachine.cpp
+index e5897fc48..f5bfcac16 100644
+--- a/llvm/lib/Target/MCS51/MCS51TargetMachine.cpp
++++ b/llvm/lib/Target/MCS51/MCS51TargetMachine.cpp
+@@ -36,6 +36,7 @@
+ #include "llvm/Support/CommandLine.h"
+ #include "llvm/Support/Compiler.h"
+ #include "llvm/Support/MathExtras.h"
++#include "llvm/Transforms/IPO.h"
+ #include "llvm/Transforms/IPO/GlobalDCE.h"
+ #include "llvm/Transforms/Scalar.h"
+ #include "llvm/Transforms/InstCombine/InstCombine.h"
+@@ -2428,6 +2429,9 @@ public:
+     addPass(createMCS51ConstantOperandsPass(/*IsLast=*/true));
+     addPass(createMCS51AlignLocalsPass());
+     addPass(createMCS51AsmOperandsPass());
++    // Functions without a caller get no code, but the outliner would visit them.
++    if (getOptLevel() != CodeGenOptLevel::None)
++      addPass(createGlobalDCEPass());
+     return false;
+   }
+ 
+@@ -2469,6 +2473,8 @@ MCS51TargetMachine::MCS51TargetMachine(
+       TLOF(std::make_unique<MCS51TargetObjectFile>()),
+       Subtarget(TT, CPU, FS, *this) {
+   initAsmInfo();
++  setMachineOutliner(true);
++  setSupportsDefaultOutlining(true);
+ }
+ 
+ bool MCS51TargetMachine::addPassesToEmitFile(
+diff --git a/llvm/test/CodeGen/8051/memory-model-library-pointers.ll b/llvm/test/CodeGen/8051/memory-model-library-pointers.ll
+index 673041171..9e5850fc0 100644
+--- a/llvm/test/CodeGen/8051/memory-model-library-pointers.ll
++++ b/llvm/test/CodeGen/8051/memory-model-library-pointers.ll
+@@ -1,7 +1,7 @@
+-; RUN: llc -mtriple=mcs51 -mcs51-ram=xdata < %s | FileCheck %s --check-prefixes=CHECK,XDATA
+-; RUN: llc -mtriple=mcs51 -mcs51-ram=idata < %s | FileCheck %s --check-prefixes=CHECK,IDATA
+-; RUN: llc -mtriple=mcs51 -mcs51-ram=xdata -O0 < %s | FileCheck %s --check-prefixes=CHECK,XDATA
+-; RUN: llc -mtriple=mcs51 -mcs51-ram=idata -O0 < %s | FileCheck %s --check-prefixes=CHECK,IDATA
++; RUN: llc -mtriple=mcs51 -enable-machine-outliner=never -mcs51-ram=xdata < %s | FileCheck %s --check-prefixes=CHECK,XDATA
++; RUN: llc -mtriple=mcs51 -enable-machine-outliner=never -mcs51-ram=idata < %s | FileCheck %s --check-prefixes=CHECK,IDATA
++; RUN: llc -mtriple=mcs51 -enable-machine-outliner=never -mcs51-ram=xdata -O0 < %s | FileCheck %s --check-prefixes=CHECK,XDATA
++; RUN: llc -mtriple=mcs51 -enable-machine-outliner=never -mcs51-ram=idata -O0 < %s | FileCheck %s --check-prefixes=CHECK,IDATA
+ 
+ ; memcpy and the like of the runtime library take addresses in XDATA. The memory
+ ; model picks the function for a direct call. Who gets the address of one of them
+diff --git a/llvm/test/CodeGen/8051/memory-model-library-strings.ll b/llvm/test/CodeGen/8051/memory-model-library-strings.ll
+index 12721a689..2168d735e 100644
+--- a/llvm/test/CodeGen/8051/memory-model-library-strings.ll
++++ b/llvm/test/CodeGen/8051/memory-model-library-strings.ll
+@@ -14,13 +14,6 @@
+ ; XDATA: movx a, @dptr
+ ; IDATA: mov a, @r{{[01]}}
+ ; CHECK: ret
+-; CHECK: [[COPY:strlen.program.[0-9]+]]:
+-; CHECK: movc a, @a+dptr
+-; CHECK: ret
+-; CHECK-LABEL: strlen.program:
+-; XDATA: movx a, @dptr
+-; IDATA: mov a, @r{{[01]}}
+-; CHECK: ret
+ define weak i16 @strlen(ptr %s) "no-builtins" {
+   br label %loop
+ loop:
+@@ -37,7 +30,7 @@ end:
+ }
+ 
+ ; CHECK-LABEL: lengths:
+-; CHECK: lcall [[COPY]]
++; CHECK: lcall [[COPY:strlen.program.[0-9]+]]
+ ; CHECK: lcall strlen.program{{$}}
+ ; CHECK: ret
+ define i16 @lengths(i16 %i) {
+@@ -80,13 +73,6 @@ done:
+   ret ptr %to
+ }
+ 
+-; CHECK-LABEL: strcat.program:
+-; CHECK: lcall strlen.program{{$}}
+-; CHECK: movc a, @a+dptr
+-; XDATA: movx @dptr, a
+-; IDATA: mov @r{{[01]}}, a
+-; CHECK: ret
+-
+ define void @append() {
+   call ptr @strcat(ptr @line, ptr @text)
+   ret void
+@@ -97,7 +83,6 @@ define void @append() {
+ ; XDATA: movx a, @dptr
+ ; IDATA: mov a, @r{{[01]}}
+ ; CHECK: ret
+-; CHECK-NOT: strcmp.program
+ define i16 @strcmp(ptr %a, ptr %b) "no-builtins" {
+   %x = load i8, ptr %a
+   %y = load i8, ptr %b
+@@ -106,4 +91,20 @@ define i16 @strcmp(ptr %a, ptr %b) "no-builtins" {
+   ret i16 %r
+ }
+ 
++; The copies are behind the program.
++; CHECK-LABEL: strlen.program:
++; XDATA: movx a, @dptr
++; IDATA: mov a, @r{{[01]}}
++; CHECK: ret
++; CHECK-LABEL: strcat.program:
++; CHECK: lcall strlen.program{{$}}
++; CHECK: movc a, @a+dptr
++; XDATA: movx @dptr, a
++; IDATA: mov @r{{[01]}}, a
++; CHECK: ret
++; CHECK: [[COPY]]:
++; CHECK: movc a, @a+dptr
++; CHECK: ret
++; CHECK-NOT: strcmp.program
++
+ ; WHOLE: error: in 'strlen': a plain pointer can mean constant 'text' {{.*}} in CODE
+diff --git a/llvm/test/CodeGen/8051/memory-model.ll b/llvm/test/CodeGen/8051/memory-model.ll
+index 62793e328..25801dfa1 100644
+--- a/llvm/test/CodeGen/8051/memory-model.ll
++++ b/llvm/test/CodeGen/8051/memory-model.ll
+@@ -8,7 +8,7 @@
+ @count = internal global i8 0
+ @names = internal constant [2 x ptr] [ptr @table, ptr getelementptr (i8, ptr @table, i16 2)]
+ @slot = internal global ptr null
+-@partly = internal global { i8, i8, i8 } { i8 5, i8 undef, i8 6 }
++@partly = global { i8, i8, i8 } { i8 5, i8 undef, i8 6 }
+ 
+ ; The name of a section says where a global lives.
+ @inner = internal global i8 0, section ".mcs51.data2.bss"
+diff --git a/llvm/test/CodeGen/8051/outline-asm.ll b/llvm/test/CodeGen/8051/outline-asm.ll
+new file mode 100644
+index 000000000..fc48d4c05
+--- /dev/null
++++ b/llvm/test/CodeGen/8051/outline-asm.ll
+@@ -0,0 +1,41 @@
++; Assembly can be there to take time, as a delay between two writes to a port.
++; A call or a RET next to it would add to that, so its basic block stays.
++; RUN: llc -mtriple=mcs51 < %s | FileCheck %s
++
++; CHECK-LABEL: pulse1:
++; CHECK-NOT: OUTLINED
++; CHECK: nop
++; CHECK-NOT: OUTLINED
++; CHECK: ret
++define void @pulse1() minsize optsize {
++  store volatile i8 1, ptr addrspace(7) inttoptr (i8 -112 to ptr addrspace(7))
++  store volatile i8 2, ptr addrspace(7) inttoptr (i8 -112 to ptr addrspace(7))
++  store volatile i8 3, ptr addrspace(7) inttoptr (i8 -112 to ptr addrspace(7))
++  store volatile i8 4, ptr addrspace(7) inttoptr (i8 -112 to ptr addrspace(7))
++  call void asm sideeffect "nop", ""()
++  store volatile i8 5, ptr addrspace(7) inttoptr (i8 -112 to ptr addrspace(7))
++  store volatile i8 6, ptr addrspace(7) inttoptr (i8 -112 to ptr addrspace(7))
++  store volatile i8 7, ptr addrspace(7) inttoptr (i8 -112 to ptr addrspace(7))
++  store volatile i8 8, ptr addrspace(7) inttoptr (i8 -112 to ptr addrspace(7))
++  store volatile i8 9, ptr addrspace(7) inttoptr (i8 -96 to ptr addrspace(7))
++  ret void
++}
++
++; CHECK-LABEL: pulse2:
++; CHECK-NOT: OUTLINED
++; CHECK: nop
++; CHECK-NOT: OUTLINED
++; CHECK: ret
++define void @pulse2() minsize optsize {
++  store volatile i8 1, ptr addrspace(7) inttoptr (i8 -112 to ptr addrspace(7))
++  store volatile i8 2, ptr addrspace(7) inttoptr (i8 -112 to ptr addrspace(7))
++  store volatile i8 3, ptr addrspace(7) inttoptr (i8 -112 to ptr addrspace(7))
++  store volatile i8 4, ptr addrspace(7) inttoptr (i8 -112 to ptr addrspace(7))
++  call void asm sideeffect "nop", ""()
++  store volatile i8 5, ptr addrspace(7) inttoptr (i8 -112 to ptr addrspace(7))
++  store volatile i8 6, ptr addrspace(7) inttoptr (i8 -112 to ptr addrspace(7))
++  store volatile i8 7, ptr addrspace(7) inttoptr (i8 -112 to ptr addrspace(7))
++  store volatile i8 8, ptr addrspace(7) inttoptr (i8 -112 to ptr addrspace(7))
++  store volatile i8 10, ptr addrspace(7) inttoptr (i8 -96 to ptr addrspace(7))
++  ret void
++}
+diff --git a/llvm/test/CodeGen/8051/outline-stack-pointer.ll b/llvm/test/CodeGen/8051/outline-stack-pointer.ll
+new file mode 100644
+index 000000000..44fc5b06a
+--- /dev/null
++++ b/llvm/test/CodeGen/8051/outline-stack-pointer.ll
+@@ -0,0 +1,37 @@
++; SP has another value behind a call, so code that reads it is not shared. The
++; program can read it by its address.
++; RUN: llc -mtriple=mcs51 -mcs51-ram=xdata -verify-machineinstrs < %s | FileCheck %s
++
++@a = external global i8
++@b = external global i8
++@c = external global i8
++@d = external global i8
++
++; CHECK-LABEL: stack1:
++; CHECK: mov a, {{-127|129}}
++; CHECK: ret
++define i8 @stack1() minsize optsize {
++  store volatile i8 1, ptr @a
++  store volatile i8 17, ptr @b
++  %sp = load volatile i8, ptr addrspace(7) inttoptr (i8 129 to ptr addrspace(7))
++  store volatile i8 %sp, ptr @c
++  store volatile i8 34, ptr @d
++  store volatile i8 1, ptr @a
++  ret i8 1
++}
++
++; CHECK-LABEL: stack2:
++; CHECK: mov a, {{-127|129}}
++; CHECK: ret
++define i8 @stack2() minsize optsize {
++  store volatile i8 2, ptr @a
++  store volatile i8 17, ptr @b
++  %sp = load volatile i8, ptr addrspace(7) inttoptr (i8 129 to ptr addrspace(7))
++  store volatile i8 %sp, ptr @c
++  store volatile i8 34, ptr @d
++  store volatile i8 2, ptr @a
++  ret i8 2
++}
++
++; CHECK: OUTLINED_FUNCTION_0:
++; CHECK-NOT: mov a, {{-127|129}}
+diff --git a/llvm/test/CodeGen/8051/outline.ll b/llvm/test/CodeGen/8051/outline.ll
+new file mode 100644
+index 000000000..834252cf5
+--- /dev/null
++++ b/llvm/test/CodeGen/8051/outline.ll
+@@ -0,0 +1,171 @@
++; Functions for the least size share the code that they have in common.
++; RUN: llc -mtriple=mcs51 -mcs51-ram=xdata -verify-machineinstrs < %s | FileCheck %s
++; RUN: llc -mtriple=mcs51 -mcs51-ram=xdata -enable-machine-outliner=never < %s | FileCheck %s --check-prefix=NEVER
++; RUN: llc -mtriple=mcs51 -O0 -mcs51-ram=xdata < %s | FileCheck %s --check-prefix=NEVER
++; RUN: llc -mtriple=mcs51 -mcpu=cc2530 < %s | FileCheck %s --check-prefix=NEVER
++; NEVER-NOT: OUTLINED
++
++; Debug information does not change what is shared.
++; RUN: opt -passes=debugify -S %s -o %t.g.ll
++; RUN: llc -mtriple=mcs51 -mcs51-ram=xdata -filetype=obj %s -o %t.o
++; RUN: llc -mtriple=mcs51 -mcs51-ram=xdata -filetype=obj %t.g.ll -o %t.g.o
++; RUN: llvm-objcopy -O binary --only-section=.text %t.o %t.bin
++; RUN: llvm-objcopy -O binary --only-section=.text %t.g.o %t.g.bin
++; RUN: cmp %t.bin %t.g.bin
++
++@a = external global i8
++@b = external global i8
++@c = external global i8
++@d = external global i8
++declare void @use(i8, i8, i8, i8)
++
++; The end of a function: a jump gets there, and the stack stays as it was.
++; CHECK-LABEL: store1:
++; CHECK: ljmp [[STORE:OUTLINED_FUNCTION_[0-9]+]]
++define void @store1(i8 %x) minsize optsize {
++  store volatile i8 %x, ptr @a
++  store volatile i8 17, ptr @b
++  store volatile i8 34, ptr @c
++  ret void
++}
++
++; CHECK-LABEL: store2:
++; CHECK: ljmp [[STORE]]
++define void @store2(i8 %x) minsize optsize {
++  store volatile i8 %x, ptr @d
++  store volatile i8 17, ptr @b
++  store volatile i8 34, ptr @c
++  ret void
++}
++
++; Code in the middle, and code before a call, which the shared code jumps to.
++; CHECK-LABEL: middle1:
++; CHECK: lcall [[MIDDLE:OUTLINED_FUNCTION_[0-9]+]]
++; CHECK-NEXT: mov dptr, #xdata16(a)
++; CHECK: lcall [[CALL:OUTLINED_FUNCTION_[0-9]+]]
++; CHECK: mov dptr, #xdata16(a)
++; CHECK: ret
++define void @middle1() minsize optsize {
++  %x = load volatile i8, ptr @c
++  %y = xor i8 %x, 85
++  store volatile i8 %y, ptr @d
++  %u = load volatile i8, ptr @c
++  store volatile i8 %u, ptr @d
++  store volatile i8 %y, ptr @a
++  call void @use(i8 51, i8 68, i8 119, i8 -120)
++  store volatile i8 1, ptr @a
++  ret void
++}
++
++; CHECK-LABEL: middle2:
++; CHECK: lcall [[MIDDLE]]
++; CHECK-NEXT: mov dptr, #xdata16(b)
++; CHECK: lcall [[CALL]]
++; CHECK: mov dptr, #xdata16(b)
++; CHECK: ret
++define void @middle2() minsize optsize {
++  %x = load volatile i8, ptr @c
++  %y = xor i8 %x, 85
++  store volatile i8 %y, ptr @d
++  %u = load volatile i8, ptr @c
++  store volatile i8 %u, ptr @d
++  store volatile i8 %y, ptr @b
++  call void @use(i8 51, i8 68, i8 119, i8 -120)
++  store volatile i8 2, ptr @b
++  ret void
++}
++
++; The code sets both halves of a register pair that the callee reads as a whole.
++; None of it comes from the caller.
++declare void @put(ptr, i8)
++; CHECK-LABEL: pair1:
++; CHECK: lcall OUTLINED_FUNCTION_{{[0-9]+}}
++; CHECK: ret
++define void @pair1() minsize optsize {
++  store volatile i8 1, ptr @a
++  call void @put(ptr inttoptr (i16 4660 to ptr), i8 7)
++  store volatile i8 1, ptr @a
++  ret void
++}
++
++; CHECK-LABEL: pair2:
++; CHECK: lcall OUTLINED_FUNCTION_{{[0-9]+}}
++; CHECK: ret
++define void @pair2() minsize optsize {
++  store volatile i8 2, ptr @b
++  call void @put(ptr inttoptr (i16 4660 to ptr), i8 7)
++  store volatile i8 2, ptr @b
++  ret void
++}
++
++; Three bytes saved are not worth the time of the calls.
++; CHECK-LABEL: small1:
++; CHECK-NOT: OUTLINED
++; CHECK: ret
++define void @small1() minsize optsize {
++  store volatile i8 1, ptr inttoptr (i16 4660 to ptr)
++  store volatile i8 2, ptr inttoptr (i16 4661 to ptr)
++  store volatile i8 3, ptr @a
++  ret void
++}
++
++; CHECK-LABEL: small2:
++; CHECK-NOT: OUTLINED
++; CHECK: ret
++define void @small2() minsize optsize {
++  store volatile i8 1, ptr inttoptr (i16 4660 to ptr)
++  store volatile i8 2, ptr inttoptr (i16 4661 to ptr)
++  store volatile i8 4, ptr @b
++  ret void
++}
++
++; Others keep their own copy.
++; CHECK-LABEL: quick1:
++; CHECK-NOT: OUTLINED
++; CHECK: ret
++define void @quick1(i8 %x) optsize {
++  store volatile i8 %x, ptr @a
++  store volatile i8 17, ptr @b
++  store volatile i8 34, ptr @c
++  ret void
++}
++
++; Code of a section stays in it.
++; CHECK-LABEL: placed:
++; CHECK-NOT: OUTLINED
++; CHECK: ret
++define void @placed(i8 %x) minsize optsize section ".text.placed" {
++  store volatile i8 %x, ptr @a
++  store volatile i8 17, ptr @b
++  store volatile i8 34, ptr @c
++  ret void
++}
++
++; Code without a caller gets no machine code.
++; CHECK-NOT: unused:
++define internal void @unused(i8 %x) minsize optsize {
++  store volatile i8 %x, ptr @a
++  store volatile i8 17, ptr @b
++  store volatile i8 34, ptr @c
++  ret void
++}
++
++; The shared code is behind the program, in the order that the outliner found it.
++; CHECK-DAG: [[STORE]]:
++; CHECK-DAG: [[MIDDLE]]:
++; CHECK-DAG: [[CALL]]:
++
++; RUN: llc -mtriple=mcs51 -mcs51-ram=xdata < %s | FileCheck %s --check-prefix=SHARED
++; SHARED: OUTLINED_FUNCTION_0:
++; SHARED: xrl a, #85
++; SHARED-NOT: OUTLINED
++; SHARED: ret
++; SHARED: OUTLINED_FUNCTION_1:
++; SHARED: mov a, #17
++; SHARED-NOT: OUTLINED
++; SHARED: ret
++; SHARED: OUTLINED_FUNCTION_2:
++; SHARED-NOT: {{ret|lcall}}
++; SHARED: ljmp use
++; SHARED-NOT: ret
++; SHARED: .Lfunc_end
+diff --git a/llvm/test/CodeGen/8051/sdcc-aliases.ll b/llvm/test/CodeGen/8051/sdcc-aliases.ll
+index 2893eb088..97bacf06a 100644
+--- a/llvm/test/CodeGen/8051/sdcc-aliases.ll
++++ b/llvm/test/CodeGen/8051/sdcc-aliases.ll
+@@ -6,7 +6,6 @@
+ @_sum3 = unnamed_addr alias i8 (i8, i8), ptr @_sum
+ 
+ ; They share the code, but not the variables for the arguments.
+-; CHECK-LABEL: _sum.body:
+ ; CHECK-LABEL: _sum:
+ ; CHECK-NOT: _sum{{[23]}}
+ ; CHECK: _sum_PARM_2
+@@ -94,6 +93,9 @@ define x86_stdcallcc i8 @_in_data(i8 %a, i8 %b) unnamed_addr "mcs51-sdcc-paramet
+ ; CHECK: mov a, @r1
+ ; CHECK: call _in_data.body
+ ; CHECK-NOT: _on_stack_PARM
++; CHECK-LABEL: _sum.body:
++; CHECK-NOT: PARM
++; CHECK: ret
+ ; CHECK-DAG: _sum_PARM_2:
+ ; CHECK-DAG: _sum2_PARM_2:
+ ; CHECK-DAG: _sum3_PARM_2:
+diff --git a/llvm/test/CodeGen/8051/sdcc-pointers.ll b/llvm/test/CodeGen/8051/sdcc-pointers.ll
+index 4d28cf044..4e262e48d 100644
+--- a/llvm/test/CodeGen/8051/sdcc-pointers.ll
++++ b/llvm/test/CodeGen/8051/sdcc-pointers.ll
+@@ -49,16 +49,13 @@ define void @send_either(i1 %b) {
+ }
+ 
+ ; Each memory gets its own function, as for an access.
++; CHECK-LABEL: send_through:
++; CHECK: lcall through
++; CHECK: lcall through.1
+ ; CHECK-LABEL: through:
+ ; XDATA: mov _second_PARM_2+2, #0
+ ; IDATA: mov _second_PARM_2+2, #64
+ ; CHECK: lcall _second
+-; CHECK-LABEL: through.1:
+-; CHECK: mov _second_PARM_2+2, #{{-128|128}}
+-; CHECK: lcall _second
+-; CHECK-LABEL: send_through:
+-; CHECK: lcall through
+-; CHECK: lcall through.1
+ define void @send_through() {
+   call void @through(ptr @ram)
+   call void @through(ptr @text)
+@@ -139,3 +136,8 @@ define i8 @call_for_both() {
+   %r = add i8 %a, %c
+   ret i8 %r
+ }
++
++; The function that `through` got for the other memory.
++; CHECK-LABEL: through.1:
++; CHECK: mov _second_PARM_2+2, #{{-128|128}}
++; CHECK: lcall _second
+diff --git a/llvm/test/CodeGen/8051/stack-arg-i16.c b/llvm/test/CodeGen/8051/stack-arg-i16.c
+index 45a04b00d..8071d4d43 100644
+--- a/llvm/test/CodeGen/8051/stack-arg-i16.c
++++ b/llvm/test/CodeGen/8051/stack-arg-i16.c
+@@ -1,4 +1,4 @@
+-// RUN: clang -target mcs51 -Oz -mllvm -verify-machineinstrs -S %s -o - | FileCheck %s
++// RUN: clang -target mcs51 -Oz -mllvm -verify-machineinstrs -mllvm -enable-machine-outliner=never -S %s -o - | FileCheck %s
+ 
+ __attribute__((noinline)) unsigned short
+ sum4(unsigned short a, unsigned short b, unsigned short c, unsigned short d,
+diff --git a/llvm/test/CodeGen/8051/stack-overlay.ll b/llvm/test/CodeGen/8051/stack-overlay.ll
+index e4e9f8997..513f66f05 100644
+--- a/llvm/test/CodeGen/8051/stack-overlay.ll
++++ b/llvm/test/CodeGen/8051/stack-overlay.ll
+@@ -1,6 +1,12 @@
+ ; RUN: llc -mtriple=mcs51 -mcs51-overlay < %s | FileCheck %s
+ ; RUN: llc -mtriple=mcs51 < %s | FileCheck --check-prefix=NO-OVERLAY %s
+ 
++define i8 @main(i8 %value) {
++  %first = call i8 @caller(i8 %value)
++  %second = call i8 @sibling(i8 %first)
++  ret i8 %second
++}
++
+ ; The caller and callee are live at the same time and need distinct bytes.
+ define internal i8 @caller(i8 %value) {
+ entry:
+diff --git a/llvm/test/CodeGen/8051/xdata-i32-compare-outline.c b/llvm/test/CodeGen/8051/xdata-i32-compare-outline.c
+index ce9854e00..66d694a73 100644
+--- a/llvm/test/CodeGen/8051/xdata-i32-compare-outline.c
++++ b/llvm/test/CodeGen/8051/xdata-i32-compare-outline.c
+@@ -14,8 +14,8 @@ void main(void) {
+ 
+ // Wide volatile XDATA comparisons use shared target helpers so the caller
+ // does not keep all operand bytes live across the branch and XDATA accesses.
++// CHECK-LABEL: main:
++// CHECK: lcall __mcs51_xdata_ult32
+ // CHECK-LABEL: __mcs51_xdata_ult32:
+ // CHECK: movx a, @dptr
+ // CHECK: .Lfunc_end
+-// CHECK-LABEL: main:
+-// CHECK: lcall __mcs51_xdata_ult32
+diff --git a/llvm/test/CodeGen/8051/xdata-i32-sentinel-compare.c b/llvm/test/CodeGen/8051/xdata-i32-sentinel-compare.c
+index e4b74a4de..6a8349d67 100644
+--- a/llvm/test/CodeGen/8051/xdata-i32-sentinel-compare.c
++++ b/llvm/test/CodeGen/8051/xdata-i32-sentinel-compare.c
+@@ -15,6 +15,8 @@ void main(void) {
+ 
+ // Keep the sentinel short circuit in a helper: stored_counter must not be
+ // read when incoming_counter is UINT32_MAX.
++// CHECK-LABEL: main:
++// CHECK: lcall __mcs51_xdata_ult32_or_max
+ // CHECK-LABEL: __mcs51_xdata_ult32_or_max:
+ // CHECK: movx a, @dptr
+ // CHECK: xrl a, #255
+@@ -22,5 +24,3 @@ void main(void) {
+ // CHECK: mov 130, 50
+ // CHECK: movx a, @dptr
+ // CHECK: .Lfunc_end
+-// CHECK-LABEL: main:
+-// CHECK: lcall __mcs51_xdata_ult32_or_max
