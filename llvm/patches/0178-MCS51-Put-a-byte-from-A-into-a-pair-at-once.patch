@@ -1,0 +1,292 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Luke Lee <zekaizer@gmail.com>
+Date: Sun, 27 Dec 2026 16:11:31 +0900
+Subject: [PATCH] MCS51: Put a byte from A into a pair at once
+
+BUILDPAIR16 takes its bytes from R registers, because the instruction
+selector gives every i8 that class. A byte that an operation left in A, or a
+call in A or B, went through an R register before it got to the pair: four
+bytes in the place of two, and a register that a function has to save. If the
+pair is the only user, the byte may now be in any register, and the code for
+spills takes such a byte as well. A byte that comes long before the other one
+stays in an R register: half a pair would be empty for all that time.
+
+Code of the reference firmware: 12781 to 12765 bytes. At opt-level z, xtea
+917 to 886 and pid 996 to 984.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ llvm/lib/Target/MCS51/MCS51ISelLowering.cpp   | 21 +++++
+ llvm/lib/Target/MCS51/MCS51InstrInfo.cpp      |  6 +-
+ llvm/lib/Target/MCS51/MCS51InstrInfo.td       |  5 +-
+ llvm/lib/Target/MCS51/MCS51RegisterInfo.cpp   | 13 +++-
+ .../8051/frame-index-mid-call-sequence.ll     |  5 +-
+ llvm/test/CodeGen/8051/memory-pointer-casts.c |  4 +-
+ llvm/test/CodeGen/8051/pair-from-a.ll         | 76 +++++++++++++++++++
+ llvm/test/CodeGen/8051/sdcc-calls.ll          |  6 +-
+ llvm/test/CodeGen/8051/varargs.c              |  2 +-
+ 9 files changed, 123 insertions(+), 15 deletions(-)
+ create mode 100644 llvm/test/CodeGen/8051/pair-from-a.ll
+
+diff --git a/llvm/lib/Target/MCS51/MCS51ISelLowering.cpp b/llvm/lib/Target/MCS51/MCS51ISelLowering.cpp
+index 825aecfa1..5dd7f5af6 100644
+--- a/llvm/lib/Target/MCS51/MCS51ISelLowering.cpp
++++ b/llvm/lib/Target/MCS51/MCS51ISelLowering.cpp
+@@ -4321,6 +4321,27 @@ MachineBasicBlock *MCS51TargetLowering::emitCustomInserter(
+     return Finish(Tail, TailLo, TailHi);
+   }
+   if (MI.getOpcode() == MCS51::BUILDPAIR16) {
++    // A byte that comes out of A or a register of a call and goes nowhere else
++    // needs no R register on its way into the pair. If it comes long before the
++    // other byte, it is better off there than in a pair that is half empty.
++    constexpr unsigned MaxDistance = 2;
++    MachineRegisterInfo &MRI = MBB->getParent()->getRegInfo();
++    unsigned Distance = 0;
++    for (MachineInstr &Def : make_range(
++             std::next(MachineBasicBlock::reverse_iterator(MI)), MBB->rend())) {
++      if (Def.isDebugInstr())
++        continue;
++      if (!Def.isCopy()) {
++        if (++Distance > MaxDistance)
++          break;
++        continue;
++      }
++      Register Byte = Def.getOperand(0).getReg();
++      if ((Byte == MI.getOperand(1).getReg() ||
++           Byte == MI.getOperand(2).getReg()) &&
++          Def.getOperand(1).getReg().isPhysical() && MRI.hasOneNonDBGUse(Byte))
++        MRI.setRegClass(Byte, &MCS51::MCS51ByteRegClass);
++    }
+     buildWord(*MBB, MII, DL, TII, MI.getOperand(0).getReg(),
+               MI.getOperand(1).getReg(), MI.getOperand(2).getReg());
+     MI.eraseFromParent();
+diff --git a/llvm/lib/Target/MCS51/MCS51InstrInfo.cpp b/llvm/lib/Target/MCS51/MCS51InstrInfo.cpp
+index 42ebdf362..c80bcee45 100644
+--- a/llvm/lib/Target/MCS51/MCS51InstrInfo.cpp
++++ b/llvm/lib/Target/MCS51/MCS51InstrInfo.cpp
+@@ -257,7 +257,8 @@ void MCS51InstrInfo::storeRegToStackSlot(
+     bool IsKill, int FrameIndex, const TargetRegisterClass *RC, Register,
+     MachineInstr::MIFlag Flags) const {
+   bool IsByte = RC == &MCS51::MCS51GPR8RegClass;
+-  bool IsImagByte = MCS51::MCS51Imag8RegClass.hasSubClassEq(RC);
++  bool IsImagByte = MCS51::MCS51Imag8RegClass.hasSubClassEq(RC) ||
++                    RC == &MCS51::MCS51ByteRegClass;
+   bool IsIndirectByte = RC == &MCS51::MCS51Indirect8RegClass;
+   bool IsAccumulator = RC == &MCS51::MCS51ARegRegClass;
+   // The allocator also asks for subclasses of the word class when a
+@@ -291,7 +292,8 @@ void MCS51InstrInfo::loadRegFromStackSlot(
+     int FrameIndex, const TargetRegisterClass *RC, Register, unsigned SubReg,
+     MachineInstr::MIFlag Flags) const {
+   bool IsByte = RC == &MCS51::MCS51GPR8RegClass;
+-  bool IsImagByte = MCS51::MCS51Imag8RegClass.hasSubClassEq(RC);
++  bool IsImagByte = MCS51::MCS51Imag8RegClass.hasSubClassEq(RC) ||
++                    RC == &MCS51::MCS51ByteRegClass;
+   bool IsIndirectByte = RC == &MCS51::MCS51Indirect8RegClass;
+   bool IsAccumulator = RC == &MCS51::MCS51ARegRegClass;
+   // The allocator also asks for subclasses of the word class when a
+diff --git a/llvm/lib/Target/MCS51/MCS51InstrInfo.td b/llvm/lib/Target/MCS51/MCS51InstrInfo.td
+index fcf7c42ac..1d4af6ec0 100644
+--- a/llvm/lib/Target/MCS51/MCS51InstrInfo.td
++++ b/llvm/lib/Target/MCS51/MCS51InstrInfo.td
+@@ -1790,9 +1790,10 @@ def SPILL_STORE8 : Instruction {
+   let Uses = [SP];
+ }
+ 
++// The byte may also be in an R register.
+ def SPILL_LOAD_IM : Instruction {
+   let Namespace = "MCS51";
+-  let OutOperandList = (outs MCS51Imag8:$dst);
++  let OutOperandList = (outs MCS51Byte:$dst);
+   let InOperandList = (ins MCS51FrameIndex:$fi, MCS51Imm8:$offset);
+   let AsmString = "";
+   let Size = 0;
+@@ -1806,7 +1807,7 @@ def SPILL_STORE_IM : Instruction {
+   let Namespace = "MCS51";
+   let OutOperandList = (outs);
+   let InOperandList = (ins MCS51FrameIndex:$fi, MCS51Imm8:$offset,
+-                           MCS51Imag8:$src);
++                           MCS51Byte:$src);
+   let AsmString = "";
+   let Size = 0;
+   let isPseudo = 1;
+diff --git a/llvm/lib/Target/MCS51/MCS51RegisterInfo.cpp b/llvm/lib/Target/MCS51/MCS51RegisterInfo.cpp
+index c5f6419e4..ad203e901 100644
+--- a/llvm/lib/Target/MCS51/MCS51RegisterInfo.cpp
++++ b/llvm/lib/Target/MCS51/MCS51RegisterInfo.cpp
+@@ -275,15 +275,22 @@ bool MCS51RegisterInfo::eliminateFrameIndex(MachineBasicBlock::iterator MI,
+ 
+   if (MI->getOpcode() == MCS51::SPILL_LOAD_IM) {
+     EmitSpillAddress();
+-    BuildMI(MBB, I, DL, TII.get(MCS51::MOV_IM_R1_IND),
+-            MI->getOperand(0).getReg());
++    Register Dst = MI->getOperand(0).getReg();
++    BuildMI(MBB, I, DL,
++            TII.get(MCS51::MCS51GPR8RegClass.contains(Dst)
++                        ? MCS51::MOV_RN_R1_IND
++                        : MCS51::MOV_IM_R1_IND),
++            Dst);
+     MI->eraseFromParent();
+     return true;
+   }
+   if (MI->getOpcode() == MCS51::SPILL_STORE_IM) {
+     EmitSpillAddress();
+     Register Src = MI->getOperand(FIOperandNum + 2).getReg();
+-    BuildMI(MBB, I, DL, TII.get(MCS51::MOV_R1_IND_IM))
++    BuildMI(MBB, I, DL,
++            TII.get(MCS51::MCS51GPR8RegClass.contains(Src)
++                        ? MCS51::MOV_R1_IND_RN
++                        : MCS51::MOV_R1_IND_IM))
+         .addReg(Src, ByteUndef(Src));
+     MI->eraseFromParent();
+     return true;
+diff --git a/llvm/test/CodeGen/8051/frame-index-mid-call-sequence.ll b/llvm/test/CodeGen/8051/frame-index-mid-call-sequence.ll
+index 23990faa8..ccacca8a2 100644
+--- a/llvm/test/CodeGen/8051/frame-index-mid-call-sequence.ll
++++ b/llvm/test/CodeGen/8051/frame-index-mid-call-sequence.ll
+@@ -11,9 +11,10 @@ declare i64 @callee(i64, i64, ptr)
+ 
+ define i64 @caller(i64 %n, i64 %d) minsize optsize {
+ ; CHECK-LABEL: caller:
+-; CHECK:       add a, #245
++; CHECK:       push 70
++; CHECK:       add a, #252
+ ; CHECK-NEXT:  mov r1, a
+-; CHECK:       push 54
++; CHECK:       push 52
+ ; CHECK-NEXT:  lcall __mcs51_bankcall_callee
+ entry:
+   %r = alloca i64, align 1, addrspace(2)
+diff --git a/llvm/test/CodeGen/8051/memory-pointer-casts.c b/llvm/test/CodeGen/8051/memory-pointer-casts.c
+index 0a25a072d..da7cc8333 100644
+--- a/llvm/test/CodeGen/8051/memory-pointer-casts.c
++++ b/llvm/test/CodeGen/8051/memory-pointer-casts.c
+@@ -11,8 +11,8 @@ __idata byte *xdata_to_idata(__xdata byte *Pointer) {
+ }
+ 
+ // CHECK-LABEL: idata_to_xdata:
+-// CHECK: mov r0, #0
+-// CHECK: mov 48, r7
++// CHECK-DAG: mov r0, #0
++// CHECK-DAG: mov 48, r7
+ // CHECK: ret
+ // CHECK-LABEL: xdata_to_idata:
+ // CHECK: mov r0, 48
+diff --git a/llvm/test/CodeGen/8051/pair-from-a.ll b/llvm/test/CodeGen/8051/pair-from-a.ll
+new file mode 100644
+index 000000000..15ca10887
+--- /dev/null
++++ b/llvm/test/CodeGen/8051/pair-from-a.ll
+@@ -0,0 +1,76 @@
++; RUN: llc -mtriple=mcs51 -O2 -verify-machineinstrs < %s | FileCheck %s
++; RUN: llc -mtriple=mcs51 -O2 -verify-machineinstrs -mcs51-registers=8 < %s | FileCheck %s --check-prefix=FEW
++
++; The bytes of a word come out of A one by one. Each goes to its place in the
++; pair at once, not through an R register.
++
++@source = external global [2 x i8], align 1
++@out = external addrspace(4) global i8
++
++; CHECK-LABEL: load_word:
++; CHECK: movx a, @dptr
++; CHECK-NEXT: mov 48, a
++; CHECK-NEXT: inc dptr
++; CHECK-NEXT: movx a, @dptr
++; CHECK-NEXT: mov 49, a
++; CHECK-NEXT: ret
++define i16 @load_word() {
++  %low = load volatile i8, ptr @source
++  %high = load volatile i8, ptr getelementptr (i8, ptr @source, i16 1)
++  %l = zext i8 %low to i16
++  %h = zext i8 %high to i16
++  %s = shl i16 %h, 8
++  %w = or i16 %s, %l
++  ret i16 %w
++}
++
++; The low byte has a second user, for which it stays in a register.
++; CHECK-LABEL: also_the_byte:
++; CHECK: add a, 52
++; CHECK-NEXT: mov [[LOW:r[0-7]]], a
++; CHECK: addc a, 53
++; CHECK: mov a, [[LOW]]
++; CHECK-NEXT: movx @dptr, a
++; CHECK-NEXT: mov 48, [[LOW]]
++; CHECK: ret
++define i16 @also_the_byte(i32 %a, i32 %b) {
++  %d = add i32 %a, %b
++  %w = trunc i32 %d to i16
++  %byte = trunc i32 %d to i8
++  store volatile i8 %byte, ptr addrspace(4) @out
++  ret i16 %w
++}
++
++; Such a byte goes to the stack and back, whatever register it is in.
++; FEW-LABEL: more_than_registers:
++; FEW: mov @r1, r{{[0-7]}}
++; FEW: mov r{{[0-7]}}, @r1
++define void @more_than_registers(ptr addrspace(4) %p) {
++  %q = getelementptr i8, ptr addrspace(4) %p, i16 16
++  %a = load i128, ptr addrspace(4) %p
++  %b = load i128, ptr addrspace(4) %q
++  %r = add i128 %a, %b
++  store i128 %r, ptr addrspace(4) %p
++  ret void
++}
++
++; A byte that waits long for the other one stays in an R register.
++; CHECK-LABEL: long_wait:
++; CHECK: movx a, @dptr
++; CHECK-NEXT: mov [[LOW:r[0-7]]], a
++; CHECK: movx a, @dptr
++; CHECK-NEXT: mov 49, a
++; CHECK-NEXT: mov 48, [[LOW]]
++; CHECK-NEXT: ret
++define i16 @long_wait() {
++  %low = load volatile i8, ptr @source
++  store volatile i8 1, ptr addrspace(4) @out
++  store volatile i8 2, ptr addrspace(4) @out
++  store volatile i8 3, ptr addrspace(4) @out
++  %high = load volatile i8, ptr getelementptr (i8, ptr @source, i16 1)
++  %l = zext i8 %low to i16
++  %h = zext i8 %high to i16
++  %s = shl i16 %h, 8
++  %w = or i16 %s, %l
++  ret i16 %w
++}
+diff --git a/llvm/test/CodeGen/8051/sdcc-calls.ll b/llvm/test/CodeGen/8051/sdcc-calls.ll
+index fe7a25f08..44ff03b22 100644
+--- a/llvm/test/CodeGen/8051/sdcc-calls.ll
++++ b/llvm/test/CodeGen/8051/sdcc-calls.ll
+@@ -41,8 +41,8 @@ define i16 @word(i16 %a) {
+ ; CHECK-NEXT: mov 240, #52
+ ; CHECK-NEXT: mov a, #18
+ ; CHECK-NEXT: lcall _long
+-; CHECK-NEXT: mov [[R:r[0-7]]], a
+-; CHECK: mov {{.*}}, 240
++; CHECK-NEXT: mov 51, a
++; CHECK: mov 50, 240
+ define i32 @long() {
+   %r = call x86_stdcallcc i32 @_long(i32 305419896)
+   ret i32 %r
+@@ -57,7 +57,7 @@ define i32 @long() {
+ ; CHECK-NEXT: mov r7, #8
+ ; CHECK-NEXT: mov a, #4
+ ; CHECK-NEXT: lcall _long_long
+-; CHECK-NEXT: mov r{{[0-3]}}, a
++; CHECK-NEXT: mov 51, a
+ ; CHECK-DAG: mov {{[0-9]+}}, r4
+ ; CHECK-DAG: mov {{[0-9]+}}, r7
+ define i64 @long_long() {
+diff --git a/llvm/test/CodeGen/8051/varargs.c b/llvm/test/CodeGen/8051/varargs.c
+index bd0faccd2..48f707351 100644
+--- a/llvm/test/CodeGen/8051/varargs.c
++++ b/llvm/test/CodeGen/8051/varargs.c
+@@ -76,7 +76,7 @@ float call_echo_float(void) { return echo_float(2.5f); }
+ // ASM-NOT: movx
+ // ASM-O2-LABEL: first_double_vararg:
+ // ASM-O2-NOT: movx
+-// ASM-O2: mov 49, r3
++// ASM-O2: mov 49, a
+ // ASM-O2: mov 51, r3
+ // ASM-O2: ret
+ // ASM-O2-LABEL: call_first_double_vararg:

@@ -935,12 +935,17 @@ mod tests {
 
     #[test]
     fn a_table_of_jumps_leads_to_all_its_entries() {
-        let table = "
-            90 00 06 23 73 00       ; 00: mov dptr, #06; rl a; jmp @a+dptr
-            80 03 80 06 22          ; 06: sjmp 0b; sjmp 10; ret
-            c0 e0 d0 e0 22          ; 0b: push acc; pop acc; ret
-            c0 e0 c0 e0 d0 e0 d0 e0 22";
-        assert_eq!(depth(table), 2);
+        // sjmp 0b; sjmp 10, or ajmp 0b; ajmp 10
+        for jumps in ["80 03 80 06", "01 0b 01 10"] {
+            let table = format!(
+                "
+                90 00 06 23 73 00       ; 00: mov dptr, #06; rl a; jmp @a+dptr
+                {jumps} 22              ; 06: the table; ret
+                c0 e0 d0 e0 22          ; 0b: push acc; pop acc; ret
+                c0 e0 c0 e0 d0 e0 d0 e0 22"
+            );
+            assert_eq!(depth(&table), 2);
+        }
         assert_eq!(unknown("73"), (Why::Jump, 0x00));
     }
 

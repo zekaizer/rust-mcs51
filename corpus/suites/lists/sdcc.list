@@ -3208,7 +3208,7 @@ pass,pass     gcc-torture-execute-pr27260.c
 pass,pass     gcc-torture-execute-pr27285.c
 pass,pass     gcc-torture-execute-pr27671-1.c
 pass,pass     gcc-torture-execute-pr28651.c
-reject,reject gcc-torture-execute-pr28982a.c # needs more stack than there is # needs more stack than there is
+reject,pass   gcc-torture-execute-pr28982a.c # needs more stack than there is
 pass,pass     gcc-torture-execute-pr29156.c
 pass,pass     gcc-torture-execute-pr31136.c
 pass,pass     gcc-torture-execute-pr31169.c

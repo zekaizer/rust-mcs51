@@ -656,9 +656,16 @@ mod tests {
     #[test]
     fn a_handler_must_not_switch() {
         // At 11 a handler, which calls the function at 15. That one jumps to the switch.
-        let f = [0x22, 0x12, 0x00, 0x15, 0x32, 0x02, 0x00, 0x50];
+        let long = [0x22, 0x12, 0x00, 0x15, 0x32, 0x02, 0x00, 0x50];
+        // The same with acall, a nop and ajmp.
+        let short = [0x22, 0x11, 0x15, 0x32, 0x00, 0x01, 0x50];
+        let conflicts_in = |code: &[u8], profile: &str, handlers: &[_], records: &[_]| {
+            need_on(profile, code, handlers, &[&TASK[..], records].concat()).conflicts
+        };
         let conflicts = |profile: &str, handlers: &[_], records: &[_]| {
-            need_on(profile, &f, handlers, &[&TASK[..], records].concat()).conflicts
+            let conflicts = conflicts_in(&long, profile, handlers, records);
+            assert_eq!(conflicts_in(&short, profile, handlers, records), conflicts);
+            conflicts
         };
         let none = <[&str; 0]>::default();
         assert_eq!(conflicts("", &[(1, 0x20)], &[]), none);

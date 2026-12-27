@@ -1,0 +1,1120 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Luke Lee <zekaizer@gmail.com>
+Date: Sun, 27 Dec 2026 16:22:59 +0900
+Subject: [PATCH] MCS51: Move and shift the operands of f32 routines byte by
+ byte
+
+The routines for f32 aligned, normalised and converted their numbers bit by bit
+through a loop over the bytes, tested each operand for its class on its own, and
+subtracted after comparing. Now whole bytes move first and at most seven bits are
+shifted, one routine unpacks and classifies an operand, the difference is taken
+once and negated when it comes out negative, the product is three calls of a row of
+MUL, and a carry of the rounding runs into the exponent.
+
+Cycles of a typical and of the worst call, over random operands:
+
+  add      421 /  2105  ->  220 /  857
+  mul      517 /  9433  ->  292 / 2312
+  div     1461 /  8790  ->  870 / 2376
+  to int   686 /  1775  ->  163 / 2184   (the worst: more than 2^40 to 64 bits)
+  from int 792 /  1319  ->  168 /  396
+  floor   1394 /  6815  ->  396 /  808
+  fmod     348 / 12347  ->  241 / 8407
+
+All of them together are 41 bytes smaller, and none needs more stack.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ llvm/lib/Target/MCS51/mcs51-runtime.c         | 829 +++++++++---------
+ .../CodeGen/8051/float-runtime-sections.c     |  28 +
+ 2 files changed, 439 insertions(+), 418 deletions(-)
+ create mode 100644 llvm/test/CodeGen/8051/float-runtime-sections.c
+
+diff --git a/llvm/lib/Target/MCS51/mcs51-runtime.c b/llvm/lib/Target/MCS51/mcs51-runtime.c
+index bf70700ea..b3beba5f0 100644
+--- a/llvm/lib/Target/MCS51/mcs51-runtime.c
++++ b/llvm/lib/Target/MCS51/mcs51-runtime.c
+@@ -1809,49 +1809,36 @@ __mcs51_sar16:
+ 
+ ; float: 48 to 51 hold the first operand and the result, 52 to 55 the second one.
+ ;
+-; Between unpacking and packing, a value is a significand S of 32 bits and an
+-; exponent e, for S * 2^(e - 158): the 24 bits of the format and 8 bits below
+-; them, the lowest of which also stands for everything that was shifted out. DPTR
+-; holds e as a signed number, F0 the sign of the result.
++; An unpacked operand is an integer of 24 bits in its three lower bytes and an
++; exponent; its high byte keeps the sign. Before packing, a value is a significand
++; S of 32 bits in 48 to 51 and an exponent e, for S * 2^(e - 158): the 24 bits of
++; the format and 8 bits below them, the lowest of which also stands for everything
++; that was shifted out. DPTR holds e as a signed number, F0 the sign of the result.
+ .section .text.__mcs51_unpack,"ax",@progbits
+-; F0 = the sign of a product or quotient; then as below.
+-.Lunpack_signed:
+-  mov a, 51
+-  xrl a, 55
+-  rlc a
+-  mov 213, c
+-; Unpacks both operands. DPL and A = the exponents. B = what they are, the first
+-; operand in the high half: bit 0 zero, bit 1 infinite, bit 2 no number.
+-.Lunpack_both:
+-  mov 240, #0
+-  mov r0, #__mcs51_registers
+-  lcall .Lunpack
+-  mov 130, a
+-  mov a, 240
+-  swap a
+-  mov 240, a
+-  mov r0, #__mcs51_registers+4
+-; Unpacks the operand at R0 and leaves the address of its high byte there. A and
+-; R1 = its exponent, 1 for zero and subnormal numbers.
++; Unpacks the operand whose high byte is at R0 and leaves the address of the byte
++; below it there. A and R1 = its exponent, 1 for zero and subnormal numbers, whose
++; bit 23 stays clear. Sets in B what it is: bit 0 zero, bit 1 infinite or no
++; number, bit 2 no number.
+ .Lunpack:
+-  clr a
+-  xch a, @r0
+-  inc r0
+-  xch a, @r0
+-  inc r0
+-  xch a, @r0
+-  inc r0
+-  xch a, @r0
++  mov a, @r0
+   mov r1, a
++  dec r0
+   mov a, @r0
+   rlc a
+   mov a, r1
+   rlc a
+   mov r1, a
+-  add a, #255
++; The carry is set for the exponents 0 and 255.
++  dec a
++  add a, #2
+   mov a, @r0
+-  mov 231, c
++  jc .Lunpack_special
++  setb 231
+   mov @r0, a
++.Lunpack_done:
++  mov a, r1
++  ret
++.Lunpack_special:
+   clr 231
+   dec r0
+   orl a, @r0
+@@ -1859,153 +1846,209 @@ __mcs51_sar16:
+   orl a, @r0
+   inc r0
+   inc r0
+-  cjne r1, #0, .Lunpack_normal
++  cjne r1, #0, .Lunpack_infinite
+   inc r1
+   jnz .Lunpack_done
+   setb 240
+-.Lunpack_normal:
+-  cjne r1, #255, .Lunpack_done
+-  jnz .Lunpack_no_number
+-  setb 241
+   sjmp .Lunpack_done
+-.Lunpack_no_number:
++.Lunpack_infinite:
++  setb 241
++  jz .Lunpack_done
+   setb 242
+-.Lunpack_done:
+-  mov a, r1
+-  ret
+-; DPTR += A.
+-.Lexponent_add:
++  sjmp .Lunpack_done
++
++.section .text.__mcs51_unpack_normal,"ax",@progbits
++; F0 = the sign of a product or quotient and B = 0; then as below for the second
++; operand.
++.Lunpack_signed:
++  mov a, 51
++  xrl a, 55
++  rlc a
++  mov 213, c
++  mov 240, #0
++  mov r0, #__mcs51_registers+7
++; Unpacks the operand at R0 like .Lunpack, but shifts a subnormal number left until
++; bit 23 is set, and adds the exponent to DPTR.
++.Lunpack_normal:
++  lcall .Lunpack
+   add a, 130
+   mov 130, a
+-  clr a
+-  addc a, 131
+-  mov 131, a
+-  ret
+-
+-.section .text.__mcs51_pack,"ax",@progbits
+-; Shifts the nonzero significand whose high byte is at R0 left until its top bit
+-; is set.
+-.Lnormalize:
++  jnc .Lunpack_normal_check
++  inc 131
++.Lunpack_normal_check:
+   mov a, @r0
+-  jb 231, .Lnormalize_done
+-  dec r0
++  jb 231, .Lunpack_normal_done
++  jb 240, .Lunpack_normal_done
+   dec r0
+   dec r0
+-  mov r1, #4
++  mov r1, #3
+   clr c
+-.Lnormalize_byte:
++.Lunpack_normal_byte:
+   mov a, @r0
+   rlc a
+   mov @r0, a
+   inc r0
+-  djnz r1, .Lnormalize_byte
++  djnz r1, .Lunpack_normal_byte
+   dec r0
+   mov a, 130
+-  jnz .Lnormalize_low
++  jnz .Lunpack_normal_low
+   dec 131
+-.Lnormalize_low:
++.Lunpack_normal_low:
+   dec 130
+-  sjmp .Lnormalize
+-; Shifts the significand whose high byte is at R0 right by one; the second entry
+-; shifts the carry in.
+-.Lshift_right:
+-  clr c
+-.Lshift_right_carry:
++  sjmp .Lunpack_normal_check
++.Lunpack_normal_done:
++  ret
++
++.section .text.__mcs51_pack,"ax",@progbits
++; Packs the significand at 48 with DPTR and F0, rounded to nearest, ties to even.
++.Lpack:
++  mov a, 51
++  jb 231, .Lpack_normal
++  jnz .Lpack_bit
++  xch a, 48
++  xch a, 49
++  xch a, 50
++  mov 51, a
++  orl a, 50
++  orl a, 49
++  jz .Lzero
++  mov a, #248
++  sjmp .Lpack_exponent
++.Lpack_bit:
++  mov r0, #__mcs51_registers
+   mov r1, #4
+-.Lshift_right_byte:
++  clr c
++.Lpack_byte:
+   mov a, @r0
+-  rrc a
++  rlc a
+   mov @r0, a
+-  dec r0
+-  djnz r1, .Lshift_right_byte
+-  jnc .Lnormalize_done
+   inc r0
+-  mov a, @r0
+-  orl a, #1
+-  mov @r0, a
+-.Lnormalize_done:
+-  ret
+-; A = 0 if the significand at 48 is.
+-.Ltest_zero:
+-  mov a, 48
+-  orl a, 49
+-  orl a, 50
+-  orl a, 51
+-  ret
+-; Packs the significand at 48 with DPTR and F0, rounded to nearest, ties to even.
+-.Lpack:
+-  lcall .Ltest_zero
+-  jz .Lpack_sign
+-  mov r0, #__mcs51_registers+3
+-  lcall .Lnormalize
+-  sjmp .Lpack_subnormal
+-.Lpack_shift:
+-  mov r0, #__mcs51_registers+3
+-  lcall .Lshift_right
+-  inc dptr
+-.Lpack_subnormal:
++  djnz r1, .Lpack_byte
++  mov a, #255
++.Lpack_exponent:
++  add a, 130
++  mov 130, a
++  jc .Lpack
++  dec 131
++  sjmp .Lpack
++.Lpack_normal:
+   mov a, 131
+-  jb 231, .Lpack_shift
+-  orl a, 130
+-  jz .Lpack_shift
++  jnz .Lpack_beyond
++  mov a, 130
++  jz .Lpack_subnormal
++  inc a
++  jnz .Lpack_round
++.Linfinity:
++  mov a, #128
++.Lspecial_exponent:
++  mov 130, #255
++  sjmp .Lspecial_significand
++.Lnan:
++  clr 213
++  mov a, #192
++  sjmp .Lspecial_exponent
++.Lpack_beyond:
++  jnb 231, .Linfinity
++.Lpack_subnormal:
+   mov a, 130
+-  add a, #1
++  cpl a
++  add a, #2
++  lcall .Lshift_right
++  mov 130, #0
++  sjmp .Lpack_round
++; The product of factors that are not all finite and nonzero: A is what B holds
++; after unpacking them.
++.Lspecial:
++  add a, #253
++  jc .Lnan
++  jb 224, .Linfinity
++.Lzero:
++  clr a
++  mov 130, a
++.Lspecial_significand:
++  mov 51, a
+   clr a
+-  addc a, 131
+-  jnz .Linfinity
+-; The leading one of the significand adds the last one to e - 1, and a carry of
+-; the rounding can go through to the exponent as well.
++  mov 50, a
++  mov 49, a
++  mov 48, a
++; DPL is the exponent of the format now. A carry of the rounding goes through to it.
++.Lpack_round:
+   mov a, 130
+-  dec a
+-  clr c
++  mov c, 213
+   rrc a
+   xch a, 51
+-  jnc .Lpack_even
+-  add a, #128
+-  jnc .Lpack_even
+-  inc 51
+-.Lpack_even:
+-  mov 240, a
+-  mov a, 49
+-  rrc a
++  mov 231, c
++  xch a, 50
++  xch a, 49
++  xch a, 48
++  mov r1, a
+   mov a, 48
++  rrc a
++  mov a, r1
+   addc a, #127
++  jnc .Lpack_done
++  mov r0, #__mcs51_registers
++.Lpack_carry:
++  inc @r0
++  mov a, @r0
++  inc r0
++  jz .Lpack_carry
++.Lpack_done:
++  ret
++
++.section .text.__mcs51_shift_right,"ax",@progbits
++; S = the 24 bits of the operand at 48, shifted right by A.
++.Lalign:
++  mov r1, a
+   clr a
+-  addc a, 49
+-  mov 48, a
+-  clr a
+-  addc a, 50
+-  mov 49, a
+-  clr a
+-  addc a, 240
+-  mov 50, a
+-  clr a
+-  addc a, 51
++  xch a, 48
++  xch a, 49
++  xch a, 50
+   mov 51, a
+-.Lpack_sign:
+-  mov a, 51
+-  mov c, 213
+-  mov 231, c
+-  mov 51, a
+-  ret
+-.Lnan:
+-  clr 213
+-  mov 50, #192
+-  sjmp .Linfinity_high
+-.Linfinity:
+-  mov 50, #128
+-.Linfinity_high:
+-  mov 51, #127
+-  sjmp .Lzero_low
+-.Lzero:
++  mov a, r1
++; Shifts S right by A. The second entry shifts it by one, the carry in.
++.Lshift_right:
++  add a, #248
++  jnc .Lshift_right_bits
++  mov r1, a
+   clr a
++  xch a, 51
++  xch a, 50
++  xch a, 49
++  xch a, 48
++  jz .Lshift_right_exact
++  orl 48, #1
++.Lshift_right_exact:
++  mov a, r1
++  sjmp .Lshift_right
++.Lshift_right_carry:
++  mov r1, #1
++  sjmp .Lshift_right_carry_in
++.Lshift_right_bits:
++  add a, #8
++  jz .Lshift_right_done
++  mov r1, a
++.Lshift_right_bit:
++  clr c
++.Lshift_right_carry_in:
++  mov a, 51
++  rrc a
+   mov 51, a
++  mov a, 50
++  rrc a
+   mov 50, a
+-.Lzero_low:
+-  clr a
++  mov a, 49
++  rrc a
+   mov 49, a
++  mov a, 48
++  rrc a
+   mov 48, a
+-  sjmp .Lpack_sign
++  jnc .Lshift_right_next
++  orl 48, #1
++.Lshift_right_next:
++  djnz r1, .Lshift_right_bit
++.Lshift_right_done:
++  ret
+ 
+ .section .text.__addsf3,"ax",@progbits
+ .globl __subsf3
+@@ -2016,20 +2059,20 @@ __subsf3:
+ .globl __addsf3
+ .type __addsf3,@function
+ __addsf3:
+-  mov a, 55
+-  clr 231
+-  mov 240, a
+-  clr c
+-  mov a, 48
+-  subb a, 52
+-  mov a, 49
+-  subb a, 53
+-  mov a, 50
+-  subb a, 54
+-  mov a, 51
+-  anl a, #127
+-  subb a, 240
+-  jnc .Ladd_ordered
++  mov 240, #0
++  mov r0, #__mcs51_registers+7
++  lcall .Lunpack
++  mov 130, a
++  mov r0, #__mcs51_registers+3
++  lcall .Lunpack
++  cpl a
++  inc a
++  add a, 130
++  jc .Ladd_ordered
++  cpl a
++  inc a
++  mov 130, r1
++  mov 131, a
+   mov r0, #__mcs51_registers
+   mov r1, #__mcs51_registers+4
+ .Ladd_swap:
+@@ -2039,219 +2082,184 @@ __addsf3:
+   inc r0
+   inc r1
+   cjne r0, #__mcs51_registers+4, .Ladd_swap
+-; The first operand is the larger one, and no number if any of them is none. DPH
+-; tells whether the signs differ.
++  mov a, 131
++; The second operand has the larger exponent, DPL, and A is the difference of both.
++; DPH = 255 if the signs differ, else 0.
+ .Ladd_ordered:
+-  mov a, 51
++  mov r1, a
++  mov a, 55
+   mov c, 231
+   mov 213, c
+-  xrl a, 55
++  xrl a, 51
++  rlc a
++  subb a, 224
+   mov 131, a
+-  lcall .Lunpack_both
+-  jb 246, .Ladd_nan
+-  jnb 245, .Ladd_finite
+-  jnb 241, .Ladd_infinity
+-  mov a, 131
+-  jnb 231, .Ladd_infinity
+-.Ladd_nan:
+-  ljmp .Lnan
+-.Ladd_infinity:
+-  ljmp .Linfinity
+-.Ladd_finite:
+-  cpl a
+-  inc a
+-  add a, 130
+-  jz .Ladd_aligned
+-  cjne a, #32, .Ladd_distance
+-.Ladd_distance:
+-  jc .Ladd_near
+-  mov a, #32
+-.Ladd_near:
+-  mov 240, a
+-.Ladd_align:
+-  mov r0, #__mcs51_registers+7
+-  lcall .Lshift_right
+-  djnz 240, .Ladd_align
+-.Ladd_aligned:
+-  mov r0, #__mcs51_registers
+-  mov r1, #__mcs51_registers+4
+-  mov 240, #4
+-  clr c
++  jb 241, .Ladd_special
++  mov a, r1
++  lcall .Lalign
++; Adds the first operand to the second one or, as its complement, subtracts it.
+   mov a, 131
+   mov 131, #0
+-  jb 231, .Ladd_subtract
+-.Ladd_byte:
+-  mov a, @r0
+-  addc a, @r1
+-  mov @r0, a
+-  inc r0
+-  inc r1
+-  djnz 240, .Ladd_byte
++  mov r1, a
++  rlc a
++  mov a, 48
++  xrl a, r1
++  addc a, #0
++  mov 48, a
++  mov a, 49
++  xrl a, r1
++  addc a, 52
++  mov 49, a
++  mov a, 50
++  xrl a, r1
++  addc a, 53
++  mov 50, a
++  mov a, 51
++  xrl a, r1
++  addc a, 54
++  mov 51, a
++  mov a, r1
++  jnz .Ladd_difference
+   jnc .Ladd_pack
+-  dec r0
+   lcall .Lshift_right_carry
+   inc dptr
+ .Ladd_pack:
+   ljmp .Lpack
+-.Ladd_subtract:
+-  mov a, @r0
+-  subb a, @r1
+-  mov @r0, a
+-  inc r0
+-  inc r1
+-  djnz 240, .Ladd_subtract
+-  lcall .Ltest_zero
++.Ladd_difference:
++  jc .Ladd_positive
++  cpl 213
++  mov r0, #__mcs51_registers
++  lcall .Lnegate_long_at_r0
++.Ladd_positive:
++  mov a, 48
++  orl a, 49
++  orl a, 50
++  orl a, 51
+   jnz .Ladd_pack
+   clr 213
+   sjmp .Ladd_pack
++.Ladd_special:
++  mov a, 240
++  anl a, #6
++  cjne r1, #0, .Ladd_infinity
++  orl a, 131
++.Ladd_infinity:
++  ljmp .Lspecial
+ .size __addsf3, .-__addsf3
+ 
+ .section .text.__mulsf3,"ax",@progbits
+ .globl __mulsf3
+ .type __mulsf3,@function
+ __mulsf3:
++  mov dptr, #65536-126
+   lcall .Lunpack_signed
+-  mov 131, #255
+-  lcall .Lexponent_add
+-  mov a, 240
+-  anl a, #0x44
+-  jnz .Lmul_nan
+-  jb 245, .Lmul_infinite_lhs
+-  jb 241, .Lmul_infinite_rhs
++  mov r0, #__mcs51_registers+3
++  lcall .Lunpack_normal
+   mov a, 240
+   jz .Lmul_finite
+-  ljmp .Lzero
+-.Lmul_infinite_lhs:
+-  jb 240, .Lmul_nan
+-  sjmp .Lmul_infinity
+-.Lmul_infinite_rhs:
+-  jb 244, .Lmul_nan
+-.Lmul_infinity:
+-  ljmp .Linfinity
+-.Lmul_nan:
+-  ljmp .Lnan
++  ljmp .Lspecial
+ .Lmul_finite:
+-  mov a, #130
+-  lcall .Lexponent_add
+-  mov r0, #__mcs51_registers+3
+-  lcall .Lnormalize
+-  mov r0, #__mcs51_registers+7
+-  lcall .Lnormalize
+-  push 130
+-  push 131
+-  push 55
+-  push 54
+-  push 53
+-; The product of 49 to 51 and the 3 bytes on the stack goes to 49 to 54. A row is
+-; the product with one byte of the first factor, which it replaces; 55 is the
+-; address of that byte, from 51 down.
++  push 50
++  push 49
++  mov r0, 48
+   clr a
+-  mov 53, a
+-  mov 54, a
+-  mov 55, #__mcs51_registers+3
++  mov 48, a
++  mov 49, a
++  mov 50, a
++  mov 51, a
++  mov 55, a
++  lcall .Lmul_row
++  pop 0
++  lcall .Lmul_row
++  pop 0
++  lcall .Lmul_row
++  mov a, 55
++  jz .Lmul_pack
++  orl 48, #1
++.Lmul_pack:
++  ljmp .Lpack
++; 48 to 51 = (49 to 51 + R0 * 52 to 54), the lowest byte in 48; what was in 48 goes
++; to 55, which only tells zero from anything else.
+ .Lmul_row:
+-  mov r0, 55
+-  mov 130, @r0
+-  clr a
+-  mov @r0, a
+-  mov 131, a
+-  mov r1, 129
+-.Lmul_byte:
+-  mov a, @r1
+-  mov 240, 130
++  mov a, 48
++  orl 55, a
++  mov a, 52
++  mov 240, r0
+   mul ab
+-  add a, @r0
+-  xch a, 240
+-  addc a, #0
+-  xch a, 240
+-  add a, 131
+-  mov @r0, a
++  add a, 49
++  mov 48, a
+   clr a
+   addc a, 240
+-  mov 131, a
+-  dec r1
+-  inc r0
+-  mov a, r1
+-  add a, #3
+-  cjne a, 129, .Lmul_byte
+-  mov a, 131
+-.Lmul_carry:
+-  add a, @r0
+-  mov @r0, a
+-  inc r0
++  mov r1, a
++  mov a, 53
++  mov 240, r0
++  mul ab
++  add a, r1
++  jnc .Lmul_middle
++  inc 240
++.Lmul_middle:
++  add a, 50
++  mov 49, a
+   clr a
+-  rlc a
+-  jnz .Lmul_carry
+-  dec 55
+-  mov a, 55
+-  cjne a, #__mcs51_registers, .Lmul_row
+-  pop 224
+-  pop 224
+-  pop 224
+-  pop 131
+-  pop 130
+-  mov a, 49
+-  orl a, 50
+-  add a, #255
++  addc a, 240
++  mov r1, a
++  mov a, 54
++  mov 240, r0
++  mul ab
++  add a, r1
++  jnc .Lmul_high
++  inc 240
++.Lmul_high:
++  add a, 51
++  mov 50, a
+   clr a
+-  rlc a
+-  orl a, 51
+-  mov 48, a
+-  mov 49, 52
+-  mov 50, 53
+-  mov 51, 54
+-  ljmp .Lpack
++  addc a, 240
++  mov 51, a
++  ret
+ .size __mulsf3, .-__mulsf3
+ 
+ .section .text.__mcs51_divide_bits,"ax",@progbits
+-; Divides 49 to 51 by 53 to 55, whose top bit is set, and shifts R0 bits of the
+-; quotient (256 for 0) into B, R1, 52 and 48. The remainder, times two, replaces
+-; the dividend, its top bit is the carry, both before and after.
++; Divides 48 to 50 by 52 to 54, whose top bit is set: shifts R0 bits of the quotient
++; (256 for 0) into R1 and leaves the remainder in 48 to 50. It doubles the dividend
++; before each bit; the second entry does not before the first one.
+ .Ldivide_bits:
++  clr c
++  mov a, 48
++  rlc a
++  mov 48, a
++  mov a, 49
++  rlc a
++  mov 49, a
++  mov a, 50
++  rlc a
++  mov 50, a
+   jc .Ldivide_fits
++.Ldivide_first:
++  mov a, 50
++  cjne a, 54, .Ldivide_decide
++  mov a, 48
++  subb a, 52
+   mov a, 49
+   subb a, 53
+-  mov a, 50
+-  subb a, 54
+-  mov a, 51
+-  subb a, 55
+-  cpl c
+-  jnc .Ldivide_next
++.Ldivide_decide:
++  jc .Ldivide_next
+ .Ldivide_fits:
+   clr c
++  mov a, 48
++  subb a, 52
++  mov 48, a
+   mov a, 49
+   subb a, 53
+   mov 49, a
+   mov a, 50
+   subb a, 54
+   mov 50, a
+-  mov a, 51
+-  subb a, 55
+-  mov 51, a
+-  setb c
++  clr c
+ .Ldivide_next:
+-  mov a, 48
+-  rlc a
+-  mov 48, a
+-  mov a, 52
+-  rlc a
+-  mov 52, a
++  cpl c
+   mov a, r1
+   rlc a
+   mov r1, a
+-  mov a, 240
+-  rlc a
+-  mov 240, a
+-  clr c
+-  mov a, 49
+-  rlc a
+-  mov 49, a
+-  mov a, 50
+-  rlc a
+-  mov 50, a
+-  mov a, 51
+-  rlc a
+-  mov 51, a
+   djnz r0, .Ldivide_bits
+   ret
+ 
+@@ -2259,53 +2267,49 @@ __mulsf3:
+ .globl __divsf3
+ .type __divsf3,@function
+ __divsf3:
++; e = e1 - e2 + 127 = e1 + ~(e2 - 128).
++  mov dptr, #65536-128
+   lcall .Lunpack_signed
++  xrl 130, #255
++  xrl 131, #255
++; Zero as a divisor is an infinite factor, and the other way round.
+   mov a, 240
+-  anl a, #0x44
+-  jnz .Ldiv_nan
+-  mov a, 240
+-  swap a
+-  anl a, 240
+-  jnz .Ldiv_nan
+-  jb 245, .Ldiv_infinity
+-  jb 240, .Ldiv_infinity
++  jz .Ldiv_factor
++  cpl a
++  add a, #4
++  mov 240, a
++.Ldiv_factor:
++  mov r0, #__mcs51_registers+3
++  lcall .Lunpack_normal
+   mov a, 240
+   jz .Ldiv_finite
+-  ljmp .Lzero
+-.Ldiv_infinity:
+-  ljmp .Linfinity
+-.Ldiv_nan:
+-  ljmp .Lnan
+-; e = e1 - e2 + 127 = e1 + ~e2 + 128.
++  ljmp .Lspecial
+ .Ldiv_finite:
+-  push 130
+-  mov 130, r1
+-  mov 131, #0
+-  mov r0, #__mcs51_registers+7
+-  lcall .Lnormalize
+-  xrl 130, #255
+-  xrl 131, #255
+-  pop 224
+-  lcall .Lexponent_add
+-  mov a, #128
+-  lcall .Lexponent_add
+-  mov r0, #__mcs51_registers+3
+-  lcall .Lnormalize
+-  mov r0, #32
+-  clr c
++  mov r0, #8
++  lcall .Ldivide_first
++  mov 51, r1
++  mov r0, #8
+   lcall .Ldivide_bits
+-  clr a
+-  rlc a
++  mov 240, r1
++  mov r0, #8
++  lcall .Ldivide_bits
++  mov 55, r1
++  mov r0, #2
++  lcall .Ldivide_bits
++  mov a, 48
+   orl a, 49
+   orl a, 50
+-  orl a, 51
+-  add a, #255
+-  clr a
+-  rlc a
++  jz .Ldiv_exact
++  mov a, #1
++.Ldiv_exact:
++  mov 48, a
++  mov a, r1
++  anl a, #3
++  rr a
++  rr a
+   orl 48, a
+-  mov 49, 52
+-  mov 50, r1
+-  mov 51, 240
++  mov 49, 55
++  mov 50, 240
+   ljmp .Lpack
+ .size __divsf3, .-__divsf3
+ 
+@@ -2313,50 +2317,48 @@ __divsf3:
+ .globl fmodf
+ .type fmodf,@function
+ fmodf:
++  mov dptr, #0
++  lcall .Lunpack_signed
+   mov a, 51
+-  mov c, 231
++  rlc a
+   mov 213, c
+-  lcall .Lunpack_both
+-  mov 131, #0
+   mov a, 240
+-  anl a, #0x65
++  swap a
++  mov 240, a
++  mov r0, #__mcs51_registers+3
++  lcall .Lunpack
++  mov a, 240
++  anl a, #0x56
+   jz .Lfmod_number
+   ljmp .Lnan
+ .Lfmod_number:
+-  jb 241, .Lfmod_pack
+-  push 130
+-  mov 130, r1
+-  mov r0, #__mcs51_registers+7
+-  lcall .Lnormalize
+-  pop 224
++  mov a, r1
+   clr c
+   subb a, 130
+   mov r0, a
+   clr a
+   subb a, 131
++  jb 245, .Lfmod_smaller
+   jnb 231, .Lfmod_divide
+ ; The first operand is the smaller one and stays.
+-  mov a, r0
+-  add a, 130
+-  mov 130, a
++.Lfmod_smaller:
++  mov 130, r1
+   mov 131, #0
+   sjmp .Lfmod_pack
+ .Lfmod_divide:
+   inc r0
+-  clr c
+-  jz .Lfmod_last
+-  mov a, r0
+-  push 224
++  jz .Lfmod_short
++  mov 240, r0
+   mov r0, #0
++  lcall .Ldivide_first
++  mov r0, 240
+   lcall .Ldivide_bits
+-  pop 224
+-  mov r0, a
+-.Lfmod_last:
+-  lcall .Ldivide_bits
+-  mov 48, #0
+-  mov r0, #__mcs51_registers+3
+-  lcall .Lshift_right_carry
++  sjmp .Lfmod_pack
++.Lfmod_short:
++  lcall .Ldivide_first
+ .Lfmod_pack:
++  clr a
++  lcall .Lalign
+   ljmp .Lpack
+ .size fmodf, .-fmodf
+ 
+@@ -2470,7 +2472,7 @@ __unordsf2:
+ .type __floatsisf,@function
+ __floatsisf:
+   mov a, 51
+-  mov c, 231
++  rlc a
+   mov 213, c
+   jnc .Lfloat_long
+   mov r0, #__mcs51_registers
+@@ -2506,10 +2508,9 @@ __floatdisf:
+   mov 213, c
+   subb a, 224
+   mov 240, a
+-  mov a, 129
+-  dec a
+-  dec a
+-  mov r0, a
++  mov r0, 129
++  dec r0
++  dec r0
+   mov r1, #__mcs51_registers
+   mov 130, #8
+   mov c, 213
+@@ -2531,7 +2532,15 @@ __floatdisf:
+   mov r0, #__mcs51_registers+7
+   mov r1, #8
+   clr c
+-  lcall .Lshift_right_byte
++.Lfloat_wide_shift:
++  mov a, @r0
++  rrc a
++  mov @r0, a
++  dec r0
++  djnz r1, .Lfloat_wide_shift
++  jnc .Lfloat_wide_exact
++  orl 48, #1
++.Lfloat_wide_exact:
+   inc dptr
+   sjmp .Lfloat_wide_check
+ .Lfloat_wide_pack:
+@@ -2547,10 +2556,10 @@ __floatdisf:
+ .type __mcs51_fixsf,@function
+ __mcs51_fixsf:
+   mov a, 51
+-  mov c, 231
++  rlc a
+   mov 213, c
+   mov 240, #0
+-  mov r0, #__mcs51_registers
++  mov r0, #__mcs51_registers+3
+   lcall .Lunpack
+   jb 242, .Lfix_zero
+   jnb 213, .Lfix_positive
+@@ -2562,33 +2571,22 @@ __mcs51_fixsf:
+   subb a, r7
+   jnc .Lfix_saturate
+   clr a
++  mov 51, a
+   mov 52, a
+   mov 53, a
+   mov 54, a
+   mov 55, a
+   mov a, r1
+-  clr c
+-  subb a, #158
+-  jnc .Lfix_left
++  add a, #106
++  jc .Lfix_left
+   cpl a
+   inc a
+-  cjne a, #32, .Lfix_distance
+-.Lfix_distance:
+-  jc .Lfix_near
+-  mov a, #32
+-.Lfix_near:
+-  mov 240, a
+-.Lfix_right_bit:
+-  mov r0, #__mcs51_registers+3
+-  mov r1, #4
+-  clr c
+-.Lfix_right_byte:
+-  mov a, @r0
+-  rrc a
+-  mov @r0, a
+-  dec r0
+-  djnz r1, .Lfix_right_byte
+-  djnz 240, .Lfix_right_bit
++  lcall .Lalign
++  clr a
++  xch a, 51
++  xch a, 50
++  xch a, 49
++  mov 48, a
+   sjmp .Lfix_sign
+ .Lfix_left:
+   jz .Lfix_sign
+@@ -2761,16 +2759,11 @@ roundevenf:
+ ; From an exponent of 150 on there is no fraction.
+   add a, #106
+   jc .Lround_done
+-  mov r0, #__mcs51_registers
+-  lcall .Lunpack
+-  clr c
+-  mov a, #150
+-  subb a, r1
+-  mov 240, a
+-.Lround_shift:
+   mov r0, #__mcs51_registers+3
+-  lcall .Lshift_right
+-  djnz 240, .Lround_shift
++  lcall .Lunpack
++  cpl a
++  add a, #151
++  lcall .Lalign
+   mov a, 131
+   cjne a, #127, .Lround_add
+ ; A half goes to the even neighbour.
+diff --git a/llvm/test/CodeGen/8051/float-runtime-sections.c b/llvm/test/CodeGen/8051/float-runtime-sections.c
+new file mode 100644
+index 000000000..25045e25c
+--- /dev/null
++++ b/llvm/test/CodeGen/8051/float-runtime-sections.c
+@@ -0,0 +1,28 @@
++// What a program links for one operation on f32: the function and those parts
++// that it shares with others, and nothing that is written in C.
++// RUN: clang -target mcs51 -Oz -ffreestanding -fno-builtin -ffunction-sections \
++// RUN:   -c %S/../../../lib/Target/MCS51/mcs51-runtime.c -o %t.runtime.o
++// RUN: clang -target mcs51 -Oz -DRUN='float run(float x) { return x * x; }' \
++// RUN:   -c %s -o %t.o
++// RUN: ld.lld -m elf32-mcs51 -e run --gc-sections -Map=- %t.o %t.runtime.o \
++// RUN:   -o /dev/null | FileCheck %s --check-prefix=MUL \
++// RUN:   --implicit-check-not='runtime.o:('
++// RUN: clang -target mcs51 -Oz -DRUN='int run(float x) { return (int)x; }' \
++// RUN:   -c %s -o %t.o
++// RUN: ld.lld -m elf32-mcs51 -e run --gc-sections -Map=- %t.o %t.runtime.o \
++// RUN:   -o /dev/null | FileCheck %s --check-prefix=FIX \
++// RUN:   --implicit-check-not='runtime.o:('
++
++RUN
++
++// MUL-DAG: runtime.o:(.text.__mulsf3)
++// MUL-DAG: runtime.o:(.text.__mcs51_unpack)
++// MUL-DAG: runtime.o:(.text.__mcs51_unpack_normal)
++// MUL-DAG: runtime.o:(.text.__mcs51_shift_right)
++// MUL-DAG: runtime.o:(.text.__mcs51_pack)
++
++// A conversion to an integer packs no f32.
++// FIX-DAG: runtime.o:(.text.__mcs51_fixsf)
++// FIX-DAG: runtime.o:(.text.__mcs51_unpack)
++// FIX-DAG: runtime.o:(.text.__mcs51_shift_right)
++// FIX-DAG: runtime.o:(.text.__mcs51_negate)

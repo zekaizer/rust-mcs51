@@ -1,0 +1,349 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Luke Lee <zekaizer@gmail.com>
+Date: Sun, 27 Dec 2026 16:15:53 +0900
+Subject: [PATCH] MCS51: Test a bit and branch in one instruction
+
+ANL A,#bit and JZ or JNZ became JNB or JB only if an R register was loaded
+in front of it. A byte that came from memory or a call kept the longer pair.
+The instructions cannot be reversed, so branch relaxation put a jump behind
+those that did not reach their target.
+
+A pass behind branch relaxation now joins the two, wherever the byte comes
+from. The pair takes four bytes and the single instruction three, so every
+target stays in reach. The peephole that did a part of this before is gone.
+
+Code of the reference firmware: 12765 to 12678 bytes.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ llvm/lib/Target/MCS51/MCS51TargetMachine.cpp  | 104 +++++++++++-------
+ .../CodeGen/8051/compare-branch-liveness.mir  |  51 +++++++++
+ llvm/test/CodeGen/8051/compare-branch.ll      |  76 +++++++++++++
+ llvm/test/CodeGen/8051/dptr-known-value.ll    |   3 +-
+ .../CodeGen/8051/loop-bounded-byte-mask.c     |   4 +-
+ llvm/test/CodeGen/8051/return-pair.ll         |   2 +-
+ 6 files changed, 198 insertions(+), 42 deletions(-)
+ create mode 100644 llvm/test/CodeGen/8051/compare-branch-liveness.mir
+ create mode 100644 llvm/test/CodeGen/8051/compare-branch.ll
+
+diff --git a/llvm/lib/Target/MCS51/MCS51TargetMachine.cpp b/llvm/lib/Target/MCS51/MCS51TargetMachine.cpp
+index f5bfcac16..3f38f4af4 100644
+--- a/llvm/lib/Target/MCS51/MCS51TargetMachine.cpp
++++ b/llvm/lib/Target/MCS51/MCS51TargetMachine.cpp
+@@ -59,7 +59,7 @@ STATISTIC(NumClearA, "Number of MOV A,#0 turned into CLR A");
+ STATISTIC(NumDeadConstants, "Number of dead constants in A removed");
+ STATISTIC(NumDelayedAdds, "Number of adds moved in front of a call");
+ STATISTIC(NumLimitTests, "Number of compares with a power of two");
+-STATISTIC(NumBitTests, "Number of tests of a single bit");
++STATISTIC(NumJoinedBranches, "Number of branches joined with their test");
+ STATISTIC(NumSignFills, "Number of sign fills by rotation shortened");
+ STATISTIC(NumStackSteps, "Number of stack addresses reached from another");
+ STATISTIC(NumStackSums, "Number of sums for a stack address replaced");
+@@ -1290,42 +1290,6 @@ public:
+           }
+         }
+ 
+-        // Testing one bit after an AND is cheaper as a bit-addressed branch.
+-        // Keep the load of the source byte, but avoid materializing the masked
+-        // value in A when neither outgoing path observes it.
+-        if (!HasObservablePSWAccess && I->getOpcode() == MCS51::MOV_A_RN) {
+-          MachineInstr *And = I->getNextNode();
+-          MachineInstr *Branch = And ? And->getNextNode() : nullptr;
+-          if (And && Branch && And->getOpcode() == MCS51::ANL_A_IMM &&
+-              And->getNumOperands() > 1 && And->getOperand(1).isImm() &&
+-              (Branch->getOpcode() == MCS51::JZ ||
+-               Branch->getOpcode() == MCS51::JNZ) &&
+-              Branch->getOperand(0).isMBB()) {
+-            unsigned Mask = And->getOperand(1).getImm() & 0xff;
+-            bool IsSingleBit = Mask && !(Mask & (Mask - 1));
+-            if (IsSingleBit && !isLiveAfter(*Branch, MCS51::A)) {
+-              unsigned Bit = 0;
+-              while ((Mask >> Bit) != 1)
+-                ++Bit;
+-              unsigned BitAddress = 0xE0 + Bit;
+-              unsigned Opcode = Branch->getOpcode() == MCS51::JZ
+-                                    ? MCS51::JNB
+-                                    : MCS51::JB;
+-              BuildMI(MBB, Branch, Branch->getDebugLoc(), TII->get(Opcode))
+-                  .addImm(BitAddress)
+-                  .addMBB(Branch->getOperand(0).getMBB())
+-                  .addReg(MCS51::A, RegState::Implicit);
+-              MachineInstr *AfterBranch = Branch->getNextNode();
+-              And->eraseFromParent();
+-              Branch->eraseFromParent();
+-              ++NumBitTests;
+-              I = AfterBranch ? AfterBranch->getIterator() : MBB.end();
+-              Changed = true;
+-              continue;
+-            }
+-          }
+-        }
+-
+         // Repeatedly copying A.7 to carry and rotating right seven times
+         // sign-extends the original high bit to 0x00/0xff. The shorter
+         // equivalent is carry = A.7; A = 0 - carry. It leaves A.7 in the
+@@ -1688,6 +1652,71 @@ public:
+ 
+ char MCS51PostRAPeephole::ID = 0;
+ 
++/// Joins a test with the branch on its outcome. Runs behind branch relaxation,
++/// because JB and JNB cannot be reversed. Every form is shorter than what
++/// it replaces, so all targets stay in reach.
++class MCS51CompareBranches final : public MachineFunctionPass {
++public:
++  static char ID;
++  MCS51CompareBranches() : MachineFunctionPass(ID) {}
++
++  bool runOnMachineFunction(MachineFunction &MF) override {
++    MCS51DebugInstrLift Lift(MF);
++    TII = MF.getSubtarget().getInstrInfo();
++    for (const MachineBasicBlock &MBB : MF)
++      for (const MachineInstr &MI : MBB) {
++        // The saves of an interrupt handler do not look at the flags.
++        if (MI.getFlag(MachineInstr::FrameSetup) ||
++            MI.getFlag(MachineInstr::FrameDestroy))
++          continue;
++        // Assembly and accesses to PSW can.
++        if (MI.isInlineAsm() || any_of(MI.operands(), [](const auto &MO) {
++              return MO.isImm() && MO.getImm() >= 0xD0 && MO.getImm() <= 0xD7;
++            }))
++          return false;
++      }
++    bool Changed = false;
++    for (MachineBasicBlock &MBB : MF) {
++      auto Branch = MBB.getFirstTerminator();
++      if (Branch != MBB.end() && Branch != MBB.begin() && join(MBB, *Branch)) {
++        ++NumJoinedBranches;
++        Changed = true;
++      }
++    }
++    return Changed;
++  }
++
++private:
++  const TargetInstrInfo *TII;
++
++  void branchOnBit(MachineBasicBlock &MBB, MachineInstr &Branch, unsigned Bit,
++                   bool IfSet) {
++    BuildMI(MBB, Branch, Branch.getDebugLoc(),
++            TII->get(IfSet ? MCS51::JB : MCS51::JNB))
++        .addImm(0xE0 + Bit)
++        .add(Branch.getOperand(0))
++        .addReg(MCS51::A, RegState::Implicit);
++    Branch.eraseFromParent();
++  }
++
++  bool join(MachineBasicBlock &MBB, MachineInstr &Branch) {
++    bool IfZero = Branch.getOpcode() == MCS51::JZ;
++    if ((!IfZero && Branch.getOpcode() != MCS51::JNZ) ||
++        isLiveAfter(Branch, MCS51::A))
++      return false;
++    MachineInstr &Test = *Branch.getPrevNode();
++    if (Test.getOpcode() != MCS51::ANL_A_IMM || !Test.getOperand(1).isImm())
++      return false;
++    uint8_t Mask = Test.getOperand(1).getImm();
++    if (!isPowerOf2_32(Mask))
++      return false;
++    branchOnBit(MBB, Branch, Log2_32(Mask), !IfZero);
++    Test.eraseFromParent();
++    return true;
++  }
++};
++char MCS51CompareBranches::ID = 0;
++
+ class MCS51BranchIslandSharing final : public MachineFunctionPass {
+ public:
+   static char ID;
+@@ -2458,6 +2487,7 @@ public:
+     addPass(createMCS51InterruptSavesPass());
+     addPass(&BranchRelaxationPassID);
+     addPass(new MCS51BranchIslandSharing());
++    addPass(new MCS51CompareBranches());
+   }
+ };
+ } // namespace
+diff --git a/llvm/test/CodeGen/8051/compare-branch-liveness.mir b/llvm/test/CodeGen/8051/compare-branch-liveness.mir
+new file mode 100644
+index 000000000..9e1974431
+--- /dev/null
++++ b/llvm/test/CodeGen/8051/compare-branch-liveness.mir
+@@ -0,0 +1,51 @@
++# RUN: llc -mtriple=mcs51 -verify-machineinstrs -start-before=branch-relaxation \
++# RUN:   %s -o - | FileCheck %s
++
++# A test stays if something behind the branch reads what it leaves in A or in the
++# carry, in this block or in another one.
++
++--- |
++  define void @bit() { ret void }
++  define void @masked_byte_in_successor() { ret void }
++...
++
++# CHECK-LABEL: bit:
++# CHECK:       mov a, r7
++# CHECK-NEXT:  jnb 226, .LBB0_2
++---
++name:            bit
++tracksRegLiveness: true
++body:             |
++  bb.0:
++    liveins: $r7
++    MOV_A_RN $r7, implicit-def $a
++    $a = ANL_A_IMM 4, implicit-def $a, implicit $a
++    JZ %bb.2, implicit $a
++  bb.1:
++    $r0 = MOV_RN_IMM 1
++    RET_NOA
++  bb.2:
++    $r0 = MOV_RN_IMM 2
++    RET_NOA
++...
++
++# CHECK-LABEL: masked_byte_in_successor:
++# CHECK:       anl a, #4
++# CHECK-NEXT:  jz
++---
++name:            masked_byte_in_successor
++tracksRegLiveness: true
++body:             |
++  bb.0:
++    liveins: $r7
++    MOV_A_RN $r7, implicit-def $a
++    $a = ANL_A_IMM 4, implicit-def $a, implicit $a
++    JZ %bb.2, implicit $a
++  bb.1:
++    liveins: $a
++    $r0 = MOV_RN_A implicit $a
++    RET_NOA
++  bb.2:
++    $r0 = MOV_RN_IMM 2
++    RET_NOA
++...
+diff --git a/llvm/test/CodeGen/8051/compare-branch.ll b/llvm/test/CodeGen/8051/compare-branch.ll
+new file mode 100644
+index 000000000..332e0a493
+--- /dev/null
++++ b/llvm/test/CodeGen/8051/compare-branch.ll
+@@ -0,0 +1,76 @@
++; RUN: llc -mtriple=mcs51 -O2 -verify-machineinstrs < %s | FileCheck %s
++
++; A test and the branch on its outcome are one instruction where the 8051 has
++; one.
++
++declare void @yes()
++declare void @no()
++
++; CHECK-LABEL: bit_set:
++; CHECK: mov a, r7
++; CHECK-NEXT: jb 228, [[YES:.LBB[0-9_]+]]
++; CHECK: lcall no
++; CHECK: [[YES]]:
++; CHECK: lcall yes
++define void @bit_set(i8 %x) {
++  %b = and i8 %x, 16
++  %c = icmp ne i8 %b, 0
++  br i1 %c, label %t, label %f
++t:
++  tail call void @yes()
++  ret void
++f:
++  tail call void @no()
++  ret void
++}
++
++; The byte comes from memory and needs no R register.
++; CHECK-LABEL: loaded_bit_clear:
++; CHECK: movx a, @dptr
++; CHECK-NEXT: jb 227, [[NO:.LBB[0-9_]+]]
++; CHECK: lcall yes
++; CHECK: [[NO]]:
++; CHECK: lcall no
++define void @loaded_bit_clear(ptr addrspace(4) %p) {
++  %x = load i8, ptr addrspace(4) %p
++  %b = and i8 %x, 8
++  %c = icmp eq i8 %b, 0
++  br i1 %c, label %t, label %f
++t:
++  tail call void @yes()
++  ret void
++f:
++  tail call void @no()
++  ret void
++}
++
++; CHECK-LABEL: two_bits:
++; CHECK: anl a, #24
++; CHECK-NEXT: jz
++define void @two_bits(i8 %x) {
++  %b = and i8 %x, 24
++  %c = icmp ne i8 %b, 0
++  br i1 %c, label %t, label %f
++t:
++  tail call void @yes()
++  ret void
++f:
++  tail call void @no()
++  ret void
++}
++
++; Assembly can read the parity of A in PSW.
++; CHECK-LABEL: with_assembly:
++; CHECK: anl a, #16
++; CHECK-NEXT: j{{n?}}z
++define void @with_assembly(i8 %x) {
++  %b = and i8 %x, 16
++  %c = icmp ne i8 %b, 0
++  br i1 %c, label %t, label %f
++t:
++  call void asm sideeffect "nop", ""()
++  ret void
++f:
++  tail call void @no()
++  ret void
++}
+diff --git a/llvm/test/CodeGen/8051/dptr-known-value.ll b/llvm/test/CodeGen/8051/dptr-known-value.ll
+index 72496c2b8..6f6432cc0 100644
+--- a/llvm/test/CodeGen/8051/dptr-known-value.ll
++++ b/llvm/test/CodeGen/8051/dptr-known-value.ll
+@@ -47,8 +47,7 @@ define void @join(i8 %v) {
+ ; CHECK-LABEL: join:
+ ; CHECK: mov dptr, #xdata16(1280)
+ ; CHECK-NEXT: movx a, @dptr
+-; CHECK-NEXT: anl a, #1
+-; CHECK-NEXT: jz [[SKIP:.LBB[0-9_]+]]
++; CHECK-NEXT: jnb 224, [[SKIP:.LBB[0-9_]+]]
+ ; CHECK: movx @dptr, a
+ ; CHECK: [[SKIP]]:
+ ; CHECK-NEXT: inc dptr
+diff --git a/llvm/test/CodeGen/8051/loop-bounded-byte-mask.c b/llvm/test/CodeGen/8051/loop-bounded-byte-mask.c
+index 593f0867d..5c2eeafe3 100644
+--- a/llvm/test/CodeGen/8051/loop-bounded-byte-mask.c
++++ b/llvm/test/CodeGen/8051/loop-bounded-byte-mask.c
+@@ -18,12 +18,12 @@ unsigned char find_slot(void) {
+ // CHECK-LABEL: find_slot:
+ // CHECK: mov dptr, #xdata16(flags)
+ // CHECK: movx a, @dptr
+-// CHECK: anl a, #1
++// CHECK: jnb 224
+ // CHECK: mov dptr, #xdata16(key_sequence)
+ // CHECK: movx a, @dptr
+ // CHECK: mov dptr, #xdata16(flags)
+ // CHECK: movx a, @dptr
+-// CHECK: anl a, #2
++// CHECK: jnb 225
+ // CHECK: mov dptr, #xdata16(key_sequence+1)
+ // CHECK-NOT: djnz
+ // CHECK: .Lfunc_end
+diff --git a/llvm/test/CodeGen/8051/return-pair.ll b/llvm/test/CodeGen/8051/return-pair.ll
+index da09a2331..c7d56c2b6 100644
+--- a/llvm/test/CodeGen/8051/return-pair.ll
++++ b/llvm/test/CodeGen/8051/return-pair.ll
+@@ -15,7 +15,7 @@ define { i1, i8 } @option(i8 %x) {
+ ; CHECK-LABEL: use_option:
+ ; CHECK: lcall option
+ ; CHECK-NEXT: mov r0, 48
+-; CHECK-NEXT: anl a, #1
++; CHECK-NEXT: jb 224,
+ define i8 @use_option(i8 %x) {
+   %r = call { i1, i8 } @option(i8 %x)
+   %c = extractvalue { i1, i8 } %r, 0

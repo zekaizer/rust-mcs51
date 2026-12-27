@@ -48,6 +48,11 @@ public:
 
   unsigned getInliningThresholdMultiplier() const override { return MinSize ? 0 : 1; }
 
+  // Without this the optimizer splits a remainder next to a division into a multiplication and a subtraction.
+  bool hasDivRemOp(Type *Ty, bool IsSigned) const override {
+    return !IsSigned && (Ty->isIntegerTy(16) || Ty->isIntegerTy(32));
+  }
+
   InstructionCost getArithmeticInstrCost(unsigned Opcode, Type *Ty, TTI::TargetCostKind Kind, Operand Op1 = Any,
                                          Operand Op2 = Any, ArrayRef<const Value *> Args = {},
                                          const Instruction *CxtI = nullptr) const override {

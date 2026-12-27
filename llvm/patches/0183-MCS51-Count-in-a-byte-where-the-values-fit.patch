@@ -1,0 +1,562 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Luke Lee <zekaizer@gmail.com>
+Date: Sun, 27 Dec 2026 16:49:10 +0900
+Subject: [PATCH] MCS51: Count in a byte where the values fit
+
+An index of Rust is a word, also for a table of eight bytes, and an int of C is
+one. Such a loop steps two bytes with a carry, compares both and keeps them in
+a pair for its whole length. A pass before instruction selection asks scalar
+evolution for the values of each counter. If there are at most 256, the PHI
+node and its addition become bytes, and every use adds the constant that is
+left: a high byte, or the first value of a range that crosses a page. The
+offset vanishes in the address of a variable.
+
+Code of the kernels in Rust at opt-level z: 8754 to 8028 bytes, matmul alone
+768 to 571. Code of the reference firmware: 13055 to 12890 bytes for the Rust
+one, 12345 to 12333 for the C one.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ llvm/lib/Target/MCS51/CMakeLists.txt          |   1 +
+ llvm/lib/Target/MCS51/MCS51NarrowCounters.cpp | 199 +++++++++++++++
+ llvm/lib/Target/MCS51/MCS51TargetMachine.cpp  |   1 +
+ llvm/lib/Target/MCS51/MCS51TargetMachine.h    |   1 +
+ llvm/test/CodeGen/8051/narrow-counters.ll     | 234 ++++++++++++++++++
+ llvm/test/CodeGen/8051/payload-copy-loop.c    |  13 +-
+ llvm/test/CodeGen/8051/xdata-pointer-spill.c  |   7 +-
+ 7 files changed, 446 insertions(+), 10 deletions(-)
+ create mode 100644 llvm/lib/Target/MCS51/MCS51NarrowCounters.cpp
+ create mode 100644 llvm/test/CodeGen/8051/narrow-counters.ll
+
+diff --git a/llvm/lib/Target/MCS51/CMakeLists.txt b/llvm/lib/Target/MCS51/CMakeLists.txt
+index 497947c82..994d5389f 100644
+--- a/llvm/lib/Target/MCS51/CMakeLists.txt
++++ b/llvm/lib/Target/MCS51/CMakeLists.txt
+@@ -45,6 +45,7 @@ add_llvm_target(MCS51CodeGen
+   MCS51ISelLowering.cpp
+   MCS51LibraryFunctions.cpp
+   MCS51MemoryModel.cpp
++  MCS51NarrowCounters.cpp
+   MCS51PointsTo.cpp
+   MCS51RegisterInfo.cpp
+   MCS51SdccCalls.cpp
+diff --git a/llvm/lib/Target/MCS51/MCS51NarrowCounters.cpp b/llvm/lib/Target/MCS51/MCS51NarrowCounters.cpp
+new file mode 100644
+index 000000000..616e4c0b8
+--- /dev/null
++++ b/llvm/lib/Target/MCS51/MCS51NarrowCounters.cpp
+@@ -0,0 +1,199 @@
++//===- MCS51NarrowCounters.cpp - count in bytes ---------------------------===//
++//
++// Part of the LLVM Project, under the Apache License v2.0 with LLVM Exceptions.
++// See https://llvm.org/LICENSE.txt for license information.
++// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
++//
++//===----------------------------------------------------------------------===//
++//
++// An index of Rust is a word, also for an array of eight bytes, and C promotes
++// to int. A word counts with two bytes, a carry between them and a comparison
++// of both. If at most 256 values are possible, the loop counts in a byte. Each
++// use of the word adds a constant to the byte, which costs nothing when only
++// the high byte is not 0, or when the sum is the address of a variable.
++//
++//===----------------------------------------------------------------------===//
++
++#include "MCS51TargetMachine.h"
++#include "llvm/Analysis/LoopInfo.h"
++#include "llvm/Analysis/ScalarEvolution.h"
++#include "llvm/IR/DebugInfo.h"
++#include "llvm/IR/IRBuilder.h"
++#include "llvm/IR/PatternMatch.h"
++#include "llvm/Pass.h"
++
++using namespace llvm;
++using namespace llvm::PatternMatch;
++
++#define DEBUG_TYPE "mcs51-narrow-counters"
++
++namespace {
++class MCS51NarrowCounters final : public FunctionPass {
++public:
++  static char ID;
++  MCS51NarrowCounters() : FunctionPass(ID) {}
++
++  StringRef getPassName() const override { return "MCS-51 counters in bytes"; }
++
++  void getAnalysisUsage(AnalysisUsage &AU) const override {
++    AU.setPreservesCFG();
++    AU.addRequired<LoopInfoWrapperPass>();
++    AU.addRequired<ScalarEvolutionWrapperPass>();
++  }
++
++  bool runOnFunction(Function &F) override {
++    auto &SE = getAnalysis<ScalarEvolutionWrapperPass>().getSE();
++    bool Changed = false;
++    // Outer loops first: their counters are where inner ones start.
++    for (Loop *L :
++         getAnalysis<LoopInfoWrapperPass>().getLoopInfo().getLoopsInPreorder())
++      for (PHINode &Counter : make_early_inc_range(L->getHeader()->phis()))
++        Changed |= narrow(Counter, *L, SE);
++    return Changed;
++  }
++
++private:
++  // A value that the counter has in the loop, and the byte that takes its
++  // place.
++  struct Word {
++    Instruction *Value;
++    ConstantRange Range;
++    // Whether the byte says the value, not only its remainder of 256.
++    bool IsSum = false;
++    Instruction *Byte = nullptr;
++  };
++
++  static ConstantRange getRange(Instruction &Value, ScalarEvolution &SE) {
++    const SCEV *S = SE.getSCEV(&Value);
++    return SE.getUnsignedRange(S).intersectWith(SE.getSignedRange(S));
++  }
++
++  // The comparison with a constant that U is the left side of, if it is one
++  // that the low byte is enough for.
++  static ICmpInst *getEquality(const Use &U, const ConstantRange &Range) {
++    auto *Compare = dyn_cast<ICmpInst>(U.getUser());
++    const APInt *Limit;
++    return Compare && Compare->isEquality() && U.getOperandNo() == 0 &&
++                   match(Compare->getOperand(1), m_APInt(Limit)) &&
++                   Range.contains(*Limit)
++               ? Compare
++               : nullptr;
++  }
++
++  static bool narrow(PHINode &Counter, Loop &L, ScalarEvolution &SE) {
++    auto *Type = dyn_cast<IntegerType>(Counter.getType());
++    BasicBlock *Latch = L.getLoopLatch();
++    if (!Type || Type->getBitWidth() <= 8 || !Latch)
++      return false;
++    auto *Next = dyn_cast<Instruction>(Counter.getIncomingValueForBlock(Latch));
++    const APInt *Step;
++    if (!Next || !match(Next, m_Add(m_Specific(&Counter), m_APInt(Step))))
++      return false;
++
++    Word Words[] = {{&Counter, getRange(Counter, SE)},
++                    {Next, getRange(*Next, SE)}};
++    // Each value is Offset + zext(Byte). Only the bytes above the lowest are in
++    // the offset, if they are constant.
++    const ConstantRange &Range = Words[0].Range;
++    APInt Offset = Range.getUnsignedMin();
++    Offset.clearLowBits(8);
++    if ((Range.getUnsignedMax() - Offset).uge(256))
++      Offset =
++          APIntOps::smin(Range.getSignedMin(), Words[1].Range.getSignedMin());
++    for (Word &W : Words) {
++      // No two of 256 values have the same low byte.
++      if (W.Range.isSizeLargerThan(256))
++        return false;
++      W.IsSum = W.Range.subtract(Offset).getUnsignedMax().ult(256);
++      for (const Use &U : W.Value->uses())
++        if (!W.IsSum && U.getUser() != &Counter && U.getUser() != Next &&
++            !getEquality(U, W.Range))
++          return false;
++    }
++    SE.forgetValue(&Counter);
++
++    IRBuilder<> B(&Counter);
++    PHINode *Byte = B.CreatePHI(B.getInt8Ty(), Counter.getNumIncomingValues());
++    Byte->takeName(&Counter);
++    B.SetInsertPoint(Next);
++    auto *NextByte =
++        cast<Instruction>(B.CreateAdd(Byte, B.getInt(Step->trunc(8))));
++    for (auto [Block, Start] :
++         zip(Counter.blocks(), Counter.incoming_values())) {
++      Value *Low = NextByte;
++      if (int I = Byte->getBasicBlockIndex(Block); I >= 0) {
++        Low = Byte->getIncomingValue(I);
++      } else if (Block != Latch) {
++        B.SetInsertPoint(Block->getTerminator());
++        if (!match(Start.get(), m_ZExt(m_Value(Low))) ||
++            Low->getType() != B.getInt8Ty())
++          Low = B.CreateTrunc(Start, B.getInt8Ty());
++        Low = B.CreateSub(Low, B.getInt(Offset.trunc(8)));
++      }
++      Byte->addIncoming(Low, Block);
++    }
++    Words[0].Byte = Byte;
++    Words[1].Byte = NextByte;
++    // Neither has a use in the other any more.
++    Counter.setIncomingValueForBlock(Latch, PoisonValue::get(Type));
++    Next->setOperand(0, PoisonValue::get(Type));
++
++    for (const Word &W : Words) {
++      if (W.IsSum)
++        describe(*W.Value, *W.Byte, Offset);
++      // A block that goes to a PHI node twice has one value for it.
++      SmallDenseMap<BasicBlock *, Value *, 4> AtEnd;
++      for (Use &U : make_early_inc_range(W.Value->uses())) {
++        auto *User = cast<Instruction>(U.getUser());
++        if (ICmpInst *Compare = getEquality(U, W.Range)) {
++          const APInt &Limit =
++              cast<ConstantInt>(Compare->getOperand(1))->getValue();
++          Compare->setOperand(0, W.Byte);
++          Compare->setOperand(1, B.getInt((Limit - Offset).trunc(8)));
++          Compare->setSameSign(false);
++          continue;
++        }
++        // Next to the user, where instruction selection sees the high byte.
++        auto *Phi = dyn_cast<PHINode>(User);
++        BasicBlock *From = Phi ? Phi->getIncomingBlock(U) : nullptr;
++        Value *Sum = AtEnd.lookup(From);
++        if (!Sum) {
++          B.SetInsertPoint(Phi ? From->getTerminator() : User);
++          Sum = B.CreateZExt(W.Byte, Type);
++          if (!Offset.isZero())
++            Sum = B.CreateAdd(Sum, B.getInt(Offset));
++          if (Phi)
++            AtEnd[From] = Sum;
++        }
++        U.set(Sum);
++      }
++      W.Value->eraseFromParent();
++    }
++    return true;
++  }
++
++  // Says to the debugger how the value comes from the byte.
++  static void describe(Instruction &Value, Instruction &Byte,
++                       const APInt &Offset) {
++    SmallVector<DbgVariableRecord *, 4> Records;
++    findDbgValues(&Value, Records);
++    for (DbgVariableRecord *Record : Records) {
++      if (Record->hasArgList())
++        continue;
++      SmallVector<uint64_t, 8> Ops;
++      append_range(Ops, DIExpression::getExtOps(8, Offset.getBitWidth(),
++                                                /*Signed=*/false));
++      DIExpression::appendOffset(Ops, Offset.getSExtValue());
++      Record->replaceVariableLocationOp(&Value, &Byte);
++      Record->setExpression(DIExpression::prependOpcodes(
++          Record->getExpression(), Ops, /*StackValue=*/true));
++    }
++  }
++};
++} // namespace
++
++char MCS51NarrowCounters::ID = 0;
++
++FunctionPass *llvm::createMCS51NarrowCountersPass() {
++  return new MCS51NarrowCounters();
++}
+diff --git a/llvm/lib/Target/MCS51/MCS51TargetMachine.cpp b/llvm/lib/Target/MCS51/MCS51TargetMachine.cpp
+index f343ea88c..2a53f25f6 100644
+--- a/llvm/lib/Target/MCS51/MCS51TargetMachine.cpp
++++ b/llvm/lib/Target/MCS51/MCS51TargetMachine.cpp
+@@ -2537,6 +2537,7 @@ public:
+                                    /*UpperBound=*/0, /*AllowPeeling=*/0));
+       addPass(createCFGSimplificationPass());
+       addPass(createInstructionCombiningPass());
++      addPass(createMCS51NarrowCountersPass());
+     }
+     if (getOptLevel() == CodeGenOptLevel::None) {
+       addPass(createInstructionCombiningPass());
+diff --git a/llvm/lib/Target/MCS51/MCS51TargetMachine.h b/llvm/lib/Target/MCS51/MCS51TargetMachine.h
+index 84ac3f925..7f941748d 100644
+--- a/llvm/lib/Target/MCS51/MCS51TargetMachine.h
++++ b/llvm/lib/Target/MCS51/MCS51TargetMachine.h
+@@ -75,6 +75,7 @@ private:
+ 
+ FunctionPass *createMCS51ISelDag(MCS51TargetMachine &TM, CodeGenOptLevel OL);
+ FunctionPass *createMCS51AlignLocalsPass();
++FunctionPass *createMCS51NarrowCountersPass();
+ FunctionPass *createMCS51AsmOperandsPass();
+ FunctionPass *createMCS51AddressFoldingPass();
+ FunctionPass *createMCS51DptrValuesPass();
+diff --git a/llvm/test/CodeGen/8051/narrow-counters.ll b/llvm/test/CodeGen/8051/narrow-counters.ll
+new file mode 100644
+index 000000000..64866fb24
+--- /dev/null
++++ b/llvm/test/CodeGen/8051/narrow-counters.ll
+@@ -0,0 +1,234 @@
++; RUN: llc -mtriple=mcs51 -O2 -mcs51-ram=xdata -verify-machineinstrs < %s | FileCheck %s
++; RUN: llc -mtriple=mcs51 -O2 -mcs51-ram=xdata -print-isel-input -o /dev/null < %s 2>&1 | FileCheck %s --check-prefix=IR
++
++; A word that has at most 256 values in a loop is counted in a byte.
++
++@table = external addrspace(4) global [600 x i8]
++@port = external addrspace(4) global i8
++declare void @use(i16)
++declare i1 @more()
++
++; The loop of `for i in 0..100 { table[i] = f(i) }`. The value behind the last
++; one is compared too.
++; CHECK-LABEL: index:
++; CHECK: mov a, [[N:r[0-7]]]
++; CHECK-NEXT: xrl a, #100
++; CHECK-NEXT: jz
++; CHECK: inc [[N]]
++; CHECK-NEXT: sjmp
++; CHECK: ret
++; IR-LABEL: define void @index(
++; IR: phi i8
++; IR-NOT: phi i16
++; IR: ret void
++define void @index() {
++  br label %head
++head:
++  %i = phi i16 [ 0, %0 ], [ %next, %body ]
++  %end = icmp eq i16 %i, 100
++  br i1 %end, label %exit, label %body
++body:
++  %low = trunc i16 %i to i8
++  %v = mul i8 %low, 5
++  %p = getelementptr i8, ptr addrspace(4) @table, i16 %i
++  store volatile i8 %v, ptr addrspace(4) %p
++  store volatile i8 %v, ptr addrspace(4) @port
++  %next = add nuw nsw i16 %i, 1
++  br label %head
++exit:
++  ret void
++}
++
++; 256 rounds: only the comparison sees the value behind the last one, and 256 is
++; the only value with a low byte of 0 there.
++; CHECK-LABEL: whole_byte:
++; CHECK: lcall use
++; CHECK-NEXT: inc [[N:r[0-7]]]
++; CHECK-NEXT: mov a, [[N]]
++; CHECK-NEXT: jnz
++; IR-LABEL: define void @whole_byte(
++; IR: [[I:%.*]] = phi i8
++; IR: [[NEXT:%.*]] = add i8 [[I]], 1
++; IR: icmp eq i8 [[NEXT]], 0
++define void @whole_byte() {
++  br label %body
++body:
++  %i = phi i16 [ 0, %0 ], [ %next, %body ]
++  call void @use(i16 %i)
++  %next = add nuw nsw i16 %i, 1
++  %end = icmp eq i16 %next, 256
++  br i1 %end, label %exit, label %body
++exit:
++  ret void
++}
++
++; With the test at the top there are 257 values.
++; IR-LABEL: define void @one_more_than_a_byte(
++; IR: phi i16
++define void @one_more_than_a_byte() {
++  br label %head
++head:
++  %i = phi i16 [ 0, %0 ], [ %next, %body ]
++  %end = icmp eq i16 %i, 256
++  br i1 %end, label %exit, label %body
++body:
++  call void @use(i16 %i)
++  %next = add nuw nsw i16 %i, 1
++  br label %head
++exit:
++  ret void
++}
++
++; Something else than a comparison sees that value.
++; IR-LABEL: define i16 @word_behind_the_loop(
++; IR: phi i16
++define i16 @word_behind_the_loop() {
++  br label %body
++body:
++  %i = phi i16 [ 0, %0 ], [ %next, %latch ]
++  call void @use(i16 %i)
++  %next = add nuw nsw i16 %i, 1
++  %stop = call i1 @more()
++  br i1 %stop, label %exit, label %latch
++latch:
++  %end = icmp eq i16 %next, 256
++  br i1 %end, label %exit, label %body
++exit:
++  %r = phi i16 [ %next, %body ], [ %next, %latch ]
++  ret i16 %r
++}
++
++; Nothing says where the counter ends.
++; IR-LABEL: define void @unknown_limit(
++; IR: phi i16
++define void @unknown_limit(i16 %n) {
++  br label %body
++body:
++  %i = phi i16 [ 0, %0 ], [ %next, %body ]
++  call void @use(i16 %i)
++  %next = add i16 %i, 1
++  %end = icmp eq i16 %next, %n
++  br i1 %end, label %exit, label %body
++exit:
++  ret void
++}
++
++; Values on both sides of 0 count from 0.
++; IR-LABEL: define void @negative(
++; IR: [[I:%.*]] = phi i8
++; IR: [[WIDE:%.*]] = zext i8 [[I]] to i16
++; IR: [[SUM:%.*]] = add i16 [[WIDE]], -10
++; IR: call void @use(i16 [[SUM]])
++; IR: add i8 [[I]], 1
++; IR: icmp eq i8 {{.*}}, 30
++define void @negative() {
++  br label %body
++body:
++  %i = phi i16 [ -10, %0 ], [ %next, %body ]
++  call void @use(i16 %i)
++  %next = add nsw i16 %i, 1
++  %end = icmp eq i16 %next, 20
++  br i1 %end, label %exit, label %body
++exit:
++  ret void
++}
++
++; The addresses of one page of memory: the high byte is a constant.
++; IR-LABEL: define void @page(
++; IR: phi i8
++; IR-NOT: phi i16
++; IR: ret void
++define void @page() {
++  br label %body
++body:
++  %i = phi i16 [ 31760, %0 ], [ %next, %body ]
++  %p = inttoptr i16 %i to ptr addrspace(4)
++  %v = load volatile i8, ptr addrspace(4) %p
++  store volatile i8 %v, ptr addrspace(4) @port
++  %next = add i16 %i, 1
++  %end = icmp eq i16 %next, 31800
++  br i1 %end, label %exit, label %body
++exit:
++  ret void
++}
++
++; The inner counter starts at the outer one and goes down to 0.
++; IR-LABEL: define void @nested(
++; IR: phi i8
++; IR: phi i8
++; IR-NOT: phi i16
++; IR: ret void
++define void @nested() {
++  br label %outer
++outer:
++  %i = phi i16 [ 1, %0 ], [ %i.next, %outer.end ]
++  br label %inner
++inner:
++  %j = phi i16 [ %i, %outer ], [ %j.next, %inner.body ]
++  %none = icmp eq i16 %j, 0
++  br i1 %none, label %outer.end, label %inner.body
++inner.body:
++  %j.next = add nsw i16 %j, -1
++  %p = getelementptr i8, ptr addrspace(4) @table, i16 %j.next
++  %v = load volatile i8, ptr addrspace(4) %p
++  store volatile i8 %v, ptr addrspace(4) @port
++  br label %inner
++outer.end:
++  %i.next = add nuw nsw i16 %i, 1
++  %end = icmp eq i16 %i.next, 64
++  br i1 %end, label %exit, label %outer
++exit:
++  ret void
++}
++
++; A block that goes to the same place twice gives one value.
++; IR-LABEL: define i32 @same_edge_twice(
++; IR: phi i8
++; IR: zext i8 {{.*}} to i32
++; IR-NOT: zext
++; IR: switch i8
++; IR: ret i32
++define i32 @same_edge_twice() {
++  br label %body
++body:
++  %i = phi i32 [ 0, %0 ], [ %next, %latch ]
++  %what = load volatile i8, ptr addrspace(4) @port
++  switch i8 %what, label %latch [ i8 1, label %exit
++                                  i8 7, label %exit ]
++latch:
++  %next = add nuw nsw i32 %i, 1
++  %end = icmp eq i32 %next, 200
++  br i1 %end, label %exit, label %body
++exit:
++  %r = phi i32 [ %i, %body ], [ %i, %body ], [ 1000, %latch ]
++  ret i32 %r
++}
++
++; The debugger still sees the word.
++; IR-LABEL: define void @described(
++; IR: [[I:%.*]] = phi i8
++; IR: #dbg_value(i8 [[I]], {{![0-9]+}}, !DIExpression(DW_OP_LLVM_convert, 8, DW_ATE_unsigned, DW_OP_LLVM_convert, 16, DW_ATE_unsigned, DW_OP_constu, 9, DW_OP_minus, DW_OP_stack_value),
++define void @described() !dbg !4 {
++  br label %body
++body:
++  %i = phi i16 [ -9, %0 ], [ %next, %body ]
++    #dbg_value(i16 %i, !7, !DIExpression(), !8)
++  call void @use(i16 %i), !dbg !8
++  %next = add nsw i16 %i, 1
++  %end = icmp eq i16 %next, 40
++  br i1 %end, label %exit, label %body
++exit:
++  ret void
++}
++
++!llvm.dbg.cu = !{!0}
++!llvm.module.flags = !{!2, !3}
++!0 = distinct !DICompileUnit(language: DW_LANG_C99, file: !1, emissionKind: FullDebug)
++!1 = !DIFile(filename: "a.c", directory: "/")
++!2 = !{i32 7, !"Dwarf Version", i32 5}
++!3 = !{i32 2, !"Debug Info Version", i32 3}
++!4 = distinct !DISubprogram(name: "described", file: !1, line: 1, type: !5, unit: !0, retainedNodes: !{!7})
++!5 = !DISubroutineType(types: !{null})
++!6 = !DIBasicType(name: "int", size: 16, encoding: DW_ATE_signed)
++!7 = !DILocalVariable(name: "i", scope: !4, file: !1, line: 1, type: !6)
++!8 = !DILocation(line: 1, scope: !4)
+diff --git a/llvm/test/CodeGen/8051/payload-copy-loop.c b/llvm/test/CodeGen/8051/payload-copy-loop.c
+index 6a646c115..2f65d44de 100644
+--- a/llvm/test/CodeGen/8051/payload-copy-loop.c
++++ b/llvm/test/CodeGen/8051/payload-copy-loop.c
+@@ -23,16 +23,15 @@ static uint8_t copy_payload(void) {
+ 
+ void main(void) { result = copy_payload(); }
+ 
+-// One index for both arrays lives in a pair of direct bytes for the whole loop:
+-// it is only stepped inside it, with no frame slots.
++// One index for both arrays lives in a register for the whole loop: it is only
++// stepped inside it, with no frame slots.
+ // CHECK-LABEL: main:
+-// CHECK: mov 48, #2
+-// CHECK: mov 49, #0
++// CHECK: mov [[I:r[0-7]]], #2
+ // CHECK-NOT: @r1
+-// CHECK: mov a, 48
++// CHECK: mov a, [[I]]
+ // CHECK-NEXT: add a, #xlo8(packet)
+ // CHECK: movx a, @dptr
+-// CHECK: mov a, 48
++// CHECK: mov a, [[I]]
+ // CHECK-NEXT: add a, #xlo8(output-2)
+ // CHECK: movx @dptr, a
+-// CHECK: inc 48
++// CHECK: inc [[I]]
+diff --git a/llvm/test/CodeGen/8051/xdata-pointer-spill.c b/llvm/test/CodeGen/8051/xdata-pointer-spill.c
+index 2784726e8..637d4d385 100644
+--- a/llvm/test/CodeGen/8051/xdata-pointer-spill.c
++++ b/llvm/test/CodeGen/8051/xdata-pointer-spill.c
+@@ -19,15 +19,16 @@ static uint8_t copy_payload(void) {
+ 
+ void main(void) { result = copy_payload(); }
+ 
+-// The index lives in a pair of direct bytes, so the copy loop computes DPTR for
++// The index lives in a register, so the copy loop computes DPTR for
+ // each access without spilling anything through the stack.
+ // CHECK-LABEL: main:
++// CHECK: mov [[I:r[0-7]]], #2
+ // CHECK-NOT: @r1
+-// CHECK: mov a, 48
++// CHECK: mov a, [[I]]
+ // CHECK-NEXT: add a, #xlo8(packet)
+ // CHECK-NEXT: mov 130, a
+ // CHECK: movx a, @dptr
+-// CHECK: mov a, 48
++// CHECK: mov a, [[I]]
+ // CHECK-NEXT: add a, #xlo8(output-2)
+ // CHECK-NEXT: mov 130, a
+ // CHECK: movx @dptr, a

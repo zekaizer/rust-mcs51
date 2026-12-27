@@ -1,0 +1,103 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Luke Lee <zekaizer@gmail.com>
+Date: Sun, 27 Dec 2026 17:43:38 +0900
+Subject: [PATCH] MCS51: Copy only the half of a word that is used
+
+If a function uses one byte of a word that is an argument or a result, the
+allocator still copied both. As the count of a shift, the byte has to be in R0
+to R7, so the word took a pair of them that had to be saved.
+
+A shift of a word by a word: 29 to 19 bytes. Code of the reference firmware:
+11833 to 11831 bytes for the Rust one, 11428 to 11426 for the C one.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ llvm/lib/Target/MCS51/MCS51WordRegisters.cpp | 27 ++++++++++++++++-
+ llvm/test/CodeGen/8051/shift-variable.ll     | 32 ++++++++++++++++++++
+ 2 files changed, 58 insertions(+), 1 deletion(-)
+
+diff --git a/llvm/lib/Target/MCS51/MCS51WordRegisters.cpp b/llvm/lib/Target/MCS51/MCS51WordRegisters.cpp
+index 1c18a5371..ca3072e45 100644
+--- a/llvm/lib/Target/MCS51/MCS51WordRegisters.cpp
++++ b/llvm/lib/Target/MCS51/MCS51WordRegisters.cpp
+@@ -87,7 +87,7 @@ public:
+     for (MachineBasicBlock &MBB : MF)
+       for (MachineInstr &MI : make_early_inc_range(MBB)) {
+         if (MI.isCopy()) {
+-          Changed |= splitCopy(MI, TII, MRI);
++          Changed |= splitCopy(MI, TII, MRI) || copyHalf(MI, MRI);
+           continue;
+         }
+         for (const Forms &Form : ByteForms)
+@@ -107,6 +107,31 @@ public:
+   }
+ 
+ private:
++  /// Copies only a byte out of a physical register if that is all of the word
++  /// that is used. The allocator would keep both.
++  static bool copyHalf(MachineInstr &MI, MachineRegisterInfo &MRI) {
++    MachineOperand &Dst = MI.getOperand(0), &Src = MI.getOperand(1);
++    if (!Dst.getReg().isVirtual() || !Src.getReg().isPhysical() ||
++        MRI.use_nodbg_empty(Dst.getReg()))
++      return false;
++    unsigned Half = MRI.use_nodbg_begin(Dst.getReg())->getSubReg();
++    if (!Half || any_of(MRI.use_nodbg_operands(Dst.getReg()),
++                        [Half](const MachineOperand &Use) {
++                          return Use.getSubReg() != Half;
++                        }))
++      return false;
++    Register Byte = MRI.createVirtualRegister(&MCS51::MCS51Reg8RegClass);
++    for (MachineOperand &Use :
++         make_early_inc_range(MRI.use_operands(Dst.getReg()))) {
++      // No register holds the word that the debugger asks for.
++      Use.setReg(Use.isDebug() ? Register() : Byte);
++      Use.setSubReg(0);
++    }
++    Src.setReg(MRI.getTargetRegisterInfo()->getSubReg(Src.getReg(), Half));
++    Dst.setReg(Byte);
++    return true;
++  }
++
+   /// Names the half of the word in a copy between a word and a byte. The
+   /// coalescer cannot join registers of different sizes.
+   static bool splitCopy(MachineInstr &MI, const TargetInstrInfo &TII,
+diff --git a/llvm/test/CodeGen/8051/shift-variable.ll b/llvm/test/CodeGen/8051/shift-variable.ll
+index 4f0bd9645..c3c352b1f 100644
+--- a/llvm/test/CodeGen/8051/shift-variable.ll
++++ b/llvm/test/CodeGen/8051/shift-variable.ll
+@@ -110,3 +110,35 @@ define i16 @both_live_on(i16 %x, i16 %n) {
+   %t = xor i16 %s, %n
+   ret i16 %t
+ }
++
++; Only the byte of a word that is used takes a register.
++; CHECK-LABEL: half_of_result:
++; CHECK: lcall word
++; CHECK-NEXT: mov [[HALF:r[2-7]]], 49
++; CHECK-NEXT: lcall use
++; CHECK-NEXT: add a, [[HALF]]
++define i8 @half_of_result() {
++  %w = call i16 @word()
++  %h = lshr i16 %w, 8
++  %b = trunc i16 %h to i8
++  %r = call i8 @use(i8 %b)
++  %s = add i8 %r, %b
++  ret i8 %s
++}
++
++; SDCC returns a word in DPTR.
++; CHECK-LABEL: half_of_sdcc_result:
++; CHECK: lcall _word
++; CHECK-NEXT: mov [[HALF:r[2-7]]], 130
++; CHECK: lcall use
++; CHECK-NEXT: add a, [[HALF]]
++define i8 @half_of_sdcc_result() {
++  %w = call x86_stdcallcc i16 @_word()
++  %b = trunc i16 %w to i8
++  %r = call i8 @use(i8 %b)
++  %s = add i8 %r, %b
++  ret i8 %s
++}
++declare i16 @word()
++declare x86_stdcallcc i16 @_word()
++declare i8 @use(i8)

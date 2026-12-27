@@ -1,0 +1,141 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Luke Lee <zekaizer@gmail.com>
+Date: Sun, 27 Dec 2026 17:39:13 +0900
+Subject: [PATCH] [MachineOutliner] Do not count debug instructions for the
+ size of a block
+
+A block of fewer than two instructions is not mapped, but its debug
+instructions were counted. With -g, such a block got numbers, all later
+instructions got others, and outlined functions with the same benefit came in
+another order: the image depended on -g.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ llvm/lib/CodeGen/MachineOutliner.cpp     |   2 +-
+ llvm/test/CodeGen/8051/outline-debug.mir | 104 +++++++++++++++++++++++
+ 2 files changed, 105 insertions(+), 1 deletion(-)
+ create mode 100644 llvm/test/CodeGen/8051/outline-debug.mir
+
+diff --git a/llvm/lib/CodeGen/MachineOutliner.cpp b/llvm/lib/CodeGen/MachineOutliner.cpp
+index cdb55a38d..265f63fed 100644
+--- a/llvm/lib/CodeGen/MachineOutliner.cpp
++++ b/llvm/lib/CodeGen/MachineOutliner.cpp
+@@ -1285,7 +1285,7 @@ void MachineOutliner::populateMapper(InstructionMapper &Mapper, Module &M) {
+       // contain something worth outlining.
+       // FIXME: This should be based off of the maximum size in B of an outlined
+       // call versus the size in B of the MBB.
+-      if (MBB.size() < MinMBBSize) {
++      if (!MBB.sizeWithoutDebugLargerThan(MinMBBSize - 1)) {
+         LLVM_DEBUG(dbgs() << "    SKIP: MBB size less than minimum size of "
+                           << MinMBBSize << "\n");
+         continue;
+diff --git a/llvm/test/CodeGen/8051/outline-debug.mir b/llvm/test/CodeGen/8051/outline-debug.mir
+new file mode 100644
+index 000000000..d3613d550
+--- /dev/null
++++ b/llvm/test/CodeGen/8051/outline-debug.mir
+@@ -0,0 +1,104 @@
++# Debug instructions do not make a block long enough to share its code. If they
++# did, the numbers of all later instructions would be others, and shared functions
++# with the same benefit would come in another order with -g.
++# RUN: llc -mtriple=mcs51 -start-before=machine-outliner -x mir < %s -o %t.debug.s
++# RUN: grep -v DBG_PHI %s | llc -mtriple=mcs51 -start-before=machine-outliner -x mir -o %t.s
++# RUN: FileCheck %s < %t.s
++# RUN: diff %t.s %t.debug.s
++
++# CHECK-LABEL: many:
++# CHECK-COUNT-8: lcall OUTLINED_FUNCTION_
++
++--- |
++  define void @short(i8 %x) minsize optsize { ret void }
++  define void @many() minsize optsize { ret void }
++...
++---
++name: short
++tracksRegLiveness: true
++body: |
++  bb.0:
++    liveins: $a, $r2
++
++    JZ %bb.2, implicit $a
++
++  bb.1:
++    liveins: $r2
++
++    DBG_PHI $r2, 1
++    $r2 = INC_RN $r2
++
++  bb.2:
++    RET
++...
++---
++name: many
++tracksRegLiveness: true
++body: |
++  bb.0:
++    $r0 = MOV_RN_IMM 0
++    $r1 = MOV_RN_IMM 1
++    $r2 = MOV_RN_IMM 2
++    $r3 = MOV_RN_IMM 3
++    $r4 = MOV_RN_IMM 4
++    $r5 = MOV_RN_IMM 5
++    $r6 = MOV_RN_IMM 6
++    $r7 = MOV_RN_IMM 100
++    $r0 = MOV_RN_IMM 16
++    $r1 = MOV_RN_IMM 17
++    $r2 = MOV_RN_IMM 18
++    $r3 = MOV_RN_IMM 19
++    $r4 = MOV_RN_IMM 20
++    $r5 = MOV_RN_IMM 21
++    $r6 = MOV_RN_IMM 22
++    $r7 = MOV_RN_IMM 101
++    $r0 = MOV_RN_IMM 32
++    $r1 = MOV_RN_IMM 33
++    $r2 = MOV_RN_IMM 34
++    $r3 = MOV_RN_IMM 35
++    $r4 = MOV_RN_IMM 36
++    $r5 = MOV_RN_IMM 37
++    $r6 = MOV_RN_IMM 38
++    $r7 = MOV_RN_IMM 102
++    $r0 = MOV_RN_IMM 48
++    $r1 = MOV_RN_IMM 49
++    $r2 = MOV_RN_IMM 50
++    $r3 = MOV_RN_IMM 51
++    $r4 = MOV_RN_IMM 52
++    $r5 = MOV_RN_IMM 53
++    $r6 = MOV_RN_IMM 54
++    $r7 = MOV_RN_IMM 103
++    $r0 = MOV_RN_IMM 0
++    $r1 = MOV_RN_IMM 1
++    $r2 = MOV_RN_IMM 2
++    $r3 = MOV_RN_IMM 3
++    $r4 = MOV_RN_IMM 4
++    $r5 = MOV_RN_IMM 5
++    $r6 = MOV_RN_IMM 6
++    $r7 = MOV_RN_IMM 110
++    $r0 = MOV_RN_IMM 16
++    $r1 = MOV_RN_IMM 17
++    $r2 = MOV_RN_IMM 18
++    $r3 = MOV_RN_IMM 19
++    $r4 = MOV_RN_IMM 20
++    $r5 = MOV_RN_IMM 21
++    $r6 = MOV_RN_IMM 22
++    $r7 = MOV_RN_IMM 111
++    $r0 = MOV_RN_IMM 32
++    $r1 = MOV_RN_IMM 33
++    $r2 = MOV_RN_IMM 34
++    $r3 = MOV_RN_IMM 35
++    $r4 = MOV_RN_IMM 36
++    $r5 = MOV_RN_IMM 37
++    $r6 = MOV_RN_IMM 38
++    $r7 = MOV_RN_IMM 112
++    $r0 = MOV_RN_IMM 48
++    $r1 = MOV_RN_IMM 49
++    $r2 = MOV_RN_IMM 50
++    $r3 = MOV_RN_IMM 51
++    $r4 = MOV_RN_IMM 52
++    $r5 = MOV_RN_IMM 53
++    $r6 = MOV_RN_IMM 54
++    $r7 = MOV_RN_IMM 113
++    RET
++...

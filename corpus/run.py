@@ -387,7 +387,8 @@ def main():
     ap.add_argument('-k', type=pathlib.Path, help='keep the work files here')
     ap.add_argument('--interrupts', action='store_true',
                     help='run an interrupt handler after every instruction; leaves out interrupt-*, cases with SDCC, and '
-                         'ops/*.ll, which would take up to an hour each: ops/arithmetic.rs calls most of the runtime library')
+                         'ops/*.ll and *-random.c, which would take up to an hour each: ops/arithmetic.rs, '
+                         'backend/f32-arithmetic.c and memory/library.c call most of the runtime library')
     ap.add_argument('--emulator', help='run the cases on this mcs51-emu in place of ucsim')
     ap.add_argument('paths', nargs='*', type=pathlib.Path, default=[HERE / 'cases'])
     a = ap.parse_args()
@@ -396,7 +397,7 @@ def main():
         EMULATOR = os.path.abspath(shutil.which(a.emulator) or ap.error(f'there is no program {a.emulator}'))
     files = sorted(f.resolve() for p in a.paths
                    for f in ([p] if p.is_file() else p.rglob('*')) if f.suffix in ('.ll', '.c', '.rs')
-                   and not (a.interrupts and (f.name.startswith('interrupt-') or f.match('ops/*.ll') or needs_sdcc(f))))
+                   and not (a.interrupts and (f.name.startswith('interrupt-') or f.match('ops/*.ll') or f.match('*-random.c') or needs_sdcc(f))))
     if not has_sdcc() and (without := [f for f in files if needs_sdcc(f)]):
         print(f'{len(without)} files need SDCC, which is not here: no program sdcc or no {SDCC_LIBRARIES}')
         files = [f for f in files if f not in without]

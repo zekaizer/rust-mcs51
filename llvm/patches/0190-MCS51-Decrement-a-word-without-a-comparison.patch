@@ -1,0 +1,105 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Luke Lee <zekaizer@gmail.com>
+Date: Sun, 27 Dec 2026 17:00:35 +0900
+Subject: [PATCH] MCS51: Decrement a word without a comparison
+
+The high byte changes if the low byte is zero before the step, which JNZ
+tests in a byte less than CJNE A,#255 does after it.
+
+Firmware 13647 to 13643 bytes from Rust, 12885 from C as before.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ llvm/lib/Target/MCS51/MCS51AsmPrinter.cpp | 16 ++++++--------
+ llvm/lib/Target/MCS51/MCS51InstrInfo.td   |  2 +-
+ llvm/test/CodeGen/8051/add-i16.c          | 27 +++++++++++++----------
+ 3 files changed, 23 insertions(+), 22 deletions(-)
+
+diff --git a/llvm/lib/Target/MCS51/MCS51AsmPrinter.cpp b/llvm/lib/Target/MCS51/MCS51AsmPrinter.cpp
+index a9e9849a6..5e462fd2e 100644
+--- a/llvm/lib/Target/MCS51/MCS51AsmPrinter.cpp
++++ b/llvm/lib/Target/MCS51/MCS51AsmPrinter.cpp
+@@ -630,20 +630,18 @@ public:
+           *TRI, TRI->getSubReg(Pair, MCS51::sub_hi));
+       bool IsInc = MI->getOpcode() == MCS51::INC16;
+       MCSymbol *Skip = OutContext.createTempSymbol("mcs51_word_skip", true);
+-      Emit(IsInc ? MCS51::INC_DIRECT : MCS51::DEC_DIRECT,
+-           {MCOperand::createImm(Lo)});
++      // The high byte changes with a low byte of zero: after INC, before DEC.
++      if (IsInc)
++        Emit(MCS51::INC_DIRECT, {MCOperand::createImm(Lo)});
+       Emit(MCS51::MOV_A_DIRECT,
+            {MCOperand::createReg(MCS51::A), MCOperand::createImm(Lo)});
+-      if (IsInc)
+-        Emit(MCS51::JNZ,
+-             {MCOperand::createExpr(MCSymbolRefExpr::create(Skip, OutContext))});
+-      else
+-        Emit(MCS51::CJNE_A_IMM,
+-             {MCOperand::createImm(0xFF),
+-              MCOperand::createExpr(MCSymbolRefExpr::create(Skip, OutContext))});
++      Emit(MCS51::JNZ,
++           {MCOperand::createExpr(MCSymbolRefExpr::create(Skip, OutContext))});
+       Emit(IsInc ? MCS51::INC_DIRECT : MCS51::DEC_DIRECT,
+            {MCOperand::createImm(Hi)});
+       OutStreamer->emitLabel(Skip);
++      if (!IsInc)
++        Emit(MCS51::DEC_DIRECT, {MCOperand::createImm(Lo)});
+       return;
+     }
+ 
+diff --git a/llvm/lib/Target/MCS51/MCS51InstrInfo.td b/llvm/lib/Target/MCS51/MCS51InstrInfo.td
+index 491d671a1..beba44dd6 100644
+--- a/llvm/lib/Target/MCS51/MCS51InstrInfo.td
++++ b/llvm/lib/Target/MCS51/MCS51InstrInfo.td
+@@ -2052,7 +2052,7 @@ def DEC16 : Instruction {
+   let OutOperandList = (outs MCS51GPR16:$dst);
+   let InOperandList = (ins MCS51GPR16:$src);
+   let AsmString = "";
+-  let Size = 9;
++  let Size = 8;
+   let Pattern = [(set MCS51GPR16:$dst, (MCS51sub16_dec MCS51GPR16:$src))];
+ }
+ }
+diff --git a/llvm/test/CodeGen/8051/add-i16.c b/llvm/test/CodeGen/8051/add-i16.c
+index 303e7ea5a..f67220169 100644
+--- a/llvm/test/CodeGen/8051/add-i16.c
++++ b/llvm/test/CodeGen/8051/add-i16.c
+@@ -28,23 +28,26 @@ unsigned short add_large16(unsigned short value) { return value + 60000; }
+ // CHECK-NEXT: mov 49, a
+ // CHECK-NEXT: ret
+ // CHECK-LABEL: subtract_one16:
+-// CHECK: dec 48
+-// CHECK-NEXT: mov a, 48
+-// CHECK-NEXT: cjne a, #255, .Lmcs51_word_skip{{[0-9]+}}
++// CHECK: mov a, 48
++// CHECK-NEXT: jnz [[SKIP:.Lmcs51_word_skip[0-9]+]]
+ // CHECK-NEXT: dec 49
+-// CHECK: ret
++// CHECK-NEXT: [[SKIP]]:
++// CHECK-NEXT: dec 48
++// CHECK-NEXT: ret
+ // CHECK-LABEL: add_negative_one16:
+-// CHECK: dec 48
+-// CHECK-NEXT: mov a, 48
+-// CHECK-NEXT: cjne a, #255, .Lmcs51_word_skip{{[0-9]+}}
++// CHECK: mov a, 48
++// CHECK-NEXT: jnz [[SKIP:.Lmcs51_word_skip[0-9]+]]
+ // CHECK-NEXT: dec 49
+-// CHECK: ret
++// CHECK-NEXT: [[SKIP]]:
++// CHECK-NEXT: dec 48
++// CHECK-NEXT: ret
+ // CHECK-LABEL: subtract_one_signed16:
+-// CHECK: dec 48
+-// CHECK-NEXT: mov a, 48
+-// CHECK-NEXT: cjne a, #255, .Lmcs51_word_skip{{[0-9]+}}
++// CHECK: mov a, 48
++// CHECK-NEXT: jnz [[SKIP:.Lmcs51_word_skip[0-9]+]]
+ // CHECK-NEXT: dec 49
+-// CHECK: ret
++// CHECK-NEXT: [[SKIP]]:
++// CHECK-NEXT: dec 48
++// CHECK-NEXT: ret
+ // CHECK-LABEL: add_25616:
+ // CHECK: mov a, 49
+ // CHECK-NEXT: add a, #1

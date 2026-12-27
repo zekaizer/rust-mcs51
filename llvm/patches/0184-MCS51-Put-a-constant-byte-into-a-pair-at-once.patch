@@ -1,0 +1,173 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Luke Lee <zekaizer@gmail.com>
+Date: Sun, 27 Dec 2026 16:50:42 +0900
+Subject: [PATCH] MCS51: Put a constant byte into a pair at once
+
+A constant half of a pair was loaded into an R register first, which a function
+may have to save. MOV direct,#n writes the half, which can be DPH, itself. And
+a byte plus a number of whole pages, such as the address of a register that a
+loop counts through, is a pair of the byte and a constant, not an addition.
+
+Code of the reference firmware: 12890 to 12852 bytes for the Rust one, 12333 to
+12297 for the C one. At opt-level z, xtea 786 to 771.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ llvm/lib/Target/MCS51/MCS51ISelLowering.cpp   | 26 +++++++++++++++++--
+ .../8051/cc2530-default-alloca-address.ll     |  2 +-
+ .../CodeGen/8051/cc2530-idata-xdata-alias.ll  |  2 +-
+ .../CodeGen/8051/memory-model-functions.ll    |  5 +++-
+ llvm/test/CodeGen/8051/memory-pointer-casts.c |  5 ++--
+ llvm/test/CodeGen/8051/narrow-counters.ll     |  6 +++++
+ llvm/test/CodeGen/8051/pair-from-a.ll         | 22 ++++++++++++++++
+ 7 files changed, 61 insertions(+), 7 deletions(-)
+
+diff --git a/llvm/lib/Target/MCS51/MCS51ISelLowering.cpp b/llvm/lib/Target/MCS51/MCS51ISelLowering.cpp
+index e82765d94..07c326cee 100644
+--- a/llvm/lib/Target/MCS51/MCS51ISelLowering.cpp
++++ b/llvm/lib/Target/MCS51/MCS51ISelLowering.cpp
+@@ -2286,6 +2286,17 @@ SDValue MCS51TargetLowering::PerformDAGCombine(SDNode *N,
+                                HighByte);
+       }
+     }
++    // So is a byte in a page that is a constant.
++    if (auto *Page = dyn_cast<ConstantSDNode>(N->getOperand(1));
++        Page && Page->getAPIntValue().countr_zero() >= 8 &&
++        !DCI.isBeforeLegalizeOps() &&
++        N->getOperand(0).getOpcode() == ISD::ZERO_EXTEND &&
++        N->getOperand(0).getOperand(0).getValueType() == MVT::i8) {
++      SDLoc DL(N);
++      return DCI.DAG.getNode(
++          ISD::BUILD_PAIR, DL, MVT::i16, N->getOperand(0).getOperand(0),
++          DCI.DAG.getConstant(Page->getZExtValue() >> 8, DL, MVT::i8));
++    }
+   }
+   // A constant added to a symbol address that was cast between memory spaces
+   // is one relocated address: (symbol + C) cast.
+@@ -4296,8 +4307,19 @@ MachineBasicBlock *MCS51TargetLowering::emitCustomInserter(
+           Def.getOperand(1).getReg().isPhysical() && MRI.hasOneNonDBGUse(Byte))
+         MRI.setRegClass(Byte, &MCS51::MCS51ByteRegClass);
+     }
+-    buildWord(*MBB, MII, DL, TII, MI.getOperand(0).getReg(),
+-              MI.getOperand(1).getReg(), MI.getOperand(2).getReg());
++    // Neither does a number.
++    Register Bytes[2];
++    for (unsigned I = 0; I != 2; ++I) {
++      Bytes[I] = MI.getOperand(I + 1).getReg();
++      const MachineInstr *Def = MRI.getVRegDef(Bytes[I]);
++      if (Def->getOpcode() != MCS51::MOV_RN_IMM || !Def->getOperand(1).isImm())
++        continue;
++      Bytes[I] = MRI.createVirtualRegister(&MCS51::MCS51Imag8RegClass);
++      BuildMI(*MBB, MII, DL, TII.get(MCS51::MOV_IM_IMM), Bytes[I])
++          .add(Def->getOperand(1));
++    }
++    buildWord(*MBB, MII, DL, TII, MI.getOperand(0).getReg(), Bytes[0],
++              Bytes[1]);
+     MI.eraseFromParent();
+     return MBB;
+   }
+diff --git a/llvm/test/CodeGen/8051/cc2530-default-alloca-address.ll b/llvm/test/CodeGen/8051/cc2530-default-alloca-address.ll
+index cfb5a1f28..59d3659df 100644
+--- a/llvm/test/CodeGen/8051/cc2530-default-alloca-address.ll
++++ b/llvm/test/CodeGen/8051/cc2530-default-alloca-address.ll
+@@ -3,7 +3,7 @@
+ ; LLVM IR can explicitly allocate in AS0 even though Clang uses AS2.
+ define ptr @default_alloca() {
+ ; CHECK-LABEL: default_alloca:
+-; CHECK: mov {{r[0-7]}}, #31
++; CHECK: mov 49, #31
+ ; CHECK: ret
+   %v = alloca i8
+   ret ptr %v
+diff --git a/llvm/test/CodeGen/8051/cc2530-idata-xdata-alias.ll b/llvm/test/CodeGen/8051/cc2530-idata-xdata-alias.ll
+index b50cb8ebb..eff3b66d0 100644
+--- a/llvm/test/CodeGen/8051/cc2530-idata-xdata-alias.ll
++++ b/llvm/test/CodeGen/8051/cc2530-idata-xdata-alias.ll
+@@ -11,7 +11,7 @@ define ptr @convert(ptr addrspace(2) %p) {
+ ; CC2530: mov {{r[0-7]}}, #0
+ ; CLASSIC-LABEL: convert:
+ ; CLASSIC-NOT: #31
+-; CLASSIC: mov {{r[0-7]}}, #0
++; CLASSIC: mov 49, #0
+ ; CLASSIC: ret
+   %q = addrspacecast ptr addrspace(2) %p to ptr
+   ret ptr %q
+diff --git a/llvm/test/CodeGen/8051/memory-model-functions.ll b/llvm/test/CodeGen/8051/memory-model-functions.ll
+index e6ccc29ca..380750789 100644
+--- a/llvm/test/CodeGen/8051/memory-model-functions.ll
++++ b/llvm/test/CodeGen/8051/memory-model-functions.ll
+@@ -56,7 +56,10 @@ define i8 @called() {
+ ; The low byte of the address of a function says nothing about internal RAM.
+ ; CHECK-LABEL: compare:
+ ; CHECK: ;NO_APP
+-; CHECK-COUNT-2: xrl a
++; XDATA-COUNT-2: xrl a
++; IDATA: xrl a, 48
++; IDATA: mov a, 51
++; IDATA-NEXT: orl a
+ ; CHECK: ret
+ define i1 @compare(i16 %i) {
+   %n = call i16 asm sideeffect "", "=r,0"(i16 ptrtoint (ptr @other to i16))
+diff --git a/llvm/test/CodeGen/8051/memory-pointer-casts.c b/llvm/test/CodeGen/8051/memory-pointer-casts.c
+index da7cc8333..02ba29bfd 100644
+--- a/llvm/test/CodeGen/8051/memory-pointer-casts.c
++++ b/llvm/test/CodeGen/8051/memory-pointer-casts.c
+@@ -11,8 +11,9 @@ __idata byte *xdata_to_idata(__xdata byte *Pointer) {
+ }
+ 
+ // CHECK-LABEL: idata_to_xdata:
+-// CHECK-DAG: mov r0, #0
+-// CHECK-DAG: mov 48, r7
++// CHECK: mov 48, r7
++// CHECK-NEXT: clr a
++// CHECK: mov 49, a
+ // CHECK: ret
+ // CHECK-LABEL: xdata_to_idata:
+ // CHECK: mov r0, 48
+diff --git a/llvm/test/CodeGen/8051/narrow-counters.ll b/llvm/test/CodeGen/8051/narrow-counters.ll
+index 64866fb24..f68b0131d 100644
+--- a/llvm/test/CodeGen/8051/narrow-counters.ll
++++ b/llvm/test/CodeGen/8051/narrow-counters.ll
+@@ -134,6 +134,12 @@ exit:
+ }
+ 
+ ; The addresses of one page of memory: the high byte is a constant.
++; CHECK-LABEL: page:
++; CHECK: mov 131, #124
++; CHECK-NEXT: mov 130, [[N:r[0-7]]]
++; CHECK-NEXT: movx a, @dptr
++; CHECK: inc [[N]]
++; CHECK: ret
+ ; IR-LABEL: define void @page(
+ ; IR: phi i8
+ ; IR-NOT: phi i16
+diff --git a/llvm/test/CodeGen/8051/pair-from-a.ll b/llvm/test/CodeGen/8051/pair-from-a.ll
+index 15ca10887..0b6bac0d7 100644
+--- a/llvm/test/CodeGen/8051/pair-from-a.ll
++++ b/llvm/test/CodeGen/8051/pair-from-a.ll
+@@ -74,3 +74,25 @@ define i16 @long_wait() {
+   %w = or i16 %s, %l
+   ret i16 %w
+ }
++
++; A constant byte needs no R register either.
++; CHECK-LABEL: constant_page:
++; CHECK: mov 48, r7
++; CHECK-NEXT: mov 49, #18
++; CHECK-NEXT: ret
++define i16 @constant_page(i8 %low) {
++  %l = zext i8 %low to i16
++  %w = or i16 %l, 4608
++  ret i16 %w
++}
++
++; The constant reaches into the low byte, so the sum may carry.
++; CHECK-LABEL: carry_into_the_page:
++; CHECK: add a, #1
++; CHECK: addc a, #18
++; CHECK: ret
++define i16 @carry_into_the_page(i8 %low) {
++  %l = zext i8 %low to i16
++  %w = add i16 %l, 4609
++  ret i16 %w
++}

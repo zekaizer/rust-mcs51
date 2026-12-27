@@ -1,0 +1,365 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Luke Lee <zekaizer@gmail.com>
+Date: Sun, 27 Dec 2026 17:02:13 +0900
+Subject: [PATCH] MCS51: Let the peepholes see bytes in imaginary registers
+
+MOV A and MOV from A have two opcodes for registers, one for R0 to R7 and one
+for the imaginary registers. The peepholes for round trips, repeated copies,
+constants, tests of a limit or a bit, and adds behind a call knew only the
+first one.
+
+Firmware 13643 to 13637 bytes from Rust, 12885 to 12879 from C.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ llvm/lib/Target/MCS51/MCS51TargetMachine.cpp  |  87 ++++----
+ .../8051/peephole-imaginary-registers.mir     | 190 ++++++++++++++++++
+ 2 files changed, 233 insertions(+), 44 deletions(-)
+ create mode 100644 llvm/test/CodeGen/8051/peephole-imaginary-registers.mir
+
+diff --git a/llvm/lib/Target/MCS51/MCS51TargetMachine.cpp b/llvm/lib/Target/MCS51/MCS51TargetMachine.cpp
+index 1a6fd1fca..28525f6a7 100644
+--- a/llvm/lib/Target/MCS51/MCS51TargetMachine.cpp
++++ b/llvm/lib/Target/MCS51/MCS51TargetMachine.cpp
+@@ -105,6 +105,20 @@ static bool writesSPDirect(const MachineInstr &MI) {
+   }
+ }
+ 
++/// The register that MI copies to A.
++static Register getLoadedByte(const MachineInstr &MI) {
++  return MI.getOpcode() == MCS51::MOV_A_RN   ? MI.getOperand(0).getReg()
++         : MI.getOpcode() == MCS51::MOV_A_IM ? MI.getOperand(1).getReg()
++                                             : Register();
++}
++
++/// The register that MI copies A to.
++static Register getStoredByte(const MachineInstr &MI) {
++  return MI.getOpcode() == MCS51::MOV_RN_A || MI.getOpcode() == MCS51::MOV_IM_A
++             ? MI.getOperand(0).getReg()
++             : Register();
++}
++
+ /// Whether MI accesses Reg by its address as a special function register.
+ static bool addressesRegister(const MachineInstr &MI, MCRegister Reg,
+                               const TargetRegisterInfo &TRI) {
+@@ -1175,22 +1189,19 @@ public:
+         for (MachineInstr *I = Call->getNextNode(); I;) {
+           MachineInstr *Add = I->getNextNode();
+           MachineInstr *Store = Add ? Add->getNextNode() : nullptr;
+-          if (!Store || I->getOpcode() != MCS51::MOV_A_RN ||
+-              Add->getOpcode() != MCS51::ADD_A_IMM ||
+-              Store->getOpcode() != MCS51::MOV_RN_A ||
+-              I->getOperand(0).getReg() != Store->getOperand(0).getReg()) {
++          Register Reg = getLoadedByte(*I);
++          if (!Store || !Reg || Add->getOpcode() != MCS51::ADD_A_IMM ||
++              getStoredByte(*Store) != Reg) {
+             I = I->getNextNode();
+             continue;
+           }
+ 
+-          Register Reg = I->getOperand(0).getReg();
+           MachineInstr *Def = Call;
+           bool FoundDef = false;
+           while ((Def = Def->getPrevNode())) {
+             if (!Def->modifiesRegister(Reg, TRI))
+               continue;
+-            FoundDef = Def->getOpcode() == MCS51::MOV_RN_A &&
+-                       Def->getOperand(0).getReg() == Reg;
++            FoundDef = getStoredByte(*Def) == Reg;
+             break;
+           }
+           if (!FoundDef || Call->readsRegister(Reg, TRI) ||
+@@ -1423,7 +1434,8 @@ public:
+             R1StackOffset.reset();
+         }
+ 
+-        if (I->getOpcode() != MCS51::MOV_RN_A) {
++        Register RoundTripReg = getStoredByte(*I);
++        if (!RoundTripReg) {
+           ++I;
+           continue;
+         }
+@@ -1438,10 +1450,8 @@ public:
+         // copied back is still in A. Drop both copies when the register's
+         // last use is the reload; this commonly appears before compares
+         // whose operand class excludes A.
+-        if (First->getOpcode() == MCS51::MOV_RN_A &&
+-            Second->getOpcode() == MCS51::MOV_A_RN &&
+-            First->getOperand(0).getReg() == Second->getOperand(0).getReg() &&
+-            !isLiveAfter(*Second, Second->getOperand(0).getReg())) {
++        if (getLoadedByte(*Second) == RoundTripReg &&
++            !isLiveAfter(*Second, RoundTripReg)) {
+           First->eraseFromParent();
+           Second->eraseFromParent();
+           ++NumRoundTrips;
+@@ -1463,12 +1473,9 @@ public:
+         // A spill value can be round-tripped through a temporary GPR while
+         // the stack pointer is adjusted. INC/DEC Rn preserves A, so when the
+         // reload is the last use the save and reload are redundant.
+-        Register RoundTripReg = First->getOperand(0).getReg();
+-        if (First->getOpcode() == MCS51::MOV_RN_A &&
+-            (Second->getOpcode() == MCS51::INC_RN ||
++        if ((Second->getOpcode() == MCS51::INC_RN ||
+              Second->getOpcode() == MCS51::DEC_RN) &&
+-            Third->getOpcode() == MCS51::MOV_A_RN &&
+-            RoundTripReg == Third->getOperand(0).getReg() &&
++            RoundTripReg == getLoadedByte(*Third) &&
+             Second->getOperand(0).getReg() != RoundTripReg &&
+             !isLiveAfter(*Third, RoundTripReg)) {
+           First->eraseFromParent();
+@@ -1996,29 +2003,22 @@ public:
+       for (MachineInstr &MI : llvm::make_early_inc_range(MBB)) {
+         if (MI.isDebugInstr())
+           continue;
+-        unsigned Opc = MI.getOpcode();
+-        if (Prev && ((Prev->getOpcode() == MCS51::MOV_RN_A &&
+-                      Opc == MCS51::MOV_A_RN) ||
+-                     (Prev->getOpcode() == MCS51::MOV_A_RN &&
+-                      Opc == MCS51::MOV_RN_A))) {
+-          // Both forms name the R register as their first operand.
+-          Register PrevReg = Prev->getOperand(0).getReg();
+-          Register Reg = MI.getOperand(0).getReg();
+-          if (PrevReg == Reg) {
+-            bool Needed = Opc == MCS51::MOV_RN_A || isLiveAfter(MI, Reg);
+-            MI.eraseFromParent();
+-            // With the register dead afterwards, the store was only for MI.
+-            if (!Needed)
+-              Prev->eraseFromParent();
+-            else if (Opc == MCS51::MOV_RN_A)
+-              Prev->clearRegisterKills(Reg, TRI);
+-            else
+-              Prev->clearRegisterKills(MCS51::A, TRI);
+-            ++NumRepeatedCopies;
+-            Changed = true;
+-            Prev = nullptr;
+-            continue;
+-          }
++        Register Loaded = getLoadedByte(MI), Stored = getStoredByte(MI);
++        if (Prev && ((Loaded && getStoredByte(*Prev) == Loaded) ||
++                     (Stored && getLoadedByte(*Prev) == Stored))) {
++          bool Needed = Stored || isLiveAfter(MI, Loaded);
++          MI.eraseFromParent();
++          // With the register dead afterwards, the store was only for MI.
++          if (!Needed)
++            Prev->eraseFromParent();
++          else if (Stored)
++            Prev->clearRegisterKills(Stored, TRI);
++          else
++            Prev->clearRegisterKills(MCS51::A, TRI);
++          ++NumRepeatedCopies;
++          Changed = true;
++          Prev = nullptr;
++          continue;
+         }
+         // MOV A,Rn; INC/DEC A; MOV Rn,A: INC/DEC Rn, and MOV A,Rn unless A is
+         // dead afterwards.
+@@ -2049,10 +2049,9 @@ public:
+           }
+         }
+         // MOV Rn,#imm followed by MOV A,Rn with Rn dead: load A directly.
+-        if (Prev && Prev->getOpcode() == MCS51::MOV_RN_IMM &&
+-            Opc == MCS51::MOV_A_RN && Prev->getOperand(1).isImm() &&
+-            Prev->getOperand(0).getReg() == MI.getOperand(0).getReg() &&
+-            !isLiveAfter(MI, MI.getOperand(0).getReg())) {
++        if (Prev && Loaded && isCandidate(*Prev) &&
++            Prev->getOperand(0).getReg() == Loaded &&
++            !isLiveAfter(MI, Loaded)) {
+           BuildMI(MBB, MI, MI.getDebugLoc(), TII.get(MCS51::MOV_A_IMM),
+                   MCS51::A)
+               .addImm(Prev->getOperand(1).getImm());
+diff --git a/llvm/test/CodeGen/8051/peephole-imaginary-registers.mir b/llvm/test/CodeGen/8051/peephole-imaginary-registers.mir
+new file mode 100644
+index 000000000..a3ffa8758
+--- /dev/null
++++ b/llvm/test/CodeGen/8051/peephole-imaginary-registers.mir
+@@ -0,0 +1,190 @@
++# RUN: llc -mtriple=mcs51 -verify-machineinstrs -start-after=patchable-function \
++# RUN:   -stop-before=branch-relaxation %s -o - | FileCheck %s
++# RUN: llc -mtriple=mcs51 -verify-machineinstrs -start-after=patchable-function \
++# RUN:   %s -o - | FileCheck %s --check-prefix=ASM
++
++# What the peepholes do for a byte in R0 to R7 holds for one in an imaginary
++# register too.
++
++--- |
++  define void @round_trip() { ret void }
++  define void @round_trip_read_later() { ret void }
++  define void @round_trip_over_step() { ret void }
++  define void @copy_back() { ret void }
++  define void @constant_in_a() { ret void }
++  define void @constant_read_later() { ret void }
++  define void @delayed_add() { ret void }
++  define void @delayed_add_read_before() { ret void }
++  define void @limit() { ret void }
++  define void @bit() { ret void }
++  declare void @g()
++...
++
++# CHECK-LABEL: name: round_trip
++# CHECK-NOT:   MOV_
++# CHECK:       RET_NOA
++---
++name:            round_trip
++tracksRegLiveness: true
++body:             |
++  bb.0:
++    liveins: $a
++    $im0 = MOV_IM_A $a
++    $a = MOV_A_IM $im0
++    RET_NOA implicit $a
++...
++
++# CHECK-LABEL: name: round_trip_read_later
++# CHECK:       $im0 = MOV_IM_A $a
++# CHECK-NEXT:  RET_NOA
++---
++name:            round_trip_read_later
++tracksRegLiveness: true
++body:             |
++  bb.0:
++    liveins: $a
++    $im0 = MOV_IM_A $a
++    $a = MOV_A_IM $im0
++    RET_NOA implicit $a, implicit $im0
++...
++
++# CHECK-LABEL: name: round_trip_over_step
++# CHECK-NOT:   MOV_
++# CHECK:       INC_RN
++# CHECK-NOT:   MOV_
++# CHECK:       RET_NOA
++---
++name:            round_trip_over_step
++tracksRegLiveness: true
++body:             |
++  bb.0:
++    liveins: $a, $r5
++    $im0 = MOV_IM_A $a
++    $r5 = INC_RN $r5
++    $a = MOV_A_IM $im0
++    RET_NOA implicit $a, implicit $r5
++...
++
++# CHECK-LABEL: name: copy_back
++# CHECK:       $a = MOV_A_IM $im0
++# CHECK-NEXT:  RET_NOA
++---
++name:            copy_back
++tracksRegLiveness: true
++body:             |
++  bb.0:
++    liveins: $im0
++    $a = MOV_A_IM killed $im0
++    $im0 = MOV_IM_A $a
++    RET_NOA implicit $a, implicit $im0
++...
++
++# CHECK-LABEL: name: constant_in_a
++# CHECK:       $a = MOV_A_IMM 7
++# CHECK-NEXT:  RET_NOA
++---
++name:            constant_in_a
++tracksRegLiveness: true
++body:             |
++  bb.0:
++    $im0 = MOV_IM_IMM 7
++    $a = MOV_A_IM $im0
++    RET_NOA implicit $a
++...
++
++# CHECK-LABEL: name: constant_read_later
++# CHECK:       $im0 = MOV_IM_IMM 7
++# CHECK-NEXT:  $a = MOV_A_IM $im0
++---
++name:            constant_read_later
++tracksRegLiveness: true
++body:             |
++  bb.0:
++    $im0 = MOV_IM_IMM 7
++    $a = MOV_A_IM $im0
++    RET_NOA implicit $a, implicit $im0
++...
++
++# CHECK-LABEL: name: delayed_add
++# CHECK:       ADD_A_IMM 3
++# CHECK-NEXT:  $im8 = MOV_IM_A
++# CHECK-NEXT:  LCALL
++# CHECK-NEXT:  RET_NOA
++---
++name:            delayed_add
++tracksRegLiveness: true
++body:             |
++  bb.0:
++    liveins: $a
++    $im8 = MOV_IM_A killed $a
++    LCALL @g, implicit-def dead $a, implicit-def dead $b, implicit-def dead $c, implicit-def dead $dptr, implicit-def dead $sp, implicit-def dead $r0, implicit-def dead $r1, implicit-def dead $im0, implicit-def dead $im1, implicit-def dead $im2, implicit-def dead $im3, implicit-def dead $im4, implicit-def dead $im5, implicit-def dead $im6, implicit-def dead $im7, implicit $sp
++    $a = MOV_A_IM killed $im8
++    $a = ADD_A_IMM 3, implicit-def $a, implicit-def dead $c, implicit $a
++    $im8 = MOV_IM_A killed $a
++    RET_NOA implicit $im8
++...
++
++# CHECK-LABEL: name: delayed_add_read_before
++# CHECK-NOT:   ADD_A_IMM
++# CHECK:       LCALL
++# CHECK:       ADD_A_IMM 3
++---
++name:            delayed_add_read_before
++tracksRegLiveness: true
++body:             |
++  bb.0:
++    liveins: $a
++    $im8 = MOV_IM_A killed $a
++    LCALL @g, implicit-def dead $a, implicit-def dead $b, implicit-def dead $c, implicit-def dead $dptr, implicit-def dead $sp, implicit-def dead $r0, implicit-def dead $r1, implicit-def dead $im0, implicit-def dead $im1, implicit-def dead $im2, implicit-def dead $im3, implicit-def dead $im4, implicit-def dead $im5, implicit-def dead $im6, implicit-def dead $im7, implicit $sp
++    $r5 = MOV_RN_IM $im8
++    $a = MOV_A_IM killed $im8
++    $a = ADD_A_IMM 3, implicit-def $a, implicit-def dead $c, implicit $a
++    $im8 = MOV_IM_A killed $a
++    RET_NOA implicit $im8, implicit $r5
++...
++
++# ASM-LABEL: limit:
++# ASM:       mov a, 48
++# ASM-NEXT:  add a, #224
++# ASM-NEXT:  jc
++---
++name:            limit
++tracksRegLiveness: true
++body:             |
++  bb.0:
++    successors: %bb.1, %bb.2
++    liveins: $im0
++    $a = MOV_A_IM $im0
++    CLR_C implicit-def $c
++    $a = SUBB_A_IMM 32, implicit-def $a, implicit-def $c, implicit $a, implicit $c
++    CLR_A implicit-def $a
++    RLC_A implicit-def $a, implicit-def dead $c, implicit $a, implicit $c
++    JZ %bb.2, implicit killed $a
++
++  bb.1:
++    RET_NOA
++
++  bb.2:
++    RET_NOA
++...
++
++# ASM-LABEL: bit:
++# ASM:       mov a, 48
++# ASM-NEXT:  jnb 227,
++---
++name:            bit
++tracksRegLiveness: true
++body:             |
++  bb.0:
++    successors: %bb.1, %bb.2
++    liveins: $im0
++    $a = MOV_A_IM $im0
++    $a = ANL_A_IMM 8, implicit-def $a, implicit $a
++    JZ %bb.2, implicit killed $a
++
++  bb.1:
++    RET_NOA
++
++  bb.2:
++    RET_NOA
++...

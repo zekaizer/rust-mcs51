@@ -7,7 +7,7 @@ n/a           aarch64_cpu_features_test.c # clang: builtin is not supported on t
 n/a           absvdi2_test.c # calls nothing of compiler_builtins
 n/a           absvsi2_test.c # calls nothing of compiler_builtins
 n/a           absvti2_test.c # for a type that neither C nor Rust has on the 8051
-reject,reject adddf3new_test.c # no runtime function for an operation # needs more stack than there is
+reject,pass   adddf3new_test.c # no runtime function for an operation
 n/a           adddf3vfp_test.c # for a type that neither C nor Rust has on the 8051
 pass,pass     addsf3_test.c
 pass,pass     addsf3new_test.c
@@ -46,7 +46,7 @@ pass,pass     ctzdi2_test.c
 pass,pass     ctzsi2_test.c
 n/a           ctzti2_test.c # for a type that neither C nor Rust has on the 8051
 n/a           divdc3_test.c # needs <complex.h>
-reject,reject divdf3_test.c # no runtime function for an operation # needs more stack than there is
+reject,pass   divdf3_test.c # no runtime function for an operation
 reject,reject divdf3new_test.c # no runtime function for an operation # needs more stack than there is
 n/a           divdf3vfp_test.c # for a type that neither C nor Rust has on the 8051
 reject,reject divdi3_test.c # needs more stack than there is # needs more stack than there is
@@ -110,7 +110,7 @@ n/a           fixunsxfti_test.c # for a type that neither C nor Rust has on the 
 n/a           fixxfdi_test.c # for a type that neither C nor Rust has on the 8051
 n/a           fixxfti_test.c # for a type that neither C nor Rust has on the 8051
 reject,reject floatdidf_test.c # no runtime function for an operation # no runtime function for an operation
-reject,reject floatdidfnew_test.c # no runtime function for an operation # needs more stack than there is
+reject,pass   floatdidfnew_test.c # no runtime function for an operation
 pass,pass     floatdisf_test.c
 pass,pass     floatdisfnew_test.c
 n/a           floatditf_test.c # for a type that neither C nor Rust has on the 8051
@@ -161,7 +161,7 @@ n/a           modti3_test.c # for a type that neither C nor Rust has on the 8051
 n/a           muldc3_test.c # needs <complex.h>
 reject,reject muldf3new_test.c # no runtime function for an operation # needs more stack than there is
 n/a           muldf3vfp_test.c # for a type that neither C nor Rust has on the 8051
-reject,reject muldi3_test.c # needs more stack than there is # needs more stack than there is
+pass,pass     muldi3_test.c
 n/a           mulodi4_test.c # undefined behaviour: The value ptr 0x330 [] violates dereferenceable(4) attribute in the interpreter, with a 16-bit int
 pass,pass     mulosi4_test.c
 n/a           muloti4_test.c # for a type that neither C nor Rust has on the 8051

@@ -1,0 +1,110 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Luke Lee <zekaizer@gmail.com>
+Date: Sun, 27 Dec 2026 17:07:38 +0900
+Subject: [PATCH] MCS51: Name the half in copies between a word and a byte
+
+Such a copy means the low byte. Without the name of the half the coalescer
+sees registers of two sizes and keeps both. A byte that becomes a word takes
+its high byte from a constant of its own.
+
+Firmware 13137 to 13070 bytes from Rust, 12537 to 12470 from C.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ llvm/lib/Target/MCS51/MCS51WordRegisters.cpp | 36 ++++++++++++++++++++
+ llvm/test/CodeGen/8051/word-half-copies.ll   | 32 +++++++++++++++++
+ 2 files changed, 68 insertions(+)
+ create mode 100644 llvm/test/CodeGen/8051/word-half-copies.ll
+
+diff --git a/llvm/lib/Target/MCS51/MCS51WordRegisters.cpp b/llvm/lib/Target/MCS51/MCS51WordRegisters.cpp
+index 7728cc27e..1c18a5371 100644
+--- a/llvm/lib/Target/MCS51/MCS51WordRegisters.cpp
++++ b/llvm/lib/Target/MCS51/MCS51WordRegisters.cpp
+@@ -86,6 +86,10 @@ public:
+     bool Changed = false;
+     for (MachineBasicBlock &MBB : MF)
+       for (MachineInstr &MI : make_early_inc_range(MBB)) {
++        if (MI.isCopy()) {
++          Changed |= splitCopy(MI, TII, MRI);
++          continue;
++        }
+         for (const Forms &Form : ByteForms)
+           if (MI.getOpcode() == Form.Rn &&
+               MI.getOperand(0).getReg().isVirtual()) {
+@@ -101,6 +105,38 @@ public:
+     }
+     return Changed;
+   }
++
++private:
++  /// Names the half of the word in a copy between a word and a byte. The
++  /// coalescer cannot join registers of different sizes.
++  static bool splitCopy(MachineInstr &MI, const TargetInstrInfo &TII,
++                        MachineRegisterInfo &MRI) {
++    MachineOperand &Dst = MI.getOperand(0), &Src = MI.getOperand(1);
++    if (!Dst.getReg().isVirtual() || !Src.getReg().isVirtual() ||
++        Dst.getSubReg() || Src.getSubReg())
++      return false;
++    const TargetRegisterInfo &TRI = *MRI.getTargetRegisterInfo();
++    unsigned DstSize = TRI.getRegSizeInBits(*MRI.getRegClass(Dst.getReg()));
++    unsigned SrcSize = TRI.getRegSizeInBits(*MRI.getRegClass(Src.getReg()));
++    if (DstSize == SrcSize)
++      return false;
++    if (DstSize < SrcSize) {
++      Src.setSubReg(MCS51::sub_lo);
++      return true;
++    }
++    Register Zero = MRI.createVirtualRegister(&MCS51::MCS51Reg8RegClass);
++    MachineBasicBlock &MBB = *MI.getParent();
++    BuildMI(MBB, MI, MI.getDebugLoc(), TII.get(MCS51::MOV_IM_IMM), Zero)
++        .addImm(0);
++    BuildMI(MBB, MI, MI.getDebugLoc(), TII.get(TargetOpcode::REG_SEQUENCE),
++            Dst.getReg())
++        .add(Src)
++        .addImm(MCS51::sub_lo)
++        .addReg(Zero, RegState::Kill)
++        .addImm(MCS51::sub_hi);
++    MI.eraseFromParent();
++    return true;
++  }
+ };
+ char MCS51WidenRegisters::ID = 0;
+ 
+diff --git a/llvm/test/CodeGen/8051/word-half-copies.ll b/llvm/test/CodeGen/8051/word-half-copies.ll
+new file mode 100644
+index 000000000..e38494f43
+--- /dev/null
++++ b/llvm/test/CodeGen/8051/word-half-copies.ll
+@@ -0,0 +1,32 @@
++; RUN: llc -mtriple=mcs51 -O2 -verify-machineinstrs -o - %s | FileCheck %s
++
++; A copy between a word and a byte names the half of the word, so that both can
++; have the same register.
++
++; CHECK-LABEL: word_to_byte:
++; CHECK-NEXT: ; %bb.0:
++; CHECK-NEXT: mov 130, 48
++; CHECK-NEXT: mov 131, 49
++; CHECK-NEXT: mov a, 50
++; CHECK-NEXT: movx @dptr, a
++; CHECK-NEXT: ret
++define void @word_to_byte(ptr addrspace(4) %p, i16 %w) {
++  %b = trunc i16 %w to i8
++  store volatile i8 %b, ptr addrspace(4) %p
++  ret void
++}
++
++; CHECK-LABEL: byte_to_word:
++; CHECK: movx a, @dptr
++; CHECK-NEXT: mov [[HI:49|r[0-7]]], #0
++; CHECK-NEXT: orl a, #1
++; CHECK-NEXT: mov 130, a
++; CHECK: mov 131, [[HI]]
++define void @byte_to_word(ptr addrspace(4) %p) {
++  %n = load i8, ptr addrspace(4) %p
++  %m = or i8 %n, 1
++  %w = zext i8 %m to i16
++  %x = inttoptr i16 %w to ptr addrspace(4)
++  store i8 0, ptr addrspace(4) %x
++  ret void
++}

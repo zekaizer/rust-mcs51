@@ -1,0 +1,127 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Luke Lee <zekaizer@gmail.com>
+Date: Sun, 27 Dec 2026 17:43:38 +0900
+Subject: [PATCH] MCS51: Do not choose registers for the bytes of words twice
+
+Instruction selection picked a wider class for a byte that comes from A and
+goes into a word, by its distance and the calls on the way. The pass before
+register allocation widens every byte now, and the hints weigh the saves.
+
+The sizes stay the same: reference firmware 11833 bytes from Rust, 11428 from
+C, kernels from Rust at opt-level z 8770 to 8775.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ llvm/lib/Target/MCS51/MCS51ISelLowering.cpp | 26 +-------------------
+ llvm/test/CodeGen/8051/pair-from-a.ll       | 27 ++++++++++-----------
+ 2 files changed, 14 insertions(+), 39 deletions(-)
+
+diff --git a/llvm/lib/Target/MCS51/MCS51ISelLowering.cpp b/llvm/lib/Target/MCS51/MCS51ISelLowering.cpp
+index 3b1d2f738..878018c07 100644
+--- a/llvm/lib/Target/MCS51/MCS51ISelLowering.cpp
++++ b/llvm/lib/Target/MCS51/MCS51ISelLowering.cpp
+@@ -4286,32 +4286,8 @@ MachineBasicBlock *MCS51TargetLowering::emitCustomInserter(
+     return MBB;
+   }
+   if (MI.getOpcode() == MCS51::BUILDPAIR16) {
+-    // A byte that comes out of A or a register of a call and goes nowhere else
+-    // needs no R register on its way into the pair. If it comes long before the
+-    // other byte, it is better off there than in a pair that is half empty.
+-    // Across a call, an R register would have to be saved for it.
+-    constexpr unsigned MaxDistance = 2;
++    // A number needs no register on its way into the pair.
+     MachineRegisterInfo &MRI = MBB->getParent()->getRegInfo();
+-    unsigned Distance = 0;
+-    bool AcrossCall = false;
+-    for (MachineInstr &Def : make_range(
+-             std::next(MachineBasicBlock::reverse_iterator(MI)), MBB->rend())) {
+-      if (Def.isDebugInstr())
+-        continue;
+-      if (!Def.isCopy()) {
+-        ++Distance;
+-        AcrossCall |= Def.isCall();
+-        continue;
+-      }
+-      if (Distance > MaxDistance && !AcrossCall)
+-        continue;
+-      Register Byte = Def.getOperand(0).getReg();
+-      if ((Byte == MI.getOperand(1).getReg() ||
+-           Byte == MI.getOperand(2).getReg()) &&
+-          Def.getOperand(1).getReg().isPhysical() && MRI.hasOneNonDBGUse(Byte))
+-        MRI.setRegClass(Byte, &MCS51::MCS51Reg8RegClass);
+-    }
+-    // Neither does a number.
+     Register Bytes[2];
+     for (unsigned I = 0; I != 2; ++I) {
+       Bytes[I] = MI.getOperand(I + 1).getReg();
+diff --git a/llvm/test/CodeGen/8051/pair-from-a.ll b/llvm/test/CodeGen/8051/pair-from-a.ll
+index 7eb2d471c..c291d419b 100644
+--- a/llvm/test/CodeGen/8051/pair-from-a.ll
++++ b/llvm/test/CodeGen/8051/pair-from-a.ll
+@@ -24,15 +24,15 @@ define i16 @load_word() {
+   ret i16 %w
+ }
+ 
+-; The low byte has a second user, for which it stays in a register.
++; A second user of the low byte takes it from there.
+ ; CHECK-LABEL: also_the_byte:
+ ; CHECK: add a, 52
+-; CHECK-NEXT: mov [[LOW:r[0-7]]], a
++; CHECK-NEXT: mov 48, a
+ ; CHECK: addc a, 53
+-; CHECK: mov a, [[LOW]]
++; CHECK-NEXT: mov 49, a
++; CHECK: mov a, 48
+ ; CHECK-NEXT: movx @dptr, a
+-; CHECK-NEXT: mov 48, [[LOW]]
+-; CHECK: ret
++; CHECK-NEXT: ret
+ define i16 @also_the_byte(i32 %a, i32 %b) {
+   %d = add i32 %a, %b
+   %w = trunc i32 %d to i16
+@@ -43,8 +43,8 @@ define i16 @also_the_byte(i32 %a, i32 %b) {
+ 
+ ; Such a byte goes to the stack and back, whatever register it is in.
+ ; FEW-LABEL: more_than_registers:
+-; FEW: mov @r1, r{{[0-7]}}
+-; FEW: mov r{{[0-7]}}, @r1
++; FEW: mov @r1, {{[0-7]$}}
++; FEW: mov {{[0-7]}}, @r1
+ define void @more_than_registers(ptr addrspace(4) %p) {
+   %q = getelementptr i8, ptr addrspace(4) %p, i16 16
+   %a = load i128, ptr addrspace(4) %p
+@@ -54,13 +54,12 @@ define void @more_than_registers(ptr addrspace(4) %p) {
+   ret void
+ }
+ 
+-; A byte that waits long for the other one stays in an R register.
++; Also if it waits for the other one.
+ ; CHECK-LABEL: long_wait:
+ ; CHECK: movx a, @dptr
+-; CHECK-NEXT: mov [[LOW:r[0-7]]], a
++; CHECK-NEXT: mov 48, a
+ ; CHECK: movx a, @dptr
+ ; CHECK-NEXT: mov 49, a
+-; CHECK-NEXT: mov 48, [[LOW]]
+ ; CHECK-NEXT: ret
+ define i16 @long_wait() {
+   %low = load volatile i8, ptr @source
+@@ -97,14 +96,14 @@ define i16 @carry_into_the_page(i8 %low) {
+   ret i16 %w
+ }
+ 
+-; Across a call it does not: the registers for the word are saved anyway.
++; Across a call it needs a register that the callee keeps.
+ ; CHECK-LABEL: across_call:
+-; CHECK: lcall __mcs51_save_im4
++; CHECK: lcall __mcs51_save_r4
+ ; CHECK-NOT: push
+ ; CHECK: movx a, @dptr
+-; CHECK-NEXT: mov [[LOW:5[6-9]]], a
++; CHECK-NEXT: mov [[LOW:r[45]]], a
+ ; CHECK: movx a, @dptr
+-; CHECK-NEXT: mov [[HIGH:5[6-9]]], a
++; CHECK-NEXT: mov [[HIGH:r[45]]], a
+ ; CHECK-NEXT: lcall wait
+ ; CHECK-NEXT: mov 48, [[LOW]]
+ ; CHECK-NEXT: mov 49, [[HIGH]]

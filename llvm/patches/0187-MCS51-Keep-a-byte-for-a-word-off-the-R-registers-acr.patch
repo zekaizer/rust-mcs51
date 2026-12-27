@@ -1,0 +1,86 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Luke Lee <zekaizer@gmail.com>
+Date: Sun, 27 Dec 2026 17:06:35 +0900
+Subject: [PATCH] MCS51: Keep a byte for a word off the R registers across a
+ call
+
+A byte that waited for more than two instructions for the other half of its
+word stayed in an R register. If one of these instructions is a call, that
+register has to be saved, while the virtual registers of the word often are
+already.
+
+The entries of the reference firmware need 26, 20 and 20 bytes of stack in the
+place of 28, 22 and 22. Code for them: 12809 to 12802 bytes for the Rust one,
+12259 to 12252 for the C one, with the wake-up code 12277 to 12286 and 11981 to
+11990. The kernels do not change.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ llvm/lib/Target/MCS51/MCS51ISelLowering.cpp |  8 ++++--
+ llvm/test/CodeGen/8051/pair-from-a.ll       | 27 +++++++++++++++++++++
+ 2 files changed, 33 insertions(+), 2 deletions(-)
+
+diff --git a/llvm/lib/Target/MCS51/MCS51ISelLowering.cpp b/llvm/lib/Target/MCS51/MCS51ISelLowering.cpp
+index 07c326cee..83cd18ddb 100644
+--- a/llvm/lib/Target/MCS51/MCS51ISelLowering.cpp
++++ b/llvm/lib/Target/MCS51/MCS51ISelLowering.cpp
+@@ -4289,18 +4289,22 @@ MachineBasicBlock *MCS51TargetLowering::emitCustomInserter(
+     // A byte that comes out of A or a register of a call and goes nowhere else
+     // needs no R register on its way into the pair. If it comes long before the
+     // other byte, it is better off there than in a pair that is half empty.
++    // Across a call, an R register would have to be saved for it.
+     constexpr unsigned MaxDistance = 2;
+     MachineRegisterInfo &MRI = MBB->getParent()->getRegInfo();
+     unsigned Distance = 0;
++    bool AcrossCall = false;
+     for (MachineInstr &Def : make_range(
+              std::next(MachineBasicBlock::reverse_iterator(MI)), MBB->rend())) {
+       if (Def.isDebugInstr())
+         continue;
+       if (!Def.isCopy()) {
+-        if (++Distance > MaxDistance)
+-          break;
++        ++Distance;
++        AcrossCall |= Def.isCall();
+         continue;
+       }
++      if (Distance > MaxDistance && !AcrossCall)
++        continue;
+       Register Byte = Def.getOperand(0).getReg();
+       if ((Byte == MI.getOperand(1).getReg() ||
+            Byte == MI.getOperand(2).getReg()) &&
+diff --git a/llvm/test/CodeGen/8051/pair-from-a.ll b/llvm/test/CodeGen/8051/pair-from-a.ll
+index 0b6bac0d7..7eb2d471c 100644
+--- a/llvm/test/CodeGen/8051/pair-from-a.ll
++++ b/llvm/test/CodeGen/8051/pair-from-a.ll
+@@ -96,3 +96,30 @@ define i16 @carry_into_the_page(i8 %low) {
+   %w = add i16 %l, 4609
+   ret i16 %w
+ }
++
++; Across a call it does not: the registers for the word are saved anyway.
++; CHECK-LABEL: across_call:
++; CHECK: lcall __mcs51_save_im4
++; CHECK-NOT: push
++; CHECK: movx a, @dptr
++; CHECK-NEXT: mov [[LOW:5[6-9]]], a
++; CHECK: movx a, @dptr
++; CHECK-NEXT: mov [[HIGH:5[6-9]]], a
++; CHECK-NEXT: lcall wait
++; CHECK-NEXT: mov 48, [[LOW]]
++; CHECK-NEXT: mov 49, [[HIGH]]
++; CHECK-NEXT: lcall use16
++define i16 @across_call(i16 %x) {
++  %low = load volatile i8, ptr @source
++  %high = load volatile i8, ptr @source
++  call void @wait()
++  %l = zext i8 %low to i16
++  %h = zext i8 %high to i16
++  %s = shl i16 %h, 8
++  %w = or i16 %s, %l
++  %r = call i16 @use16(i16 %w)
++  %t = add i16 %r, %x
++  ret i16 %t
++}
++declare i16 @use16(i16)
++declare void @wait()

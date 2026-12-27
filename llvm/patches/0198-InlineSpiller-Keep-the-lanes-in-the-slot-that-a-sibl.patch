@@ -1,0 +1,190 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Luke Lee <zekaizer@gmail.com>
+Date: Sun, 27 Dec 2026 18:16:52 +0900
+Subject: [PATCH] [InlineSpiller] Keep the lanes in the slot that a sibling
+ does not have
+
+All parts of a split register share a stack slot. A copy that defines only
+the live lanes of a part was followed by a store of the whole register, so
+the other lanes in the slot became undefined, while another part could still
+load them. Load the register before the copy in this case. Do not use such a
+store to replace the stores of other parts either.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ llvm/lib/CodeGen/InlineSpiller.cpp         | 39 +++++++++--
+ llvm/test/CodeGen/8051/spill-split-pair.ll | 78 ++++++++++++++++++++++
+ 2 files changed, 112 insertions(+), 5 deletions(-)
+ create mode 100644 llvm/test/CodeGen/8051/spill-split-pair.ll
+
+diff --git a/llvm/lib/CodeGen/InlineSpiller.cpp b/llvm/lib/CodeGen/InlineSpiller.cpp
+index e03b4f4b4..4c485b13b 100644
+--- a/llvm/lib/CodeGen/InlineSpiller.cpp
++++ b/llvm/lib/CodeGen/InlineSpiller.cpp
+@@ -226,7 +226,10 @@ private:
+   bool foldMemoryOperand(ArrayRef<std::pair<MachineInstr *, unsigned>>,
+                          MachineInstr *LoadMI = nullptr);
+   void insertReload(Register VReg, SlotIndex, MachineBasicBlock::iterator MI);
+-  void insertSpill(Register VReg, bool isKill, MachineBasicBlock::iterator MI);
++  bool dropsLiveLanes(ArrayRef<std::pair<MachineInstr *, unsigned>> Ops,
++                      SlotIndex Idx);
++  void insertSpill(Register VReg, bool isKill, MachineBasicBlock::iterator MI,
++                   bool IsMergeable);
+ 
+   void spillAroundUses(Register Reg);
+   void spillAll();
+@@ -1255,9 +1258,30 @@ static bool isRealSpill(const MachineInstr &Def) {
+   return Def.getOperand(0).getSubReg();
+ }
+ 
++/// Returns true if Ops define only some lanes of a register while Original has
++/// others that are live at Idx. The siblings share a stack slot, and another
++/// one may still read those lanes from it.
++bool InlineSpiller::dropsLiveLanes(
++    ArrayRef<std::pair<MachineInstr *, unsigned>> Ops, SlotIndex Idx) {
++  LaneBitmask Defined;
++  for (auto [MI, OpNo] : Ops) {
++    const MachineOperand &MO = MI->getOperand(OpNo);
++    if (!MO.isDef())
++      continue;
++    if (!MO.getSubReg())
++      return false;
++    Defined |= TRI.getSubRegIndexLaneMask(MO.getSubReg());
++  }
++  return any_of(LIS.getInterval(Original).subranges(),
++                [&](const LiveInterval::SubRange &SR) {
++                  return (SR.LaneMask & ~Defined).any() && SR.liveAt(Idx);
++                });
++}
++
+ /// insertSpill - Insert a spill of NewVReg after MI.
+ void InlineSpiller::insertSpill(Register NewVReg, bool isKill,
+-                                 MachineBasicBlock::iterator MI) {
++                                MachineBasicBlock::iterator MI,
++                                bool IsMergeable) {
+   // Spill are not terminators, so inserting spills after terminators will
+   // violate invariants in MachineVerifier.
+   assert(!MI->isTerminator() && "Inserting a spill after a terminator");
+@@ -1289,7 +1313,7 @@ void InlineSpiller::insertSpill(Register NewVReg, bool isKill,
+   // If there is only 1 store instruction is required for spill, add it
+   // to mergeable list. In X86 AMX, 2 intructions are required to store.
+   // We disable the merge for this case.
+-  if (IsRealSpill && std::distance(Spill, MIS.end()) <= 1)
++  if (IsRealSpill && IsMergeable && std::distance(Spill, MIS.end()) <= 1)
+     HSpiller.addToMergeableSpills(*Spill, StackSlot, Original);
+ }
+ 
+@@ -1364,7 +1388,10 @@ void InlineSpiller::spillAroundUses(Register Reg) {
+     // FIXME: Infer regclass from instruction alone.
+     Register NewVReg = Edit->createFrom(Reg);
+ 
+-    if (RI.Reads)
++    // Keep the lanes in the slot that this definition does not have. A spill
++    // that may leave them undefined does not make others redundant.
++    bool KeepsLanes = RI.Writes && !RI.Reads && dropsLiveLanes(Ops, Idx);
++    if (RI.Reads || KeepsLanes)
+       insertReload(NewVReg, Idx, &MI);
+ 
+     // Rewrite instruction operands.
+@@ -1378,6 +1405,8 @@ void InlineSpiller::spillAroundUses(Register Reg) {
+       } else {
+         if (!MO.isDead())
+           hasLiveDef = true;
++        if (KeepsLanes)
++          MO.setIsUndef(false);
+       }
+     }
+     LLVM_DEBUG(dbgs() << "\trewrite: " << Idx << '\t' << MI << '\n');
+@@ -1385,7 +1414,7 @@ void InlineSpiller::spillAroundUses(Register Reg) {
+     // FIXME: Use a second vreg if instruction has no tied ops.
+     if (RI.Writes)
+       if (hasLiveDef)
+-        insertSpill(NewVReg, true, &MI);
++        insertSpill(NewVReg, true, &MI, /*IsMergeable=*/!KeepsLanes);
+   }
+ }
+ 
+diff --git a/llvm/test/CodeGen/8051/spill-split-pair.ll b/llvm/test/CodeGen/8051/spill-split-pair.ll
+new file mode 100644
+index 000000000..5a6936f8f
+--- /dev/null
++++ b/llvm/test/CodeGen/8051/spill-split-pair.ll
+@@ -0,0 +1,78 @@
++; RUN: llc -O2 -mcs51-ram=xdata -mcs51-first-register=0x30 -verify-machineinstrs -print-after=greedy -o /dev/null %s 2>&1 \
++; RUN:   | FileCheck %s
++
++; The parts of a split register share a stack slot. One that has only the low
++; byte of the pair must not overwrite the high byte, which the slot holds for
++; the others: it loads the pair before it stores it.
++
++; CHECK-LABEL: # Machine code for function counter:
++; CHECK:       [[FROM:%[0-9]+]]:mcs51reg16 = SPILL_LOAD16 [[SLOT:%stack\.[0-9]+]], 0
++; CHECK-NEXT:  [[PAIR:%[0-9]+]]:mcs51reg16 = SPILL_LOAD16 [[SLOT]], 0
++; CHECK-NEXT:  [[PAIR]].sub_lo:mcs51reg16 = lr-split COPY [[FROM]].sub_lo
++; CHECK-NEXT:  SPILL_STORE16 [[SLOT]], 0, [[PAIR]]:mcs51reg16
++; CHECK-NOT:   undef {{.*}} = lr-split COPY
++; CHECK:       # End machine code for function counter.
++
++target datalayout = "e-p:16:8-p1:8:8-p2:8:8-p3:8:8-p4:16:8-p5:16:8-p6:8:8-p7:8:8-p8:32:8-A2-i1:8-i8:8-i16:8-i32:8-i64:8-f32:8-f64:8-n8:16"
++target triple = "mcs51"
++
++define void @counter(i32 %0, i1 %1) {
++  br label %outer.loop
++
++outer.loop:
++  %3 = phi i32 [ 0, %2 ], [ %5, %19 ], [ %3, %17 ]
++  br i1 %1, label %20, label %4
++
++4:
++  %5 = add i32 %3, 1
++  %.not = icmp eq i32 %3, 0
++  br i1 %.not, label %call, label %inner.loop
++
++inner.loop:
++  %6 = phi i32 [ %3, %4 ], [ %0, %inner.loop ]
++  %7 = phi i64 [ 1, %4 ], [ 0, %inner.loop ]
++  %8 = icmp eq i32 %6, 0
++  br i1 %8, label %inner.loop, label %call
++
++call:
++  %9 = phi i64 [ 0, %4 ], [ %7, %inner.loop ]
++  %10 = tail call fastcc i32 @outer(i64 0)
++  %11 = icmp eq i32 %3, 0
++  br i1 %11, label %13, label %12
++
++12:
++  store volatile i32 0, ptr addrspace(2) null, align 1
++  unreachable
++
++13:
++  %14 = tail call fastcc i32 @outer(i64 %9)
++  %15 = icmp eq i32 %0, %3
++  br i1 %15, label %17, label %16
++
++16:
++  store volatile i32 0, ptr addrspace(2) null, align 1
++  unreachable
++
++17:
++  %18 = tail call fastcc i32 @outer(i64 0)
++  br i1 %.not, label %outer.loop, label %19
++
++19:
++  br label %outer.loop
++
++20:
++  ret void
++}
++
++define internal fastcc i32 @outer(i64 %0) {
++  %2 = call fastcc i64 @inner(i64 0, i1 false)
++  ret i32 0
++}
++
++define internal fastcc i64 @inner(i64 %0, i1 %1) {
++entry:
++  %2 = mul i64 %0, 10000000000
++  %3 = select i1 %1, i64 %2, i64 %0
++  ret i64 %3
++}
++

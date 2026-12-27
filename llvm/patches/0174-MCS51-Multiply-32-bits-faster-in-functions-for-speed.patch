@@ -1,0 +1,372 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Luke Lee <zekaizer@gmail.com>
+Date: Sun, 27 Dec 2026 16:29:48 +0900
+Subject: [PATCH] MCS51: Multiply 32 bits faster in functions for speed
+
+__mulsi3 is a loop because it has to be small. A function that is compiled at level 2
+or 3, and not for size, now calls __mcs51_mulsi3_fast, the same products without the
+loops (126 bytes, 122 cycles instead of 228), or, if both factors fit into 16 bits
+with the same sign rule, __mcs51_mulhisi3 or __mcs51_umulhisi3 (110 bytes together,
+72 and 64 cycles). These get only the low words, so the caller need not extend them.
+
+The lowering chooses by the attributes of the calling function and the known bits of
+the factors. All other functions keep __mulsi3: a program has the larger ones only if
+a part of it is compiled for speed.
+
+At opt-level 3 a matrix product of i16 takes 113039 cycles instead of 166717, a PID
+controller 63798 instead of 92925 and decimal digits 128560 instead of 133484, for 81
+to 157 bytes more. At s and z nothing changes.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ llvm/lib/Target/MCS51/MCS51ISelLowering.cpp |  39 ++++-
+ llvm/lib/Target/MCS51/mcs51-runtime.c       | 161 ++++++++++++++++++++
+ llvm/test/CodeGen/8051/mul-i32-speed.ll     | 103 +++++++++++++
+ 3 files changed, 302 insertions(+), 1 deletion(-)
+ create mode 100644 llvm/test/CodeGen/8051/mul-i32-speed.ll
+
+diff --git a/llvm/lib/Target/MCS51/MCS51ISelLowering.cpp b/llvm/lib/Target/MCS51/MCS51ISelLowering.cpp
+index 8e49b85e4..955b68d64 100644
+--- a/llvm/lib/Target/MCS51/MCS51ISelLowering.cpp
++++ b/llvm/lib/Target/MCS51/MCS51ISelLowering.cpp
+@@ -402,7 +402,7 @@ MCS51TargetLowering::MCS51TargetLowering(const TargetMachine &TM,
+   setMaxLargeFPConvertBitWidthSupported(64);
+   setOperationAction(ISD::BR_JT, MVT::Other, Expand);
+   setOperationAction(ISD::TRAP, MVT::Other, Legal);
+-  setOperationAction(ISD::MUL, MVT::i16, Custom);
++  setOperationAction(ISD::MUL, {MVT::i16, MVT::i32}, Custom);
+   for (MVT VT : {MVT::i64, MVT::i128})
+     setOperationAction({ISD::MUL, ISD::UDIV, ISD::UREM, ISD::SDIV, ISD::SREM,
+                         ISD::SHL, ISD::SRL, ISD::SRA},
+@@ -688,6 +688,38 @@ static void lowerWideArithmetic(SDNode *N, SmallVectorImpl<SDValue> &Results,
+                                    ISD::SETNE));
+ }
+ 
++// A multiplication of 32 bits with a runtime function that is faster than __mulsi3
++// but larger, for functions that are compiled for speed. Nothing for all others:
++// they share __mulsi3, so that their program links no second multiplication.
++static SDValue lowerMul32(SDNode *N, const TargetLowering &TLI,
++                          SelectionDAG &DAG) {
++  if (DAG.shouldOptForSize() ||
++      DAG.getTarget().getOptLevel() < CodeGenOptLevel::Default)
++    return SDValue();
++  SDLoc DL(N);
++  SDValue LHS = N->getOperand(0), RHS = N->getOperand(1);
++  const char *Name = "__mcs51_mulsi3_fast";
++  EVT VT = MVT::i32;
++  APInt High = APInt::getHighBitsSet(32, 16);
++  if (DAG.MaskedValueIsZero(LHS, High) && DAG.MaskedValueIsZero(RHS, High)) {
++    Name = "__mcs51_umulhisi3";
++    VT = MVT::i16;
++  } else if (DAG.ComputeNumSignBits(LHS) > 16 &&
++             DAG.ComputeNumSignBits(RHS) > 16) {
++    Name = "__mcs51_mulhisi3";
++    VT = MVT::i16;
++  }
++  LLVMContext &Ctx = *DAG.getContext();
++  TargetLowering::ArgListTy Args;
++  for (SDValue Factor : {LHS, RHS})
++    Args.emplace_back(DAG.getZExtOrTrunc(Factor, DL, VT), VT.getTypeForEVT(Ctx));
++  TargetLowering::CallLoweringInfo CLI(DAG);
++  CLI.setDebugLoc(DL).setChain(DAG.getEntryNode()).setLibCallee(
++      CallingConv::C, Type::getInt32Ty(Ctx),
++      DAG.getExternalSymbol(Name, MVT::i16), std::move(Args));
++  return TLI.LowerCallTo(CLI).first;
++}
++
+ // Conversions of f32 to integers with a runtime function that only this backend
+ // knows; nothing for all others. The type legalizer does not ask the target about
+ // operations on f32, so this has to happen before.
+@@ -773,6 +805,11 @@ void MCS51TargetLowering::ReplaceNodeResults(
+     }
+     return;
+   }
++  if (N->getOpcode() == ISD::MUL && N->getValueType(0) == MVT::i32) {
++    if (SDValue Product = lowerMul32(N, *this, DAG))
++      Results.push_back(Product);
++    return;
++  }
+   if (N->getOpcode() == ISD::UMULO || N->getOpcode() == ISD::SMULO) {
+     lowerWideArithmetic(N, Results, DAG);
+     return;
+diff --git a/llvm/lib/Target/MCS51/mcs51-runtime.c b/llvm/lib/Target/MCS51/mcs51-runtime.c
+index ff1168c6b..c14862c43 100644
+--- a/llvm/lib/Target/MCS51/mcs51-runtime.c
++++ b/llvm/lib/Target/MCS51/mcs51-runtime.c
+@@ -1268,6 +1268,167 @@ __mulsi3:
+   ret
+ .size __mulsi3, .-__mulsi3
+ 
++; uint32_t __mcs51_mulsi3_fast(uint32_t, uint32_t): __mulsi3 without its loops, for
++; functions that are compiled for speed.
++.section .text.__mcs51_mulsi3_fast,"ax",@progbits
++.globl __mcs51_mulsi3_fast
++.type __mcs51_mulsi3_fast,@function
++__mcs51_mulsi3_fast:
++  mov a, 51
++  mov 240, 52
++  mul ab
++  mov 51, a
++  mov r0, 50
++  mov a, 52
++  mov 240, r0
++  mul ab
++  mov 50, a
++  mov r1, 240
++  mov a, r0
++  mov 240, 53
++  mul ab
++  add a, r1
++  add a, 51
++  mov 51, a
++  mov r0, 49
++  mov a, 52
++  mov 240, r0
++  mul ab
++  mov 49, a
++  mov r1, 240
++  mov a, r0
++  mov 240, 53
++  mul ab
++  add a, r1
++  jnc .Lmulsi3_fast_word
++  inc 240
++.Lmulsi3_fast_word:
++  add a, 50
++  mov 50, a
++  clr a
++  addc a, 240
++  mov r1, a
++  mov a, r0
++  mov 240, 54
++  mul ab
++  add a, r1
++  add a, 51
++  mov 51, a
++  mov r0, 48
++  mov a, 52
++  mov 240, r0
++  mul ab
++  mov 48, a
++  mov r1, 240
++  mov a, r0
++  mov 240, 53
++  mul ab
++  add a, r1
++  jnc .Lmulsi3_fast_low
++  inc 240
++.Lmulsi3_fast_low:
++  add a, 49
++  mov 49, a
++  clr a
++  addc a, 240
++  mov r1, a
++  mov a, r0
++  mov 240, 54
++  mul ab
++  add a, r1
++  jnc .Lmulsi3_fast_high
++  inc 240
++.Lmulsi3_fast_high:
++  add a, 50
++  mov 50, a
++  clr a
++  addc a, 240
++  mov r1, a
++  mov a, r0
++  mov 240, 55
++  mul ab
++  add a, r1
++  add a, 51
++  mov 51, a
++  ret
++.size __mcs51_mulsi3_fast, .-__mcs51_mulsi3_fast
++
++; int32_t __mcs51_mulhisi3(int16_t, int16_t) and uint32_t __mcs51_umulhisi3(
++; uint16_t, uint16_t), for functions that are compiled for speed. The product of the
++; words as unsigned numbers goes to R0, DPL, R1 and DPH. A negative factor counts for
++; 65536 too much there, so the other one is subtracted from the high word.
++.section .text.__mcs51_mulhisi3,"ax",@progbits
++.globl __mcs51_umulhisi3
++.type __mcs51_umulhisi3,@function
++__mcs51_umulhisi3:
++  clr 213
++  sjmp .Lmulhisi3
++.globl __mcs51_mulhisi3
++.type __mcs51_mulhisi3,@function
++__mcs51_mulhisi3:
++  setb 213
++.Lmulhisi3:
++  mov a, 48
++  mov 240, 50
++  mul ab
++  mov r0, a
++  mov 130, 240
++  mov a, 48
++  mov 240, 51
++  mul ab
++  add a, 130
++  mov 130, a
++  clr a
++  addc a, 240
++  mov 131, a
++  mov a, 49
++  mov 240, 50
++  mul ab
++  add a, 130
++  mov 130, a
++  clr a
++  addc a, 240
++  mov r1, a
++  mov a, 49
++  mov 240, 51
++  mul ab
++  add a, 131
++  jnc .Lmulhisi3_high
++  inc 240
++.Lmulhisi3_high:
++  add a, r1
++  mov r1, a
++  clr a
++  addc a, 240
++  mov 131, a
++  jnb 213, .Lmulhisi3_done
++  mov a, 49
++  jnb 231, .Lmulhisi3_second
++  mov a, r1
++  clr c
++  subb a, 50
++  mov r1, a
++  mov a, 131
++  subb a, 51
++  mov 131, a
++.Lmulhisi3_second:
++  mov a, 51
++  jnb 231, .Lmulhisi3_done
++  mov a, r1
++  clr c
++  subb a, 48
++  mov r1, a
++  mov a, 131
++  subb a, 49
++  mov 131, a
++.Lmulhisi3_done:
++  mov 48, r0
++  mov 49, 130
++  mov 50, r1
++  mov 51, 131
++  ret
++.size __mcs51_mulhisi3, .-__mcs51_mulhisi3
++
+ ; uint32_t __udivsi3(uint32_t, uint32_t). Leaves the remainder in R1, B, DPL and
+ ; DPH.
+ .section .text.__mcs51_udivsi3,"ax",@progbits
+diff --git a/llvm/test/CodeGen/8051/mul-i32-speed.ll b/llvm/test/CodeGen/8051/mul-i32-speed.ll
+new file mode 100644
+index 000000000..3b37fb2f7
+--- /dev/null
++++ b/llvm/test/CodeGen/8051/mul-i32-speed.ll
+@@ -0,0 +1,103 @@
++; RUN: llc -mtriple=mcs51 -O2 -verify-machineinstrs < %s | FileCheck %s
++; RUN: llc -mtriple=mcs51 -O1 < %s | FileCheck %s --check-prefix=SMALL
++; RUN: llc -mtriple=mcs51 -O0 < %s | FileCheck %s --check-prefix=SMALL
++
++; SMALL-NOT: lcall __mcs51_
++; SMALL-COUNT-10: lcall __mulsi3
++; SMALL-NOT: lcall
++
++; Functions compiled for speed call faster multiplications than __mulsi3: one
++; without loops, and one for factors that fit into 16 bits, which gets only their
++; low words. Functions compiled for size keep the smallest one, so a program of
++; such functions links no other.
++
++define i32 @general(i32 %a, i32 %b) {
++; CHECK-LABEL: general:
++; CHECK: lcall __mcs51_mulsi3_fast
++  %r = mul i32 %a, %b
++  ret i32 %r
++}
++
++; The words arrive where the routine wants them: nothing extends them.
++define i32 @signed(i16 %a, i16 %b) {
++; CHECK-LABEL: signed:
++; CHECK-NOT: mov
++; CHECK: lcall __mcs51_mulhisi3
++; CHECK-NEXT: ret
++  %x = sext i16 %a to i32
++  %y = sext i16 %b to i32
++  %r = mul i32 %x, %y
++  ret i32 %r
++}
++
++define i32 @unsigned(i16 %a, i16 %b) {
++; CHECK-LABEL: unsigned:
++; CHECK-NOT: mov
++; CHECK: lcall __mcs51_umulhisi3
++; CHECK-NEXT: ret
++  %x = zext i16 %a to i32
++  %y = zext i16 %b to i32
++  %r = mul i32 %x, %y
++  ret i32 %r
++}
++
++; An unsigned byte is a signed word as well.
++define i32 @signed_unsigned_byte(i16 %a, i8 %b) {
++; CHECK-LABEL: signed_unsigned_byte:
++; CHECK: lcall __mcs51_mulhisi3
++  %x = sext i16 %a to i32
++  %y = zext i8 %b to i32
++  %r = mul i32 %x, %y
++  ret i32 %r
++}
++
++; Neither routine for words takes a signed and an unsigned one.
++define i32 @signed_unsigned(i16 %a, i16 %b) {
++; CHECK-LABEL: signed_unsigned:
++; CHECK: lcall __mcs51_mulsi3_fast
++  %x = sext i16 %a to i32
++  %y = zext i16 %b to i32
++  %r = mul i32 %x, %y
++  ret i32 %r
++}
++
++; -32768 is a signed word, 32768 is not, but an unsigned one.
++define i32 @constant_low(i16 %a) {
++; CHECK-LABEL: constant_low:
++; CHECK: lcall __mcs51_mulhisi3
++  %x = sext i16 %a to i32
++  %r = mul i32 %x, -30000
++  ret i32 %r
++}
++
++define i32 @constant_high(i16 %a) {
++; CHECK-LABEL: constant_high:
++; CHECK: lcall __mcs51_mulsi3_fast
++  %x = sext i16 %a to i32
++  %r = mul i32 %x, 40000
++  ret i32 %r
++}
++
++define i32 @constant_unsigned(i16 %a) {
++; CHECK-LABEL: constant_unsigned:
++; CHECK: lcall __mcs51_umulhisi3
++  %x = zext i16 %a to i32
++  %r = mul i32 %x, 40000
++  ret i32 %r
++}
++
++define i32 @for_size(i16 %a, i16 %b) optsize {
++; CHECK-LABEL: for_size:
++; CHECK: lcall __mulsi3
++  %x = sext i16 %a to i32
++  %y = sext i16 %b to i32
++  %r = mul i32 %x, %y
++  ret i32 %r
++}
++
++define i32 @for_least_size(i32 %a, i32 %b) minsize optsize {
++; CHECK-LABEL: for_least_size:
++; CHECK: lcall __mulsi3
++  %r = mul i32 %a, %b
++  ret i32 %r
++}

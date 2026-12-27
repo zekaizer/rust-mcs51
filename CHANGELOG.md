@@ -4,10 +4,26 @@
 
 ## Unreleased
 
+The reference firmware takes 11831, 9240 and 11272 bytes, a fifth less than with 0.1.0 (14952, 11757 and 14502).
+
 - At `opt-level = "z"` functions share the code that they have in common. The reference firmware gets 8 % smaller and
   takes 8 % more cycles, and a program can need two or three more bytes of stack. `opt-level = "s"` leaves the code
   where it is, and so does inline assembly, `delay::cycles` included, for the code around it.
 - Shifts and rotations of 32 bits by a constant do without a loop, and shifts of 8 bits take at most four instructions.
+- Calls and jumps take two bytes instead of three where the target is near enough, and the linker puts functions that call
+  each other close together. The reference firmware gets 3.1 to 3.8 % smaller and takes as long as before. In
+  assembly write `call` and `jmp` for that: `lcall` and `ljmp` always keep their three bytes, for tables of jumps and
+  code that is patched. Calls in SDCC objects do not change either.
+- Bytes and words can be in R0 to R7 or in the virtual registers, whichever makes the code shorter. A function that only
+  its own program calls saves no registers: its callers know what it changes. Most programs need less stack.
+- Loops with at most 256 rounds count in one byte, and `djnz`, `cjne`, `jb` and `jnb` replace longer tests.
+- `n / 10` and `n % 10` of a `u32` take one call and about a tenth of the time, as do all divisions of 16 and 32 bits
+  by a constant up to 15. `f32` arithmetic takes about 40 % less time, and `memcpy` and its relatives about a quarter.
+  At `opt-level` 2 and 3 multiplications of 32 bits use a larger and faster routine.
+- Fixed: an interrupt handler that calls a naked function saved no registers.
+- Fixed: `--emit=asm` wrote moves such as `mov r2, @r1`, which the assembler refuses.
+- Fixed: a 16-bit value that moves between registers and the stack could lose one of its bytes. 0.1.0 has the fault too,
+  but no program is known that it compiles wrongly.
 
 ## 0.1.0 - 2026-12-27
 

@@ -1,0 +1,2499 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Luke Lee <zekaizer@gmail.com>
+Date: Sun, 27 Dec 2026 17:04:29 +0900
+Subject: [PATCH] MCS51: Keep bytes and words in any register
+
+A word could only be in a pair of imaginary registers, and instruction
+selection put most bytes into R0 to R7. So bytes that fit nowhere else were
+moved back and forth, and an instruction on an imaginary register is a byte
+longer than one on R0 to R7.
+
+A pass before register allocation now gives each value the widest class its
+instructions allow: R0 to R7 and the imaginary registers for a byte, the
+pairs of both for a word. The hints for the allocator compare the bytes that
+R0 to R7 save in the operands with the PUSH and POP of a register that the
+caller keeps. After the allocation another pass takes the forms that name R0
+to R7 where they are shorter. Without optimization there are no hints, as
+they only make the stack longer.
+
+Firmware 13637 to 13137 bytes from Rust, 12879 to 12537 from C. Kernels from
+Rust with opt-level "z" 11596 to 10790 bytes and 3 % fewer cycles, with
+opt-level 3 17607 to 15271 bytes and 8 % fewer cycles.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ lld/test/ELF/lto/mcs51-runtime-strings.ll     |   6 +-
+ llvm/lib/Target/MCS51/CMakeLists.txt          |   1 +
+ llvm/lib/Target/MCS51/MCS51AsmPrinter.cpp     |  69 +++---
+ llvm/lib/Target/MCS51/MCS51FrameLowering.cpp  |   2 +-
+ llvm/lib/Target/MCS51/MCS51ISelLowering.cpp   |   2 +-
+ llvm/lib/Target/MCS51/MCS51InstrInfo.cpp      | 167 +++++----------
+ llvm/lib/Target/MCS51/MCS51InstrInfo.td       | 139 ++++++------
+ llvm/lib/Target/MCS51/MCS51RegisterInfo.cpp   | 112 ++++++++--
+ llvm/lib/Target/MCS51/MCS51RegisterInfo.h     |   9 +
+ llvm/lib/Target/MCS51/MCS51RegisterInfo.td    |   5 +
+ llvm/lib/Target/MCS51/MCS51TargetMachine.cpp  |   6 +-
+ llvm/lib/Target/MCS51/MCS51TargetMachine.h    |   2 +
+ llvm/lib/Target/MCS51/MCS51WordRegisters.cpp  | 199 ++++++++++++++++++
+ llvm/test/CodeGen/8051/arithmetic-i32.c       |   6 +-
+ .../CodeGen/8051/arithmetic-runtime-idata.c   |   5 +-
+ llvm/test/CodeGen/8051/bank-call-matrix.ll    |   8 +-
+ llvm/test/CodeGen/8051/bank-stack-arg-bias.ll |  15 +-
+ .../8051/callee-saved-groups-stack-args.c     |   3 +-
+ .../CodeGen/8051/cc2530-idata-xdata-alias.ll  |   4 +-
+ .../8051/frame-index-inside-call-sequence.mir |  10 +-
+ .../8051/frame-index-mid-call-sequence.ll     |  10 +-
+ .../CodeGen/8051/function-address-bytes.ll    |   2 +-
+ .../8051/generic-pointer-space-conversion.ll  |  22 +-
+ llvm/test/CodeGen/8051/i32-word-operands.c    |  29 ++-
+ .../CodeGen/8051/imaginary-registers-place.ll |  16 +-
+ llvm/test/CodeGen/8051/imaginary-registers.ll |  20 +-
+ llvm/test/CodeGen/8051/interrupt-saves.ll     |   4 +-
+ llvm/test/CodeGen/8051/memory-pointer-casts.c |   3 +-
+ .../8051/peephole-sp-cache-arg-push.ll        |  21 +-
+ llvm/test/CodeGen/8051/return-pair.ll         |   1 -
+ llvm/test/CodeGen/8051/sdcc-copies.ll         |   3 +-
+ .../test/CodeGen/8051/sign-extend-inreg-i1.ll |   4 +-
+ .../test/CodeGen/8051/sign-extend-inreg-i8.ll |   3 +-
+ llvm/test/CodeGen/8051/spill-i8.ll            |  20 +-
+ llvm/test/CodeGen/8051/stack-arg-i16.c        |  12 +-
+ llvm/test/CodeGen/8051/stack-idata-pointer.c  |  12 +-
+ llvm/test/CodeGen/8051/varargs.c              |   2 +-
+ llvm/test/CodeGen/8051/volatile-order.ll      |  16 +-
+ llvm/test/CodeGen/8051/wide-arithmetic.ll     |   5 +-
+ llvm/test/CodeGen/8051/wide-int64-call.c      |   6 +-
+ llvm/test/CodeGen/8051/word-copies.mir        | 120 +++++++++++
+ llvm/test/CodeGen/8051/word-expansions.mir    | 144 +++++++++++++
+ llvm/test/CodeGen/8051/word-registers.ll      |  88 ++++++++
+ 43 files changed, 964 insertions(+), 369 deletions(-)
+ create mode 100644 llvm/lib/Target/MCS51/MCS51WordRegisters.cpp
+ create mode 100644 llvm/test/CodeGen/8051/word-copies.mir
+ create mode 100644 llvm/test/CodeGen/8051/word-expansions.mir
+ create mode 100644 llvm/test/CodeGen/8051/word-registers.ll
+
+diff --git a/lld/test/ELF/lto/mcs51-runtime-strings.ll b/lld/test/ELF/lto/mcs51-runtime-strings.ll
+index 05b14eddb..ff905f3ff 100644
+--- a/lld/test/ELF/lto/mcs51-runtime-strings.ll
++++ b/lld/test/ELF/lto/mcs51-runtime-strings.ll
+@@ -79,7 +79,7 @@ define ptr @strcpy(ptr %to, ptr %from) noinline "no-builtins" {
+ memcpy:
+   ret
+ .section .text.save,"ax",@progbits
+-.globl __mcs51_save_r6, __mcs51_return_r6
+-__mcs51_save_r6:
+-__mcs51_return_r6:
++.globl __mcs51_save_r3, __mcs51_return_r3
++__mcs51_save_r3:
++__mcs51_return_r3:
+   ret
+diff --git a/llvm/lib/Target/MCS51/CMakeLists.txt b/llvm/lib/Target/MCS51/CMakeLists.txt
+index 994d5389f..a98cf589b 100644
+--- a/llvm/lib/Target/MCS51/CMakeLists.txt
++++ b/llvm/lib/Target/MCS51/CMakeLists.txt
+@@ -53,6 +53,7 @@ add_llvm_target(MCS51CodeGen
+   MCS51StackAddressLowering.cpp
+   MCS51Subtarget.cpp
+   MCS51TargetMachine.cpp
++  MCS51WordRegisters.cpp
+   mcs51-runtime.c
+   mcs51-strings.c
+ 
+diff --git a/llvm/lib/Target/MCS51/MCS51AsmPrinter.cpp b/llvm/lib/Target/MCS51/MCS51AsmPrinter.cpp
+index 5e462fd2e..80d9aff1a 100644
+--- a/llvm/lib/Target/MCS51/MCS51AsmPrinter.cpp
++++ b/llvm/lib/Target/MCS51/MCS51AsmPrinter.cpp
+@@ -276,14 +276,49 @@ public:
+     OutStreamer->switchSection(SavedSection);
+   }
+ 
++  /// Emits an instruction on a direct address. That of R0 to R7 has a shorter
++  /// form.
++  void emitDirect(unsigned Opcode, ArrayRef<MCOperand> Operands) {
++    unsigned Address = 0, Short = 0;
++    // What changes a register names it as result and as source.
++    bool Changes = true;
++    switch (Opcode) {
++    case MCS51::MOV_A_DIRECT:
++      Address = 1, Short = MCS51::MOV_A_RN, Changes = false;
++      break;
++    case MCS51::MOV_DIRECT_A:
++      Short = MCS51::MOV_RN_A, Changes = false;
++      break;
++    case MCS51::XCH_A_DIRECT:
++      Address = 1, Short = MCS51::XCH_A_RN;
++      break;
++    case MCS51::INC_DIRECT:
++      Short = MCS51::INC_RN;
++      break;
++    case MCS51::DEC_DIRECT:
++      Short = MCS51::DEC_RN;
++      break;
++    }
++    MCInst Inst;
++    Inst.setOpcode(Opcode);
++    if (Short && Operands[Address].getImm() < 8) {
++      Inst.setOpcode(Short);
++      MCOperand Rn =
++          MCOperand::createReg(MCS51::R0 + Operands[Address].getImm());
++      Inst.addOperand(Rn);
++      if (Changes)
++        Inst.addOperand(Rn);
++      Operands = Operands.drop_front(Address + 1);
++    }
++    for (const MCOperand &Operand : Operands)
++      Inst.addOperand(Operand);
++    EmitToStreamer(*OutStreamer, Inst);
++  }
++
+   void emitNibbleShift(const MachineInstr &MI) {
+     const TargetRegisterInfo &TRI = *MF->getSubtarget().getRegisterInfo();
+     auto Emit = [&](unsigned Op, ArrayRef<MCOperand> Operands) {
+-      MCInst Inst;
+-      Inst.setOpcode(Op);
+-      for (const MCOperand &Operand : Operands)
+-        Inst.addOperand(Operand);
+-      EmitToStreamer(*OutStreamer, Inst);
++      emitDirect(Op, Operands);
+     };
+     bool IsLeft = MI.getOpcode() == MCS51::SHL4_32;
+     MCOperand A = MCOperand::createReg(MCS51::A);
+@@ -351,11 +386,7 @@ public:
+     Register Src = MI.getOperand(1).getReg();
+ 
+     auto Emit = [&](unsigned Op, ArrayRef<MCOperand> Operands) {
+-      MCInst Inst;
+-      Inst.setOpcode(Op);
+-      for (const MCOperand &Operand : Operands)
+-        Inst.addOperand(Operand);
+-      EmitToStreamer(*OutStreamer, Inst);
++      emitDirect(Op, Operands);
+     };
+     auto Direct = [&](Register Reg) {
+       return MCOperand::createImm(Reg == MCS51::DPL   ? 0x82
+@@ -469,11 +500,7 @@ public:
+     case MCS51::SRL8_VAR:
+     case MCS51::SRA8_VAR: {
+       auto Emit = [&](unsigned Opcode, ArrayRef<MCOperand> Operands) {
+-        MCInst Inst;
+-        Inst.setOpcode(Opcode);
+-        for (const MCOperand &Operand : Operands)
+-          Inst.addOperand(Operand);
+-        EmitToStreamer(*OutStreamer, Inst);
++        emitDirect(Opcode, Operands);
+       };
+       const TargetRegisterInfo *TRI = MF->getSubtarget().getRegisterInfo();
+       unsigned Opcode = MI->getOpcode();
+@@ -600,11 +627,7 @@ public:
+       int64_t Hi = MCS51::getDirectAddress(
+           *TRI, TRI->getSubReg(Pair, MCS51::sub_hi));
+       auto Emit = [&](unsigned Opcode, ArrayRef<MCOperand> Operands) {
+-        MCInst Inst;
+-        Inst.setOpcode(Opcode);
+-        for (const MCOperand &Operand : Operands)
+-          Inst.addOperand(Operand);
+-        EmitToStreamer(*OutStreamer, Inst);
++        emitDirect(Opcode, Operands);
+       };
+       Emit(MCS51::MOV_A_DIRECT,
+            {MCOperand::createReg(MCS51::A), MCOperand::createImm(Lo)});
+@@ -616,11 +639,7 @@ public:
+     if (MI->getOpcode() == MCS51::INC16 || MI->getOpcode() == MCS51::DEC16) {
+       // Expanded over the direct addresses of the pair's two bytes.
+       auto Emit = [&](unsigned Opcode, ArrayRef<MCOperand> Operands) {
+-        MCInst Inst;
+-        Inst.setOpcode(Opcode);
+-        for (const MCOperand &Operand : Operands)
+-          Inst.addOperand(Operand);
+-        EmitToStreamer(*OutStreamer, Inst);
++        emitDirect(Opcode, Operands);
+       };
+       const TargetRegisterInfo *TRI = MF->getSubtarget().getRegisterInfo();
+       Register Pair = MI->getOperand(0).getReg();
+diff --git a/llvm/lib/Target/MCS51/MCS51FrameLowering.cpp b/llvm/lib/Target/MCS51/MCS51FrameLowering.cpp
+index 99f2a37d4..4dc932db4 100644
+--- a/llvm/lib/Target/MCS51/MCS51FrameLowering.cpp
++++ b/llvm/lib/Target/MCS51/MCS51FrameLowering.cpp
+@@ -314,7 +314,7 @@ void MCS51FrameLowering::emitEpilogue(MachineFunction &MF,
+         std::find_if(MBB.begin(), I, [](const MachineInstr &MI) {
+           return MI.getFlag(MachineInstr::FrameDestroy);
+         });
+-    BuildMI(MBB, Restore, I->getDebugLoc(), TII.get(MCS51::MOV_A_RN))
++    BuildMI(MBB, Restore, I->getDebugLoc(), TII.get(MCS51::MOV_A_IM), MCS51::A)
+         .addReg(I->getOperand(0).getReg());
+     auto Ret = BuildMI(MBB, I, I->getDebugLoc(), TII.get(MCS51::RET_NOA))
+                    .addReg(MCS51::A, RegState::Implicit);
+diff --git a/llvm/lib/Target/MCS51/MCS51ISelLowering.cpp b/llvm/lib/Target/MCS51/MCS51ISelLowering.cpp
+index 83cd18ddb..3b1d2f738 100644
+--- a/llvm/lib/Target/MCS51/MCS51ISelLowering.cpp
++++ b/llvm/lib/Target/MCS51/MCS51ISelLowering.cpp
+@@ -4309,7 +4309,7 @@ MachineBasicBlock *MCS51TargetLowering::emitCustomInserter(
+       if ((Byte == MI.getOperand(1).getReg() ||
+            Byte == MI.getOperand(2).getReg()) &&
+           Def.getOperand(1).getReg().isPhysical() && MRI.hasOneNonDBGUse(Byte))
+-        MRI.setRegClass(Byte, &MCS51::MCS51ByteRegClass);
++        MRI.setRegClass(Byte, &MCS51::MCS51Reg8RegClass);
+     }
+     // Neither does a number.
+     Register Bytes[2];
+diff --git a/llvm/lib/Target/MCS51/MCS51InstrInfo.cpp b/llvm/lib/Target/MCS51/MCS51InstrInfo.cpp
+index c80bcee45..5bebbda19 100644
+--- a/llvm/lib/Target/MCS51/MCS51InstrInfo.cpp
++++ b/llvm/lib/Target/MCS51/MCS51InstrInfo.cpp
+@@ -30,17 +30,34 @@ void MCS51InstrInfo::copyPhysReg(MachineBasicBlock &MBB,
+   if (DestReg == SrcReg)
+     return;
+   unsigned Opcode;
+-  auto IsPair = [](Register Reg) {
+-    return Reg == MCS51::R2R3 || Reg == MCS51::R4R5 || Reg == MCS51::R6R7;
+-  };
+-  auto Lo = [&](Register Pair) {
+-    return Pair == MCS51::R2R3 ? MCS51::R2
+-                               : Pair == MCS51::R4R5 ? MCS51::R4 : MCS51::R6;
+-  };
+-  auto Hi = [&](Register Pair) {
+-    return Pair == MCS51::R2R3 ? MCS51::R3
+-                               : Pair == MCS51::R4R5 ? MCS51::R5 : MCS51::R7;
++  auto IsWord = [](Register Reg) {
++    return Reg == MCS51::DPTR || MCS51::MCS51Reg16RegClass.contains(Reg);
+   };
++  // A byte copied into a word register zero-extends; out of one it takes the
++  // low byte.
++  if (IsWord(DestReg) || IsWord(SrcReg)) {
++    auto CopyHalf = [&](unsigned Index) {
++      copyPhysReg(MBB, MI, DL,
++                  IsWord(DestReg) ? Register(RI.getSubReg(DestReg, Index))
++                                  : DestReg,
++                  IsWord(SrcReg) ? Register(RI.getSubReg(SrcReg, Index))
++                                 : SrcReg,
++                  KillSrc, false, false);
++    };
++    CopyHalf(MCS51::sub_lo);
++    if (IsWord(DestReg) && IsWord(SrcReg))
++      CopyHalf(MCS51::sub_hi);
++    else if (DestReg == MCS51::DPTR)
++      BuildMI(MBB, MI, DL, get(MCS51::MOV_DIRECT_IMM))
++          .addImm(0x83)
++          .addImm(0)
++          .addReg(MCS51::DPTR, RegState::ImplicitDefine);
++    else if (IsWord(DestReg))
++      BuildMI(MBB, MI, DL, get(MCS51::MOV_IM_IMM),
++              RI.getSubReg(DestReg, MCS51::sub_hi))
++          .addImm(0);
++    return;
++  }
+   // Byte copies to and from one half of DPTR, and B.
+   auto IsHalf = [](Register Reg) {
+     return Reg == MCS51::DPL || Reg == MCS51::DPH || Reg == MCS51::B;
+@@ -53,15 +70,6 @@ void MCS51InstrInfo::copyPhysReg(MachineBasicBlock &MBB,
+   auto IsImag8 = [](Register Reg) {
+     return MCS51::MCS51Imag8RegClass.contains(Reg);
+   };
+-  auto IsImagPair = [](Register Reg) {
+-    return MCS51::MCS51GPR16RegClass.contains(Reg);
+-  };
+-  auto ImagLo = [&](Register Pair) {
+-    return RI.getSubReg(Pair, MCS51::sub_lo);
+-  };
+-  auto ImagHi = [&](Register Pair) {
+-    return RI.getSubReg(Pair, MCS51::sub_hi);
+-  };
+   auto MoveImagByte = [&](Register Dst, Register Src, bool Kill) {
+     if (IsImag8(Dst) && IsImag8(Src))
+       BuildMI(MBB, MI, DL, get(MCS51::MOV_IM_IM), Dst)
+@@ -94,34 +102,6 @@ void MCS51InstrInfo::copyPhysReg(MachineBasicBlock &MBB,
+     MoveImagByte(DestReg, SrcReg, KillSrc);
+     return;
+   }
+-  if (IsImagPair(DestReg) && IsImagPair(SrcReg)) {
+-    MoveImagByte(ImagLo(DestReg), ImagLo(SrcReg), KillSrc);
+-    MoveImagByte(ImagHi(DestReg), ImagHi(SrcReg), KillSrc);
+-    return;
+-  }
+-  if (DestReg == MCS51::DPTR && IsImagPair(SrcReg)) {
+-    MoveImagByte(MCS51::DPL, ImagLo(SrcReg), KillSrc);
+-    MoveImagByte(MCS51::DPH, ImagHi(SrcReg), KillSrc);
+-    return;
+-  }
+-  if (IsImagPair(DestReg) && SrcReg == MCS51::DPTR) {
+-    MoveImagByte(ImagLo(DestReg), MCS51::DPL, false);
+-    MoveImagByte(ImagHi(DestReg), MCS51::DPH, false);
+-    return;
+-  }
+-  // A byte copied into a word register zero-extends; out of one it takes the
+-  // low byte.
+-  if (IsImagPair(DestReg) &&
+-      (SrcReg == MCS51::A || MCS51::MCS51GPR8RegClass.contains(SrcReg))) {
+-    MoveImagByte(ImagLo(DestReg), SrcReg, KillSrc);
+-    BuildMI(MBB, MI, DL, get(MCS51::MOV_IM_IMM), ImagHi(DestReg)).addImm(0);
+-    return;
+-  }
+-  if (IsImagPair(SrcReg) && (DestReg == MCS51::A ||
+-                             MCS51::MCS51GPR8RegClass.contains(DestReg))) {
+-    MoveImagByte(DestReg, ImagLo(SrcReg), KillSrc);
+-    return;
+-  }
+   if (IsHalf(SrcReg) && IsHalf(DestReg)) {
+     BuildMI(MBB, MI, DL, get(MCS51::MOV_SFR_SFR))
+         .addImm(HalfAddress(DestReg))
+@@ -164,74 +144,16 @@ void MCS51InstrInfo::copyPhysReg(MachineBasicBlock &MBB,
+                                         : MCS51::MOV_B_A));
+     return;
+   }
+-  if (DestReg == MCS51::DPTR && IsPair(SrcReg)) {
+-    BuildMI(MBB, MI, DL, get(MCS51::MOV_DPL_RN))
+-        .addReg(Lo(SrcReg), getKillRegState(KillSrc));
+-    BuildMI(MBB, MI, DL, get(MCS51::MOV_DPH_RN))
+-        .addReg(Hi(SrcReg), getKillRegState(KillSrc));
+-    return;
+-  }
+-  if (IsPair(DestReg) && SrcReg == MCS51::DPTR) {
+-    BuildMI(MBB, MI, DL, get(MCS51::MOV_RN_DPL), Lo(DestReg));
+-    BuildMI(MBB, MI, DL, get(MCS51::MOV_RN_DPH), Hi(DestReg));
+-    return;
+-  }
+-  if (IsPair(DestReg) && IsPair(SrcReg)) {
+-    BuildMI(MBB, MI, DL, get(MCS51::MOV_A_RN))
+-        .addReg(Lo(SrcReg), getKillRegState(KillSrc));
+-    BuildMI(MBB, MI, DL, get(MCS51::MOV_RN_A), Lo(DestReg));
+-    BuildMI(MBB, MI, DL, get(MCS51::MOV_A_RN))
+-        .addReg(Hi(SrcReg), getKillRegState(KillSrc));
+-    BuildMI(MBB, MI, DL, get(MCS51::MOV_RN_A), Hi(DestReg));
+-    return;
+-  }
+-  // A byte copy from a word register takes the low byte, as it does for DPTR.
+-  if (IsPair(SrcReg) && (DestReg == MCS51::A ||
+-                         MCS51::MCS51GPR8RegClass.contains(DestReg))) {
+-    BuildMI(MBB, MI, DL, get(MCS51::MOV_A_RN))
+-        .addReg(Lo(SrcReg), getKillRegState(KillSrc));
+-    if (DestReg != MCS51::A)
+-      BuildMI(MBB, MI, DL, get(MCS51::MOV_RN_A), DestReg);
+-    return;
+-  }
+-  if (IsPair(DestReg) && (SrcReg == MCS51::A ||
+-                          MCS51::MCS51GPR8RegClass.contains(SrcReg))) {
+-    if (SrcReg != MCS51::A)
+-      BuildMI(MBB, MI, DL, get(MCS51::MOV_A_RN))
+-          .addReg(SrcReg, getKillRegState(KillSrc));
+-    BuildMI(MBB, MI, DL, get(MCS51::MOV_RN_A), Lo(DestReg));
+-    BuildMI(MBB, MI, DL, get(MCS51::CLR_A));
+-    BuildMI(MBB, MI, DL, get(MCS51::MOV_RN_A), Hi(DestReg));
+-    return;
+-  }
+   if (DestReg == MCS51::A && MCS51::MCS51GPR8RegClass.contains(SrcReg)) {
+     Opcode = MCS51::MOV_A_RN;
+     BuildMI(MBB, MI, DL, get(Opcode)).addReg(SrcReg, getKillRegState(KillSrc));
+     return;
+   }
+-  if (DestReg == MCS51::DPTR &&
+-      (SrcReg == MCS51::A || MCS51::MCS51GPR8RegClass.contains(SrcReg))) {
+-    if (SrcReg == MCS51::A)
+-      BuildMI(MBB, MI, DL, get(MCS51::MOV_DPL_A));
+-    else
+-      BuildMI(MBB, MI, DL, get(MCS51::MOV_DPL_RN))
+-          .addReg(SrcReg, getKillRegState(KillSrc));
+-    BuildMI(MBB, MI, DL, get(MCS51::MOV_DIRECT_IMM))
+-        .addImm(0x83)
+-        .addImm(0)
+-        .addReg(MCS51::DPTR, RegState::ImplicitDefine);
+-    return;
+-  }
+   if (SrcReg == MCS51::A && MCS51::MCS51GPR8RegClass.contains(DestReg)) {
+     Opcode = MCS51::MOV_RN_A;
+     BuildMI(MBB, MI, DL, get(Opcode), DestReg);
+     return;
+   }
+-  if (SrcReg == MCS51::DPTR &&
+-      MCS51::MCS51GPR8RegClass.contains(DestReg)) {
+-    BuildMI(MBB, MI, DL, get(MCS51::MOV_RN_DPL), DestReg);
+-    return;
+-  }
+   if (MCS51::MCS51GPR8RegClass.contains(DestReg) &&
+       MCS51::MCS51GPR8RegClass.contains(SrcReg)) {
+     // Through A when A is dead (two one-byte instructions the peepholes can
+@@ -257,13 +179,13 @@ void MCS51InstrInfo::storeRegToStackSlot(
+     bool IsKill, int FrameIndex, const TargetRegisterClass *RC, Register,
+     MachineInstr::MIFlag Flags) const {
+   bool IsByte = RC == &MCS51::MCS51GPR8RegClass;
+-  bool IsImagByte = MCS51::MCS51Imag8RegClass.hasSubClassEq(RC) ||
+-                    RC == &MCS51::MCS51ByteRegClass;
+   bool IsIndirectByte = RC == &MCS51::MCS51Indirect8RegClass;
++  bool IsImagByte = !IsByte && !IsIndirectByte &&
++                    MCS51::MCS51Reg8RegClass.hasSubClassEq(RC);
+   bool IsAccumulator = RC == &MCS51::MCS51ARegRegClass;
+   // The allocator also asks for subclasses of the word class when a
+   // subregister restricts the possible pairs.
+-  bool IsWord = MCS51::MCS51GPR16RegClass.hasSubClassEq(RC) ||
++  bool IsWord = MCS51::MCS51Reg16RegClass.hasSubClassEq(RC) ||
+                 MCS51::MCS51PTRRegClass.hasSubClassEq(RC);
+   if (!IsByte && !IsImagByte && !IsIndirectByte && !IsAccumulator && !IsWord)
+     report_fatal_error(Twine("unsupported MCS-51 spill register class ") +
+@@ -292,13 +214,13 @@ void MCS51InstrInfo::loadRegFromStackSlot(
+     int FrameIndex, const TargetRegisterClass *RC, Register, unsigned SubReg,
+     MachineInstr::MIFlag Flags) const {
+   bool IsByte = RC == &MCS51::MCS51GPR8RegClass;
+-  bool IsImagByte = MCS51::MCS51Imag8RegClass.hasSubClassEq(RC) ||
+-                    RC == &MCS51::MCS51ByteRegClass;
+   bool IsIndirectByte = RC == &MCS51::MCS51Indirect8RegClass;
++  bool IsImagByte = !IsByte && !IsIndirectByte &&
++                    MCS51::MCS51Reg8RegClass.hasSubClassEq(RC);
+   bool IsAccumulator = RC == &MCS51::MCS51ARegRegClass;
+   // The allocator also asks for subclasses of the word class when a
+   // subregister restricts the possible pairs.
+-  bool IsWord = MCS51::MCS51GPR16RegClass.hasSubClassEq(RC) ||
++  bool IsWord = MCS51::MCS51Reg16RegClass.hasSubClassEq(RC) ||
+                 MCS51::MCS51PTRRegClass.hasSubClassEq(RC);
+   if ((!IsByte && !IsImagByte && !IsIndirectByte && !IsAccumulator &&
+        !IsWord) ||
+@@ -402,6 +324,18 @@ bool MCS51InstrInfo::expandPostRAPseudo(MachineInstr &MI) const {
+       } else {
+         // The bytes of the address are loaded directly into the pair. DPTR can
+         // be in use here.
++        Register Lo = RI.getSubReg(Dst, MCS51::sub_lo);
++        Register Hi = RI.getSubReg(Dst, MCS51::sub_hi);
++        if (Src.isGlobal() && MCS51::MCS51GPR8RegClass.contains(Lo)) {
++          BuildMI(MBB, MI, DL, get(MCS51::MOV_RN_IMM), Lo)
++              .addGlobalAddress(Src.getGlobal(), Src.getOffset(),
++                                MCS51II::MO_LO8);
++          BuildMI(MBB, MI, DL, get(MCS51::MOV_RN_IMM), Hi)
++              .addGlobalAddress(Src.getGlobal(), Src.getOffset(),
++                                MCS51II::MO_HI8);
++          MI.eraseFromParent();
++          return true;
++        }
+         unsigned LoOpcode = MCS51::MOV_IM_SYMLO;
+         unsigned HiOpcode = MCS51::MOV_IM_SYMHI;
+         if (Opcode == MCS51::MOV_DPTR_CODE_IMM) {
+@@ -411,10 +345,8 @@ bool MCS51InstrInfo::expandPostRAPseudo(MachineInstr &MI) const {
+           LoOpcode = MCS51::MOV_IM_SYMLO_XDATA;
+           HiOpcode = MCS51::MOV_IM_SYMHI_XDATA;
+         }
+-        BuildMI(MBB, MI, DL, get(LoOpcode), RI.getSubReg(Dst, MCS51::sub_lo))
+-            .add(Src);
+-        BuildMI(MBB, MI, DL, get(HiOpcode), RI.getSubReg(Dst, MCS51::sub_hi))
+-            .add(Src);
++        BuildMI(MBB, MI, DL, get(LoOpcode), Lo).add(Src);
++        BuildMI(MBB, MI, DL, get(HiOpcode), Hi).add(Src);
+       }
+       MI.eraseFromParent();
+       return true;
+@@ -448,14 +380,15 @@ bool MCS51InstrInfo::expandPostRAPseudo(MachineInstr &MI) const {
+     Register RetVal = MI.getOperand(0).getReg();
+     if (RetVal != MCS51::A && I != MBB.begin()) {
+       MachineBasicBlock::iterator Prev = std::prev(I);
+-      if (Prev->getOpcode() == MCS51::MOV_RN_A &&
++      if ((Prev->getOpcode() == MCS51::MOV_RN_A ||
++           Prev->getOpcode() == MCS51::MOV_IM_A) &&
+           Prev->getOperand(0).getReg() == RetVal) {
+         Prev->eraseFromParent();
+         RetVal = MCS51::A;
+       }
+     }
+     if (RetVal != MCS51::A)
+-      BuildMI(MBB, I, DL, get(MCS51::MOV_A_RN))
++      BuildMI(MBB, I, DL, get(MCS51::MOV_A_IM), MCS51::A)
+           .addReg(RetVal, getKillRegState(MI.getOperand(0).isKill()));
+     BuildMI(MBB, I, DL, get(MCS51::RET_NOA))
+         .addReg(MCS51::A, RegState::Implicit);
+diff --git a/llvm/lib/Target/MCS51/MCS51InstrInfo.td b/llvm/lib/Target/MCS51/MCS51InstrInfo.td
+index beba44dd6..de6062701 100644
+--- a/llvm/lib/Target/MCS51/MCS51InstrInfo.td
++++ b/llvm/lib/Target/MCS51/MCS51InstrInfo.td
+@@ -307,7 +307,7 @@ def MOVX_DPTRA : MCS51Inst<0xF0, "movx @dptr, a"> {
+ def RET_A : Instruction {
+   let Namespace = "MCS51";
+   let OutOperandList = (outs);
+-  let InOperandList = (ins MCS51GPR8:$value);
++  let InOperandList = (ins MCS51Reg8:$value);
+   let AsmString = "";
+   let Size = 2;
+   let isPseudo = 1;
+@@ -1667,7 +1667,7 @@ let isCodeGenOnly = 1 in {
+ // A 16-bit constant in DPTR or a register pair. Expanded after allocation.
+ def LDI16 : Instruction {
+   let Namespace = "MCS51";
+-  let OutOperandList = (outs MCS51GPR16:$dst);
++  let OutOperandList = (outs MCS51Reg16:$dst);
+   let InOperandList = (ins MCS51Imm16BE:$imm);
+   let AsmString = "";
+   let Size = 4;
+@@ -1676,7 +1676,7 @@ def LDI16 : Instruction {
+   let hasSideEffects = 0;
+   let isReMaterializable = 1;
+   let isAsCheapAsAMove = 1;
+-  let Pattern = [(set MCS51GPR16:$dst, MCS51Imm16BE:$imm)];
++  let Pattern = [(set MCS51Reg16:$dst, MCS51Imm16BE:$imm)];
+ }
+ 
+ def : Pat<(i16 tglobaladdr:$addr), (LDI16 tglobaladdr:$addr)>;
+@@ -1790,10 +1790,9 @@ def SPILL_STORE8 : Instruction {
+   let Uses = [SP];
+ }
+ 
+-// The byte may also be in an R register.
+ def SPILL_LOAD_IM : Instruction {
+   let Namespace = "MCS51";
+-  let OutOperandList = (outs MCS51Byte:$dst);
++  let OutOperandList = (outs MCS51Reg8:$dst);
+   let InOperandList = (ins MCS51FrameIndex:$fi, MCS51Imm8:$offset);
+   let AsmString = "";
+   let Size = 0;
+@@ -1807,7 +1806,7 @@ def SPILL_STORE_IM : Instruction {
+   let Namespace = "MCS51";
+   let OutOperandList = (outs);
+   let InOperandList = (ins MCS51FrameIndex:$fi, MCS51Imm8:$offset,
+-                           MCS51Byte:$src);
++                           MCS51Reg8:$src);
+   let AsmString = "";
+   let Size = 0;
+   let isPseudo = 1;
+@@ -1846,7 +1845,7 @@ def SPILL_STORE_INDIRECT8 : Instruction {
+ 
+ def SPILL_LOAD16 : Instruction {
+   let Namespace = "MCS51";
+-  let OutOperandList = (outs MCS51GPR16:$dst);
++  let OutOperandList = (outs MCS51Reg16:$dst);
+   let InOperandList = (ins MCS51FrameIndex:$fi, MCS51Imm8:$offset);
+   let AsmString = "";
+   let Size = 0;
+@@ -1874,7 +1873,7 @@ def SPILL_STORE16 : Instruction {
+   let Namespace = "MCS51";
+   let OutOperandList = (outs);
+   let InOperandList = (ins MCS51FrameIndex:$fi, MCS51Imm8:$offset,
+-                           MCS51GPR16:$src);
++                           MCS51Reg16:$src);
+   let AsmString = "";
+   let Size = 0;
+   let isPseudo = 1;
+@@ -1914,7 +1913,7 @@ def FRAMEADDR_R1 : Instruction {
+ 
+ def FRAMEADDR8 : Instruction {
+   let Namespace = "MCS51";
+-  let OutOperandList = (outs MCS51GPR8:$dst);
++  let OutOperandList = (outs MCS51Reg8:$dst);
+   let InOperandList = (ins MCS51FrameIndex:$fi, MCS51Imm8:$offset);
+   let AsmString = "";
+   let Size = 0;
+@@ -1926,9 +1925,9 @@ def FRAMEADDR8 : Instruction {
+ 
+ def FRAMEADDR8_INDEX : Instruction {
+   let Namespace = "MCS51";
+-  let OutOperandList = (outs MCS51GPR8:$dst);
++  let OutOperandList = (outs MCS51Reg8:$dst);
+   let InOperandList = (ins MCS51FrameIndex:$fi, MCS51Imm8:$offset,
+-                           MCS51GPR8:$index);
++                           MCS51Reg8:$index);
+   let AsmString = "";
+   let Size = 0;
+   let isPseudo = 1;
+@@ -1940,7 +1939,7 @@ def FRAMEADDR8_INDEX : Instruction {
+ 
+ def LOAD_FRAME8 : Instruction {
+   let Namespace = "MCS51";
+-  let OutOperandList = (outs MCS51GPR8:$dst);
++  let OutOperandList = (outs MCS51Reg8:$dst);
+   let InOperandList = (ins MCS51FrameIndex:$fi, MCS51Imm8:$offset);
+   let AsmString = "";
+   let Size = 0;
+@@ -1955,7 +1954,7 @@ def STORE_FRAME8 : Instruction {
+   let Namespace = "MCS51";
+   let OutOperandList = (outs);
+   let InOperandList = (ins MCS51FrameIndex:$fi, MCS51Imm8:$offset,
+-                           MCS51GPR8:$src);
++                           MCS51Reg8:$src);
+   let AsmString = "";
+   let Size = 0;
+   let isPseudo = 1;
+@@ -1967,7 +1966,7 @@ def STORE_FRAME8 : Instruction {
+ 
+ def LOAD_FRAME16 : Instruction {
+   let Namespace = "MCS51";
+-  let OutOperandList = (outs MCS51GPR16:$dst);
++  let OutOperandList = (outs MCS51Reg16:$dst);
+   let InOperandList = (ins MCS51FrameIndex:$fi, MCS51Imm8:$offset);
+   let AsmString = "";
+   let Size = 0;
+@@ -1982,7 +1981,7 @@ def STORE_FRAME16 : Instruction {
+   let Namespace = "MCS51";
+   let OutOperandList = (outs);
+   let InOperandList = (ins MCS51FrameIndex:$fi, MCS51Imm8:$offset,
+-                           MCS51GPR16:$src);
++                           MCS51Reg16:$src);
+   let AsmString = "";
+   let Size = 0;
+   let isPseudo = 1;
+@@ -1994,7 +1993,7 @@ def STORE_FRAME16 : Instruction {
+ 
+ def LOAD_FRAME8_INDEX : Instruction {
+   let Namespace = "MCS51";
+-  let OutOperandList = (outs MCS51GPR8:$dst);
++  let OutOperandList = (outs MCS51Reg8:$dst);
+   let InOperandList = (ins MCS51FrameIndex:$fi, MCS51Imm8:$offset,
+                            MCS51GPR16:$index);
+   let AsmString = "";
+@@ -2010,7 +2009,7 @@ def STORE_FRAME8_INDEX : Instruction {
+   let Namespace = "MCS51";
+   let OutOperandList = (outs);
+   let InOperandList = (ins MCS51FrameIndex:$fi, MCS51Imm8:$offset,
+-                           MCS51GPR16:$index, MCS51GPR8:$src);
++                           MCS51GPR16:$index, MCS51Reg8:$src);
+   let AsmString = "";
+   let Size = 0;
+   let isPseudo = 1;
+@@ -2030,30 +2029,30 @@ let Constraints = "$dst = $src", isPseudo = 1, isCodeGenOnly = 1,
+ let Defs = [A] in
+ def BSWAP16 : Instruction {
+   let Namespace = "MCS51";
+-  let OutOperandList = (outs MCS51GPR16:$dst);
+-  let InOperandList = (ins MCS51GPR16:$src);
++  let OutOperandList = (outs MCS51Reg16:$dst);
++  let InOperandList = (ins MCS51Reg16:$src);
+   let AsmString = "";
+   let Size = 6;
+   let Constraints = "$dst = $src";
+   let isPseudo = 1;
+   let isCodeGenOnly = 1;
+   let hasSideEffects = 0;
+-  let Pattern = [(set MCS51GPR16:$dst, (bswap MCS51GPR16:$src))];
++  let Pattern = [(set MCS51Reg16:$dst, (bswap MCS51Reg16:$src))];
+ }
+ def INC16 : Instruction {
+   let Namespace = "MCS51";
+-  let OutOperandList = (outs MCS51GPR16:$dst);
+-  let InOperandList = (ins MCS51GPR16:$src);
++  let OutOperandList = (outs MCS51Reg16:$dst);
++  let InOperandList = (ins MCS51Reg16:$src);
+   let AsmString = "";
+   let Size = 8;
+ }
+ def DEC16 : Instruction {
+   let Namespace = "MCS51";
+-  let OutOperandList = (outs MCS51GPR16:$dst);
+-  let InOperandList = (ins MCS51GPR16:$src);
++  let OutOperandList = (outs MCS51Reg16:$dst);
++  let InOperandList = (ins MCS51Reg16:$src);
+   let AsmString = "";
+   let Size = 8;
+-  let Pattern = [(set MCS51GPR16:$dst, (MCS51sub16_dec MCS51GPR16:$src))];
++  let Pattern = [(set MCS51Reg16:$dst, (MCS51sub16_dec MCS51Reg16:$src))];
+ }
+ }
+ 
+@@ -2063,16 +2062,16 @@ def DEC16 : Instruction {
+ let isPseudo = 1, isCodeGenOnly = 1, hasSideEffects = 0, Defs = [A, C] in {
+ class MCS51ShiftLoop16<int size> : Instruction {
+   let Namespace = "MCS51";
+-  let OutOperandList = (outs MCS51GPR16:$dst, MCS51GPR8:$cntout);
+-  let InOperandList = (ins MCS51GPR16:$src, MCS51GPR8:$cnt);
++  let OutOperandList = (outs MCS51Reg16:$dst, MCS51GPR8:$cntout);
++  let InOperandList = (ins MCS51Reg16:$src, MCS51GPR8:$cnt);
+   let AsmString = "";
+   let Size = size;
+   let Constraints = "$dst = $src, $cntout = $cnt";
+ }
+ class MCS51ShiftLoop8<int size> : Instruction {
+   let Namespace = "MCS51";
+-  let OutOperandList = (outs MCS51Imag8:$dst, MCS51GPR8:$cntout);
+-  let InOperandList = (ins MCS51Imag8:$src, MCS51GPR8:$cnt);
++  let OutOperandList = (outs MCS51Reg8:$dst, MCS51GPR8:$cntout);
++  let InOperandList = (ins MCS51Reg8:$src, MCS51GPR8:$cnt);
+   let AsmString = "";
+   let Size = size;
+   let Constraints = "$dst = $src, $cntout = $cnt";
+@@ -2091,9 +2090,9 @@ class MCS51ShiftVariable8<int size> : Instruction {
+ // hold nothing else.
+ class MCS51ShiftLoop32<int size> : Instruction {
+   let Namespace = "MCS51";
+-  let OutOperandList = (outs MCS51GPR16:$dlo, MCS51GPR16:$dhi,
++  let OutOperandList = (outs MCS51Reg16:$dlo, MCS51Reg16:$dhi,
+                              MCS51GPR8:$cntout);
+-  let InOperandList = (ins MCS51GPR16:$slo, MCS51GPR16:$shi,
++  let InOperandList = (ins MCS51Reg16:$slo, MCS51Reg16:$shi,
+                            MCS51GPR8:$cnt, MCS51Imm8:$skip);
+   let AsmString = "";
+   let Size = size;
+@@ -2108,9 +2107,9 @@ def ROR32_LOOP : MCS51ShiftLoop32<25>;
+ // bytes at $ptr. $fill is an MCS51::NibbleFill.
+ class MCS51NibbleShift32<int size> : Instruction {
+   let Namespace = "MCS51";
+-  let OutOperandList = (outs MCS51GPR16:$dlo, MCS51GPR16:$dhi,
++  let OutOperandList = (outs MCS51Reg16:$dlo, MCS51Reg16:$dhi,
+                              MCS51Indirect8:$ptr);
+-  let InOperandList = (ins MCS51GPR16:$slo, MCS51GPR16:$shi,
++  let InOperandList = (ins MCS51Reg16:$slo, MCS51Reg16:$shi,
+                            MCS51Imm8:$fill, MCS51Imm8:$skip);
+   let AsmString = "";
+   let Size = size;
+@@ -2148,10 +2147,10 @@ class MCS51BitCount<RegisterClass RC, int size, dag Count> : Instruction {
+ def CTLZ8 : MCS51BitCount<MCS51Byte, 9, (ctlz MCS51Byte:$src)>;
+ def CTTZ8 : MCS51BitCount<MCS51Byte, 9, (cttz MCS51Byte:$src)>;
+ def CTPOP8 : MCS51BitCount<MCS51Byte, 11, (ctpop MCS51Byte:$src)>;
+-def CTLZ16 : MCS51BitCount<MCS51GPR16, 15, (trunc (ctlz MCS51GPR16:$src))>;
+-def CTTZ16 : MCS51BitCount<MCS51GPR16, 15, (trunc (cttz MCS51GPR16:$src))>;
++def CTLZ16 : MCS51BitCount<MCS51Reg16, 15, (trunc (ctlz MCS51Reg16:$src))>;
++def CTTZ16 : MCS51BitCount<MCS51Reg16, 15, (trunc (cttz MCS51Reg16:$src))>;
+ let Defs = [A, B, C] in
+-def CTPOP16 : MCS51BitCount<MCS51GPR16, 18, (trunc (ctpop MCS51GPR16:$src))>;
++def CTPOP16 : MCS51BitCount<MCS51Reg16, 18, (trunc (ctpop MCS51Reg16:$src))>;
+ }
+ 
+ def ADDDPTR16ri : Instruction {
+@@ -2167,7 +2166,7 @@ def ADDDPTR16ri : Instruction {
+                       (add MCS51GPR16:$src, MCS51Imm16NotOne:$imm))];
+ }
+ 
+-class MCS51WordArithmetic : Instruction {
++class MCS51Reg16Arithmetic : Instruction {
+   let Namespace = "MCS51";
+   let OutOperandList = (outs MCS51GPR16:$dst);
+   let InOperandList = (ins MCS51GPR16:$lhs, MCS51GPR16:$rhs);
+@@ -2179,7 +2178,7 @@ class MCS51WordArithmetic : Instruction {
+   let hasSideEffects = 1;
+ }
+ 
+-class MCS51WordLogic<SDPatternOperator Op> : Instruction {
++class MCS51Reg16Logic<SDPatternOperator Op> : Instruction {
+   let Namespace = "MCS51";
+   let OutOperandList = (outs MCS51GPR16:$dst);
+   let InOperandList = (ins MCS51GPR16:$lhs, MCS51GPR16:$rhs);
+@@ -2193,12 +2192,12 @@ class MCS51WordLogic<SDPatternOperator Op> : Instruction {
+                       (Op MCS51GPR16:$lhs, MCS51GPR16:$rhs))];
+ }
+ 
+-def AND16rr : MCS51WordLogic<and>;
+-def OR16rr : MCS51WordLogic<or>;
+-def XOR16rr : MCS51WordLogic<xor>;
++def AND16rr : MCS51Reg16Logic<and>;
++def OR16rr : MCS51Reg16Logic<or>;
++def XOR16rr : MCS51Reg16Logic<xor>;
+ 
+ let Pattern = [(set MCS51GPR16:$dst, (add MCS51GPR16:$lhs, MCS51GPR16:$rhs))] in
+-def ADD16rr : MCS51WordArithmetic;
++def ADD16rr : MCS51Reg16Arithmetic;
+ def ADD16ri : Instruction {
+   let Namespace = "MCS51";
+   let OutOperandList = (outs MCS51GPR16:$dst);
+@@ -2213,7 +2212,7 @@ def ADD16ri : Instruction {
+                       (MCS51add16_imm MCS51GPR16:$src, MCS51Imm16:$imm))];
+ }
+ let Pattern = [(set MCS51GPR16:$dst, (sub MCS51GPR16:$lhs, MCS51GPR16:$rhs))] in
+-def SUB16rr : MCS51WordArithmetic;
++def SUB16rr : MCS51Reg16Arithmetic;
+ 
+ let Pattern = [(set MCS51GPR16:$dst,
+                     (MCS51mul16 MCS51GPR16:$lhs, MCS51GPR16:$rhs))] in
+@@ -2906,6 +2905,8 @@ def MOV_DIRECT_RN : Instruction {
+ // Moves involving imaginary registers. They are ordinary direct-addressed
+ // moves; the imaginary register operand supplies the direct address, so the
+ // allocator sees exactly which byte of DATA RAM is read or written.
++// MCS51Reg8 in place of MCS51Imag8 lets the allocator choose R0 to R7 as well.
++// MCS51ShortForms then takes the form that names these, if there is one.
+ class MCS51ImagMove<dag outs, dag ins, string asm, int size>
+     : Instruction {
+   let Namespace = "MCS51";
+@@ -2916,42 +2917,42 @@ class MCS51ImagMove<dag outs, dag ins, string asm, int size>
+   let isCodeGenOnly = 1;
+   let hasSideEffects = 0;
+ }
+-def MOV_A_IM : MCS51ImagMove<(outs MCS51AReg:$dst), (ins MCS51Imag8:$src),
++def MOV_A_IM : MCS51ImagMove<(outs MCS51AReg:$dst), (ins MCS51Reg8:$src),
+                              "mov a, $src", 2> {
+   bits<1> dst; bits<8> src; bits<16> Inst;
+   let dst = 0;
+   let Inst{7-0} = 0xE5;
+   let Inst{15-8} = src;
+ }
+-def MOV_IM_A : MCS51ImagMove<(outs MCS51Imag8:$dst), (ins MCS51AReg:$src),
++def MOV_IM_A : MCS51ImagMove<(outs MCS51Reg8:$dst), (ins MCS51AReg:$src),
+                              "mov $dst, a", 2> {
+   bits<8> dst; bits<1> src; bits<16> Inst;
+   let src = 0;
+   let Inst{7-0} = 0xF5;
+   let Inst{15-8} = dst;
+ }
+-def MOV_RN_IM : MCS51ImagMove<(outs MCS51GPR8:$dst), (ins MCS51Imag8:$src),
++def MOV_RN_IM : MCS51ImagMove<(outs MCS51GPR8:$dst), (ins MCS51Reg8:$src),
+                               "mov $dst, $src", 2> {
+   bits<3> dst; bits<8> src; bits<16> Inst;
+   let Inst{7-3} = 0b10101;
+   let Inst{2-0} = dst;
+   let Inst{15-8} = src;
+ }
+-def MOV_IM_RN : MCS51ImagMove<(outs MCS51Imag8:$dst), (ins MCS51GPR8:$src),
++def MOV_IM_RN : MCS51ImagMove<(outs MCS51Reg8:$dst), (ins MCS51GPR8:$src),
+                               "mov $dst, $src", 2> {
+   bits<8> dst; bits<3> src; bits<16> Inst;
+   let Inst{7-3} = 0b10001;
+   let Inst{2-0} = src;
+   let Inst{15-8} = dst;
+ }
+-def MOV_IM_IM : MCS51ImagMove<(outs MCS51Imag8:$dst), (ins MCS51Imag8:$src),
++def MOV_IM_IM : MCS51ImagMove<(outs MCS51Reg8:$dst), (ins MCS51Reg8:$src),
+                               "mov $dst, $src", 3> {
+   bits<8> dst; bits<8> src; bits<24> Inst;
+   let Inst{7-0} = 0x85;
+   let Inst{15-8} = src;
+   let Inst{23-16} = dst;
+ }
+-def MOV_IM_DIRECT : MCS51ImagMove<(outs MCS51Imag8:$dst),
++def MOV_IM_DIRECT : MCS51ImagMove<(outs MCS51Reg8:$dst),
+                                   (ins MCS51Direct8:$src),
+                                   "mov $dst, $src", 3> {
+   let hasSideEffects = 1;
+@@ -2962,7 +2963,7 @@ def MOV_IM_DIRECT : MCS51ImagMove<(outs MCS51Imag8:$dst),
+   let Inst{23-16} = dst;
+ }
+ def MOV_DIRECT_IM : MCS51ImagMove<(outs), (ins MCS51Direct8:$dst,
+-                                               MCS51Imag8:$src),
++                                               MCS51Reg8:$src),
+                                   "mov $dst, $src", 3> {
+   let hasSideEffects = 1;
+   let mayStore = 1;
+@@ -2971,7 +2972,10 @@ def MOV_DIRECT_IM : MCS51ImagMove<(outs), (ins MCS51Direct8:$dst,
+   let Inst{15-8} = src;
+   let Inst{23-16} = dst;
+ }
+-def MOV_IM_R1_IND : MCS51ImagMove<(outs MCS51Imag8:$dst), (ins), "mov $dst, @r1", 2> {
++// Transfers between two addresses, which leave A untouched. That of R0 to R7 is
++// their place in bank 0.
++def MCS51DirectReg8 : RegisterOperand<MCS51Reg8, "printDirectRegister">;
++def MOV_IM_R1_IND : MCS51ImagMove<(outs MCS51DirectReg8:$dst), (ins), "mov $dst, @r1", 2> {
+   let hasSideEffects = 1;
+   let mayLoad = 1;
+   let Uses = [R1];
+@@ -2979,7 +2983,7 @@ def MOV_IM_R1_IND : MCS51ImagMove<(outs MCS51Imag8:$dst), (ins), "mov $dst, @r1"
+   let Inst{7-0} = 0x87;
+   let Inst{15-8} = dst;
+ }
+-def MOV_R1_IND_IM : MCS51ImagMove<(outs), (ins MCS51Imag8:$src), "mov @r1, $src", 2> {
++def MOV_R1_IND_IM : MCS51ImagMove<(outs), (ins MCS51DirectReg8:$src), "mov @r1, $src", 2> {
+   let hasSideEffects = 1;
+   let mayStore = 1;
+   let Uses = [R1];
+@@ -2991,7 +2995,7 @@ class MCS51ImagAcc<bits<8> opcode, string mnemonic, list<Register> defs,
+                    list<Register> uses> : Instruction {
+   let Namespace = "MCS51";
+   let OutOperandList = (outs);
+-  let InOperandList = (ins MCS51Imag8:$src);
++  let InOperandList = (ins MCS51Reg8:$src);
+   let AsmString = mnemonic # " a, $src";
+   let Size = 2;
+   let isCodeGenOnly = 1;
+@@ -3009,26 +3013,7 @@ def SUBB_A_IM : MCS51ImagAcc<0x95, "subb", [A, C], [A, C]>;
+ def ANL_A_IM  : MCS51ImagAcc<0x55, "anl",  [A],    [A]>;
+ def ORL_A_IM  : MCS51ImagAcc<0x45, "orl",  [A],    [A]>;
+ def XRL_A_IM  : MCS51ImagAcc<0x65, "xrl",  [A],    [A]>;
+-// Spill transfers that leave A untouched: the register's bank-0 address is the
+-// direct operand of MOV direct,@R1 and MOV @R1,direct.
+-def MCS51DirectGPR8 : RegisterOperand<MCS51GPR8, "printDirectRegister">;
+-def MOV_RN_R1_IND : MCS51ImagMove<(outs MCS51DirectGPR8:$dst), (ins), "mov $dst, @r1", 2> {
+-  let hasSideEffects = 1;
+-  let mayLoad = 1;
+-  let Uses = [R1];
+-  bits<8> dst; bits<16> Inst;
+-  let Inst{7-0} = 0x87;
+-  let Inst{15-8} = dst;
+-}
+-def MOV_R1_IND_RN : MCS51ImagMove<(outs), (ins MCS51DirectGPR8:$src), "mov @r1, $src", 2> {
+-  let hasSideEffects = 1;
+-  let mayStore = 1;
+-  let Uses = [R1];
+-  bits<8> src; bits<16> Inst;
+-  let Inst{7-0} = 0xA7;
+-  let Inst{15-8} = src;
+-}
+-def PUSH_IM : MCS51ImagMove<(outs), (ins MCS51Imag8:$src), "push $src", 2> {
++def PUSH_IM : MCS51ImagMove<(outs), (ins MCS51DirectReg8:$src), "push $src", 2> {
+   let hasSideEffects = 1;
+   let mayStore = 1;
+   let Defs = [SP];
+@@ -3037,7 +3022,7 @@ def PUSH_IM : MCS51ImagMove<(outs), (ins MCS51Imag8:$src), "push $src", 2> {
+   let Inst{7-0} = 0xC0;
+   let Inst{15-8} = src;
+ }
+-def POP_IM : MCS51ImagMove<(outs MCS51Imag8:$dst), (ins), "pop $dst", 2> {
++def POP_IM : MCS51ImagMove<(outs MCS51DirectReg8:$dst), (ins), "pop $dst", 2> {
+   let hasSideEffects = 1;
+   let mayLoad = 1;
+   let Defs = [SP];
+@@ -3049,7 +3034,7 @@ def POP_IM : MCS51ImagMove<(outs MCS51Imag8:$dst), (ins), "pop $dst", 2> {
+ // A byte of a symbol's address, resolved by the linker.
+ def MCS51SymLo8 : Operand<i8> { let EncoderMethod = "getSymLo8OpValue"; }
+ def MCS51SymHi8 : Operand<i8> { let EncoderMethod = "getSymHi8OpValue"; }
+-def MOV_IM_SYMLO : MCS51ImagMove<(outs MCS51Imag8:$dst), (ins MCS51SymLo8:$sym),
++def MOV_IM_SYMLO : MCS51ImagMove<(outs MCS51Reg8:$dst), (ins MCS51SymLo8:$sym),
+                                  "mov $dst, #lo8($sym)", 3> {
+   bits<8> dst; bits<8> sym; bits<24> Inst;
+   let isReMaterializable = 1;
+@@ -3058,7 +3043,7 @@ def MOV_IM_SYMLO : MCS51ImagMove<(outs MCS51Imag8:$dst), (ins MCS51SymLo8:$sym),
+   let Inst{15-8} = dst;
+   let Inst{23-16} = sym;
+ }
+-def MOV_IM_SYMHI : MCS51ImagMove<(outs MCS51Imag8:$dst), (ins MCS51SymHi8:$sym),
++def MOV_IM_SYMHI : MCS51ImagMove<(outs MCS51Reg8:$dst), (ins MCS51SymHi8:$sym),
+                                  "mov $dst, #hi8($sym)", 3> {
+   bits<8> dst; bits<8> sym; bits<24> Inst;
+   let isReMaterializable = 1;
+@@ -3084,7 +3069,7 @@ def MOV_IM_SYMLO_CODE : MCS51AddressByteMove<MCS51SymLo8,
+                                              "mov $dst, #clo8($sym)">;
+ def MOV_IM_SYMHI_CODE : MCS51AddressByteMove<MCS51SymHi8,
+                                              "mov $dst, #chi8($sym)">;
+-def MOV_IM_IMM : MCS51ImagMove<(outs MCS51Imag8:$dst), (ins MCS51Imm8:$imm),
++def MOV_IM_IMM : MCS51ImagMove<(outs MCS51Reg8:$dst), (ins MCS51Imm8:$imm),
+                                "mov $dst, #$imm", 3> {
+   bits<8> dst; bits<8> imm; bits<24> Inst;
+   let isReMaterializable = 1;
+diff --git a/llvm/lib/Target/MCS51/MCS51RegisterInfo.cpp b/llvm/lib/Target/MCS51/MCS51RegisterInfo.cpp
+index ad203e901..b03246dff 100644
+--- a/llvm/lib/Target/MCS51/MCS51RegisterInfo.cpp
++++ b/llvm/lib/Target/MCS51/MCS51RegisterInfo.cpp
+@@ -3,12 +3,14 @@
+ #include "MCS51InstrInfo.h"
+ #include "MCS51MachineFunctionInfo.h"
+ #include "MCTargetDesc/MCS51MCTargetDesc.h"
++#include "llvm/CodeGen/LiveRegMatrix.h"
+ #include "llvm/CodeGen/MachineFunction.h"
+ #include "llvm/CodeGen/MachineInstrBuilder.h"
+ #include "llvm/CodeGen/TargetInstrInfo.h"
+ #include "llvm/CodeGen/TargetOpcodes.h"
+ #include "llvm/Support/CommandLine.h"
+ #include "llvm/Support/ErrorHandling.h"
++#include "llvm/Target/TargetMachine.h"
+ 
+ using namespace llvm;
+ 
+@@ -230,7 +232,8 @@ bool MCS51RegisterInfo::eliminateFrameIndex(MachineBasicBlock::iterator MI,
+ 
+   if (MI->getOpcode() == MCS51::FRAMEADDR8) {
+     EmitAddressAtOffset(Offset);
+-    BuildMI(MBB, I, DL, TII.get(MCS51::MOV_RN_A), MI->getOperand(0).getReg());
++    BuildMI(MBB, I, DL, TII.get(MCS51::MOV_IM_A), MI->getOperand(0).getReg())
++        .addReg(MCS51::A);
+     MI->eraseFromParent();
+     return true;
+   }
+@@ -239,8 +242,8 @@ bool MCS51RegisterInfo::eliminateFrameIndex(MachineBasicBlock::iterator MI,
+     Register Index = MI->getOperand(FIOperandNum + 2).getReg();
+     Register Dst = MI->getOperand(0).getReg();
+     EmitAddressAtOffset(Offset);
+-    BuildMI(MBB, I, DL, TII.get(MCS51::ADD_A_RN)).addReg(Index);
+-    BuildMI(MBB, I, DL, TII.get(MCS51::MOV_RN_A), Dst);
++    BuildMI(MBB, I, DL, TII.get(MCS51::ADD_A_IM)).addReg(Index);
++    BuildMI(MBB, I, DL, TII.get(MCS51::MOV_IM_A), Dst).addReg(MCS51::A);
+     MI->eraseFromParent();
+     return true;
+   }
+@@ -264,9 +267,9 @@ bool MCS51RegisterInfo::eliminateFrameIndex(MachineBasicBlock::iterator MI,
+     if (MI->getOpcode() == MCS51::LOAD_FRAME8_INDEX) {
+       Register Dst = MI->getOperand(0).getReg();
+       BuildMI(MBB, I, DL, TII.get(MCS51::MOV_A_IND_RI)).addReg(MCS51::R1);
+-      BuildMI(MBB, I, DL, TII.get(MCS51::MOV_RN_A), Dst);
++      BuildMI(MBB, I, DL, TII.get(MCS51::MOV_IM_A), Dst).addReg(MCS51::A);
+     } else {
+-      BuildMI(MBB, I, DL, TII.get(MCS51::MOV_A_RN)).addReg(Src);
++      BuildMI(MBB, I, DL, TII.get(MCS51::MOV_A_IM), MCS51::A).addReg(Src);
+       BuildMI(MBB, I, DL, TII.get(MCS51::MOV_IND_RI_A)).addReg(MCS51::R1);
+     }
+     MI->eraseFromParent();
+@@ -275,22 +278,15 @@ bool MCS51RegisterInfo::eliminateFrameIndex(MachineBasicBlock::iterator MI,
+ 
+   if (MI->getOpcode() == MCS51::SPILL_LOAD_IM) {
+     EmitSpillAddress();
+-    Register Dst = MI->getOperand(0).getReg();
+-    BuildMI(MBB, I, DL,
+-            TII.get(MCS51::MCS51GPR8RegClass.contains(Dst)
+-                        ? MCS51::MOV_RN_R1_IND
+-                        : MCS51::MOV_IM_R1_IND),
+-            Dst);
++    BuildMI(MBB, I, DL, TII.get(MCS51::MOV_IM_R1_IND),
++            MI->getOperand(0).getReg());
+     MI->eraseFromParent();
+     return true;
+   }
+   if (MI->getOpcode() == MCS51::SPILL_STORE_IM) {
+     EmitSpillAddress();
+     Register Src = MI->getOperand(FIOperandNum + 2).getReg();
+-    BuildMI(MBB, I, DL,
+-            TII.get(MCS51::MCS51GPR8RegClass.contains(Src)
+-                        ? MCS51::MOV_R1_IND_RN
+-                        : MCS51::MOV_R1_IND_IM))
++    BuildMI(MBB, I, DL, TII.get(MCS51::MOV_R1_IND_IM))
+         .addReg(Src, ByteUndef(Src));
+     MI->eraseFromParent();
+     return true;
+@@ -340,7 +336,7 @@ bool MCS51RegisterInfo::eliminateFrameIndex(MachineBasicBlock::iterator MI,
+           .addReg(MCS51::R1, RegState::Implicit);
+     } else if (MI->getOpcode() == MCS51::SPILL_LOAD8 ||
+                MI->getOpcode() == MCS51::SPILL_LOAD_INDIRECT8) {
+-      BuildMI(MBB, I, DL, TII.get(MCS51::MOV_RN_R1_IND), Dst);
++      BuildMI(MBB, I, DL, TII.get(MCS51::MOV_IM_R1_IND), Dst);
+     } else {
+       BuildMI(MBB, I, DL, TII.get(MCS51::MOV_A_IND_RI)).addReg(MCS51::R1);
+     }
+@@ -350,7 +346,7 @@ bool MCS51RegisterInfo::eliminateFrameIndex(MachineBasicBlock::iterator MI,
+                MI->getOpcode() == MCS51::SPILL_LOAD_INDIRECT8) {
+       // Already loaded straight into the register.
+     } else if (MI->getOpcode() == MCS51::LOAD_FRAME8) {
+-      BuildMI(MBB, I, DL, TII.get(MCS51::MOV_RN_A), Dst);
++      BuildMI(MBB, I, DL, TII.get(MCS51::MOV_IM_A), Dst).addReg(MCS51::A);
+     } else if (MI->getOpcode() != MCS51::SPILL_LOAD16 &&
+                !(MI->getOpcode() == MCS51::LOAD_FRAME16 &&
+                  Dst != MCS51::DPTR)) {
+@@ -418,10 +414,10 @@ bool MCS51RegisterInfo::eliminateFrameIndex(MachineBasicBlock::iterator MI,
+     } else if (MI->getOpcode() == MCS51::SPILL_STORE8 ||
+                MI->getOpcode() == MCS51::SPILL_STORE_INDIRECT8) {
+       EmitSpillAddress();
+-      BuildMI(MBB, I, DL, TII.get(MCS51::MOV_R1_IND_RN)).addReg(Src);
++      BuildMI(MBB, I, DL, TII.get(MCS51::MOV_R1_IND_IM)).addReg(Src);
+     } else if (MI->getOpcode() == MCS51::STORE_FRAME8) {
+       EmitAddress();
+-      BuildMI(MBB, I, DL, TII.get(MCS51::MOV_A_RN)).addReg(Src);
++      BuildMI(MBB, I, DL, TII.get(MCS51::MOV_A_IM), MCS51::A).addReg(Src);
+       BuildMI(MBB, I, DL, TII.get(MCS51::MOV_IND_RI_A)).addReg(MCS51::R1);
+     } else {
+       EmitAddress();
+@@ -451,6 +447,84 @@ Register MCS51RegisterInfo::getFrameRegister(const MachineFunction &) const {
+   return MCS51::SP;
+ }
+ 
++/// Whether MI has the same size with R0 to R7 as with imaginary registers.
++static bool ignoresKindOfRegister(const MachineInstr &MI) {
++  switch (MI.getOpcode()) {
++  case TargetOpcode::INLINEASM:
++  case TargetOpcode::INLINEASM_BR:
++  case MCS51::PUSH_IM:
++  case MCS51::POP_IM:
++  case MCS51::SPILL_LOAD_IM:
++  case MCS51::SPILL_STORE_IM:
++  case MCS51::SPILL_LOAD16:
++  case MCS51::SPILL_STORE16:
++  case MCS51::LOAD_FRAME16:
++  case MCS51::STORE_FRAME16:
++    return true;
++  default:
++    return false;
++  }
++}
++
++// Instructions on R0 to R7 are a byte shorter than those on imaginary
++// registers, but R2 to R7 have to be saved, which IM0 to IM7 need not.
++bool MCS51RegisterInfo::getRegAllocationHints(
++    Register VirtReg, ArrayRef<MCPhysReg> Order,
++    SmallVectorImpl<MCPhysReg> &Hints, const MachineFunction &MF,
++    const VirtRegMap *VRM, const LiveRegMatrix *Matrix) const {
++  bool Hard = TargetRegisterInfo::getRegAllocationHints(VirtReg, Order, Hints,
++                                                        MF, VRM, Matrix);
++  const MachineRegisterInfo &MRI = MF.getRegInfo();
++  const TargetRegisterClass *RC = MRI.getRegClass(VirtReg);
++  // Without optimization a save only makes the stack longer: nobody asked for
++  // short code.
++  if (MF.getTarget().getOptLevel() == CodeGenOptLevel::None ||
++      (RC != &MCS51::MCS51Reg8RegClass && RC != &MCS51::MCS51Reg16RegClass))
++    return Hard;
++  unsigned Gain = 0;
++  for (const MachineOperand &MO : MRI.reg_nodbg_operands(VirtReg))
++    if (!ignoresKindOfRegister(*MO.getParent()))
++      Gain += MO.getSubReg() ? 1 : getRegSizeInBits(*RC) / 8;
++  // A push and a pop take four bytes, the calls of the shared routines six for
++  // any number of registers. Each register takes a byte of the stack.
++  auto GetCostOfSave = [](unsigned Before) {
++    return Before == 0 ? 4 : Before == 1 ? 2 : 1;
++  };
++  SmallVector<MCPhysReg, 6> Unused;
++  unsigned Used = 0;
++  for (const MCPhysReg *I = MRI.getCalleeSavedRegs(); *I; ++I)
++    if (MCS51::MCS51GPR8RegClass.contains(*I)) {
++      // What an argument register holds first is the argument, which needs no
++      // save.
++      if (MRI.isPhysRegModified(*I) ||
++          (Matrix && Matrix->isPhysRegUsed(*I) && !MRI.isLiveIn(*I)))
++        ++Used;
++      else
++        Unused.push_back(*I);
++    }
++  for (MCPhysReg Reg : Order) {
++    if (MCS51::MCS51Imag8RegClass.contains(Reg) ||
++        MCS51::MCS51GPR16RegClass.contains(Reg))
++      continue;
++    unsigned Cost = 0, Before = Used;
++    for (MCPhysReg Part : Unused)
++      if (isSubRegisterEq(Reg, Part))
++        Cost += GetCostOfSave(Before++);
++    if (Gain > Cost && !is_contained(Hints, Reg))
++      Hints.push_back(Reg);
++  }
++  return Hard;
++}
++
++const TargetRegisterClass *MCS51RegisterInfo::getLargestLegalSuperClass(
++    const TargetRegisterClass *RC, const MachineFunction &) const {
++  if (MCS51::MCS51Reg16RegClass.hasSubClassEq(RC))
++    return &MCS51::MCS51Reg16RegClass;
++  if (MCS51::MCS51Reg8RegClass.hasSubClassEq(RC))
++    return &MCS51::MCS51Reg8RegClass;
++  return RC;
++}
++
+ const TargetRegisterClass *
+ MCS51RegisterInfo::getPointerRegClass(unsigned) const {
+   return &MCS51::MCS51GPR16RegClass;
+diff --git a/llvm/lib/Target/MCS51/MCS51RegisterInfo.h b/llvm/lib/Target/MCS51/MCS51RegisterInfo.h
+index eb0b2e347..04cbaddf5 100644
+--- a/llvm/lib/Target/MCS51/MCS51RegisterInfo.h
++++ b/llvm/lib/Target/MCS51/MCS51RegisterInfo.h
+@@ -29,6 +29,15 @@ public:
+   /// forward walk accumulates MCS51InstrInfo::getSPAdjust per instruction.
+   bool eliminateFrameIndicesBackwards() const override { return false; }
+   Register getFrameRegister(const MachineFunction &MF) const override;
++  bool getRegAllocationHints(Register VirtReg, ArrayRef<MCPhysReg> Order,
++                             SmallVectorImpl<MCPhysReg> &Hints,
++                             const MachineFunction &MF,
++                             const VirtRegMap *VRM = nullptr,
++                             const LiveRegMatrix *Matrix = nullptr)
++      const override;
++  const TargetRegisterClass *
++  getLargestLegalSuperClass(const TargetRegisterClass *RC,
++                            const MachineFunction &) const override;
+   const TargetRegisterClass *getPointerRegClass(unsigned Kind = 0) const override;
+ };
+ 
+diff --git a/llvm/lib/Target/MCS51/MCS51RegisterInfo.td b/llvm/lib/Target/MCS51/MCS51RegisterInfo.td
+index 342412ef4..99e65d220 100644
+--- a/llvm/lib/Target/MCS51/MCS51RegisterInfo.td
++++ b/llvm/lib/Target/MCS51/MCS51RegisterInfo.td
+@@ -122,3 +122,8 @@ def MCS51BReg : RegisterClass<"MCS51", [i8], 8, (add B)> {
+ def MCS51PTR : RegisterClass<"MCS51", [i16], 8, (add DPTR)>;
+ def MCS51GPR16 : RegisterClass<"MCS51", [i16], 8,
+                                (sequence "IP%d", 0, 11)>;
++// Bytes and words wherever they are in internal RAM. MCS51Imag8 and MCS51GPR16
++// widen to these when no instruction needs a direct address.
++def MCS51Reg8 : RegisterClass<"MCS51", [i8], 8, (add MCS51GPR8, MCS51Imag8)>;
++def MCS51Reg16 : RegisterClass<"MCS51", [i16], 8,
++                               (add R2R3, R4R5, R6R7, MCS51GPR16)>;
+diff --git a/llvm/lib/Target/MCS51/MCS51TargetMachine.cpp b/llvm/lib/Target/MCS51/MCS51TargetMachine.cpp
+index 28525f6a7..58538a579 100644
+--- a/llvm/lib/Target/MCS51/MCS51TargetMachine.cpp
++++ b/llvm/lib/Target/MCS51/MCS51TargetMachine.cpp
+@@ -2569,7 +2569,10 @@ public:
+     TargetPassConfig::addMachineSSAOptimization();
+   }
+ 
+-  void addPreRegAlloc() override { addPass(new MCS51AccCopyHoisting()); }
++  void addPreRegAlloc() override {
++    addPass(new MCS51AccCopyHoisting());
++    addPass(createMCS51WidenRegistersPass());
++  }
+ 
+   void addPostRegAlloc() override {
+     addPass(new MCS51CallFramePropagation());
+@@ -2580,6 +2583,7 @@ public:
+   }
+ 
+   void addPreEmitPass() override {
++    addPass(createMCS51ShortFormsPass());
+     addPass(new MCS51PostRAPeephole());
+     addPass(createMCS51DptrValuesPass());
+     addPass(new MCS51ConstantByteGrouping());
+diff --git a/llvm/lib/Target/MCS51/MCS51TargetMachine.h b/llvm/lib/Target/MCS51/MCS51TargetMachine.h
+index 7f941748d..b6b39c6de 100644
+--- a/llvm/lib/Target/MCS51/MCS51TargetMachine.h
++++ b/llvm/lib/Target/MCS51/MCS51TargetMachine.h
+@@ -92,6 +92,8 @@ FunctionPass *createMCS51LibraryCheckPass();
+ ModulePass *createMCS51LibraryFunctionsPass(bool FunctionSections);
+ ModulePass *createMCS51MemoryModelPass();
+ ModulePass *createMCS51SdccCallsPass();
++FunctionPass *createMCS51WidenRegistersPass();
++FunctionPass *createMCS51ShortFormsPass();
+ void initializeMCS51AsmPrinterPass(PassRegistry &PR);
+ void initializeMCS51DAGToDAGISelLegacyPass(PassRegistry &PR);
+ 
+diff --git a/llvm/lib/Target/MCS51/MCS51WordRegisters.cpp b/llvm/lib/Target/MCS51/MCS51WordRegisters.cpp
+new file mode 100644
+index 000000000..7728cc27e
+--- /dev/null
++++ b/llvm/lib/Target/MCS51/MCS51WordRegisters.cpp
+@@ -0,0 +1,199 @@
++//===- MCS51WordRegisters.cpp - Words in R2 to R7 --------------*- C++ -*-===//
++//
++// Part of the LLVM Project, under the Apache License v2.0 with LLVM Exceptions.
++// See https://llvm.org/LICENSE.txt for license information.
++// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
++//
++//===----------------------------------------------------------------------===//
++//
++// Instruction selection keeps the bytes of words in the imaginary registers and
++// uses the forms with a direct address for them. Most of these exist for R0 to
++// R7 as well, a byte shorter. The first pass here lets the allocator choose
++// between both, the second one selects the shorter forms for what it put into
++// R0 to R7.
++//
++//===----------------------------------------------------------------------===//
++
++#include "MCS51.h"
++#include "MCS51InstrInfo.h"
++#include "MCS51RegisterInfo.h"
++#include "MCS51TargetMachine.h"
++#include "llvm/CodeGen/MachineFunctionPass.h"
++#include "llvm/CodeGen/MachineInstrBuilder.h"
++#include "llvm/CodeGen/MachineRegisterInfo.h"
++
++using namespace llvm;
++
++namespace {
++/// Instructions with one operand in R0 to R7 and the same with a direct address,
++/// a byte longer.
++struct Forms {
++  unsigned Rn, Direct;
++};
++constexpr Forms ByteForms[] = {
++    {MCS51::MOV_A_RN, MCS51::MOV_A_IM},
++    {MCS51::MOV_RN_A, MCS51::MOV_IM_A},
++    {MCS51::MOV_RN_IMM, MCS51::MOV_IM_IMM},
++    {MCS51::MOV_RN_DIRECT, MCS51::MOV_IM_DIRECT},
++    {MCS51::ADD_A_RN, MCS51::ADD_A_IM},
++    {MCS51::ADDC_A_RN, MCS51::ADDC_A_IM},
++    {MCS51::SUBB_A_RN, MCS51::SUBB_A_IM},
++    {MCS51::ANL_A_RN, MCS51::ANL_A_IM},
++    {MCS51::ORL_A_RN, MCS51::ORL_A_IM},
++    {MCS51::XRL_A_RN, MCS51::XRL_A_IM},
++};
++
++bool isRn(const MachineOperand &MO) {
++  return MO.isReg() && MCS51::MCS51GPR8RegClass.contains(MO.getReg());
++}
++
++/// Changes MI to Opcode, its other form.
++void changeForm(MachineInstr &MI, unsigned Opcode, const TargetInstrInfo &TII) {
++  switch (Opcode) {
++  default:
++    MI.setDesc(TII.get(Opcode));
++    return;
++  // A is an operand of the moves with a direct address.
++  case MCS51::MOV_A_RN:
++  case MCS51::MOV_RN_A:
++    BuildMI(*MI.getParent(), MI, MI.getDebugLoc(), TII.get(Opcode))
++        .add(MI.getOperand(Opcode == MCS51::MOV_A_RN ? 1 : 0));
++    break;
++  case MCS51::MOV_A_IM:
++    BuildMI(*MI.getParent(), MI, MI.getDebugLoc(), TII.get(Opcode), MCS51::A)
++        .add(MI.getOperand(0));
++    break;
++  case MCS51::MOV_IM_A:
++    BuildMI(*MI.getParent(), MI, MI.getDebugLoc(), TII.get(Opcode))
++        .add(MI.getOperand(0))
++        .addReg(MCS51::A);
++    break;
++  }
++  MI.eraseFromParent();
++}
++
++class MCS51WidenRegisters final : public MachineFunctionPass {
++public:
++  static char ID;
++  MCS51WidenRegisters() : MachineFunctionPass(ID) {}
++  StringRef getPassName() const override {
++    return "MCS-51 register classes of bytes and words";
++  }
++
++  bool runOnMachineFunction(MachineFunction &MF) override {
++    const TargetInstrInfo &TII = *MF.getSubtarget().getInstrInfo();
++    MachineRegisterInfo &MRI = MF.getRegInfo();
++    bool Changed = false;
++    for (MachineBasicBlock &MBB : MF)
++      for (MachineInstr &MI : make_early_inc_range(MBB)) {
++        for (const Forms &Form : ByteForms)
++          if (MI.getOpcode() == Form.Rn &&
++              MI.getOperand(0).getReg().isVirtual()) {
++            changeForm(MI, Form.Direct, TII);
++            Changed = true;
++            break;
++          }
++      }
++    for (unsigned I = 0, E = MRI.getNumVirtRegs(); I != E; ++I) {
++      Register Reg = Register::index2VirtReg(I);
++      if (!MRI.reg_nodbg_empty(Reg))
++        Changed |= MRI.recomputeRegClass(Reg);
++    }
++    return Changed;
++  }
++};
++char MCS51WidenRegisters::ID = 0;
++
++class MCS51ShortForms final : public MachineFunctionPass {
++public:
++  static char ID;
++  MCS51ShortForms() : MachineFunctionPass(ID) {}
++  StringRef getPassName() const override {
++    return "MCS-51 short forms for R0 to R7";
++  }
++
++  MachineFunctionProperties getRequiredProperties() const override {
++    return MachineFunctionProperties().setNoVRegs();
++  }
++
++  bool runOnMachineFunction(MachineFunction &MF) override {
++    const TargetInstrInfo &TII = *MF.getSubtarget().getInstrInfo();
++    const TargetRegisterInfo &TRI = *MF.getSubtarget().getRegisterInfo();
++    bool Changed = false;
++    for (MachineBasicBlock &MBB : MF)
++      for (MachineInstr &MI : make_early_inc_range(MBB))
++        Changed |= shorten(MI, TII, TRI);
++    return Changed;
++  }
++
++private:
++  static bool shorten(MachineInstr &MI, const TargetInstrInfo &TII,
++                      const TargetRegisterInfo &TRI) {
++    unsigned Opcode = MI.getOpcode();
++    for (const Forms &Form : ByteForms)
++      if (Opcode == Form.Direct) {
++        if (!isRn(MI.getOperand(Opcode == MCS51::MOV_A_IM ? 1 : 0)))
++          return false;
++        changeForm(MI, Form.Rn, TII);
++        return true;
++      }
++    switch (Opcode) {
++    default:
++      return false;
++    case MCS51::MOV_RN_IM:
++    case MCS51::MOV_IM_RN:
++    case MCS51::MOV_IM_IM: {
++      const MachineOperand &Dst = MI.getOperand(0);
++      MachineOperand &Src = MI.getOperand(1);
++      if (isRn(Dst) && isRn(Src)) {
++        BuildMI(*MI.getParent(), MI, MI.getDebugLoc(),
++                TII.get(MCS51::MOV_RN_DIRECT), Dst.getReg())
++            .addImm(MCS51::getDirectAddress(TRI, Src.getReg()))
++            .addReg(Src.getReg(),
++                    getKillRegState(Src.isKill()) | RegState::Implicit);
++        MI.eraseFromParent();
++        return true;
++      }
++      if (Opcode != MCS51::MOV_IM_IM || (!isRn(Dst) && !isRn(Src)))
++        return false;
++      MI.setDesc(TII.get(isRn(Dst) ? MCS51::MOV_RN_IM : MCS51::MOV_IM_RN));
++      return true;
++    }
++    case MCS51::MOV_DIRECT_IM: {
++      const MachineOperand &To = MI.getOperand(0);
++      if (!isRn(MI.getOperand(1)) || !To.isImm())
++        return false;
++      unsigned Short = 0;
++      switch (To.getImm() & 0xff) {
++      case 0x82:
++        Short = MCS51::MOV_DPL_RN;
++        break;
++      case 0x83:
++        Short = MCS51::MOV_DPH_RN;
++        break;
++      case 0xf0:
++        Short = MCS51::MOV_B_RN;
++        break;
++      }
++      if (!Short) {
++        MI.setDesc(TII.get(MCS51::MOV_DIRECT_RN));
++        return true;
++      }
++      BuildMI(*MI.getParent(), MI, MI.getDebugLoc(), TII.get(Short))
++          .add(MI.getOperand(1));
++      MI.eraseFromParent();
++      return true;
++    }
++    }
++  }
++};
++char MCS51ShortForms::ID = 0;
++} // namespace
++
++FunctionPass *llvm::createMCS51WidenRegistersPass() {
++  return new MCS51WidenRegisters();
++}
++
++FunctionPass *llvm::createMCS51ShortFormsPass() {
++  return new MCS51ShortForms();
++}
+diff --git a/llvm/test/CodeGen/8051/arithmetic-i32.c b/llvm/test/CodeGen/8051/arithmetic-i32.c
+index ab8d76a85..8aeb76bcc 100644
+--- a/llvm/test/CodeGen/8051/arithmetic-i32.c
++++ b/llvm/test/CodeGen/8051/arithmetic-i32.c
+@@ -96,18 +96,18 @@ unsigned char less_than_signed_long(long lhs, long rhs) {
+ // CHECK: rrc a
+ // CHECK: rrc a
+ // CHECK: djnz
+-// CHECK: ret
++// CHECK: {{ret|sjmp}}
+ // CHECK-LABEL: shift_left_word:
+ // CHECK: rlc a
+ // CHECK: rlc a
+ // CHECK: djnz
+-// CHECK: ret
++// CHECK: {{ret|sjmp}}
+ // CHECK-LABEL: shift_right_signed_word:
+ // CHECK: mov c, 231
+ // CHECK: rrc a
+ // CHECK: rrc a
+ // CHECK: djnz
+-// CHECK: ret
++// CHECK: {{ret|sjmp}}
+ // CHECK-LABEL: less_than_unsigned_long:
+ // CHECK: subb a,
+ // CHECK: rlc a
+diff --git a/llvm/test/CodeGen/8051/arithmetic-runtime-idata.c b/llvm/test/CodeGen/8051/arithmetic-runtime-idata.c
+index 03f7bdd4b..86dcefd25 100644
+--- a/llvm/test/CodeGen/8051/arithmetic-runtime-idata.c
++++ b/llvm/test/CodeGen/8051/arithmetic-runtime-idata.c
+@@ -23,16 +23,15 @@ void main(void) {
+ // CHECK-NEXT: mul ab
+ // CHECK-NEXT: mov r0, #b
+ // CHECK-NEXT: add a, @r0
+-// CHECK-NEXT: mov r2, a
++// CHECK-NEXT: mov 48, a
+ // CHECK-NEXT: mov r0, #a
+ // CHECK-NEXT: mov a, @r0
+ // CHECK-NEXT: mov r0, #b
+ // CHECK-NEXT: clr c
+ // CHECK-NEXT: subb a, @r0
+-// CHECK-NEXT: xrl a, r2
++// CHECK-NEXT: xrl a, 48
+ // CHECK-NEXT: mov r0, #result
+ // CHECK-NEXT: mov @r0, a
+-// CHECK-NEXT: pop 2
+ // CHECK-NEXT: ret
+ 
+ // SYMBOL: Name: a
+diff --git a/llvm/test/CodeGen/8051/bank-call-matrix.ll b/llvm/test/CodeGen/8051/bank-call-matrix.ll
+index c7ed09b6c..a77f6141b 100644
+--- a/llvm/test/CodeGen/8051/bank-call-matrix.ll
++++ b/llvm/test/CodeGen/8051/bank-call-matrix.ll
+@@ -13,11 +13,11 @@
+ target triple = "mcs51"
+ 
+ ; Five i16 arguments: four in IP0-IP3, the fifth on the stack. Offsets below
+-; are relative to SP after the callee's one-byte register save (push 2).
++; are relative to SP at the entry of the callee, which saves no register.
+ ; Common callee: the stack word lies just below the return address.
+ ; CHECK-LABEL: root_stack:
+ ; CHECK: mov a, 129
+-; CHECK-NEXT: add a, #252
++; CHECK-NEXT: add a, #253
+ define i16 @root_stack(i16 %a, i16 %b, i16 %c, i16 %d, i16 %e) noinline {
+   ret i16 %e
+ }
+@@ -25,7 +25,7 @@ define i16 @root_stack(i16 %a, i16 %b, i16 %c, i16 %d, i16 %e) noinline {
+ ; Bank 1 callee: three bytes further down, below the trampoline frame.
+ ; CHECK-LABEL: bank1_stack:
+ ; CHECK: mov a, 129
+-; CHECK-NEXT: add a, #249
++; CHECK-NEXT: add a, #250
+ ; CHECK: __mcs51_bankcall_bank1_stack:
+ ; CHECK-NEXT: push 159
+ ; CHECK-NEXT: mov 159, #1
+@@ -39,7 +39,7 @@ define i16 @bank1_stack(i16 %a, i16 %b, i16 %c, i16 %d, i16 %e) noinline section
+ ; Mixed i8 register arguments and a stack word, bank 2 callee.
+ ; CHECK-LABEL: bank2_mixed:
+ ; CHECK: mov a, 129
+-; CHECK-NEXT: add a, #249
++; CHECK-NEXT: add a, #250
+ define i16 @bank2_mixed(i8 %r0, i8 %r1, i16 %a, i16 %b, i16 %c, i16 %d, i16 %e) noinline section ".bank2.text" {
+   %x = zext i8 %r1 to i16
+   %y = add i16 %e, %x
+diff --git a/llvm/test/CodeGen/8051/bank-stack-arg-bias.ll b/llvm/test/CodeGen/8051/bank-stack-arg-bias.ll
+index 7b6c61a25..6a35061b1 100644
+--- a/llvm/test/CodeGen/8051/bank-stack-arg-bias.ll
++++ b/llvm/test/CodeGen/8051/bank-stack-arg-bias.ll
+@@ -13,10 +13,10 @@ target triple = "mcs51"
+ ; Common (non-banked) callee: return address only.
+ ; CHECK-LABEL: common_arg5:
+ ; CHECK: mov a, 129
+-; CHECK-NEXT: add a, #252
++; CHECK-NEXT: add a, #253
+ ; AUTO-LABEL: common_arg5:
+ ; AUTO: mov a, 129
+-; AUTO-NEXT: add a, #249
++; AUTO-NEXT: add a, #250
+ define i16 @common_arg5(i16 %a, i16 %b, i16 %c, i16 %d, i16 %e) noinline {
+   ret i16 %e
+ }
+@@ -24,7 +24,7 @@ define i16 @common_arg5(i16 %a, i16 %b, i16 %c, i16 %d, i16 %e) noinline {
+ ; Runtime helpers stay in common flash even with function sections.
+ ; AUTO-LABEL: __mcs51_helper_arg5:
+ ; AUTO: mov a, 129
+-; AUTO-NEXT: add a, #252
++; AUTO-NEXT: add a, #253
+ define i16 @__mcs51_helper_arg5(i16 %a, i16 %b, i16 %c, i16 %d, i16 %e) noinline {
+   ret i16 %e
+ }
+@@ -32,7 +32,7 @@ define i16 @__mcs51_helper_arg5(i16 %a, i16 %b, i16 %c, i16 %d, i16 %e) noinline
+ ; Explicitly banked callee: return address + trampoline frame.
+ ; CHECK-LABEL: explicit_arg5:
+ ; CHECK: mov a, 129
+-; CHECK-NEXT: add a, #249
++; CHECK-NEXT: add a, #250
+ define i16 @explicit_arg5(i16 %a, i16 %b, i16 %c, i16 %d, i16 %e) noinline section ".bank1.text" {
+   ret i16 %e
+ }
+@@ -61,12 +61,11 @@ define i8 @explicit_same_bank_reg(i8 %x) noinline section ".bank1.text" {
+   ret i8 %r
+ }
+ 
+-; The program entry point is never auto-banked. main uses the ordinary ABI and
+-; saves R2, so its incoming stack argument is at SP-4.
++; The program entry point is never auto-banked. main uses the ordinary ABI,
++; so its incoming stack argument is at SP-3.
+ ; AUTO-LABEL: main:
+-; AUTO: push 2
+ ; AUTO: mov a, 129
+-; AUTO-NEXT: add a, #252
++; AUTO-NEXT: add a, #253
+ define i16 @main(i16 %a, i16 %b, i16 %c, i16 %d, i16 %e) noinline {
+   ret i16 %e
+ }
+diff --git a/llvm/test/CodeGen/8051/callee-saved-groups-stack-args.c b/llvm/test/CodeGen/8051/callee-saved-groups-stack-args.c
+index f06cb5fb1..0702f6f06 100644
+--- a/llvm/test/CodeGen/8051/callee-saved-groups-stack-args.c
++++ b/llvm/test/CodeGen/8051/callee-saved-groups-stack-args.c
+@@ -15,7 +15,7 @@ static __xdata u8 tx[73];
+ // helper group) after the IM registers. Restore helpers must follow the actual
+ // order in which the grouped save helpers pushed their values.
+ void mixed_groups(u8 seq, u8 flags, u8 status, u8 cmd, u8 type, u8 len,
+-                  const __xdata u8 *payload) {
++                  const __xdata u8 *payload, unsigned int total) {
+   u8 crc;
+   u8 i;
+   u8 n = 0;
+@@ -35,6 +35,7 @@ void mixed_groups(u8 seq, u8 flags, u8 status, u8 cmd, u8 type, u8 len,
+   for (i = 0; i < n; ++i) put(tx[i]);
+   debug_begin();
+   for (i = 0; i < n; ++i) debug_hex(tx[i], 2);
++  debug_hex(total, 4);
+   debug_end();
+ }
+ 
+diff --git a/llvm/test/CodeGen/8051/cc2530-idata-xdata-alias.ll b/llvm/test/CodeGen/8051/cc2530-idata-xdata-alias.ll
+index eff3b66d0..8477d540d 100644
+--- a/llvm/test/CodeGen/8051/cc2530-idata-xdata-alias.ll
++++ b/llvm/test/CodeGen/8051/cc2530-idata-xdata-alias.ll
+@@ -7,8 +7,8 @@
+ define ptr @convert(ptr addrspace(2) %p) {
+ ; CC2530-LABEL: convert:
+ ; CC2530: jz
+-; CC2530: mov {{r[0-7]}}, #31
+-; CC2530: mov {{r[0-7]}}, #0
++; CC2530: mov 49, #31
++; CC2530: mov 49, #0
+ ; CLASSIC-LABEL: convert:
+ ; CLASSIC-NOT: #31
+ ; CLASSIC: mov 49, #0
+diff --git a/llvm/test/CodeGen/8051/frame-index-inside-call-sequence.mir b/llvm/test/CodeGen/8051/frame-index-inside-call-sequence.mir
+index 8db0e90fe..239f51204 100644
+--- a/llvm/test/CodeGen/8051/frame-index-inside-call-sequence.mir
++++ b/llvm/test/CodeGen/8051/frame-index-inside-call-sequence.mir
+@@ -6,30 +6,30 @@
+ # lives at SP+0 when no argument byte has been pushed.
+ 
+ # CHECK-LABEL: name: caller
+-# CHECK: $r2 = MOV_RN_A
++# CHECK: $r2 = MOV_IM_A
+ # CHECK: $a = MOV_A_DIRECT 129
+ # CHECK-NEXT: $a = ADD_A_IMM 0,
+ # CHECK-NEXT: $r1 = MOV_RN_A
+-# CHECK-NEXT: $r4 = MOV_RN_A
++# CHECK-NEXT: $r4 = MOV_IM_A
+ # CHECK: PUSH_IM $im9
+ # CHECK-NEXT: PUSH_IM killed $im8
+ # CHECK-NEXT: $a = MOV_A_DIRECT 129
+ # CHECK-NEXT: $a = ADD_A_IMM 254,
+ # CHECK-NEXT: $r1 = MOV_RN_A
+-# CHECK-NEXT: $r5 = MOV_RN_A
++# CHECK-NEXT: $r5 = MOV_IM_A
+ # CHECK: PUSH_IM killed $im9
+ # CHECK-NEXT: PUSH_IM killed $im8
+ # CHECK-NEXT: $a = MOV_A_DIRECT 129
+ # CHECK-NEXT: $a = ADD_A_IMM 252,
+ # CHECK-NEXT: $r1 = MOV_RN_A
+-# CHECK-NEXT: $r6 = MOV_RN_A
++# CHECK-NEXT: $r6 = MOV_IM_A
+ # CHECK-NEXT: LCALL @callee
+ # CHECK-COUNT-4: POP_ARG_SP 129
+ # CHECK-NEXT: $r3 = COPY killed $a
+ # CHECK-NEXT: $a = MOV_A_DIRECT 129
+ # CHECK-NEXT: $a = ADD_A_IMM 0,
+ # CHECK-NEXT: $r1 = MOV_RN_A
+-# CHECK-NEXT: $r7 = MOV_RN_A
++# CHECK-NEXT: $r7 = MOV_IM_A
+ 
+ --- |
+   target datalayout = "e-p:16:8-p1:8:8-p2:8:8-p3:8:8-p4:16:8-p5:16:8-p6:8:8-p7:8:8-p8:32:8-A2-i1:8-i8:8-i16:8-i32:8-i64:8-f32:8-f64:8-n8:16"
+diff --git a/llvm/test/CodeGen/8051/frame-index-mid-call-sequence.ll b/llvm/test/CodeGen/8051/frame-index-mid-call-sequence.ll
+index ccacca8a2..f4fa1ac2f 100644
+--- a/llvm/test/CodeGen/8051/frame-index-mid-call-sequence.ll
++++ b/llvm/test/CodeGen/8051/frame-index-mid-call-sequence.ll
+@@ -11,9 +11,15 @@ declare i64 @callee(i64, i64, ptr)
+ 
+ define i64 @caller(i64 %n, i64 %d) minsize optsize {
+ ; CHECK-LABEL: caller:
+-; CHECK:       push 70
+-; CHECK:       add a, #252
++; CHECK:       push 61
++; CHECK-NEXT:  push 60
++; CHECK:       add a, #251
+ ; CHECK-NEXT:  mov r1, a
++; CHECK-NEXT:  mov 60, @r1
++; CHECK:       add a, #243
++; CHECK-NEXT:  mov r1, a
++; CHECK-NEXT:  mov 48, a
++; CHECK-COUNT-13: push
+ ; CHECK:       push 52
+ ; CHECK-NEXT:  lcall __mcs51_bankcall_callee
+ entry:
+diff --git a/llvm/test/CodeGen/8051/function-address-bytes.ll b/llvm/test/CodeGen/8051/function-address-bytes.ll
+index 465f8c9f3..93d7ac55e 100644
+--- a/llvm/test/CodeGen/8051/function-address-bytes.ll
++++ b/llvm/test/CodeGen/8051/function-address-bytes.ll
+@@ -18,7 +18,7 @@ define ptr @result() {
+ 
+ ; FEW-LABEL: twice:
+ ; FEW:         lcall use
+-; FEW:         mov 131, {{[0-9]+}}
++; FEW:         mov 131, {{r?[0-9]+}}
+ ; FEW-NOT:     dptr, #
+ ; FEW:         movx @dptr, a
+ ; FEW-NEXT:    inc dptr
+diff --git a/llvm/test/CodeGen/8051/generic-pointer-space-conversion.ll b/llvm/test/CodeGen/8051/generic-pointer-space-conversion.ll
+index 360d5efa2..97a09f763 100644
+--- a/llvm/test/CodeGen/8051/generic-pointer-space-conversion.ll
++++ b/llvm/test/CodeGen/8051/generic-pointer-space-conversion.ll
+@@ -87,25 +87,26 @@ define void @pass_generic_objects() {
+ 
+ ; A run-time DATA pointer keeps a zero tag when it is null.
+ ; CHECK-LABEL: data_to_generic:
+-; CHECK: cjne r7, #0,
++; CHECK: cjne [[BYTE:r[0-7]]], #0,
+ ; CHECK: mov 50, #0
+ ; CHECK: mov 50, #64
+-; CHECK: mov 51, a
+-; CHECK-NEXT: mov 48, r7
+-; CHECK-NEXT: mov 49, a
+-; CHECK-NEXT: ret
++; CHECK: clr a
++; CHECK-NEXT: mov 51, a
++; CHECK: mov 48, [[BYTE]]
++; CHECK-NEXT: mov 49,
++; CHECK: ret
+ 
+ ; CHECK-LABEL: idata_to_generic:
+-; CHECK: cjne r7, #0,
++; CHECK: cjne [[BYTE:r[0-7]]], #0,
+ ; CHECK: mov 50, #0
+ ; CHECK: mov 50, #64
+-; CHECK: mov 48, r7
++; CHECK: mov 48, [[BYTE]]
+ 
+ ; CHECK-LABEL: pdata_to_generic:
+-; CHECK: cjne r7, #0,
++; CHECK: cjne [[BYTE:r[0-7]]], #0,
+ ; CHECK: mov 50, #0
+ ; CHECK: mov 50, #96
+-; CHECK: mov 48, r7
++; CHECK: mov 48, [[BYTE]]
+ 
+ ; XDATA has tag 0, so its generic form needs no null check.
+ ; CHECK-LABEL: xdata_to_generic:
+@@ -128,8 +129,7 @@ define void @pass_generic_objects() {
+ 
+ ; Conversion back to a one-byte space keeps the low address byte.
+ ; CHECK-LABEL: generic_to_data:
+-; CHECK: mov r0, 48
+-; CHECK-NEXT: mov a, r0
++; CHECK: mov a, 48
+ ; CHECK-NEXT: ret
+ 
+ ; Generic pointer elements are 4 bytes apart and stored/loaded whole.
+diff --git a/llvm/test/CodeGen/8051/i32-word-operands.c b/llvm/test/CodeGen/8051/i32-word-operands.c
+index b53c730db..7e7c3c956 100644
+--- a/llvm/test/CodeGen/8051/i32-word-operands.c
++++ b/llvm/test/CodeGen/8051/i32-word-operands.c
+@@ -18,30 +18,29 @@ unsigned char signed_less_than_constant(void) {
+   return signed_lhs < 0x01020304L;
+ }
+ 
+-// Each loaded word goes straight into a pair of direct bytes before the next
+-// XDATA load reuses DPTR, and the arithmetic then runs over those bytes.
++// Each loaded byte goes straight into a register before the next XDATA load
++// reuses DPTR, and the arithmetic then runs over those registers.
+ // CHECK-LABEL: add_words:
+ // CHECK: mov dptr, #xdata16(lhs)
+-// CHECK: mov 48, a
+-// CHECK: mov 49, a
++// CHECK: mov [[L0:r?[0-9]+]], a
++// CHECK: mov [[L1:r?[0-9]+]], a
+ // CHECK: inc dptr
+-// CHECK: mov 50, a
+-// CHECK: mov 51, a
++// CHECK: mov [[L2:r?[0-9]+]], a
++// CHECK: mov [[L3:r?[0-9]+]], a
+ // CHECK: mov dptr, #xdata16(rhs)
+-// CHECK: mov 52, a
+-// CHECK: mov 53, a
+-// CHECK: inc dptr
+-// CHECK: mov 54, a
+-// CHECK: mov 55, a
+-// CHECK: add a, 48
+-// CHECK-COUNT-3: addc a, {{[0-9]+}}
++// CHECK-COUNT-4: mov {{r?[0-9]+}}, a
++// CHECK-NOT: @r1
++// CHECK: add a, [[L0]]
++// CHECK: addc a, [[L1]]
++// CHECK: addc a, [[L2]]
++// CHECK: addc a, [[L3]]
+ // CHECK-LABEL: subtract_words:
+ // CHECK: mov dptr, #xdata16(lhs)
+ // CHECK: inc dptr
+ // CHECK: mov dptr, #xdata16(rhs)
+ // CHECK: inc dptr
+-// CHECK: subb a, 52
+-// CHECK-COUNT-3: subb a, {{[0-9]+}}
++// CHECK: clr c
++// CHECK-COUNT-4: subb a, {{[0-9]+}}
+ // CHECK-LABEL: equals_all_ones:
+ // CHECK-COUNT-4: xrl a, #255
+ // CHECK-LABEL: less_than_word_pair:
+diff --git a/llvm/test/CodeGen/8051/imaginary-registers-place.ll b/llvm/test/CodeGen/8051/imaginary-registers-place.ll
+index 112c25028..4f696b67c 100644
+--- a/llvm/test/CodeGen/8051/imaginary-registers-place.ll
++++ b/llvm/test/CodeGen/8051/imaginary-registers-place.ll
+@@ -5,20 +5,16 @@
+ ; registers.
+ 
+ declare void @g()
++declare void @h(i16, i16, i16, i16)
+ 
+ ; CHECK-LABEL: keep:
+-; CHECK: lcall __mcs51_save_im
++; CHECK: push 41
++; CHECK-NEXT: push 42
+ ; CHECK: lcall g
+-define i16 @keep(i16 %a, i16 %b, i16 %c, i16 %d) {
++define void @keep(i16 %a, i16 %b, i16 %c, i16 %d) {
+   call void @g()
+-  %e = xor i16 %a, %b
+-  %f = xor i16 %c, %d
+-  %h = mul i16 %e, %f
+-  %i = add i16 %h, %a
+-  %j = mul i16 %i, %b
+-  %k = add i16 %j, %c
+-  %l = mul i16 %k, %d
+-  ret i16 %l
++  call void @h(i16 %a, i16 %b, i16 %c, i16 %d)
++  ret void
+ }
+ 
+ ; An address that the program names itself does not move with the registers.
+diff --git a/llvm/test/CodeGen/8051/imaginary-registers.ll b/llvm/test/CodeGen/8051/imaginary-registers.ll
+index 214a1c54e..df79fcae4 100644
+--- a/llvm/test/CodeGen/8051/imaginary-registers.ll
++++ b/llvm/test/CodeGen/8051/imaginary-registers.ll
+@@ -8,25 +8,21 @@
+ ; NUMBER: LLVM ERROR: -mcs51-registers must be 8, 16 or 24
+ 
+ declare void @g()
++declare void @h(i16, i16, i16, i16)
+ 
+ ; Words that are live across a call are in registers that a callee keeps, or on
+ ; the stack if there are none.
+ ; CHECK-LABEL: keep:
+-; ALL24: lcall __mcs51_save_im6
+-; ONLY16: lcall __mcs51_save_im6
+-; ONLY8-NOT: __mcs51_save_im
++; CHECK: lcall __mcs51_save_r6
++; ALL24: push 56
++; ONLY16: push 56
++; ONLY8-NOT: push
+ ; ONLY8: mov @r1, {{4[89]|5[0-5]}}
+ ; ONLY8: lcall g
+-define i16 @keep(i16 %a, i16 %b, i16 %c, i16 %d) {
++define void @keep(i16 %a, i16 %b, i16 %c, i16 %d) {
+   call void @g()
+-  %e = xor i16 %a, %b
+-  %f = xor i16 %c, %d
+-  %h = mul i16 %e, %f
+-  %i = add i16 %h, %a
+-  %j = mul i16 %i, %b
+-  %k = add i16 %j, %c
+-  %l = mul i16 %k, %d
+-  ret i16 %l
++  call void @h(i16 %a, i16 %b, i16 %c, i16 %d)
++  ret void
+ }
+ 
+ ; What inline assembly says about registers that are not there does not reach
+diff --git a/llvm/test/CodeGen/8051/interrupt-saves.ll b/llvm/test/CodeGen/8051/interrupt-saves.ll
+index fc8d2fea1..f4cd9a0a1 100644
+--- a/llvm/test/CodeGen/8051/interrupt-saves.ll
++++ b/llvm/test/CodeGen/8051/interrupt-saves.ll
+@@ -78,8 +78,8 @@ define void @other() "interrupt"="3" {
+ ; CHECK-NEXT: push 240
+ ; CHECK-NEXT: push 130
+ ; CHECK-NEXT: push 131
+-; CHECK: lcall __mcs51_save_im{{[0-9]+}}
+-; CHECK: lcall __mcs51_restore_im{{[0-9]+}}
++; CHECK: lcall __mcs51_save_r6
++; CHECK: lcall __mcs51_restore_r6
+ ; CHECK-NEXT: pop
+ ; CHECK: pop 131
+ ; CHECK-NEXT: pop 130
+diff --git a/llvm/test/CodeGen/8051/memory-pointer-casts.c b/llvm/test/CodeGen/8051/memory-pointer-casts.c
+index 02ba29bfd..7607b921e 100644
+--- a/llvm/test/CodeGen/8051/memory-pointer-casts.c
++++ b/llvm/test/CodeGen/8051/memory-pointer-casts.c
+@@ -16,6 +16,5 @@ __idata byte *xdata_to_idata(__xdata byte *Pointer) {
+ // CHECK: mov 49, a
+ // CHECK: ret
+ // CHECK-LABEL: xdata_to_idata:
+-// CHECK: mov r0, 48
+-// CHECK: mov a, r0
++// CHECK: mov a, 48
+ // CHECK: ret
+diff --git a/llvm/test/CodeGen/8051/peephole-sp-cache-arg-push.ll b/llvm/test/CodeGen/8051/peephole-sp-cache-arg-push.ll
+index e7bc5a5fd..369980a7f 100644
+--- a/llvm/test/CodeGen/8051/peephole-sp-cache-arg-push.ll
++++ b/llvm/test/CodeGen/8051/peephole-sp-cache-arg-push.ll
+@@ -1,4 +1,4 @@
+-; RUN: llc -mtriple=mcs51 -mcpu=cc2530 -O2 -verify-machineinstrs %s -o - | FileCheck %s
++; RUN: llc -mtriple=mcs51 -mcpu=cc2530 -mcs51-registers=8 -O2 -verify-machineinstrs %s -o - | FileCheck %s
+ 
+ ; The post-RA peephole caches "R1 holds SP+k" to rewrite stack addressing as
+ ; relative R1 adjustments. Argument pushes move SP, so the cache must be
+@@ -10,15 +10,20 @@ declare i32 @callee32(i32, i32, i32, i32, ptr)
+ 
+ define i32 @caller32(i32 %a, i32 %b, i32 %c, i32 %d) {
+ ; CHECK-LABEL: caller32:
+-; CHECK:       mov @r1, 0
+-; CHECK-NEXT:  mov a, r1
+-; CHECK-NEXT:  add a, #{{[0-9]+}}
++; CHECK:       add a, #253
+ ; CHECK-NEXT:  mov r1, a
+-; CHECK-COUNT-4: push 56
+-; CHECK-NEXT:  mov a, 129
+-; CHECK-NEXT:  add a, #248
++; CHECK-NEXT:  mov @r1, 54
++; CHECK-NEXT:  inc r1
++; CHECK-NEXT:  mov @r1, 55
++; CHECK-NEXT:  inc r1
++; CHECK-NEXT:  mov @r1, 52
++; CHECK:       mov a, 129
++; CHECK-COUNT-10: push
++; CHECK-NOT:   push
++; CHECK:       mov a, 129
++; CHECK-NEXT:  add a, #245
+ ; CHECK-NEXT:  mov r1, a
+-; CHECK-NEXT:  mov 0, @r1
++; CHECK-NEXT:  mov 52, @r1
+ ; CHECK:       lcall __mcs51_bankcall_callee32
+ entry:
+   %r = alloca i32, align 1, addrspace(2)
+diff --git a/llvm/test/CodeGen/8051/return-pair.ll b/llvm/test/CodeGen/8051/return-pair.ll
+index c7d56c2b6..65b16803b 100644
+--- a/llvm/test/CodeGen/8051/return-pair.ll
++++ b/llvm/test/CodeGen/8051/return-pair.ll
+@@ -14,7 +14,6 @@ define { i1, i8 } @option(i8 %x) {
+ 
+ ; CHECK-LABEL: use_option:
+ ; CHECK: lcall option
+-; CHECK-NEXT: mov r0, 48
+ ; CHECK-NEXT: jb 224,
+ define i8 @use_option(i8 %x) {
+   %r = call { i1, i8 } @option(i8 %x)
+diff --git a/llvm/test/CodeGen/8051/sdcc-copies.ll b/llvm/test/CodeGen/8051/sdcc-copies.ll
+index 6f11d1dd2..85f009151 100644
+--- a/llvm/test/CodeGen/8051/sdcc-copies.ll
++++ b/llvm/test/CodeGen/8051/sdcc-copies.ll
+@@ -133,9 +133,10 @@ define x86_stdcallcc i8 @_double(i8 %a) {
+ ; What is needed after the next call leaves DPL.
+ ; CHECK-LABEL: result_kept:
+ ; CHECK: lcall _get8
+-; CHECK-NEXT: mov {{r[0-7]}}, 130
++; CHECK-NEXT: mov [[KEPT:[0-9]+]], 130
+ ; CHECK: mov 130, #1
+ ; CHECK-NEXT: lcall _give8
++; CHECK-NEXT: mov a, [[KEPT]]
+ define i8 @result_kept() {
+   %v = call x86_stdcallcc i8 @_get8()
+   call x86_stdcallcc void @_give8(i8 1)
+diff --git a/llvm/test/CodeGen/8051/sign-extend-inreg-i1.ll b/llvm/test/CodeGen/8051/sign-extend-inreg-i1.ll
+index 8d243c12a..fe27ca550 100644
+--- a/llvm/test/CodeGen/8051/sign-extend-inreg-i1.ll
++++ b/llvm/test/CodeGen/8051/sign-extend-inreg-i1.ll
+@@ -10,7 +10,9 @@ entry:
+ }
+ 
+ ; CHECK-LABEL: sign_extend_boolean_bit:
+-; CHECK: subb a, 48
++; CHECK: anl a, #1
++; CHECK-NEXT: mov [[BIT:r[0-7]]], a
++; CHECK: subb a, [[BIT]]
+ ; CHECK: clr a
+ ; CHECK-NEXT: subb a, #0
+ ; CHECK: ret
+diff --git a/llvm/test/CodeGen/8051/sign-extend-inreg-i8.ll b/llvm/test/CodeGen/8051/sign-extend-inreg-i8.ll
+index 5b1142bb1..d00627b3c 100644
+--- a/llvm/test/CodeGen/8051/sign-extend-inreg-i8.ll
++++ b/llvm/test/CodeGen/8051/sign-extend-inreg-i8.ll
+@@ -3,8 +3,7 @@
+ 
+ ; Only the low byte of the word is read; the high byte is its sign.
+ ; CHECK-LABEL: low_byte:
+-; CHECK: mov r0, 48
+-; CHECK-NEXT: mov a, r0
++; CHECK: mov a, 48
+ ; CHECK-NEXT: mov c, 231
+ ; CHECK-NEXT: clr a
+ ; CHECK-NEXT: subb a, #0
+diff --git a/llvm/test/CodeGen/8051/spill-i8.ll b/llvm/test/CodeGen/8051/spill-i8.ll
+index e910723c5..8784f8dec 100644
+--- a/llvm/test/CodeGen/8051/spill-i8.ll
++++ b/llvm/test/CodeGen/8051/spill-i8.ll
+@@ -1,6 +1,6 @@
+-; RUN: llc -O0 -mtriple=mcs51 -mcpu=cc2530 -o - %s | FileCheck %s
+-; RUN: llc -O0 -mtriple=mcs51 -o - %s | FileCheck %s --check-prefix=GENERIC
+-; RUN: llc -O0 -mtriple=mcs51 -o - %s | llvm-mc -triple=mcs51 -filetype=obj -o /dev/null
++; RUN: llc -O0 -mtriple=mcs51 -mcpu=cc2530 -mcs51-registers=8 -o - %s | FileCheck %s
++; RUN: llc -O0 -mtriple=mcs51 -mcs51-registers=8 -o - %s | FileCheck %s --check-prefix=GENERIC
++; RUN: llc -O0 -mtriple=mcs51 -mcs51-registers=8 -o - %s | llvm-mc -triple=mcs51 -filetype=obj -o /dev/null
+ 
+ define i8 @sum_ten(i8 %a, i8 %b, i8 %c, i8 %d, i8 %e, i8 %f, i8 %g,
+                    i8 %h, i8 %i, i8 %j) {
+@@ -17,12 +17,10 @@ entry:
+   ret i8 %abcdefghij
+ }
+ 
++; Ten bytes have room in registers, the imaginary ones included.
+ ; CHECK-LABEL: sum_ten:
+-; CHECK: mov a, 129
+-; CHECK-NEXT: add a, #4
+-; CHECK-NEXT: mov 129, a
+-; CHECK: mov @r1, {{([0-7]|a)$}}
+-; CHECK: dec 129
++; CHECK-NOT: mov 129,
++; CHECK-NOT: mov @r1,
+ ; CHECK: ret
+ 
+ declare void @entry_barrier()
+@@ -43,10 +41,16 @@ entry:
+   ret i8 %abcdefghij
+ }
+ 
++; Across a call only R2 to R7 keep a byte, the others go to the stack.
+ ; The entry point uses the same ordinary function ABI on every MCS-51 profile.
+ ; CHECK-LABEL: main:
+ ; CHECK: lcall __mcs51_save_r{{[0-7]}}
++; CHECK: mov a, 129
++; CHECK-NEXT: add a, #4
++; CHECK-NEXT: mov 129, a
++; CHECK: mov @r1, {{[0-7]$}}
+ ; CHECK: lcall __mcs51_bankcall_entry_barrier
++; CHECK: mov {{[0-7]}}, @r1
+ ; CHECK: dec 129
+ ; CHECK: ljmp __mcs51_return_r{{[0-7]}}
+ 
+diff --git a/llvm/test/CodeGen/8051/stack-arg-i16.c b/llvm/test/CodeGen/8051/stack-arg-i16.c
+index 8071d4d43..32446aeb0 100644
+--- a/llvm/test/CodeGen/8051/stack-arg-i16.c
++++ b/llvm/test/CodeGen/8051/stack-arg-i16.c
+@@ -18,15 +18,17 @@ void call_sum4(unsigned short a, unsigned short b,
+ // through A.
+ // CHECK-LABEL: sum4:
+ // CHECK: mov a, 129
+-// CHECK: add a, #250
++// CHECK: add a, #{{[0-9]+}}
+ // CHECK: mov r1, a
+ // CHECK: mov a, @r1
+ // CHECK: inc r1
+ // CHECK-NOT: add a, #
+ // CHECK: mov a, @r1
+ // CHECK-LABEL: call_sum4:
+-// CHECK-DAG: mov [[FIRST:5[67]]], r0
+-// CHECK-DAG: mov [[SECOND:5[67]]], r2
+-// CHECK: push [[FIRST]]
+-// CHECK-NEXT: push [[SECOND]]
++// CHECK: mov a, @r1
++// CHECK-NEXT: mov r[[HIGH:[2-7]]], a
++// CHECK: mov a, @r1
++// CHECK-NEXT: mov r[[LOW:[2-7]]], a
++// CHECK-NEXT: push [[HIGH]]
++// CHECK-NEXT: push [[LOW]]
+ // CHECK-NEXT: lcall sum4
+diff --git a/llvm/test/CodeGen/8051/stack-idata-pointer.c b/llvm/test/CodeGen/8051/stack-idata-pointer.c
+index 30a6f9619..9ebb296c7 100644
+--- a/llvm/test/CodeGen/8051/stack-idata-pointer.c
++++ b/llvm/test/CodeGen/8051/stack-idata-pointer.c
+@@ -15,12 +15,16 @@ void read_local_array(unsigned char Index) {
+ // The local array is initialized and indexed in IDATA: the element address is
+ // the frame address plus the index, passed on as a byte-sized pointer.
+ // CHECK-LABEL: <read_local_array>:
+-// CHECK: mov 48, #49
+-// CHECK: mov 49, #66
++// CHECK: mov [[FIRST:[0-9]+]], #49
++// CHECK: mov [[SECOND:[0-9]+]], #66
+ // CHECK: mov a, 129
+ // CHECK: add a, #{{25[0-9]}}
+-// CHECK: mov r0, a
++// CHECK: mov [[BASE:[0-9]+]], a
++// CHECK-NEXT: mov r0, [[BASE]]
++// CHECK-NEXT: mov a, [[FIRST]]
++// CHECK-NEXT: mov @r0, a
+ // CHECK-NOT: movx
+-// CHECK: add a, r7
++// CHECK: mov a, [[BASE]]
++// CHECK-NEXT: add a, r7
+ // CHECK: mov r7, a
+ // CHECK: lcall
+diff --git a/llvm/test/CodeGen/8051/varargs.c b/llvm/test/CodeGen/8051/varargs.c
+index 48f707351..bca37150b 100644
+--- a/llvm/test/CodeGen/8051/varargs.c
++++ b/llvm/test/CodeGen/8051/varargs.c
+@@ -77,7 +77,7 @@ float call_echo_float(void) { return echo_float(2.5f); }
+ // ASM-O2-LABEL: first_double_vararg:
+ // ASM-O2-NOT: movx
+ // ASM-O2: mov 49, a
+-// ASM-O2: mov 51, r3
++// ASM-O2: mov 51, a
+ // ASM-O2: ret
+ // ASM-O2-LABEL: call_first_double_vararg:
+ // ASM-O2: push 49
+diff --git a/llvm/test/CodeGen/8051/volatile-order.ll b/llvm/test/CodeGen/8051/volatile-order.ll
+index 29f46b8b6..a578ff64a 100644
+--- a/llvm/test/CodeGen/8051/volatile-order.ll
++++ b/llvm/test/CodeGen/8051/volatile-order.ll
+@@ -53,21 +53,21 @@ define void @store_float(float %v) {
+ }
+ 
+ ; CHECK-LABEL: store64:
+-; CHECK: mov {{48, #0|dptr, #-32768}}{{$}}
++; CHECK: mov {{(r2|48), #0|dptr, #-32768}}{{$}}
+ ; CHECK: movx @dptr, a
+-; CHECK: {{mov 48, #1|inc dptr}}{{$}}
++; CHECK: {{mov (r2|48), #1|inc dptr}}{{$}}
+ ; CHECK: movx @dptr, a
+-; CHECK: {{mov 48, #2|inc dptr}}{{$}}
++; CHECK: {{mov (r2|48), #2|inc dptr}}{{$}}
+ ; CHECK: movx @dptr, a
+-; CHECK: {{mov 48, #3|inc dptr}}{{$}}
++; CHECK: {{mov (r2|48), #3|inc dptr}}{{$}}
+ ; CHECK: movx @dptr, a
+-; CHECK: {{mov 48, #4|inc dptr}}{{$}}
++; CHECK: {{mov (r2|48), #4|inc dptr}}{{$}}
+ ; CHECK: movx @dptr, a
+-; CHECK: {{mov 48, #5|inc dptr}}{{$}}
++; CHECK: {{mov (r2|48), #5|inc dptr}}{{$}}
+ ; CHECK: movx @dptr, a
+-; CHECK: {{mov 48, #6|inc dptr}}{{$}}
++; CHECK: {{mov (r2|48), #6|inc dptr}}{{$}}
+ ; CHECK: movx @dptr, a
+-; CHECK: {{mov 48, #7|inc dptr}}{{$}}
++; CHECK: {{mov (r2|48), #7|inc dptr}}{{$}}
+ ; CHECK: movx @dptr, a
+ ; CHECK-NOT: movx
+ ; CHECK: ret
+diff --git a/llvm/test/CodeGen/8051/wide-arithmetic.ll b/llvm/test/CodeGen/8051/wide-arithmetic.ll
+index eabd1899d..a47722034 100644
+--- a/llvm/test/CodeGen/8051/wide-arithmetic.ll
++++ b/llvm/test/CodeGen/8051/wide-arithmetic.ll
+@@ -14,8 +14,9 @@ define i64 @udiv64(i64 %a, i64 %b) {
+ 
+ ; The count goes in IM0.
+ ; CHECK-LABEL: ashr64:
+-; CHECK: mov 48, {{r?7}}
+-; CHECK-NEXT: lcall __mcs51_sar8
++; CHECK: mov 48, r7
++; CHECK-NOT: mov 48,
++; CHECK: lcall __mcs51_sar8
+ ; CHECK-NOT: 129
+ ; CHECK: ret
+ define i64 @ashr64(i64 %a, i8 %n) {
+diff --git a/llvm/test/CodeGen/8051/wide-int64-call.c b/llvm/test/CodeGen/8051/wide-int64-call.c
+index 34785eaf2..6d2c38d66 100644
+--- a/llvm/test/CodeGen/8051/wide-int64-call.c
++++ b/llvm/test/CodeGen/8051/wide-int64-call.c
+@@ -44,9 +44,9 @@ int main(void) { return (int)forward64(0x123456789abcdef0ull, 0x2345); }
+ // LINK: lcall
+ // LINK: ljmp
+ // LINK-LABEL: <forward64>:
+-// LINK: mov 57, r2
+-// LINK: push 57
+-// LINK-NEXT: push 56
++// LINK: mov r3, a
++// LINK-NEXT: push 3
++// LINK-NEXT: push 2
+ // LINK-NEXT: push 55
+ // LINK-NEXT: push 54
+ // LINK-NEXT: push 53
+diff --git a/llvm/test/CodeGen/8051/word-copies.mir b/llvm/test/CodeGen/8051/word-copies.mir
+new file mode 100644
+index 000000000..68142d8a0
+--- /dev/null
++++ b/llvm/test/CodeGen/8051/word-copies.mir
+@@ -0,0 +1,120 @@
++# RUN: llc -mtriple=mcs51 -verify-machineinstrs -run-pass=postrapseudos %s -o - | FileCheck %s
++
++# A word is copied half by half, wherever it is. A copy between a byte and a word
++# is that of the low half: it extends with zero, or it drops the high half. None
++# of them changes A.
++
++--- |
++  define void @words() { ret void }
++  define void @word_and_dptr() { ret void }
++  define void @byte_to_word() { ret void }
++  define void @word_to_byte() { ret void }
++  @x = addrspace(4) global [2 x i8] zeroinitializer
++  @c = addrspace(5) constant [2 x i8] zeroinitializer
++  define void @addresses() {
++    br label %label
++  label:
++    ret void
++  }
++...
++
++# CHECK-LABEL: name: words
++# CHECK:       $r2 = MOV_RN_IM $im0
++# CHECK-NEXT:  $r3 = MOV_RN_IM $im1
++# CHECK-NEXT:  $im2 = MOV_IM_RN killed $r2
++# CHECK-NEXT:  $im3 = MOV_IM_RN killed $r3
++# CHECK-NEXT:  $im4 = MOV_IM_IM killed $im0
++# CHECK-NEXT:  $im5 = MOV_IM_IM killed $im1
++# CHECK-NEXT:  $r6 = MOV_RN_DIRECT 4, implicit killed $r4
++# CHECK-NEXT:  $r7 = MOV_RN_DIRECT 5, implicit killed $r5
++# CHECK-NEXT:  RET_NOA
++---
++name:            words
++tracksRegLiveness: true
++body:             |
++  bb.0:
++    liveins: $a, $ip0, $r4r5
++    $r2r3 = COPY $ip0
++    $ip1 = COPY killed $r2r3
++    $ip2 = COPY killed $ip0
++    $r6r7 = COPY killed $r4r5
++    RET_NOA implicit $a, implicit $ip1, implicit $ip2, implicit $r6r7
++...
++
++# CHECK-LABEL: name: word_and_dptr
++# CHECK:       MOV_DPL_RN killed $r2
++# CHECK-NEXT:  MOV_DPH_RN killed $r3
++# CHECK-NEXT:  $r4 = MOV_RN_DPL
++# CHECK-NEXT:  $r5 = MOV_RN_DPH
++# CHECK-NEXT:  $im0 = MOV_IM_DIRECT 130
++# CHECK-NEXT:  $im1 = MOV_IM_DIRECT 131
++# CHECK-NEXT:  RET_NOA
++---
++name:            word_and_dptr
++tracksRegLiveness: true
++body:             |
++  bb.0:
++    liveins: $a, $r2r3
++    $dptr = COPY killed $r2r3
++    $r4r5 = COPY $dptr
++    $ip0 = COPY $dptr
++    RET_NOA implicit $a, implicit $r4r5, implicit $ip0
++...
++
++# CHECK-LABEL: name: byte_to_word
++# CHECK:       $r2 = MOV_RN_A
++# CHECK-NEXT:  $r3 = MOV_IM_IMM 0
++# CHECK-NEXT:  $im0 = MOV_IM_RN $r7
++# CHECK-NEXT:  $im1 = MOV_IM_IMM 0
++# CHECK-NEXT:  $r6 = MOV_RN_DIRECT 7, implicit killed $r7
++# CHECK-NEXT:  $r7 = MOV_IM_IMM 0
++# CHECK-NEXT:  RET_NOA
++---
++name:            byte_to_word
++tracksRegLiveness: true
++body:             |
++  bb.0:
++    liveins: $a, $r7
++    $r2r3 = COPY $a
++    $ip0 = COPY $r7
++    $r6r7 = COPY killed $r7
++    RET_NOA implicit $a, implicit $r2r3, implicit $ip0, implicit $r6r7
++...
++
++# CHECK-LABEL: name: word_to_byte
++# CHECK:       $im2 = MOV_IM_RN $r2
++# CHECK-NEXT:  $r0 = MOV_RN_IM killed $im0
++# CHECK-NEXT:  MOV_A_RN killed $r2
++# CHECK-NEXT:  RET_NOA
++---
++name:            word_to_byte
++tracksRegLiveness: true
++body:             |
++  bb.0:
++    liveins: $r2r3, $ip0
++    $im2 = COPY $r2r3
++    $r0 = COPY killed $ip0
++    $a = COPY killed $r2r3
++    RET_NOA implicit $a, implicit $im2, implicit $r0
++...
++
++# A byte of an address comes from the same relocation in either kind of register.
++# CHECK-LABEL: name: addresses
++# CHECK:       $r2 = MOV_RN_IMM target-flags(<unknown>) @x + 1
++# CHECK-NEXT:  $r3 = MOV_RN_IMM target-flags(<unknown>) @x + 1
++# CHECK-NEXT:  $im0 = MOV_IM_SYMLO_CODE @c
++# CHECK-NEXT:  $im1 = MOV_IM_SYMHI_CODE @c
++# CHECK-NEXT:  $r4 = MOV_IM_SYMLO blockaddress(@addresses, %ir-block.label)
++# CHECK-NEXT:  $r5 = MOV_IM_SYMHI blockaddress(@addresses, %ir-block.label)
++# CHECK-NEXT:  RET_NOA
++---
++name:            addresses
++tracksRegLiveness: true
++body:             |
++  bb.0:
++    liveins: $a
++    $r2r3 = LDI16 @x + 1
++    $ip0 = LDI16 @c
++    $r4r5 = LDI16 blockaddress(@addresses, %ir-block.label)
++    RET_NOA implicit $a, implicit $r2r3, implicit $ip0, implicit $r4r5
++...
+diff --git a/llvm/test/CodeGen/8051/word-expansions.mir b/llvm/test/CodeGen/8051/word-expansions.mir
+new file mode 100644
+index 000000000..a11503614
+--- /dev/null
++++ b/llvm/test/CodeGen/8051/word-expansions.mir
+@@ -0,0 +1,144 @@
++# RUN: llc -mtriple=mcs51 -verify-machineinstrs -start-after=patchable-function %s -o %t.s
++# RUN: FileCheck %s < %t.s
++# RUN: llvm-mc -triple=mcs51 -filetype=obj %t.s -o /dev/null
++
++# Instructions on bytes and words that are in R0 to R7 have the shorter forms, and
++# so have the instructions that others become.
++
++--- |
++  define void @bytes() { ret void }
++  define void @moves() { ret void }
++  define void @steps() { ret void }
++  define void @swap() { ret void }
++  define void @shifts() { ret void }
++...
++
++# CHECK-LABEL: bytes:
++# CHECK:       mov a, r2
++# CHECK-NEXT:  add a, r3
++# CHECK-NEXT:  addc a, r4
++# CHECK-NEXT:  clr c
++# CHECK-NEXT:  subb a, r5
++# CHECK-NEXT:  anl a, r6
++# CHECK-NEXT:  orl a, r7
++# CHECK-NEXT:  xrl a, r0
++# CHECK-NEXT:  mov r2, a
++# CHECK-NEXT:  add a, 48
++# CHECK-NEXT:  mov 48, a
++# CHECK-NEXT:  ret
++---
++name:            bytes
++tracksRegLiveness: true
++body:             |
++  bb.0:
++    liveins: $r0, $r2, $r3, $r4, $r5, $r6, $r7, $im0
++    $a = MOV_A_IM $r2
++    ADD_A_IM $r3, implicit-def $a, implicit-def $c, implicit $a
++    ADDC_A_IM $r4, implicit-def $a, implicit-def $c, implicit $a, implicit $c
++    CLR_C implicit-def $c
++    SUBB_A_IM $r5, implicit-def $a, implicit-def $c, implicit $a, implicit $c
++    ANL_A_IM $r6, implicit-def $a, implicit $a
++    ORL_A_IM $r7, implicit-def $a, implicit $a
++    XRL_A_IM $r0, implicit-def $a, implicit $a
++    $r2 = MOV_IM_A $a
++    ADD_A_IM $im0, implicit-def $a, implicit-def $c, implicit $a
++    $im0 = MOV_IM_A $a
++    RET_NOA implicit $r2, implicit $im0
++...
++
++# A stays as it is.
++# CHECK-LABEL: moves:
++# CHECK:       mov r2, #5
++# CHECK-NEXT:  mov r3, 2
++# CHECK-NEXT:  mov r4, 48
++# CHECK-NEXT:  mov 49, r4
++# CHECK-NEXT:  mov 50, 49
++# CHECK-NEXT:  mov 130, r2
++# CHECK-NEXT:  mov 131, r3
++# CHECK-NEXT:  mov 240, r4
++# CHECK-NEXT:  mov 224, 50
++# CHECK-NEXT:  mov r5, 240
++# CHECK-NEXT:  push 5
++# CHECK-NEXT:  pop 6
++# CHECK-NEXT:  mov 7, @r1
++# CHECK-NEXT:  mov @r1, 7
++# CHECK-NEXT:  ret
++---
++name:            moves
++tracksRegLiveness: true
++body:             |
++  bb.0:
++    liveins: $im0, $r1
++    $r2 = MOV_IM_IMM 5
++    $r3 = MOV_IM_IM $r2
++    $r4 = MOV_IM_IM $im0
++    $im1 = MOV_IM_IM $r4
++    $im2 = MOV_IM_IM $im1
++    MOV_DIRECT_IM 130, $r2, implicit-def $dpl
++    MOV_DIRECT_IM 131, $r3, implicit-def $dph
++    MOV_DIRECT_IM 240, $r4, implicit-def $b
++    MOV_DIRECT_IM 224, $im2, implicit-def $a
++    $r5 = MOV_IM_DIRECT 240, implicit $b
++    PUSH_IM $r5, implicit-def $sp, implicit $sp
++    $r6 = POP_IM implicit-def $sp, implicit $sp
++    $r7 = MOV_IM_R1_IND implicit $r1
++    MOV_R1_IND_IM $r7, implicit $r1
++    RET_NOA implicit $dptr, implicit $a, implicit $b, implicit $r6
++...
++
++# CHECK-LABEL: steps:
++# CHECK:       inc r2
++# CHECK-NEXT:  mov a, r2
++# CHECK-NEXT:  jnz [[UP:.Lmcs51_word_skip[0-9]+]]
++# CHECK-NEXT:  inc r3
++# CHECK-NEXT:  [[UP]]:
++# CHECK-NEXT:  mov a, r4
++# CHECK-NEXT:  jnz [[DOWN:.Lmcs51_word_skip[0-9]+]]
++# CHECK-NEXT:  dec r5
++# CHECK-NEXT:  [[DOWN]]:
++# CHECK-NEXT:  dec r4
++# CHECK-NEXT:  ret
++---
++name:            steps
++tracksRegLiveness: true
++body:             |
++  bb.0:
++    liveins: $r2r3, $r4r5
++    $r2r3 = INC16 $r2r3, implicit-def dead $a, implicit-def dead $c
++    $r4r5 = DEC16 $r4r5, implicit-def dead $a, implicit-def dead $c
++    RET_NOA implicit $r2r3, implicit $r4r5
++...
++
++# CHECK-LABEL: swap:
++# CHECK:       mov a, r6
++# CHECK-NEXT:  xch a, r7
++# CHECK-NEXT:  mov r6, a
++# CHECK-NEXT:  ret
++---
++name:            swap
++tracksRegLiveness: true
++body:             |
++  bb.0:
++    liveins: $r6r7
++    $r6r7 = BSWAP16 $r6r7, implicit-def dead $a
++    RET_NOA implicit $r6r7
++...
++
++# CHECK-LABEL: shifts:
++# CHECK:       mov a, r2
++# CHECK-NEXT:  rlc a
++# CHECK-NEXT:  mov r2, a
++# CHECK-NEXT:  mov a, r3
++# CHECK-NEXT:  rlc a
++# CHECK-NEXT:  mov r3, a
++# CHECK-NEXT:  djnz r0,
++# CHECK-NEXT:  ret
++---
++name:            shifts
++tracksRegLiveness: true
++body:             |
++  bb.0:
++    liveins: $r2r3, $r0
++    $r2r3, dead $r0 = SHL16_LOOP $r2r3, $r0, implicit-def dead $a, implicit-def dead $c
++    RET_NOA implicit $r2r3
++...
+diff --git a/llvm/test/CodeGen/8051/word-registers.ll b/llvm/test/CodeGen/8051/word-registers.ll
+new file mode 100644
+index 000000000..5da50d75b
+--- /dev/null
++++ b/llvm/test/CodeGen/8051/word-registers.ll
+@@ -0,0 +1,88 @@
++; RUN: llc -mtriple=mcs51 -O2 -mcs51-ram=xdata -verify-machineinstrs -o - %s | FileCheck %s
++; RUN: llc -mtriple=mcs51 -O0 -mcs51-ram=xdata -verify-machineinstrs -o - %s | FileCheck %s --check-prefix=O0
++; RUN: llc -mtriple=mcs51 -O2 -mcs51-ram=xdata -mcs51-registers=8 -verify-machineinstrs -o - %s | FileCheck %s --check-prefix=FEW
++
++; Bytes and words are in R0 to R7 or in imaginary registers. Instructions on R0
++; to R7 are a byte shorter, but R2 to R7 have to be saved: only what is used often
++; enough goes there.
++
++declare void @g()
++
++; Two uses do not pay for a push and a pop. R0 needs none.
++; CHECK-LABEL: rare:
++; CHECK-NOT: push
++; CHECK: mov r0, a
++; CHECK: mov 48, a
++; CHECK: mov a, r0
++; CHECK: mov a, 48
++; CHECK: ret
++define void @rare(ptr %p, ptr %q) {
++  %v = load volatile i16, ptr %p
++  store volatile i16 %v, ptr %q
++  ret void
++}
++
++; A word that a loop counts.
++; CHECK-LABEL: often:
++; CHECK: mov [[LO:r[2-7]]], 48
++; CHECK-NEXT: mov [[HI:r[2-7]]], 49
++; CHECK: inc [[LO]]
++; CHECK-NEXT: mov a, [[LO]]
++; CHECK-NEXT: jnz [[SKIP:.L[a-z0-9_]+]]
++; CHECK-NEXT: inc [[HI]]
++; CHECK-NEXT: [[SKIP]]:
++; CHECK: ret
++; Without optimization no register is saved for the size.
++; O0-LABEL: often:
++; O0-NOT: push
++; O0-NOT: lcall
++; O0: ret
++define i16 @often(ptr %p) {
++  br label %loop
++loop:
++  %q = phi ptr [ %p, %0 ], [ %n, %loop ]
++  %v = load i8, ptr %q
++  %n = getelementptr i8, ptr %q, i16 1
++  %c = icmp eq i8 %v, 0
++  br i1 %c, label %end, label %loop
++end:
++  %e = ptrtoint ptr %q to i16
++  %b = ptrtoint ptr %p to i16
++  %d = sub i16 %e, %b
++  ret i16 %d
++}
++
++; Behind a call all registers that are left have to be saved. R2 to R7 come
++; first, a spill last.
++; CHECK-LABEL: across_call:
++; CHECK: lcall __mcs51_save_r6
++; CHECK-NEXT: push 56
++; CHECK-NEXT: push 57
++; CHECK-NOT: @r1
++; CHECK: lcall g
++; FEW-LABEL: across_call:
++; FEW: lcall __mcs51_save_r6
++; FEW: mov @r1, 54
++; FEW: mov @r1, 55
++; FEW: lcall g
++; FEW: mov 54, @r1
++; FEW: mov 55, @r1
++declare void @words(i16, i16, i16, i16)
++define void @across_call(i16 %a, i16 %b, i16 %c, i16 %d) {
++  call void @g()
++  call void @words(i16 %a, i16 %b, i16 %c, i16 %d)
++  ret void
++}
++
++; The bytes of a word that is pushed have the addresses of R2 to R7 in bank 0.
++; CHECK-LABEL: from_stack:
++; CHECK: mov r[[HI:[2-7]]], a
++; CHECK: mov r[[LO:[2-7]]], a
++; CHECK-NEXT: push [[HI]]
++; CHECK-NEXT: push [[LO]]
++; CHECK-NEXT: lcall five
++declare void @five(i16, i16, i16, i16, i16)
++define void @from_stack(i16 %a, i16 %b, i16 %c, i16 %d, i16 %e) {
++  call void @five(i16 %a, i16 %b, i16 %c, i16 %d, i16 %e)
++  ret void
++}

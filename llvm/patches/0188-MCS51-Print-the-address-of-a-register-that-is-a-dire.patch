@@ -1,0 +1,114 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Luke Lee <zekaizer@gmail.com>
+Date: Sun, 27 Dec 2026 16:59:17 +0900
+Subject: [PATCH] MCS51: Print the address of a register that is a direct
+ operand
+
+MOV direct,@R1 and MOV @R1,direct have no form for R0 to R7, so a spill of
+such a register names it by its address in bank 0. The assembler text said
+"mov r2, @r1", which the assembler refuses. Object files were right.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ llvm/lib/Target/MCS51/MCS51InstrInfo.td                 | 5 +++--
+ llvm/lib/Target/MCS51/MCTargetDesc/MCS51InstPrinter.cpp | 7 +++++++
+ llvm/lib/Target/MCS51/MCTargetDesc/MCS51InstPrinter.h   | 1 +
+ llvm/test/CodeGen/8051/peephole-sp-cache-arg-push.ll    | 4 ++--
+ llvm/test/CodeGen/8051/spill-i8.ll                      | 3 ++-
+ 5 files changed, 15 insertions(+), 5 deletions(-)
+
+diff --git a/llvm/lib/Target/MCS51/MCS51InstrInfo.td b/llvm/lib/Target/MCS51/MCS51InstrInfo.td
+index 5f1333dc1..491d671a1 100644
+--- a/llvm/lib/Target/MCS51/MCS51InstrInfo.td
++++ b/llvm/lib/Target/MCS51/MCS51InstrInfo.td
+@@ -3011,7 +3011,8 @@ def ORL_A_IM  : MCS51ImagAcc<0x45, "orl",  [A],    [A]>;
+ def XRL_A_IM  : MCS51ImagAcc<0x65, "xrl",  [A],    [A]>;
+ // Spill transfers that leave A untouched: the register's bank-0 address is the
+ // direct operand of MOV direct,@R1 and MOV @R1,direct.
+-def MOV_RN_R1_IND : MCS51ImagMove<(outs MCS51GPR8:$dst), (ins), "mov $dst, @r1", 2> {
++def MCS51DirectGPR8 : RegisterOperand<MCS51GPR8, "printDirectRegister">;
++def MOV_RN_R1_IND : MCS51ImagMove<(outs MCS51DirectGPR8:$dst), (ins), "mov $dst, @r1", 2> {
+   let hasSideEffects = 1;
+   let mayLoad = 1;
+   let Uses = [R1];
+@@ -3019,7 +3020,7 @@ def MOV_RN_R1_IND : MCS51ImagMove<(outs MCS51GPR8:$dst), (ins), "mov $dst, @r1",
+   let Inst{7-0} = 0x87;
+   let Inst{15-8} = dst;
+ }
+-def MOV_R1_IND_RN : MCS51ImagMove<(outs), (ins MCS51GPR8:$src), "mov @r1, $src", 2> {
++def MOV_R1_IND_RN : MCS51ImagMove<(outs), (ins MCS51DirectGPR8:$src), "mov @r1, $src", 2> {
+   let hasSideEffects = 1;
+   let mayStore = 1;
+   let Uses = [R1];
+diff --git a/llvm/lib/Target/MCS51/MCTargetDesc/MCS51InstPrinter.cpp b/llvm/lib/Target/MCS51/MCTargetDesc/MCS51InstPrinter.cpp
+index 4481213c3..456cc67a9 100644
+--- a/llvm/lib/Target/MCS51/MCTargetDesc/MCS51InstPrinter.cpp
++++ b/llvm/lib/Target/MCS51/MCTargetDesc/MCS51InstPrinter.cpp
+@@ -42,6 +42,13 @@ void MCS51InstPrinter::printOperand(const MCInst *MI, unsigned OpNo,
+     llvm_unreachable("unsupported MCS-51 operand");
+ }
+ 
++/// The assembler takes R0 to R7 by name only where the opcode has a form for
++/// them.
++void MCS51InstPrinter::printDirectRegister(const MCInst *MI, unsigned OpNo,
++                                           raw_ostream &OS) {
++  OS << MCS51::getDirectAddress(MRI, MI->getOperand(OpNo).getReg());
++}
++
+ void MCS51InstPrinter::printPCRelImm(const MCInst *MI, unsigned OpNo,
+                                      raw_ostream &OS) {
+   printOperand(MI, OpNo, OS);
+diff --git a/llvm/lib/Target/MCS51/MCTargetDesc/MCS51InstPrinter.h b/llvm/lib/Target/MCS51/MCTargetDesc/MCS51InstPrinter.h
+index 2bf76b3ce..85f9582c7 100644
+--- a/llvm/lib/Target/MCS51/MCTargetDesc/MCS51InstPrinter.h
++++ b/llvm/lib/Target/MCS51/MCTargetDesc/MCS51InstPrinter.h
+@@ -13,6 +13,7 @@ public:
+   std::pair<const char *, uint64_t>
+   getMnemonic(const MCInst &MI) const override;
+   void printOperand(const MCInst *MI, unsigned OpNo, raw_ostream &O);
++  void printDirectRegister(const MCInst *MI, unsigned OpNo, raw_ostream &O);
+   void printPCRelImm(const MCInst *MI, unsigned OpNo, raw_ostream &O);
+   void printInstruction(const MCInst *MI, uint64_t Address, raw_ostream &O);
+   bool printAliasInstr(const MCInst *MI, uint64_t Address, raw_ostream &O);
+diff --git a/llvm/test/CodeGen/8051/peephole-sp-cache-arg-push.ll b/llvm/test/CodeGen/8051/peephole-sp-cache-arg-push.ll
+index f77d9cfb4..e7bc5a5fd 100644
+--- a/llvm/test/CodeGen/8051/peephole-sp-cache-arg-push.ll
++++ b/llvm/test/CodeGen/8051/peephole-sp-cache-arg-push.ll
+@@ -10,7 +10,7 @@ declare i32 @callee32(i32, i32, i32, i32, ptr)
+ 
+ define i32 @caller32(i32 %a, i32 %b, i32 %c, i32 %d) {
+ ; CHECK-LABEL: caller32:
+-; CHECK:       mov @r1, r0
++; CHECK:       mov @r1, 0
+ ; CHECK-NEXT:  mov a, r1
+ ; CHECK-NEXT:  add a, #{{[0-9]+}}
+ ; CHECK-NEXT:  mov r1, a
+@@ -18,7 +18,7 @@ define i32 @caller32(i32 %a, i32 %b, i32 %c, i32 %d) {
+ ; CHECK-NEXT:  mov a, 129
+ ; CHECK-NEXT:  add a, #248
+ ; CHECK-NEXT:  mov r1, a
+-; CHECK-NEXT:  mov r0, @r1
++; CHECK-NEXT:  mov 0, @r1
+ ; CHECK:       lcall __mcs51_bankcall_callee32
+ entry:
+   %r = alloca i32, align 1, addrspace(2)
+diff --git a/llvm/test/CodeGen/8051/spill-i8.ll b/llvm/test/CodeGen/8051/spill-i8.ll
+index 2dd3b11de..e910723c5 100644
+--- a/llvm/test/CodeGen/8051/spill-i8.ll
++++ b/llvm/test/CodeGen/8051/spill-i8.ll
+@@ -1,5 +1,6 @@
+ ; RUN: llc -O0 -mtriple=mcs51 -mcpu=cc2530 -o - %s | FileCheck %s
+ ; RUN: llc -O0 -mtriple=mcs51 -o - %s | FileCheck %s --check-prefix=GENERIC
++; RUN: llc -O0 -mtriple=mcs51 -o - %s | llvm-mc -triple=mcs51 -filetype=obj -o /dev/null
+ 
+ define i8 @sum_ten(i8 %a, i8 %b, i8 %c, i8 %d, i8 %e, i8 %f, i8 %g,
+                    i8 %h, i8 %i, i8 %j) {
+@@ -20,7 +21,7 @@ entry:
+ ; CHECK: mov a, 129
+ ; CHECK-NEXT: add a, #4
+ ; CHECK-NEXT: mov 129, a
+-; CHECK: mov @r1, {{r[0-7]|a}}
++; CHECK: mov @r1, {{([0-7]|a)$}}
+ ; CHECK: dec 129
+ ; CHECK: ret
+ 

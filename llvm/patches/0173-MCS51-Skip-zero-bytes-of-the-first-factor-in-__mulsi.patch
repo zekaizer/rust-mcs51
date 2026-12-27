@@ -1,0 +1,116 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Luke Lee <zekaizer@gmail.com>
+Date: Sun, 27 Dec 2026 16:26:22 +0900
+Subject: [PATCH] MCS51: Skip zero bytes of the first factor in __mulsi3
+
+Every byte of the first factor cost a row of products, also when it was zero as in a
+small number or in the high word of a widened one. The test for it takes the bytes
+that a shorter carry saves: the sum of the low byte and the carry of the byte before
+cannot carry out of B. The row of the wide multiplications gets the same carry and
+two bytes less.
+
+251 cycles were the cost of any product; now they are at most 255, 134 for a first
+factor below 256 and 194 below 65536. Both functions keep their stack. Programs that
+multiply i16 values to i32 take 6 % (matrix product) and 24 % (PID controller) fewer
+cycles at the same size.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ llvm/lib/Target/MCS51/mcs51-runtime.c    | 36 ++++++++++++++----------
+ llvm/test/CodeGen/8051/mul-i32-runtime.c | 13 +++++++++
+ 2 files changed, 34 insertions(+), 15 deletions(-)
+ create mode 100644 llvm/test/CodeGen/8051/mul-i32-runtime.c
+
+diff --git a/llvm/lib/Target/MCS51/mcs51-runtime.c b/llvm/lib/Target/MCS51/mcs51-runtime.c
+index 55532e5e8..ff1168c6b 100644
+--- a/llvm/lib/Target/MCS51/mcs51-runtime.c
++++ b/llvm/lib/Target/MCS51/mcs51-runtime.c
+@@ -1227,7 +1227,8 @@ __modhi3:
+ 
+ ; uint32_t __mulsi3(uint32_t, uint32_t). The bytes of the product replace those
+ ; of the first factor from the top down: R0 points to the product, R1 to the
+-; second factor, DPL holds the byte of the first factor and DPH the carry.
++; second factor, DPL holds the byte of the first factor and DPH the carry. A zero
++; in the first factor is skipped.
+ .section .text.__mulsi3,"ax",@progbits
+ .globl __mulsi3
+ .type __mulsi3,@function
+@@ -1235,18 +1236,20 @@ __mulsi3:
+   mov r0, #__mcs51_registers+3
+ .Lmulsi3_row:
+   mov r1, #__mcs51_registers+4
+-  mov 130, @r0
+-  mov @r0, #0
+-  mov 131, #0
++  clr a
++  mov 131, a
++  xch a, @r0
++  jz .Lmulsi3_next
++  mov 130, a
+ .Lmulsi3_byte:
+   mov a, @r1
+   mov 240, 130
+   mul ab
+-  add a, @r0
+-  xch a, 240
+-  addc a, #0
+-  xch a, 240
+   add a, 131
++  jnc .Lmulsi3_add
++  inc 240
++.Lmulsi3_add:
++  add a, @r0
+   mov @r0, a
+   clr a
+   addc a, 240
+@@ -1254,9 +1257,12 @@ __mulsi3:
+   inc r1
+   inc r0
+   cjne r0, #__mcs51_registers+4, .Lmulsi3_byte
+-  mov a, r0
+-  subb a, r1
+-  add a, #__mcs51_registers+3
++; The next row starts at R0 - R1 + 3 of the product, whatever this one did.
++.Lmulsi3_next:
++  mov a, r1
++  cpl a
++  add a, r0
++  add a, #__mcs51_registers+4
+   mov r0, a
+   cjne r0, #__mcs51_registers-1, .Lmulsi3_row
+   ret
+@@ -1540,11 +1546,11 @@ __mcs51_mul16:
+   mov a, @r1
+   mov 240, 53
+   mul ab
+-  add a, @r0
+-  xch a, 240
+-  addc a, #0
+-  xch a, 240
+   add a, 54
++  jnc .Lwide_mul_add
++  inc 240
++.Lwide_mul_add:
++  add a, @r0
+   mov @r0, a
+   clr a
+   addc a, 240
+diff --git a/llvm/test/CodeGen/8051/mul-i32-runtime.c b/llvm/test/CodeGen/8051/mul-i32-runtime.c
+new file mode 100644
+index 000000000..b6ba88cec
+--- /dev/null
++++ b/llvm/test/CodeGen/8051/mul-i32-runtime.c
+@@ -0,0 +1,13 @@
++// The multiplication of 32 bits skips the bytes of the first factor that are zero,
++// before it loads the first byte of the second one.
++// RUN: clang -target mcs51 -Oz -ffreestanding -fno-builtin -ffunction-sections \
++// RUN:   -c %S/../../../lib/Target/MCS51/mcs51-runtime.c -o %t.o
++// RUN: llvm-objdump -d --no-show-raw-insn -j .text.__mulsi3 %t.o | FileCheck %s
++
++// CHECK-LABEL: <__mulsi3>:
++// CHECK: clr a
++// CHECK-NEXT: mov 131, a
++// CHECK-NEXT: xch a, @r0
++// CHECK-NEXT: jz
++// CHECK: mov a, @r1
++// CHECK: mul ab

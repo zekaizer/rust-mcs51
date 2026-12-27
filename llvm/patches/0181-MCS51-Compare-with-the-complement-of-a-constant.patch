@@ -1,0 +1,768 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Luke Lee <zekaizer@gmail.com>
+Date: Sun, 27 Dec 2026 16:22:25 +0900
+Subject: [PATCH] MCS51: Compare with the complement of a constant
+
+A comparison for order subtracted the constant: CLR C, then SUBB for each
+byte, all of them from the lowest. If the constant had to be the minuend, it
+was loaded into A instead of the value. The addition of the complement gives
+the same A and the opposite carry, needs no CLR C, and starts at the first
+byte that is not 0. For a comparison with the sign that leaves a single bit,
+which JB tests: 3 bytes in the place of 13 for a word.
+
+A borrow that became a byte only for a JZ or JNZ is now tested as it is. That
+covers the comparison with a power of two that a peephole had made before.
+
+Code of the reference firmware: 12580 to 12442 bytes. At opt-level z, sieve
+182 to 170, crc16 198 to 190, float 492 to 483, pid 982 to 973.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ llvm/lib/Target/MCS51/MCS51ISelLowering.cpp   |  30 +++
+ llvm/lib/Target/MCS51/MCS51TargetMachine.cpp  | 140 +++++++-----
+ llvm/test/CodeGen/8051/add-i8.c               |   9 +-
+ .../CodeGen/8051/compare-branch-liveness.mir  | 101 ++++++++
+ llvm/test/CodeGen/8051/compare-branch.ll      | 216 ++++++++++++++++++
+ .../8051/compare-unsigned-immediate.ll        |   8 +-
+ llvm/test/CodeGen/8051/conditional-branch.ll  |   2 +-
+ .../CodeGen/8051/conditional-constant-store.c |   4 +-
+ .../8051/conditional-select-lowering.c        |   5 +-
+ llvm/test/CodeGen/8051/constant-keeps-a.ll    |   3 +-
+ .../8051/idata-conditional-constant-store.c   |   4 +-
+ llvm/test/CodeGen/8051/idata-store-compare.ll |   3 +-
+ .../test/CodeGen/8051/select-branch-layout.ll |   5 +-
+ 13 files changed, 454 insertions(+), 76 deletions(-)
+
+diff --git a/llvm/lib/Target/MCS51/MCS51ISelLowering.cpp b/llvm/lib/Target/MCS51/MCS51ISelLowering.cpp
+index 5dd7f5af6..4b31c78b1 100644
+--- a/llvm/lib/Target/MCS51/MCS51ISelLowering.cpp
++++ b/llvm/lib/Target/MCS51/MCS51ISelLowering.cpp
+@@ -131,6 +131,28 @@ static void emitWordCompare(MachineBasicBlock &MBB,
+     return;
+   }
+   bool IsSigned = Kind == 1 || Kind == 4;
++  if (all_of(L, [](const WordByte &B) { return B.IsImm; })) {
++    // R - 1 - L in the place of L - R: the carry of the addition is the borrow,
++    // and the constant needs no register.
++    bool First = true;
++    for (unsigned I = 0; I != Count; ++I) {
++      bool IsLast = I + 1 == Count;
++      uint8_t Value = ~L[I].Imm;
++      if (IsSigned && IsLast)
++        Value ^= 0x80;
++      // An addition of 0 without a carry has no effect on the next byte.
++      if (First && !Value && !IsLast)
++        continue;
++      LoadA(R[I]);
++      if (IsSigned && IsLast)
++        BuildMI(MBB, MII, DL, TII.get(MCS51::XRL_A_IMM), MCS51::A).addImm(0x80);
++      BuildMI(MBB, MII, DL,
++              TII.get(First ? MCS51::ADD_A_IMM : MCS51::ADDC_A_IMM), MCS51::A)
++          .addImm(Value);
++      First = false;
++    }
++    return;
++  }
+   BuildMI(MBB, MII, DL, TII.get(MCS51::CLR_C));
+   for (unsigned I = 0; I != Count; ++I) {
+     bool Bias = IsSigned && I + 1 == Count;
+@@ -1619,6 +1641,14 @@ SDValue MCS51TargetLowering::LowerOperation(SDValue Op,
+       if (Value == 0xff)
+         return Op.getOperand(0);
+       return BranchUnsignedConstant(LHS, Value + 1, /*IsLess=*/false);
++    case ISD::SETGT:
++    case ISD::SETLE:
++      // The constant stays on the right.
++      if (Value != 0x7f) {
++        RHS = DAG.getConstant(uint8_t(Value + 1), DL, MVT::i8);
++        CC = CC == ISD::SETGT ? ISD::SETGE : ISD::SETLT;
++      }
++      break;
+     default:
+       break;
+     }
+diff --git a/llvm/lib/Target/MCS51/MCS51TargetMachine.cpp b/llvm/lib/Target/MCS51/MCS51TargetMachine.cpp
+index 6acc0aaaa..f343ea88c 100644
+--- a/llvm/lib/Target/MCS51/MCS51TargetMachine.cpp
++++ b/llvm/lib/Target/MCS51/MCS51TargetMachine.cpp
+@@ -58,7 +58,6 @@ STATISTIC(NumXorZero, "Number of XRL A,#0 removed");
+ STATISTIC(NumClearA, "Number of MOV A,#0 turned into CLR A");
+ STATISTIC(NumDeadConstants, "Number of dead constants in A removed");
+ STATISTIC(NumDelayedAdds, "Number of adds moved in front of a call");
+-STATISTIC(NumLimitTests, "Number of compares with a power of two");
+ STATISTIC(NumJoinedBranches, "Number of branches joined with their test");
+ STATISTIC(NumSignFills, "Number of sign fills by rotation shortened");
+ STATISTIC(NumStackSteps, "Number of stack addresses reached from another");
+@@ -1239,57 +1238,6 @@ public:
+       std::optional<int> R1StackOffset;
+       auto I = MBB.begin();
+       while (I != MBB.end()) {
+-        // A compare against 2^n followed by materializing its carry in A is
+-        // just a test of the high n bits. Avoid SUBB/CLR/RLC when only the
+-        // branch result is live; explicitly clear carry to preserve RLC's
+-        // final carry value.
+-        if (!HasObservablePSWAccess && I->getOpcode() == MCS51::MOV_A_RN) {
+-          MachineInstr *ClearCarry = I->getNextNode();
+-          MachineInstr *Subtract = ClearCarry ? ClearCarry->getNextNode()
+-                                               : nullptr;
+-          MachineInstr *ClearA = Subtract ? Subtract->getNextNode() : nullptr;
+-          MachineInstr *Rotate = ClearA ? ClearA->getNextNode() : nullptr;
+-          MachineInstr *Branch = Rotate ? Rotate->getNextNode() : nullptr;
+-          if (ClearCarry && Subtract && ClearA && Rotate && Branch &&
+-              ClearCarry->getOpcode() == MCS51::CLR_C &&
+-              Subtract->getOpcode() == MCS51::SUBB_A_IMM &&
+-              Subtract->getNumOperands() > 1 &&
+-              Subtract->getOperand(1).isImm() &&
+-              ClearA->getOpcode() == MCS51::CLR_A &&
+-              Rotate->getOpcode() == MCS51::RLC_A &&
+-              (Branch->getOpcode() == MCS51::JZ ||
+-               Branch->getOpcode() == MCS51::JNZ) &&
+-              Branch->getOperand(0).isMBB()) {
+-            unsigned Limit = Subtract->getOperand(1).getImm() & 0xff;
+-            bool IsPowerOfTwo = Limit && !(Limit & (Limit - 1));
+-            if (IsPowerOfTwo && !isLiveAfter(*Branch, MCS51::A)) {
+-              unsigned Mask = (0x100 - Limit) & 0xff;
+-              unsigned TargetOpcode = Branch->getOpcode() == MCS51::JNZ
+-                                          ? MCS51::JZ
+-                                          : MCS51::JNZ;
+-              MachineBasicBlock *Target = Branch->getOperand(0).getMBB();
+-              DebugLoc Loc = I->getDebugLoc();
+-              BuildMI(MBB, ClearCarry, Loc, TII->get(MCS51::ANL_A_IMM),
+-                      MCS51::A)
+-                  .addImm(Mask);
+-              BuildMI(MBB, ClearCarry, Loc, TII->get(MCS51::CLR_C));
+-              BuildMI(MBB, Branch, Branch->getDebugLoc(),
+-                      TII->get(TargetOpcode))
+-                  .addMBB(Target);
+-              MachineInstr *AfterBranch = Branch->getNextNode();
+-              ClearCarry->eraseFromParent();
+-              Subtract->eraseFromParent();
+-              ClearA->eraseFromParent();
+-              Rotate->eraseFromParent();
+-              Branch->eraseFromParent();
+-              ++NumLimitTests;
+-              I = AfterBranch ? AfterBranch->getIterator() : MBB.end();
+-              Changed = true;
+-              continue;
+-            }
+-          }
+-        }
+-
+         // Repeatedly copying A.7 to carry and rotating right seven times
+         // sign-extends the original high bit to 0x00/0xff. The shorter
+         // equivalent is carry = A.7; A = 0 - carry. It leaves A.7 in the
+@@ -1694,6 +1642,11 @@ private:
+   /// Whether an instruction that was here before changes the carry.
+   bool ChangesCarry;
+ 
++  static bool isImm(const MachineInstr *MI, unsigned Opcode, uint8_t Value) {
++    return MI && MI->getOpcode() == Opcode && MI->getOperand(1).isImm() &&
++           uint8_t(MI->getOperand(1).getImm()) == Value;
++  }
++
+   void branchOnBit(MachineBasicBlock &MBB, MachineInstr &Branch, unsigned Bit,
+                    bool IfSet) {
+     BuildMI(MBB, Branch, Branch.getDebugLoc(),
+@@ -1704,7 +1657,73 @@ private:
+     Branch.eraseFromParent();
+   }
+ 
++  /// Replaces the subtraction of a constant by the addition of its complement,
++  /// which needs no cleared carry and ends with the opposite one. A gets the
++  /// same bytes.
++  bool addComplement(MachineBasicBlock &MBB, MachineInstr &Branch) {
++    const TargetRegisterInfo *TRI =
++        MBB.getParent()->getSubtarget().getRegisterInfo();
++    SmallVector<MachineInstr *, 4> Subtractions;
++    MachineInstr *Clear = Branch.getPrevNode();
++    for (; Clear && Clear->getOpcode() != MCS51::CLR_C;
++         Clear = Clear->getPrevNode())
++      if (Clear->getOpcode() == MCS51::SUBB_A_IMM &&
++          Clear->getOperand(1).isImm())
++        Subtractions.push_back(Clear);
++      else if (Clear->readsRegister(MCS51::C, TRI) ||
++               Clear->modifiesRegister(MCS51::C, TRI))
++        return false;
++    if (!Clear || all_of(Subtractions, [](const MachineInstr *MI) {
++          return isImm(MI, MCS51::SUBB_A_IMM, 0);
++        }))
++      return false;
++
++    Clear->eraseFromParent();
++    bool IsFirst = true;
++    for (MachineInstr *MI : reverse(Subtractions)) {
++      uint8_t Value = MI->getOperand(1).getImm();
++      if (Value || !IsFirst)
++        BuildMI(MBB, MI, MI->getDebugLoc(),
++                TII->get(IsFirst ? MCS51::ADD_A_IMM : MCS51::ADDC_A_IMM),
++                MCS51::A)
++            .addImm(uint8_t(IsFirst ? -Value : ~Value));
++      MachineInstr *Load = MI->getPrevNode();
++      MI->eraseFromParent();
++      IsFirst &= !Value;
++      // The low bytes of the constant that are 0 take part in nothing.
++      if (IsFirst && Load &&
++          (Load->getOpcode() == MCS51::MOV_A_RN ||
++           Load->getOpcode() == MCS51::MOV_A_IM) &&
++          !isLiveAfter(*Load, MCS51::A))
++        Load->eraseFromParent();
++    }
++    Branch.setDesc(
++        TII->get(Branch.getOpcode() == MCS51::JC ? MCS51::JNC : MCS51::JC));
++    return true;
++  }
++
++  bool joinCarry(MachineBasicBlock &MBB, MachineInstr &Branch) {
++    if (isLiveAfter(Branch, MCS51::C))
++      return false;
++    bool Changed = addComplement(MBB, Branch);
++    // Adding 0x80 moves the sign into the carry.
++    MachineInstr *Add = Branch.getPrevNode();
++    if (!isImm(Add, MCS51::ADD_A_IMM, 0x80) || isLiveAfter(Branch, MCS51::A))
++      return Changed;
++    bool IfSet = Branch.getOpcode() == MCS51::JC;
++    if (MachineInstr *Flip = Add->getPrevNode();
++        isImm(Flip, MCS51::XRL_A_IMM, 0x80)) {
++      Flip->eraseFromParent();
++      IfSet = !IfSet;
++    }
++    Add->eraseFromParent();
++    branchOnBit(MBB, Branch, /*Bit=*/7, IfSet);
++    return true;
++  }
++
+   bool join(MachineBasicBlock &MBB, MachineInstr &Branch) {
++    if (Branch.getOpcode() == MCS51::JC || Branch.getOpcode() == MCS51::JNC)
++      return joinCarry(MBB, Branch);
+     bool IfZero = Branch.getOpcode() == MCS51::JZ;
+     if ((!IfZero && Branch.getOpcode() != MCS51::JNZ) ||
+         isLiveAfter(Branch, MCS51::A))
+@@ -1722,6 +1741,23 @@ private:
+     switch (Test.getOpcode()) {
+     default:
+       return false;
++    case MCS51::RLC_A: {
++      // CLR A; RLC A makes a byte of the carry.
++      if (!CarryIsFree || !Before || Before->getOpcode() != MCS51::CLR_A)
++        return false;
++      if (MachineInstr *Invert = Before->getPrevNode();
++          Invert && Invert->getOpcode() == MCS51::CPL_C) {
++        Invert->eraseFromParent();
++        IfZero = !IfZero;
++      }
++      Before->eraseFromParent();
++      MachineInstr *OnCarry =
++          Compare(IfZero ? MCS51::JNC : MCS51::JC, Branch.getOperand(0));
++      Test.eraseFromParent();
++      Branch.eraseFromParent();
++      joinCarry(MBB, *OnCarry);
++      return true;
++    }
+     case MCS51::ANL_A_IMM: {
+       if (!Test.getOperand(1).isImm())
+         return false;
+diff --git a/llvm/test/CodeGen/8051/add-i8.c b/llvm/test/CodeGen/8051/add-i8.c
+index aa5c9507a..a1e43bbc5 100644
+--- a/llvm/test/CodeGen/8051/add-i8.c
++++ b/llvm/test/CodeGen/8051/add-i8.c
+@@ -97,8 +97,7 @@ signed char arithmetic_shift_two(signed char value) { return value >> 2; }
+ // CHECK-LABEL: arithmetic_shift_variable:
+ // CHECK: mov a, r6
+ // CHECK-NEXT: mov 240, a
+-// CHECK-NEXT: clr c
+-// CHECK-NEXT: subb a, #8
++// CHECK-NEXT: add a, #248
+ // CHECK: mov c, 231
+ // CHECK: djnz 240
+ signed char arithmetic_shift_variable(signed char value,
+@@ -109,8 +108,7 @@ signed char arithmetic_shift_variable(signed char value,
+ // CHECK-LABEL: logical_shift_variable:
+ // CHECK: mov a, r6
+ // CHECK-NEXT: mov 240, a
+-// CHECK-NEXT: clr c
+-// CHECK-NEXT: subb a, #8
++// CHECK-NEXT: add a, #248
+ // CHECK: clr c
+ // CHECK: rrc a
+ // CHECK: djnz 240
+@@ -122,8 +120,7 @@ unsigned char logical_shift_variable(unsigned char value,
+ // CHECK-LABEL: left_shift_variable:
+ // CHECK: mov a, r6
+ // CHECK-NEXT: mov 240, a
+-// CHECK-NEXT: clr c
+-// CHECK-NEXT: subb a, #8
++// CHECK-NEXT: add a, #248
+ // CHECK: clr c
+ // CHECK: rlc a
+ // CHECK-NOT: mov b, a
+diff --git a/llvm/test/CodeGen/8051/compare-branch-liveness.mir b/llvm/test/CodeGen/8051/compare-branch-liveness.mir
+index 42e48246f..b7d91d6b2 100644
+--- a/llvm/test/CodeGen/8051/compare-branch-liveness.mir
++++ b/llvm/test/CodeGen/8051/compare-branch-liveness.mir
+@@ -9,6 +9,10 @@
+   define void @masked_byte_in_successor() { ret void }
+   define void @difference_in_successor() { ret void }
+   define void @carry_in_successor() { ret void }
++  define void @borrow_in_successor() { ret void }
++  define void @sign_and_byte() { ret void }
++  define void @low_byte_lives_on() { ret void }
++  define void @borrow_as_byte_in_successor() { ret void }
+ ...
+ 
+ # CHECK-LABEL: bit:
+@@ -101,3 +105,100 @@ body:             |
+     $r0 = MOV_RN_IMM 1
+     RET_NOA
+ ...
++
++# The addition of the complement would leave the opposite carry.
++# CHECK-LABEL: borrow_in_successor:
++# CHECK:       clr c
++# CHECK-NEXT:  subb a, #4
++# CHECK-NEXT:  jc
++---
++name:            borrow_in_successor
++tracksRegLiveness: true
++body:             |
++  bb.0:
++    liveins: $r7
++    MOV_A_RN $r7, implicit-def $a
++    CLR_C implicit-def $c
++    $a = SUBB_A_IMM 4, implicit-def $a, implicit-def $c, implicit $a, implicit $c
++    JC %bb.2, implicit $c
++  bb.1:
++    liveins: $c
++    CLR_A implicit-def $a
++    RLC_A implicit-def $a, implicit-def $c, implicit $a, implicit $c
++    RET_NOA implicit $a
++  bb.2:
++    RET_NOA
++...
++
++# The difference is needed, so A must be computed. It is the same either way.
++# CHECK-LABEL: sign_and_byte:
++# CHECK:       mov a, r7
++# CHECK-NEXT:  add a, #128
++# CHECK-NEXT:  jnc
++---
++name:            sign_and_byte
++tracksRegLiveness: true
++body:             |
++  bb.0:
++    liveins: $r7
++    MOV_A_RN $r7, implicit-def $a
++    CLR_C implicit-def $c
++    $a = SUBB_A_IMM 128, implicit-def $a, implicit-def $c, implicit $a, implicit $c
++    JC %bb.2, implicit $c
++  bb.1:
++    liveins: $a
++    RET_NOA implicit $a
++  bb.2:
++    RET_NOA
++...
++
++# The low byte takes no part in the comparison, but a store does read it.
++# CHECK-LABEL: low_byte_lives_on:
++# CHECK:       mov a, r7
++# CHECK-NEXT:  mov r0, a
++# CHECK-NEXT:  mov a, r6
++# CHECK-NEXT:  add a, #254
++# CHECK-NEXT:  jnc
++---
++name:            low_byte_lives_on
++tracksRegLiveness: true
++body:             |
++  bb.0:
++    liveins: $r6, $r7
++    CLR_C implicit-def $c
++    MOV_A_RN $r7, implicit-def $a
++    $a = SUBB_A_IMM 0, implicit-def $a, implicit-def $c, implicit $a, implicit $c
++    $r0 = MOV_RN_A implicit $a
++    MOV_A_RN $r6, implicit-def $a
++    $a = SUBB_A_IMM 2, implicit-def $a, implicit-def $c, implicit $a, implicit $c
++    JC %bb.2, implicit $c
++  bb.1:
++    liveins: $r0
++    MOV_A_RN $r0, implicit-def $a
++    RET_NOA implicit $a
++  bb.2:
++    RET_NOA
++...
++
++# CHECK-LABEL: borrow_as_byte_in_successor:
++# CHECK:       clr a
++# CHECK-NEXT:  rlc a
++# CHECK-NEXT:  jz
++---
++name:            borrow_as_byte_in_successor
++tracksRegLiveness: true
++body:             |
++  bb.0:
++    liveins: $r6, $r7
++    CLR_C implicit-def $c
++    MOV_A_RN $r7, implicit-def $a
++    SUBB_A_RN $r6, implicit-def $a, implicit-def $c, implicit $a, implicit $c
++    CLR_A implicit-def $a
++    RLC_A implicit-def $a, implicit-def dead $c, implicit $a, implicit $c
++    JZ %bb.2, implicit $a
++  bb.1:
++    liveins: $a
++    RET_NOA implicit $a
++  bb.2:
++    RET_NOA
++...
+diff --git a/llvm/test/CodeGen/8051/compare-branch.ll b/llvm/test/CodeGen/8051/compare-branch.ll
+index 620ada6bd..c743d9b83 100644
+--- a/llvm/test/CodeGen/8051/compare-branch.ll
++++ b/llvm/test/CodeGen/8051/compare-branch.ll
+@@ -166,3 +166,219 @@ t:
+ f:
+   ret void
+ }
++
++; The complement of the limit is added, which needs no cleared carry.
++; CHECK-LABEL: below_word:
++; CHECK-NOT: clr c
++; CHECK: mov a, 48
++; CHECK-NEXT: add a, #212
++; CHECK-NEXT: mov a, 49
++; CHECK-NEXT: addc a, #254
++; CHECK-NEXT: jc {{.LBB[0-9_]+}}
++define void @below_word(i16 %x) {
++  %c = icmp ult i16 %x, 300
++  br i1 %c, label %t, label %f
++t:
++  tail call void @yes()
++  ret void
++f:
++  tail call void @no()
++  ret void
++}
++
++; The low byte of the limit is 0, and that of the value has no say.
++; CHECK-LABEL: below_pages:
++; CHECK-NOT: 48
++; CHECK: mov a, 49
++; CHECK-NEXT: add a, #253
++; CHECK-NEXT: jc {{.LBB[0-9_]+}}
++define void @below_pages(i16 %x) {
++  %c = icmp ult i16 %x, 768
++  br i1 %c, label %t, label %f
++t:
++  tail call void @yes()
++  ret void
++f:
++  tail call void @no()
++  ret void
++}
++
++; CHECK-LABEL: above_word:
++; CHECK-NOT: 48
++; CHECK: mov a, 49
++; CHECK-NEXT: add a, #255
++; CHECK-NEXT: jnc {{.LBB[0-9_]+}}
++define void @above_word(i16 %x) {
++  %c = icmp ugt i16 %x, 255
++  br i1 %c, label %t, label %f
++t:
++  tail call void @yes()
++  ret void
++f:
++  tail call void @no()
++  ret void
++}
++
++; CHECK-LABEL: above_long:
++; CHECK: mov a, 48
++; CHECK-NEXT: add a, #255
++; CHECK-NEXT: mov a, 49
++; CHECK-NEXT: addc a, #255
++; CHECK-NEXT: mov a, 50
++; CHECK-NEXT: addc a, #254
++; CHECK-NEXT: mov a, 51
++; CHECK-NEXT: addc a, #255
++; CHECK-NEXT: jnc {{.LBB[0-9_]+}}
++define void @above_long(i32 %x) {
++  %c = icmp ugt i32 %x, 65536
++  br i1 %c, label %t, label %f
++t:
++  tail call void @yes()
++  ret void
++f:
++  tail call void @no()
++  ret void
++}
++
++; CHECK-LABEL: signed_word:
++; CHECK-NOT: clr c
++; CHECK: mov a, 48
++; CHECK-NEXT: add a, #43
++; CHECK-NEXT: mov a, 49
++; CHECK-NEXT: xrl a, #128
++; CHECK-NEXT: addc a, #129
++; CHECK-NEXT: jnc {{.LBB[0-9_]+}}
++define void @signed_word(i16 %x) {
++  %c = icmp sgt i16 %x, -300
++  br i1 %c, label %t, label %f
++t:
++  tail call void @yes()
++  ret void
++f:
++  tail call void @no()
++  ret void
++}
++
++; The sign is a bit of one byte.
++; CHECK-LABEL: negative_word:
++; CHECK-NOT: 48
++; CHECK: mov a, 49
++; CHECK-NEXT: jb 231, {{.LBB[0-9_]+}}
++define void @negative_word(i16 %x) {
++  %c = icmp slt i16 %x, 0
++  br i1 %c, label %t, label %f
++t:
++  tail call void @yes()
++  ret void
++f:
++  tail call void @no()
++  ret void
++}
++
++; CHECK-LABEL: not_negative_word:
++; CHECK-NOT: 48
++; CHECK: mov a, 49
++; CHECK-NEXT: jb 231, {{.LBB[0-9_]+}}
++define void @not_negative_word(i16 %x) {
++  %c = icmp sgt i16 %x, -1
++  br i1 %c, label %t, label %f
++t:
++  tail call void @yes()
++  ret void
++f:
++  tail call void @no()
++  ret void
++}
++
++; CHECK-LABEL: negative_long:
++; CHECK-NOT: {{48|49|50}}
++; CHECK: mov a, 51
++; CHECK-NEXT: jb 231, {{.LBB[0-9_]+}}
++define void @negative_long(i32 %x) {
++  %c = icmp slt i32 %x, 0
++  br i1 %c, label %t, label %f
++t:
++  tail call void @yes()
++  ret void
++f:
++  tail call void @no()
++  ret void
++}
++
++; CHECK-LABEL: not_negative_byte:
++; CHECK: mov a, r7
++; CHECK-NEXT: jb 231, {{.LBB[0-9_]+}}
++define void @not_negative_byte(i8 %x) {
++  %c = icmp sgt i8 %x, -1
++  br i1 %c, label %t, label %f
++t:
++  tail call void @yes()
++  ret void
++f:
++  tail call void @no()
++  ret void
++}
++
++; CHECK-LABEL: signed_byte:
++; CHECK: mov a, r7
++; CHECK-NEXT: xrl a, #128
++; CHECK-NEXT: add a, #118
++; CHECK-NEXT: jnc {{.LBB[0-9_]+}}
++define void @signed_byte(i8 %x) {
++  %c = icmp sgt i8 %x, 9
++  br i1 %c, label %t, label %f
++t:
++  tail call void @yes()
++  ret void
++f:
++  tail call void @no()
++  ret void
++}
++
++; CHECK-LABEL: high_byte:
++; CHECK: mov a, r7
++; CHECK-NEXT: jb 231, {{.LBB[0-9_]+}}
++define void @high_byte(i8 %x) {
++  %c = icmp ugt i8 %x, 127
++  br i1 %c, label %t, label %f
++t:
++  tail call void @yes()
++  ret void
++f:
++  tail call void @no()
++  ret void
++}
++
++; No constant to complement.
++; CHECK-LABEL: above_variable:
++; CHECK: clr c
++; CHECK: subb a,
++; CHECK: subb a,
++; CHECK-NEXT: jnc {{.LBB[0-9_]+}}
++define void @above_variable(i16 %x, i16 %z) {
++  %y = or i16 %x, 1
++  %c = icmp ugt i16 %y, %z
++  br i1 %c, label %t, label %f
++t:
++  tail call void @yes()
++  ret void
++f:
++  tail call void @no()
++  ret void
++}
++
++; The outcome of the first comparison is a byte only for the second branch.
++; CHECK-LABEL: selected_comparison:
++; CHECK-NOT: rlc a
++; CHECK: ret
++define i8 @selected_comparison(i8 %x, i8 %y) {
++  %small = icmp ult i8 %x, 4
++  br i1 %small, label %join, label %other
++other:
++  %below = icmp ult i8 %x, %y
++  %v = select i1 %below, i8 2, i8 3
++  br label %join
++join:
++  %r = phi i8 [ 1, %0 ], [ %v, %other ]
++  ret i8 %r
++}
+diff --git a/llvm/test/CodeGen/8051/compare-unsigned-immediate.ll b/llvm/test/CodeGen/8051/compare-unsigned-immediate.ll
+index 1db9190f9..60d9dcc90 100644
+--- a/llvm/test/CodeGen/8051/compare-unsigned-immediate.ll
++++ b/llvm/test/CodeGen/8051/compare-unsigned-immediate.ll
+@@ -40,13 +40,13 @@ no:
+ }
+ 
+ ; CHECK-LABEL: branch_below_twelve:
+-; CHECK: subb a, #12
+-; CHECK: jnc
++; CHECK: add a, #244
++; CHECK-NEXT: jc
+ ; CHECK-LABEL: value_below_twelve:
+ ; CHECK: subb a, #12
+ ; CHECK: rlc a
+ ; CHECK-LABEL: loaded_value_below_twelve:
+ ; CHECK: mov a, input
+ ; CHECK-NOT: mov r0, a
+-; CHECK: subb a, #12
+-; CHECK: jnc
++; CHECK: add a, #244
++; CHECK-NEXT: jc
+diff --git a/llvm/test/CodeGen/8051/conditional-branch.ll b/llvm/test/CodeGen/8051/conditional-branch.ll
+index dc2af3f70..62cf7dc67 100644
+--- a/llvm/test/CodeGen/8051/conditional-branch.ll
++++ b/llvm/test/CodeGen/8051/conditional-branch.ll
+@@ -110,7 +110,7 @@ no:
+ 
+ ; OPT-LABEL: choose:
+ ; OPT: mov a, r7
+-; OPT: jz
++; OPT: jnz
+ ; OPT-NOT: ljmp
+ ; OPT: mov a, #1
+ ; OPT: ret
+diff --git a/llvm/test/CodeGen/8051/conditional-constant-store.c b/llvm/test/CodeGen/8051/conditional-constant-store.c
+index 8f79c0d7c..6cadb2663 100644
+--- a/llvm/test/CodeGen/8051/conditional-constant-store.c
++++ b/llvm/test/CodeGen/8051/conditional-constant-store.c
+@@ -24,12 +24,12 @@ void main(void) { result = choose_result(selector); }
+ // the same constants must not survive on the three return edges.
+ // CHECK-LABEL: main:
+ // CHECK: mov dptr, #xdata16(selector)
+-// CHECK: subb a, #10
++// CHECK: add a, #246
+ // CHECK: mov r{{[0-7]}}, #2
+ // CHECK-NOT: mov a, #2
+ // CHECK: mov r{{[0-7]}}, #3
+ // CHECK-NOT: mov a, #3
+-// CHECK: anl a, #252
++// CHECK: add a, #252
+ // CHECK: mov r{{[0-7]}}, #1
+ // CHECK-NOT: mov a, #1
+ // CHECK: mov dptr, #xdata16(result)
+diff --git a/llvm/test/CodeGen/8051/conditional-select-lowering.c b/llvm/test/CodeGen/8051/conditional-select-lowering.c
+index 690b8e3a9..37a8657be 100644
+--- a/llvm/test/CodeGen/8051/conditional-select-lowering.c
++++ b/llvm/test/CodeGen/8051/conditional-select-lowering.c
+@@ -43,9 +43,8 @@ unsigned char conditional_add_bit2(unsigned char condition, unsigned char sum,
+ // CHECK-NOT: anl a, #8
+ // CHECK-LABEL: select_below_64:
+ // CHECK: mov a, r7
+-// CHECK-NEXT: anl a, #192
+-// CHECK-NEXT: clr c
+-// CHECK-NEXT: jz
++// CHECK-NEXT: add a, #192
++// CHECK-NEXT: jnc
+ // CHECK-LABEL: conditional_add_bit2:
+ // CHECK: mov a, r7
+ // CHECK: mov c, 231
+diff --git a/llvm/test/CodeGen/8051/constant-keeps-a.ll b/llvm/test/CodeGen/8051/constant-keeps-a.ll
+index b32df9943..64a912d24 100644
+--- a/llvm/test/CodeGen/8051/constant-keeps-a.ll
++++ b/llvm/test/CodeGen/8051/constant-keeps-a.ll
+@@ -6,8 +6,7 @@
+ ; CHECK-LABEL: store_and_test:
+ ; CHECK: mov a, r7
+ ; CHECK-NEXT: mov -103, a
+-; CHECK-NOT: mov a, #-1
+-; CHECK: xrl a, #128
++; CHECK-NEXT: jb 231,
+ ; CHECK: ret
+ define void @store_and_test(i8 %x) {
+   store volatile i8 %x, ptr addrspace(7) inttoptr (i8 u0x99 to ptr addrspace(7))
+diff --git a/llvm/test/CodeGen/8051/idata-conditional-constant-store.c b/llvm/test/CodeGen/8051/idata-conditional-constant-store.c
+index 2147bea65..e8763c2db 100644
+--- a/llvm/test/CodeGen/8051/idata-conditional-constant-store.c
++++ b/llvm/test/CodeGen/8051/idata-conditional-constant-store.c
+@@ -24,10 +24,10 @@ void main(void) {
+ // into a PHI and storing after the branches.
+ // CHECK-LABEL: main:
+ // CHECK: mov @r0, #7
+-// CHECK: subb a, #4
++// CHECK: add a, #252
+ // CHECK: mov @r0, #1
+ // CHECK: ret
+-// CHECK: subb a, #10
++// CHECK: add a, #246
+ // CHECK: mov @r0, #2
+ // CHECK: ret
+ // CHECK: mov @r0, #3
+diff --git a/llvm/test/CodeGen/8051/idata-store-compare.ll b/llvm/test/CodeGen/8051/idata-store-compare.ll
+index 7155bceb0..2a6f14c14 100644
+--- a/llvm/test/CodeGen/8051/idata-store-compare.ll
++++ b/llvm/test/CodeGen/8051/idata-store-compare.ll
+@@ -7,8 +7,7 @@ define i8 @f(ptr addrspace(2) %p, i8 %v) {
+ ; CHECK-LABEL: f:
+ ; CHECK: mov a, r6
+ ; CHECK-NEXT: mov @r0, a
+-; CHECK-NOT: {{mov a,|clr a}}
+-; CHECK: xrl a, #128
++; CHECK-NEXT: jb 231,
+   store i8 %v, ptr addrspace(2) %p
+   %positive = icmp sgt i8 %v, -1
+   br i1 %positive, label %a, label %b
+diff --git a/llvm/test/CodeGen/8051/select-branch-layout.ll b/llvm/test/CodeGen/8051/select-branch-layout.ll
+index f973d0e94..a40884ffb 100644
+--- a/llvm/test/CodeGen/8051/select-branch-layout.ll
++++ b/llvm/test/CodeGen/8051/select-branch-layout.ll
+@@ -27,8 +27,9 @@ join:
+ 
+ ; CHECK-LABEL: select_after_branch:
+ ; CHECK: mov r0, #1
+-; CHECK: jc [[JOIN:.LBB[0-9_]+]]
+-; CHECK: jz
++; CHECK: jnc [[JOIN:.LBB[0-9_]+]]
++; CHECK: add a, #246
++; CHECK-NEXT: jc
+ ; CHECK: mov r0, #2
+ ; CHECK: sjmp [[JOIN]]
+ ; CHECK: mov r0, #3
