@@ -257,7 +257,7 @@ class Function:
 
     def branch(self, to):
         rng = self.rng
-        kind = rng.choice(['zero', 'zero', 'carry', 'bit', 'compare', 'mask', 'limit'])
+        kind = rng.choice(['zero', 'zero', 'carry', 'bit', 'compare', 'mask', 'limit', 'equal', 'less', 'less'])
         if kind == 'zero':
             return Ins(f'{rng.choice(["JZ", "JNZ"])} %bb.{to}, {{IU a}}')
         if kind == 'carry':
@@ -266,12 +266,31 @@ class Function:
             return Ins(f'{rng.choice(["JB", "JNB"])} {rng.randrange(0xe0, 0xe8)}, %bb.{to}, {{IU a}}')
         if kind == 'compare':
             return Ins(f'CJNE_RN {{U {self.gpr()}}}, {self.value()}, %bb.{to}, {{XD c}}')     # nothing compares with it
+        if kind == 'equal':
+            self.emit(*[mov('a', self.byte())][:rng.randrange(2)], alu('XRL', self.value()))
+            return Ins(f'{rng.choice(["JZ", "JNZ"])} %bb.{to}, {{IU a}}')
+        if kind == 'less':
+            return self.less(to)
         power = 1 << rng.randrange(8)
         self.emit(mov('a', self.low()))
         if kind == 'mask':
             self.emit(alu('ANL', power))
         else:
             self.emit(CLR_C, alu('SUBB', power), constant('a', 0), on_a('RLC_A'))
+        return Ins(f'{rng.choice(["JZ", "JNZ"])} %bb.{to}, {{IU a}}')
+
+    def less(self, to):
+        """Compares a number of one to three bytes with a constant, the last byte at times with its sign turned."""
+        rng = self.rng
+        self.emit(CLR_C)
+        for _ in range(rng.randint(1, 3)):
+            self.emit(*[mov('a', self.byte())][:rng.randrange(4)], *[alu('XRL', 0x80)][:rng.randrange(2)],
+                      alu('SUBB', rng.choice([0, 0, 1, 0x7f, 0x80, 0xff, self.value()])))
+            if rng.random() < .1:
+                self.anything()
+        if rng.random() < .5:
+            return Ins(f'{rng.choice(["JC", "JNC"])} %bb.{to}, {{IU c}}')
+        self.emit(*[CPL_C][:rng.randrange(2)], constant('a', 0), on_a('RLC_A'))
         return Ins(f'{rng.choice(["JZ", "JNZ"])} %bb.{to}, {{IU a}}')
 
     def loop(self, n, block):
