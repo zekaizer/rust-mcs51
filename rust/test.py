@@ -438,8 +438,8 @@ class Crate(unittest.TestCase):
         folder = self.project('''use mcs51::reg51::*;
             #[mcs51::entry]
             fn main() -> ! { P1.write(0x55); loop {} }''').build()
-        # mov sp, #0x47; ljmp main; mov P1, #0x55; sjmp .
-        self.assertEqual((folder / 'app.bin').read_bytes().hex(' '), '75 81 47 02 00 06 75 90 55 80 fe')
+        # mov sp, #0x47; sjmp main; mov P1, #0x55; sjmp .
+        self.assertEqual((folder / 'app.bin').read_bytes().hex(' '), '75 81 47 80 00 75 90 55 80 fe')
 
 
 class Tasks(unittest.TestCase):
@@ -812,7 +812,7 @@ class Linking(unittest.TestCase):
         folder = Project(self, {
             'src/main.rs': HEAD + '#[unsafe(no_mangle)] extern "C" fn main() -> ! { loop {} }',
             'build.rs': PROFILE_HERE, 'mcs51.toml': profile}).build()
-        self.assertEqual((folder / 'app.bin').read_bytes()[:3], b'\x02\x40\x03')
+        self.assertEqual((folder / 'app.bin').read_bytes()[:2], b'\x80\x00')
         self.assertEqual(min(code(folder / 'app.hex')), 0x4000)
 
     def test_what_startup_does_not_do_is_an_error(self):

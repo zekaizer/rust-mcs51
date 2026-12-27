@@ -1,6 +1,7 @@
 /* Startup code. The linker script takes the sections that the profile asks for and the program needs, and puts them one
    after another in the order below, so that each falls through into the next. It also defines the symbols without a
-   definition here; the immediate operands of `mov` are 8 bits wide, so addresses come as two symbols.
+   definition here; the immediate operands of `mov` are 8 bits wide, so addresses come as two symbols. `call` and `jmp`
+   take two or three bytes, as the linker finds; `ljmp` has the three that lie in front of the first vector.
 
    All registers are free to use until `main` runs. */
 
@@ -19,13 +20,13 @@
   mov r3, #__mcs51_copy_\i\()_start_hi
   mov r4, #__mcs51_copy_\i\()_end_lo
   mov r5, #__mcs51_copy_\i\()_end_hi
-  lcall __mcs51_copy
+  call __mcs51_copy
 
 .section .mcs51.start.clear.\i,"ax"
   mov dptr, #__mcs51_clear_\i\()_start
   mov r4, #__mcs51_clear_\i\()_end_lo
   mov r5, #__mcs51_clear_\i\()_end_hi
-  lcall __mcs51_clear
+  call __mcs51_clear
 .endr
 
 /* One pair for each range of internal RAM for variables, and one for the bytes with bit variables, of which only the
@@ -54,7 +55,7 @@
 .endr
 
 .section .mcs51.start.main,"ax"
-  ljmp _main    /* `main` in C, and `extern "C" fn main` in Rust */
+  jmp _main    /* `main` in C, and `extern "C" fn main` in Rust */
 
 /* Copies CODE from R1:R0 to XDATA from R3:R2 up to, not including, R5:R4. */
 .section .text.__mcs51_copy,"ax"
