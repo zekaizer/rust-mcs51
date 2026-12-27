@@ -590,6 +590,14 @@ mod tests {
             conflicts(&[], &layout, &[BOTH, &[(0x20, "78 50 12 00 30 22"), (0x30, "76 01 22")]]),
             BTreeSet::from([[0x20, 0x20]])
         );
+        // mov r0, #50; acall 30 or ajmp 30; mov @r0, #1; ret: what follows a call or jump may have another r0
+        for leaves in ["11 30", "01 30"] {
+            let code = format!("78 50 {leaves} 76 01 22");
+            assert_eq!(
+                conflicts(&[], &layout, &[BOTH, &[(0x20, &code), (0x30, "22")]]),
+                BTreeSet::from([[0x20, 0x20]])
+            );
+        }
         // mov r0, #50; clr a; add a, @r0; ret
         assert_eq!(conflicts(&[], &layout, &[BOTH, &[(0x20, "78 50 e4 26 22")]]), BTreeSet::new());
         // mov r0, #50; mov @r0, a; nop; mov a, @r0; ret
@@ -715,20 +723,23 @@ mod tests {
 
     #[test]
     fn a_function_that_begins_behind_an_address() {
-        // What SDCC makes of `pointer(x)`: lcall 28; sjmp 30; 28: push; push; mov dpl, 50; ret; 30: ret
-        let code: Code = &[(0x20, "8f 50 00 12 00 28 80 06"), (0x28, "c0 51 c0 52 85 50 82 22"), (0x30, "22")];
-        let records = Records { unlisted: BTreeSet::from([0x40]), ..Records::default() };
-        let layout = layout(&[], &[]);
-        let contexts = [(0x00, false), (0x10, true)].map(|(entry, is_handler)| context(entry, is_handler));
-        with(records, &layout, &[BOTH, code, &[(0x40, "22")]], |search| {
-            search.function(0x10).unwrap();
-            let protected = BTreeSet::new();
-            let conflicts = Contexts::new(search, &layout, &protected, &Names::parse("")).conflicts(&contexts, false);
-            assert_eq!(
-                conflicts,
-                [Conflict { sides: [(0, vec![0x00, 0x20, 0x2c]), (1, vec![0x10, 0x20, 0x2c])], is_shared: false }]
-            );
-        });
+        // What SDCC makes of `pointer(x)`: lcall 28; sjmp 30 or ajmp 30; 28: push; push; mov dpl, 50; ret; 30: ret
+        for calls in ["8f 50 00 12 00 28 80 06", "8f 50 00 12 00 28 01 30"] {
+            let code: Code = &[(0x20, calls), (0x28, "c0 51 c0 52 85 50 82 22"), (0x30, "22")];
+            let records = Records { unlisted: BTreeSet::from([0x40]), ..Records::default() };
+            let layout = layout(&[], &[]);
+            let contexts = [(0x00, false), (0x10, true)].map(|(entry, is_handler)| context(entry, is_handler));
+            with(records, &layout, &[BOTH, code, &[(0x40, "22")]], |search| {
+                search.function(0x10).unwrap();
+                let protected = BTreeSet::new();
+                let conflicts =
+                    Contexts::new(search, &layout, &protected, &Names::parse("")).conflicts(&contexts, false);
+                assert_eq!(
+                    conflicts,
+                    [Conflict { sides: [(0, vec![0x00, 0x20, 0x2c]), (1, vec![0x10, 0x20, 0x2c])], is_shared: false }]
+                );
+            });
+        }
     }
 
     #[test]
