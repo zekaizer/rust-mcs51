@@ -1,0 +1,390 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Luke Lee <zekaizer@gmail.com>
+Date: Sun, 27 Dec 2026 06:47:36 +0900
+Subject: [PATCH] MCS51: Select constant bytes into R registers, not into A
+
+The class of A has one register. A constant that is selected into it stays in
+the way of everything else that needs A until its last use, which has been the
+cause of several failures to allocate registers, the last one for a pair of a
+computed byte and a constant.
+
+A constant byte is now loaded into an R register, or straight into the direct
+byte or A if a copy goes there. The load is as cheap as a copy, can be repeated
+instead of saved, and is not moved out of a loop, where it would only take a
+register. Calls need no special case for constants any more.
+
+Sizes: the 743 programs of the corpus lose 1947 bytes with internal RAM as the
+plain memory and 1663 with XDATA. The reference firmware goes from 15125/14500/
+14275 bytes to 15101/14473/14253 (columns A/B/C), the reduced one from 11921/
+11684/11435 to 11902/11668/11421, with wake-up from 14729/14605/14207 to
+14708/14587/14191.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ llvm/lib/Target/MCS51/MCS51AddressFolding.cpp | 16 +++++++++++++++
+ llvm/lib/Target/MCS51/MCS51ISelDAGToDAG.cpp   |  2 +-
+ llvm/lib/Target/MCS51/MCS51ISelLowering.cpp   | 18 -----------------
+ llvm/lib/Target/MCS51/MCS51InstrInfo.cpp      |  5 +++++
+ llvm/lib/Target/MCS51/MCS51InstrInfo.h        |  4 ++++
+ llvm/lib/Target/MCS51/MCS51InstrInfo.td       |  8 +++++---
+ llvm/test/CodeGen/8051/byte-in-accumulator.ll |  5 ++---
+ llvm/test/CodeGen/8051/conditional-branch.ll  |  3 +--
+ .../8051/generic-pointer-space-conversion.ll  |  5 ++---
+ llvm/test/CodeGen/8051/memory-model.ll        |  4 ++--
+ llvm/test/CodeGen/8051/sdcc-calls.ll          | 14 ++++++-------
+ llvm/test/CodeGen/8051/sdcc-definitions.ll    |  4 ++--
+ .../test/CodeGen/8051/select-branch-layout.ll |  5 +++--
+ .../8051/sub-from-const-acc-clobber.ll        | 20 +++++++++----------
+ .../CodeGen/8051/value-behind-change-of-a.ll  | 14 ++++++++-----
+ 15 files changed, 69 insertions(+), 58 deletions(-)
+
+diff --git a/llvm/lib/Target/MCS51/MCS51AddressFolding.cpp b/llvm/lib/Target/MCS51/MCS51AddressFolding.cpp
+index 49f77e267..5c534dcf6 100644
+--- a/llvm/lib/Target/MCS51/MCS51AddressFolding.cpp
++++ b/llvm/lib/Target/MCS51/MCS51AddressFolding.cpp
+@@ -280,6 +280,22 @@ private:
+       MI.eraseFromParent();
+       return true;
+     }
++    if (MI.isCopy() && MI.getOperand(1).getReg().isVirtual()) {
++      Register To = MI.getOperand(0).getReg();
++      const MachineInstr *Def = MRI->getVRegDef(MI.getOperand(1).getReg());
++      // Every constant is selected into an R register, whatever reads it.
++      unsigned Load = 0;
++      if (To == MCS51::A)
++        Load = MCS51::MOV_A_IMM;
++      else if (isDirectByte(To) || MCS51::MCS51Imag8RegClass.contains(To))
++        Load = MCS51::MOV_IM_IMM;
++      if (Load && Def && Def->getOpcode() == MCS51::MOV_RN_IMM) {
++        BuildMI(MBB, MI, MI.getDebugLoc(), TII->get(Load), To)
++            .add(Def->getOperand(1));
++        MI.eraseFromParent();
++        return true;
++      }
++    }
+     unsigned Opcode = getImmediateForm(MI);
+     if (!Opcode)
+       return false;
+diff --git a/llvm/lib/Target/MCS51/MCS51ISelDAGToDAG.cpp b/llvm/lib/Target/MCS51/MCS51ISelDAGToDAG.cpp
+index cca60a769..7b73ff0e5 100644
+--- a/llvm/lib/Target/MCS51/MCS51ISelDAGToDAG.cpp
++++ b/llvm/lib/Target/MCS51/MCS51ISelDAGToDAG.cpp
+@@ -944,7 +944,7 @@ bool MCS51DAGToDAGISel::selectXDataMemory(SDNode *N) {
+         Addr.getOpcode() == ISD::TargetConstant) {
+       SDValue Value = ST->getValue();
+       if (Value.getNode()->isMachineOpcode() &&
+-          Value.getNode()->getMachineOpcode() == MCS51::MOV_A_IMM)
++          Value.getNode()->getMachineOpcode() == MCS51::MOV_RN_IMM)
+         Value = Value.getNode()->getOperand(0);
+       if (auto *C = dyn_cast<ConstantSDNode>(Value)) {
+         SDValue Ops[] = {
+diff --git a/llvm/lib/Target/MCS51/MCS51ISelLowering.cpp b/llvm/lib/Target/MCS51/MCS51ISelLowering.cpp
+index 22e3b0fa1..3144b115f 100644
+--- a/llvm/lib/Target/MCS51/MCS51ISelLowering.cpp
++++ b/llvm/lib/Target/MCS51/MCS51ISelLowering.cpp
+@@ -1860,24 +1860,6 @@ SDValue MCS51TargetLowering::LowerCall(
+       InGlue = Chain.getValue(1);
+       continue;
+     }
+-    // Load a constant byte argument in the class of its argument register.
+-    // Otherwise it is selected into A, and every such constant stays live in
+-    // the single A register until the call, so all but one are spilled to the
+-    // hardware stack.
+-    if (auto *C = dyn_cast<ConstantSDNode>(Value);
+-        C && Value.getValueType() == MVT::i8) {
+-      unsigned Opcode = MCS51::MCS51Imag8RegClass.contains(Reg)
+-                            ? MCS51::MOV_IM_IMM
+-                        : MCS51::MCS51GPR8RegClass.contains(Reg)
+-                            ? MCS51::MOV_RN_IMM
+-                            : 0;
+-      if (Opcode)
+-        Value = SDValue(
+-            DAG.getMachineNode(Opcode, DL, MVT::i8,
+-                               DAG.getTargetConstant(C->getZExtValue(), DL,
+-                                                     MVT::i8)),
+-            0);
+-    }
+     Chain = DAG.getCopyToReg(Chain, DL, Reg, Value, InGlue);
+     InGlue = Chain.getValue(1);
+   }
+diff --git a/llvm/lib/Target/MCS51/MCS51InstrInfo.cpp b/llvm/lib/Target/MCS51/MCS51InstrInfo.cpp
+index c6e253af0..c3a506a42 100644
+--- a/llvm/lib/Target/MCS51/MCS51InstrInfo.cpp
++++ b/llvm/lib/Target/MCS51/MCS51InstrInfo.cpp
+@@ -321,6 +321,11 @@ void MCS51InstrInfo::loadRegFromStackSlot(
+       .setMIFlags(Flags);
+ }
+ 
++bool MCS51InstrInfo::shouldHoist(const MachineInstr &MI,
++                                 const MachineLoop *FromLoop) const {
++  return MI.getOpcode() != MCS51::MOV_RN_IMM;
++}
++
+ // Stack arguments are pushed and released one byte at a time by explicit
+ // instructions, so the call frame pseudos move nothing themselves. Frame
+ // indices materialized between two argument pushes must see only the bytes
+diff --git a/llvm/lib/Target/MCS51/MCS51InstrInfo.h b/llvm/lib/Target/MCS51/MCS51InstrInfo.h
+index 8d7922d9e..06fd08e2e 100644
+--- a/llvm/lib/Target/MCS51/MCS51InstrInfo.h
++++ b/llvm/lib/Target/MCS51/MCS51InstrInfo.h
+@@ -38,6 +38,10 @@ public:
+   // Common subexpressions must not extend the life of A or R0. A virtual
+   // register that can only be one of these is not seen as a conflict.
+   unsigned getMachineCSELookAheadLimit() const override { return 0; }
++  // A constant byte has the same size in front of a loop, where it takes a
++  // register for all of it.
++  bool shouldHoist(const MachineInstr &MI,
++                   const MachineLoop *FromLoop) const override;
+   int getSPAdjust(const MachineInstr &MI) const override;
+   bool analyzeBranch(MachineBasicBlock &MBB, MachineBasicBlock *&TBB,
+                      MachineBasicBlock *&FBB,
+diff --git a/llvm/lib/Target/MCS51/MCS51InstrInfo.td b/llvm/lib/Target/MCS51/MCS51InstrInfo.td
+index 9967c071a..6b69c9e79 100644
+--- a/llvm/lib/Target/MCS51/MCS51InstrInfo.td
++++ b/llvm/lib/Target/MCS51/MCS51InstrInfo.td
+@@ -2432,9 +2432,9 @@ class MCS51AccImmInst<bits<8> opcode, string mnemonic> : Instruction {
+   let Inst{15-8} = imm;
+ }
+ 
+-def MOV_A_IMM : MCS51AccImmInst<0x74, "mov"> {
+-  let Pattern = [(set MCS51AReg:$dst, MCS51Imm8:$imm)];
+-}
++// Never selected for a constant: that would stay in the only register of its
++// class until its last use. MOV_RN_IMM is.
++def MOV_A_IMM : MCS51AccImmInst<0x74, "mov">;
+ def ADD_A_IMM : MCS51AccImmInst<0x24, "add"> {
+   let Defs = [A, C]; let Uses = [A];
+ }
+@@ -3139,6 +3139,8 @@ def DEC_RN : MCS51ModifyRn<0b00011, "dec"> {
+ }
+ def MOV_RN_IMM : MCS51RnImmInst<0b01111, "mov"> {
+   let Pattern = [(set MCS51GPR8:$rn, MCS51Imm8:$imm)];
++  let isReMaterializable = 1;
++  let isAsCheapAsAMove = 1;
+ }
+ 
+ class MCS51ALUPseudoRR<SDNode node> : Instruction {
+diff --git a/llvm/test/CodeGen/8051/byte-in-accumulator.ll b/llvm/test/CodeGen/8051/byte-in-accumulator.ll
+index ba37d1cf3..e11f06821 100644
+--- a/llvm/test/CodeGen/8051/byte-in-accumulator.ll
++++ b/llvm/test/CodeGen/8051/byte-in-accumulator.ll
+@@ -42,12 +42,11 @@ define void @address(i8 %v, i8 %w) {
+   ret void
+ }
+ 
+-; So does the constant of the second result, which can only be loaded there.
++; The constant of the second result does not need A, whose value goes on.
+ define { i8, i8 } @constant_result(i8 %v, i8 %w) {
+ ; CHECK-LABEL: constant_result:
+ ; CHECK: xrl a, r{{[67]}}
+-; CHECK-NEXT: mov [[SAVED:r[0-7]]], a
+-; CHECK: mov a, [[SAVED]]
++; CHECK-NEXT: mov 48, #0
+ ; CHECK-NEXT: ret
+   %x = xor i8 %v, %w
+   %r = insertvalue { i8, i8 } { i8 poison, i8 0 }, i8 %x, 0
+diff --git a/llvm/test/CodeGen/8051/conditional-branch.ll b/llvm/test/CodeGen/8051/conditional-branch.ll
+index 43b7075b4..dc2af3f70 100644
+--- a/llvm/test/CodeGen/8051/conditional-branch.ll
++++ b/llvm/test/CodeGen/8051/conditional-branch.ll
+@@ -100,12 +100,11 @@ no:
+ }
+ 
+ ; CHECK-LABEL: choose:
+-; CHECK: mov r2, #1
+ ; CHECK: mov r0, #2
+ ; CHECK: mov a, r7
+ ; CHECK: jnz
+ ; CHECK: ljmp
+-; CHECK: mov a, r2
++; CHECK: mov r0, #1
+ ; CHECK: mov a, r0
+ ; CHECK: ret
+ 
+diff --git a/llvm/test/CodeGen/8051/generic-pointer-space-conversion.ll b/llvm/test/CodeGen/8051/generic-pointer-space-conversion.ll
+index 11feecc8e..360d5efa2 100644
+--- a/llvm/test/CodeGen/8051/generic-pointer-space-conversion.ll
++++ b/llvm/test/CodeGen/8051/generic-pointer-space-conversion.ll
+@@ -78,8 +78,7 @@ define void @pass_generic_objects() {
+ ; CHECK-NEXT: lcall take_d
+ 
+ ; CHECK-LABEL: data_object_to_generic:
+-; CHECK: mov r0, #d
+-; CHECK-NEXT: mov 48, r0
++; CHECK: mov 48, #d
+ ; CHECK-NEXT: clr a
+ ; CHECK-NEXT: mov 49, a
+ ; CHECK-NEXT: mov 50, #64
+@@ -149,7 +148,7 @@ define void @pass_generic_objects() {
+ ; CHECK-NEXT: ret
+ 
+ ; CHECK-LABEL: pass_generic_objects:
+-; CHECK: mov r0, #i
++; CHECK: mov 48, #i
+ ; CHECK: mov 50, #64
+ ; CHECK: lcall take_g
+ ; CHECK: mov 48, #clo8(c)
+diff --git a/llvm/test/CodeGen/8051/memory-model.ll b/llvm/test/CodeGen/8051/memory-model.ll
+index 324e34640..62793e328 100644
+--- a/llvm/test/CodeGen/8051/memory-model.ll
++++ b/llvm/test/CodeGen/8051/memory-model.ll
+@@ -55,9 +55,9 @@ define i8 @fixed() {
+ 
+ define i8 @sections() {
+ ; CHECK-LABEL: sections:
+-; CHECK-DAG: mov r0, #inner
+-; CHECK-DAG: mov dptr, #xdata16(outer)
++; CHECK: mov dptr, #xdata16(outer)
+ ; CHECK: movx a, @dptr
++; CHECK: mov r0, #inner
+ ; CHECK: mov a, @r0
+ ; CHECK: ret
+   %a = load volatile i8, ptr @outer
+diff --git a/llvm/test/CodeGen/8051/sdcc-calls.ll b/llvm/test/CodeGen/8051/sdcc-calls.ll
+index 4bdb1bc30..fe7a25f08 100644
+--- a/llvm/test/CodeGen/8051/sdcc-calls.ll
++++ b/llvm/test/CodeGen/8051/sdcc-calls.ll
+@@ -37,9 +37,9 @@ define i16 @word(i16 %a) {
+ 
+ ; Constants need no other register.
+ ; CHECK-LABEL: long:
+-; CHECK: mov a, #18
+-; CHECK-NEXT: mov dptr, #22136
++; CHECK: mov dptr, #22136
+ ; CHECK-NEXT: mov 240, #52
++; CHECK-NEXT: mov a, #18
+ ; CHECK-NEXT: lcall _long
+ ; CHECK-NEXT: mov [[R:r[0-7]]], a
+ ; CHECK: mov {{.*}}, 240
+@@ -49,13 +49,13 @@ define i32 @long() {
+ }
+ 
+ ; CHECK-LABEL: long_long:
+-; CHECK: mov r4, #5
++; CHECK: mov dptr, #513
++; CHECK-NEXT: mov 240, #3
++; CHECK-NEXT: mov r4, #5
+ ; CHECK-NEXT: mov r5, #6
+ ; CHECK-NEXT: mov r6, #7
+ ; CHECK-NEXT: mov r7, #8
+ ; CHECK-NEXT: mov a, #4
+-; CHECK-NEXT: mov dptr, #513
+-; CHECK-NEXT: mov 240, #3
+ ; CHECK-NEXT: lcall _long_long
+ ; CHECK-NEXT: mov r{{[0-3]}}, a
+ ; CHECK-DAG: mov {{[0-9]+}}, r4
+@@ -66,9 +66,9 @@ define i64 @long_long() {
+ }
+ 
+ ; CHECK-LABEL: float_:
+-; CHECK: mov a, #63
+-; CHECK-NEXT: mov dptr, #0
++; CHECK: mov dptr, #0
+ ; CHECK-NEXT: mov 240, #-128
++; CHECK-NEXT: mov a, #63
+ ; CHECK-NEXT: lcall _float
+ define float @float_() {
+   %r = call x86_stdcallcc float @_float(float 1.0)
+diff --git a/llvm/test/CodeGen/8051/sdcc-definitions.ll b/llvm/test/CodeGen/8051/sdcc-definitions.ll
+index bdd6dae84..a0a9a553e 100644
+--- a/llvm/test/CodeGen/8051/sdcc-definitions.ll
++++ b/llvm/test/CodeGen/8051/sdcc-definitions.ll
+@@ -24,9 +24,9 @@ define x86_stdcallcc i16 @_high_word(i32 %a) {
+ }
+ 
+ ; CHECK-LABEL: _long:
+-; CHECK: mov a, #18
+-; CHECK-NEXT: mov dptr, #22136
++; CHECK: mov dptr, #22136
+ ; CHECK-NEXT: mov 240, #52
++; CHECK-NEXT: mov a, #18
+ ; CHECK-NEXT: ret
+ define x86_stdcallcc i32 @_long() {
+   ret i32 305419896
+diff --git a/llvm/test/CodeGen/8051/select-branch-layout.ll b/llvm/test/CodeGen/8051/select-branch-layout.ll
+index a7e3e9904..f973d0e94 100644
+--- a/llvm/test/CodeGen/8051/select-branch-layout.ll
++++ b/llvm/test/CodeGen/8051/select-branch-layout.ll
+@@ -26,12 +26,13 @@ join:
+ }
+ 
+ ; CHECK-LABEL: select_after_branch:
+-; CHECK: jnc
+ ; CHECK: mov r0, #1
++; CHECK: jc [[JOIN:.LBB[0-9_]+]]
+ ; CHECK: jz
+ ; CHECK: mov r0, #2
+-; CHECK: sjmp
++; CHECK: sjmp [[JOIN]]
+ ; CHECK: mov r0, #3
++; CHECK: [[JOIN]]:
+ ; CHECK: mov a, r0
+ ; CHECK: mov result, a
+ ; CHECK: ret
+diff --git a/llvm/test/CodeGen/8051/sub-from-const-acc-clobber.ll b/llvm/test/CodeGen/8051/sub-from-const-acc-clobber.ll
+index 3c4e1445d..c38149ce9 100644
+--- a/llvm/test/CodeGen/8051/sub-from-const-acc-clobber.ll
++++ b/llvm/test/CodeGen/8051/sub-from-const-acc-clobber.ll
+@@ -1,14 +1,13 @@
+-; A byte subtraction whose right operand was just computed in A may swap it
+-; out of A with XCH. The scan proving A still holds that operand must also
+-; count a virtual-register def in the A class (here the materialised LHS 0)
+-; as a clobber; otherwise "clr a" lands between and 0 - (x & 1) became 0.
++; A byte subtraction whose right operand was just computed in A swaps it out of
++; A with XCH. The 0 on the left must come into A by that and not before it, or
++; 0 - (x & 1) becomes 0.
+ ; RUN: llc -mtriple=mcs51 < %s | FileCheck %s
+ 
+ ; CHECK-LABEL: neg_low_bit:
+ ; CHECK: anl a, #1
+-; CHECK-NEXT: mov [[R:r[0-7]]], a
+-; CHECK-NOT: xch
+-; CHECK: clr c
++; CHECK-NEXT: mov [[R:r[0-7]]], #0
++; CHECK-NEXT: xch a, [[R]]
++; CHECK-NEXT: clr c
+ ; CHECK-NEXT: subb a, [[R]]
+ define i8 @neg_low_bit(i8 %x) {
+   %b = and i8 %x, 1
+@@ -19,9 +18,10 @@ define i8 @neg_low_bit(i8 %x) {
+ ; 8-bit Galois LFSR step: (s >> 1) ^ (s & 1 ? 0xb8 : 0).
+ ; CHECK-LABEL: lfsr:
+ ; CHECK: anl a, #1
+-; CHECK-NEXT: mov [[M:r[0-7]]], a
+-; CHECK-NOT: xch
+-; CHECK: subb a, [[M]]
++; CHECK-NEXT: mov [[M:r[0-7]]], #0
++; CHECK-NEXT: xch a, [[M]]
++; CHECK-NEXT: clr c
++; CHECK-NEXT: subb a, [[M]]
+ ; CHECK-NEXT: anl a, #-72
+ define i8 @lfsr(i8 %s) {
+   %shr = lshr i8 %s, 1
+diff --git a/llvm/test/CodeGen/8051/value-behind-change-of-a.ll b/llvm/test/CodeGen/8051/value-behind-change-of-a.ll
+index 97f3401dc..c2c67b727 100644
+--- a/llvm/test/CodeGen/8051/value-behind-change-of-a.ll
++++ b/llvm/test/CodeGen/8051/value-behind-change-of-a.ll
+@@ -21,14 +21,18 @@ declare void @put(i8)
+ declare { i16, i1 } @llvm.smul.with.overflow.i16(i16, i16)
+ declare i32 @llvm.sshl.sat.i32(i32, i32)
+ 
+-; A constant is loaded anew. This one is the argument of a call too: it turns out
+-; to be a constant only after the call is lowered.
++; This constant is the argument of a call too: it turns out to be one only after
++; the call is lowered.
+ ; CHECK-LABEL: argument_and_operand:
+-; CHECK: lcall put
++; CHECK: mov r[[ZERO:[0-6]]], a
++; CHECK-NEXT: mov r7, a
++; CHECK-NEXT: lcall put
+ ; CHECK: lcall __mulsi3
+ ; CHECK: anl a, #1
+-; CHECK-NEXT: mov r[[ZERO:[0-7]]], #0
+-; CHECK-NEXT: xch a, r[[ZERO]]
++; CHECK-NEXT: mov r[[OVERFLOW:[0-7]]], a
++; CHECK-NEXT: mov a, r[[ZERO]]
++; CHECK-NEXT: clr c
++; CHECK-NEXT: subb a, r[[OVERFLOW]]
+ ; CHECK: lcall put
+ define void @argument_and_operand(i16 %v) {
+   %product = call { i16, i1 } @llvm.smul.with.overflow.i16(i16 %v, i16 %v)
