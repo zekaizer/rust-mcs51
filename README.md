@@ -25,7 +25,7 @@ fn main() -> ! {
 }
 ```
 
-The complete project is `examples/hello`. Its image has 125 bytes, and `cargo run` starts it in the emulator:
+The complete project is `examples/hello`. Its image has 101 bytes, and `cargo run` starts it in the emulator:
 
 ```console
 $ cargo run --release
@@ -126,8 +126,8 @@ size = 128
 ```
 
 The compiler uses 24 bytes of internal RAM like registers. `registers = { first = 0x08, count = 8 }` in `[iram]` puts them
-at another place and gives 16 of them back to the program. The code gets larger, in `corpus/cases/ctest` by 2.3 % with 8
-and by 0.1 % with 16.
+at another place and gives 16 of them back to the program. The firmware below gets up to 1.2 % larger with 8, and up to
+0.6 % with 16.
 
 Machine code from our LLVM that goes into the link, such as an object from `llc`, must have been compiled for the same
 `ram` and `registers`. Otherwise the build fails and names the object.
@@ -161,11 +161,11 @@ An open Wi-Fi firmware in C, compiled by SDCC 4.5.0 and by this backend on the p
 
 | Program | SDCC | rust-mcs51 | Ratio |
 |---|---|---|---|
-| normal | 15,265 | 14,952 | 0.98 |
-| reduced | 12,307 | 11,757 | 0.96 |
-| reduced, with waking the host | 15,497 | 14,502 | 0.94 |
+| normal | 15,265 | 11,831 | 0.78 |
+| reduced | 12,307 | 9,240 | 0.75 |
+| reduced, with waking the host | 15,497 | 11,272 | 0.73 |
 
-About 200 bytes of critical sections are in the SDCC column only. With as much added, the ratios are 0.95 to 0.99.
+About 200 bytes of critical sections are in the SDCC column only. With as much added, the ratios are 0.74 to 0.79.
 `docs/requirements.md` says how this was measured.
 
 ## Goals

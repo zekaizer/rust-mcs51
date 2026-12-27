@@ -1,7 +1,7 @@
 //! Text output without `core::fmt`.
 //!
 //! `core::fmt` hands text and digits to `write_str` through the same reference, although text lies in program memory and
-//! digits in RAM, so it does not link once a number is written. Without numbers it takes 2.7 KB of code.
+//! digits in RAM, so it does not link once a number is written. Without numbers it takes 2.5 KB of code.
 //! [`uwrite!`](crate::uwrite) looks like `write!` and becomes a sequence of plain calls. Its text stays in program memory.
 //!
 //! ```
