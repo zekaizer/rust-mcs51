@@ -654,6 +654,29 @@ class Tasks(unittest.TestCase):
                 needs = {what: needs for what, (needs, _, _) in Linking.stacks(folder).items()}
                 self.assertEqual(set(needs), {'program', 'task a', 'task b', 'task c'})
                 self.assertEqual(Linking.used(folder), needs)
+                # With RAM in internal RAM all locals are on the stack, and there is nothing to tell.
+                expected = {'mix': ('4', "interrupt 'app::_::handler' and main both reach it"),
+                            'pause': ('2', "task 'a' and main can both wait in it"),
+                            'turn': ('2', "task 'a' and main can both wait in it")} if ram == 'xdata' else {}
+                self.assertEqual(self.locals_on_the_stack(folder), expected)
+
+    def locals_on_the_stack(self, folder):
+        """The bytes and the reason that the report gives for each function."""
+        found = re.findall(r'(?m)^locals on the stack: +(\d+)  app::(\w+), as (.*)$', (folder / 'app.size').read_text())
+        return {name: (size, why) for size, name, why in found}
+
+    def test_locals_of_a_function_that_calls_itself(self):
+        folder = Crate.project(self, '''
+            use mcs51::reg51::P1;
+            #[inline(never)]
+            fn down(n: u8) -> u8 {
+                let mut own = [n; 3];
+                own[usize::from(P1.read() % 3)] = 1;
+                if n == 0 { 0 } else { down(n - 1) + own[usize::from(P1.read() % 3)] }
+            }
+            #[mcs51::entry]
+            fn main() -> ! { P1.write(down(3)); loop {} }''', '[stack]\nsize = 64\n').build()
+        self.assertEqual(self.locals_on_the_stack(folder), {'down': ('3', 'it can call itself')})
 
 
 class Linking(unittest.TestCase):

@@ -69,7 +69,7 @@ target = "mcs51-unknown-none"
 | `hello.hex` | Intel HEX |
 | `hello.bin` | the same from the first byte of CODE on, gaps filled with 0xff |
 | `hello.elf`, `hello.map` | for tools and for reading addresses |
-| `hello.size` | how much of each memory is in use, the room for the stack, and the calls that need most of it |
+| `hello.size` | how much of each memory is in use, the room for the stack, the calls that need most of it, and the functions with locals there |
 
 The crate `mcs51/` has registers, interrupts and the start of the program.
 

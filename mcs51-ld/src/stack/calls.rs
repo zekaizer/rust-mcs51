@@ -3,10 +3,10 @@
 //!
 //! The section `.mcs51.calls` has records from the compiler and from assembly. Each is an address, two bytes with the
 //! low one first, and a text that ends with a zero. `docs/contexts.md` lists the texts for code that runs at the same
-//! time. The other two are `function i16(i8)` for a function and `call i16(i8)` for each signature that the
-//! `jmp @a+dptr` or `ret` at the address is used for. Signatures are equal if the same registers and stack bytes hold
-//! the same types; those with the calling convention of SDCC begin with `sdcc`. [`Elf::address_taken`] comes from the
-//! linker.
+//! time, or more than once at a time. The other two are `function i16(i8)` for a function and `call i16(i8)` for each
+//! signature that the `jmp @a+dptr` or `ret` at the address is used for. Signatures are equal if the same registers and
+//! stack bytes hold the same types; those with the calling convention of SDCC begin with `sdcc`.
+//! [`Elf::address_taken`] comes from the linker.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
@@ -23,6 +23,8 @@ pub struct Records {
     /// The functions that change to the stack of another task, with the bytes in use on the old one at that moment. The
     /// return address is a part of them.
     pub switches: HashMap<u16, u8>,
+    /// The functions with locals on the stack because they can be active more than once: the address, the bytes and why.
+    pub locals: BTreeSet<(u16, u16, String)>,
     /// The functions that a call without a record can reach. The code of SDCC has only such calls.
     pub unlisted: BTreeSet<u16>,
 }
@@ -67,6 +69,10 @@ pub fn read(elf: &Elf, labels: &BTreeSet<u16>) -> Result<Records, String> {
                 let bytes = value.parse::<u8>().ok().filter(|bytes| *bytes >= 2).ok_or_else(unknown)?;
                 let most = records.switches.entry(address).or_default();
                 *most = bytes.max(*most);
+            }
+            "locals" => {
+                let (bytes, why) = value.split_once(' ').ok_or_else(unknown)?;
+                records.locals.insert((address, bytes.parse().map_err(|_| unknown())?, why.into()));
             }
             _ => return Err(unknown()),
         }
@@ -148,14 +154,32 @@ mod tests {
             tasks: BTreeMap::from([("blink".into(), 0x200), ("send_2".into(), 0x100)]),
             interrupts: BTreeSet::from([("on_rx".into(), 0x300)]),
             switches: HashMap::from([(0x400, 5), (0x500, 7)]),
-            unlisted: BTreeSet::new(),
+            ..Records::default()
         };
         assert_eq!(read(&Elf { calls: calls.concat(), ..Elf::default() }, &BTreeSet::new()), Ok(expected));
     }
 
     #[test]
+    fn locals_on_the_stack() {
+        let calls = [
+            record(0x200, "locals 12 it can call itself"),
+            record(0x100, "locals 300 interrupt 'tick' and main both reach it"),
+            record(0x200, "locals 12 it can call itself"),
+        ];
+        let expected =
+            [(0x100, 300, "interrupt 'tick' and main both reach it".into()), (0x200, 12, "it can call itself".into())];
+        let records = read(&Elf { calls: calls.concat(), ..Elf::default() }, &BTreeSet::new());
+        assert_eq!(records.map(|records| records.locals), Ok(BTreeSet::from(expected)));
+    }
+
+    #[test]
     fn a_function_that_the_linker_left_out_has_no_record() {
-        let calls = [record(0, "switch 3"), record(0, "task gone"), record(0, "interrupt gone")];
+        let calls = [
+            record(0, "switch 3"),
+            record(0, "task gone"),
+            record(0, "interrupt gone"),
+            record(0, "locals 4 it can call itself"),
+        ];
         assert_eq!(read(&Elf { calls: calls.concat(), ..Elf::default() }, &BTreeSet::new()), Ok(Records::default()));
     }
 
@@ -196,7 +220,18 @@ mod tests {
 
     #[test]
     fn a_record_without_a_meaning_is_an_error() {
-        for text in ["jump i8()", "task", "task ", "task a-b", "interrupt a.b", "switch", "switch 1", "switch 256"] {
+        for text in [
+            "jump i8()",
+            "task",
+            "task ",
+            "task a-b",
+            "interrupt a.b",
+            "switch",
+            "switch 1",
+            "switch 256",
+            "locals 4",
+            "locals many it can call itself",
+        ] {
             assert_eq!(error(&record(0x100, text)), format!("the record \"{text}\" in .mcs51.calls has no meaning"));
         }
         let two = [record(0x100, "task blink"), record(0x200, "task blink")].concat();

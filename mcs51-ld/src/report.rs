@@ -201,6 +201,6 @@ impl Usage {
             }
             .unwrap();
         }
-        out + &self.need.chains(|_| true)
+        out + &self.need.chains(|_| true) + &self.need.locals()
     }
 }

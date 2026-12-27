@@ -10,6 +10,7 @@ mod search;
 mod sharing;
 mod trace;
 
+use std::cmp::Reverse;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::{self, Write};
 
@@ -44,12 +45,20 @@ impl fmt::Display for Context {
 pub struct Need {
     contexts: BTreeMap<Context, Result<Chain, String>>,
     handlers: Result<Handlers, String>,
+    locals: Vec<Locals>,
     /// What goes wrong between contexts.
     pub conflicts: Vec<String>,
     /// Where nobody can tell whether something does.
     pub warnings: Vec<String>,
     /// Why objects cannot share the bytes that they share in this program.
     pub unshared: Option<Reason>,
+}
+
+/// The locals of a function that have no fixed place in XDATA.
+struct Locals {
+    function: String,
+    bytes: u16,
+    why: String,
 }
 
 /// Why objects do not share the place of their `OSEG`.
@@ -178,7 +187,14 @@ impl Need {
             Ok(Handlers { chains, at_once, reason, lets_in })
         };
         let handlers = handlers();
-        let mut need = Need { contexts, handlers, conflicts: Vec::new(), warnings: Vec::new(), unshared: None };
+        let locals = records.locals.iter().map(|(at, bytes, why)| Locals {
+            function: names.at(*at).into(),
+            bytes: *bytes,
+            why: why.clone(),
+        });
+        let mut locals = locals.collect::<Vec<_>>();
+        locals.sort_by_key(|locals| Reverse(locals.bytes));
+        let mut need = Need { contexts, handlers, locals, conflicts: Vec::new(), warnings: Vec::new(), unshared: None };
         if let Some(layout) = search.layout {
             (need.conflicts, need.warnings, need.unshared) = conflicts(&mut search, layout, elf, names, profile, &need);
         }
@@ -227,6 +243,14 @@ impl Need {
             }
         }
         out
+    }
+
+    /// The functions whose locals the compiler could not give a fixed place, a line for each, the largest first.
+    pub fn locals(&self) -> String {
+        let line = |Locals { function, bytes, why }: &Locals| {
+            format!("locals on the stack: {bytes:3}  {function}, as {why}\n")
+        };
+        self.locals.iter().map(line).collect()
     }
 }
 

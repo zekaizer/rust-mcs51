@@ -29,8 +29,16 @@ through pointers, there are:
 | `task NAME` | the first function of a task |
 | `interrupt NAME` | a function named in `.mcs51.interrupt.NAME` |
 | `switch N` | a function that puts another value into SP and returns on the stack of another task. N bytes of the old stack are in use at that moment, the return address included |
+| `locals N WHY` | a function that has N bytes of locals on the stack because it can be active more than once: it calls itself, or two contexts reach it. WHY says it for a reader |
 
 Assembly writes the record itself: `.section .mcs51.calls; .short swap; .asciz "switch 2"`.
+
+Locals have fixed places in XDATA if `ram = "xdata"`, and only those of functions with the record `locals` need internal
+RAM. `prog.size` lists them, the largest first:
+
+```
+locals on the stack:   4  app::mix, as interrupt 'tick' and main both reach it
+```
 
 ## Giving up the processor
 

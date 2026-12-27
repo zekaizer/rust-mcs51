@@ -1,0 +1,185 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Luke Lee <zekaizer@gmail.com>
+Date: Sun, 27 Dec 2026 09:22:31 +0900
+Subject: [PATCH] MCS51: Tell the linker which functions have locals on the
+ stack
+
+With -mcs51-ram=xdata locals have fixed places in XDATA, except those of a
+function that can be active more than once. They take internal RAM, and only an
+error about a pointer to one of them said so. A record in .mcs51.calls now has
+the bytes and the reason. The image does not change.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ llvm/lib/Target/MCS51/MCS51AsmPrinter.cpp    | 16 +++-
+ llvm/lib/Target/MCS51/MCS51MemoryModel.cpp   |  2 +
+ llvm/lib/Target/MCS51/MCS51TargetMachine.h   |  3 +
+ llvm/test/CodeGen/8051/memory-model-tasks.ll | 90 ++++++++++++++++++++
+ 4 files changed, 109 insertions(+), 2 deletions(-)
+
+diff --git a/llvm/lib/Target/MCS51/MCS51AsmPrinter.cpp b/llvm/lib/Target/MCS51/MCS51AsmPrinter.cpp
+index 61b72bc09..bbce96b5a 100644
+--- a/llvm/lib/Target/MCS51/MCS51AsmPrinter.cpp
++++ b/llvm/lib/Target/MCS51/MCS51AsmPrinter.cpp
+@@ -817,8 +817,9 @@ private:
+   /// signature, and those of the functions that it calls through a pointer,
+   /// with the address of the JMP or RET in its indirect call thunk. Another
+   /// record names each task that begins with this function, or the entry of an
+-  /// interrupt that calls it. Each record is an address and a string. The section
+-  /// is not part of the image.
++  /// interrupt that calls it. One more tells how many bytes of locals are on the
++  /// stack, and why, if others have places in XDATA. Each record is an address
++  /// and a string. The section is not part of the image.
+   void emitSignatures(const std::set<unsigned> &IndirectCalls) {
+     const Function &F = MF->getFunction();
+     const auto &Code = static_cast<const MCSectionELF &>(*MF->getSection());
+@@ -848,6 +849,17 @@ private:
+       for (StringRef Name : MCS51::getContextNames(F, Attr))
+         Emit(MCSymbolRefExpr::create(getSymbol(&F), OutContext),
+              Kind + Name.str());
++    if (Attribute Why = F.getFnAttribute(MCS51::LocalsOnStackAttr);
++        Why.isValid()) {
++      const MachineFrameInfo &MFI = MF->getFrameInfo();
++      uint64_t Size = 0;
++      for (int Object = 0; Object != MFI.getObjectIndexEnd(); ++Object)
++        if (MFI.getObjectAllocation(Object) && !MFI.isDeadObjectIndex(Object))
++          Size += MFI.getObjectSize(Object);
++      if (Size)
++        Emit(MCSymbolRefExpr::create(getSymbol(&F), OutContext),
++             ("locals " + Twine(Size) + " " + Why.getValueAsString()).str());
++    }
+     for (unsigned Opcode : IndirectCalls) {
+       unsigned Before = Opcode == MCS51::ICALL ? /*CLR A*/ 1 : /*two PUSH*/ 4;
+       const MCExpr *Jump = MCBinaryExpr::createAdd(
+diff --git a/llvm/lib/Target/MCS51/MCS51MemoryModel.cpp b/llvm/lib/Target/MCS51/MCS51MemoryModel.cpp
+index b2758f6e1..1eb9f12d4 100644
+--- a/llvm/lib/Target/MCS51/MCS51MemoryModel.cpp
++++ b/llvm/lib/Target/MCS51/MCS51MemoryModel.cpp
+@@ -1803,6 +1803,8 @@ void MemoryModel::run() {
+     deleteFunctions(M);
+     return;
+   }
++  for (const auto &[F, Why] : Reentrant)
++    const_cast<Function *>(F)->addFnAttr(LocalsOnStackAttr, Why);
+   rewriteTags();
+   rewriteAddresses();
+   rewriteAccesses();
+diff --git a/llvm/lib/Target/MCS51/MCS51TargetMachine.h b/llvm/lib/Target/MCS51/MCS51TargetMachine.h
+index abe94744b..7c31115b0 100644
+--- a/llvm/lib/Target/MCS51/MCS51TargetMachine.h
++++ b/llvm/lib/Target/MCS51/MCS51TargetMachine.h
+@@ -28,6 +28,9 @@ inline constexpr StringLiteral TaskAttr = "mcs51-task",
+ SmallVector<StringRef, 2> getContextNames(const Function &F, StringRef Attr);
+ /// Whether F has one of them or is an interrupt handler.
+ bool isContextEntry(const Function &F);
++/// Attribute of a function whose locals are on the stack in a program that has
++/// places for them in XDATA. The value says why.
++inline constexpr StringLiteral LocalsOnStackAttr = "mcs51-locals-on-stack";
+ /// Attribute of a call during which other tasks run.
+ inline constexpr StringLiteral TaskSwitchAttr = "mcs51-task-switch";
+ } // namespace MCS51
+diff --git a/llvm/test/CodeGen/8051/memory-model-tasks.ll b/llvm/test/CodeGen/8051/memory-model-tasks.ll
+index 42c99f159..ea6eb0aa0 100644
+--- a/llvm/test/CodeGen/8051/memory-model-tasks.ll
++++ b/llvm/test/CodeGen/8051/memory-model-tasks.ll
+@@ -4,6 +4,9 @@
+ ; RUN: llc -mtriple=mcs51 -mcs51-ram=xdata < %t/interrupts.ll | FileCheck %t/interrupts.ll
+ ; RUN: llc -mtriple=mcs51 -mcs51-ram=xdata < %t/assembly.ll | FileCheck %t/assembly.ll
+ ; RUN: llc -mtriple=mcs51 -mcs51-ram=xdata < %t/pointer.ll | FileCheck %t/pointer.ll
++; RUN: llc -mtriple=mcs51 -mcs51-ram=xdata < %t/records.ll | FileCheck %t/records.ll
++; RUN: llc -mtriple=mcs51 -mcs51-ram=idata < %t/records.ll | FileCheck %t/records.ll --check-prefix=NONE
++; RUN: llc -mtriple=mcs51 < %t/records.ll | FileCheck %t/records.ll --check-prefix=NONE
+ ; RUN: not llc -mtriple=mcs51 -mcs51-ram=xdata %t/large.ll -o /dev/null 2>&1 | FileCheck %t/large.ll
+ 
+ ; Tasks change places only at the calls with "mcs51-task-switch" and at those of
+@@ -255,3 +258,90 @@ define void @main() {
+   call void @shared()
+   ret void
+ }
++
++;--- records.ll
++@t = internal constant ptr @first, section ".mcs51.task.a"
++@llvm.used = appending global [1 x ptr] [ptr @t], section "llvm.metadata"
++@port = external addrspace(4) global i8
++
++; A record tells the linker which functions have locals on the stack, how many
++; bytes, and why. Without fixed places in XDATA there is nothing to tell.
++; NONE-NOT: "locals
++
++; CHECK-LABEL: again:
++; CHECK: .asciz "locals 5 it can call itself"
++define void @again(i8 %i) noinline {
++  %l = alloca [5 x i8]
++  %e = getelementptr i8, ptr %l, i8 %i
++  store volatile i8 1, ptr %e
++  %end = icmp eq i8 %i, 0
++  br i1 %end, label %out, label %down
++down:
++  %n = sub i8 %i, 1
++  call void @again(i8 %n)
++  %x = load volatile i8, ptr %e
++  store volatile i8 %x, ptr addrspace(4) @port
++  ret void
++out:
++  ret void
++}
++
++; CHECK-LABEL: handled:
++; CHECK: .short handled
++; CHECK-NEXT: .asciz "function void(i8)"
++; CHECK-NEXT: .short handled
++; CHECK-NEXT: .asciz "locals 6 interrupt 'tick' and main both reach it"
++; CHECK-NEXT: .text
++define internal void @handled(i8 %i) noinline {
++  %l = alloca [4 x i8]
++  %m = alloca [2 x i8]
++  %e = getelementptr i8, ptr %l, i8 %i
++  store volatile i8 1, ptr %e
++  %d = getelementptr i8, ptr %m, i8 %i
++  store volatile i8 2, ptr %d
++  ret void
++}
++
++; This one has no locals.
++; CHECK-LABEL: empty:
++; CHECK-NOT: "locals
++define internal void @empty() noinline {
++  store volatile i8 1, ptr addrspace(4) @port
++  ret void
++}
++
++; CHECK-LABEL: waits:
++; CHECK: .asciz "locals 3 task 'a' and main can both wait in it"
++define internal void @waits(i8 %i) noinline {
++  %l = alloca [3 x i8]
++  %e = getelementptr i8, ptr %l, i8 %i
++  store volatile i8 1, ptr %e
++  call void asm sideeffect "lcall swap", "~{a},~{memory}"() "mcs51-task-switch"
++  %x = load volatile i8, ptr %e
++  store volatile i8 %x, ptr addrspace(4) @port
++  ret void
++}
++
++define void @tick() "interrupt"="1" {
++  call void @handled(i8 1)
++  call void @empty()
++  ret void
++}
++define internal void @first(i8 %sp) {
++  call void @waits(i8 %sp)
++  unreachable
++}
++; This one has them in XDATA.
++; CHECK-LABEL: main:
++; CHECK-NOT: "locals
++define void @main() {
++  %l = alloca [2 x i8]
++  %i = load volatile i8, ptr addrspace(4) @port
++  %e = getelementptr i8, ptr %l, i8 %i
++  store volatile i8 1, ptr %e
++  call void @handled(i8 0)
++  call void @empty()
++  call void @waits(i8 0)
++  call void @again(i8 2)
++  ret void
++}
