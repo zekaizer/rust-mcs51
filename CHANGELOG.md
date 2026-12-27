@@ -14,6 +14,8 @@
   the stack of a program that calls them, which needed `[stack] size` before and had no check.
 - Fixed: the compiler stopped with an error of its own at an address whose two bytes are the same computed value. No Rust
   program for 0.1.1 is known that has one: `x * 0x101` is a multiplication.
+- Fixed: `"psw"` and `"c"` in the clobbers of inline assembly in C had no effect, so an interrupt handler with such assembly
+  did not save the flags.
 
 ## 0.1.1 - 2026-12-27
 
