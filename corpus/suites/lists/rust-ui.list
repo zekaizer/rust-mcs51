@@ -44,7 +44,7 @@ n/a           abi/issues/issue-62350-sysv-neg-reg-counts.rs # needs a library of
 n/a           abi/issues/issue-97463-broken-abi-leaked-uninit-data.rs # needs a library of this computer
 n/a           abi/mir/mir_codegen_calls_variadic.rs # needs a library of this computer
 n/a           abi/nullable-pointer-ffi-compat.rs # needs more than 16 bits in usize
-reject,reject abi/numbers-arithmetic/float-struct.rs # no runtime function for an operation # no runtime function for an operation
+reject,reject abi/numbers-arithmetic/float-struct.rs # a type that has no place in the convention of SDCC # a type that has no place in the convention of SDCC
 n/a           abi/numbers-arithmetic/i128-ffi.rs # needs a library of this computer
 pass,pass     abi/numbers-arithmetic/return-float.rs
 n/a           abi/relocation_model_pic.rs # has no code for a pointer of 16 bits
@@ -3305,7 +3305,7 @@ pass,reject   simd/monomorphize-shuffle-index.rs#old #  # a pointer for code out
 reject,reject simd/repr_packed.rs # no runtime function for an operation # a pointer for code outside the program
 pass,pass     simd/shuffle.rs#noopt
 pass,pass     simd/shuffle.rs#opt
-reject,reject simd/simd-bitmask-notpow2.rs # a frame too large for the stack # a pointer for code outside the program
+pass,reject   simd/simd-bitmask-notpow2.rs #  # a pointer for code outside the program
 pass,reject   simd/simd-bitmask.rs #  # a pointer for code outside the program
 pass,pass     simd/size-align.rs
 n/a           simd/target-feature-mixup.rs # needs an operating system
@@ -3900,7 +3900,7 @@ pass,pass     unboxed-closures/unboxed-closures-infer-fnmut.rs
 pass,pass     unboxed-closures/unboxed-closures-infer-fnonce-move.rs
 pass,pass     unboxed-closures/unboxed-closures-infer-fnonce.rs
 pass,pass     unboxed-closures/unboxed-closures-infer-kind.rs
-pass,fail     unboxed-closures/unboxed-closures-infer-recursive-fn.rs #  # stack reaches the end of internal RAM
+pass,pass     unboxed-closures/unboxed-closures-infer-recursive-fn.rs
 n/a           unboxed-closures/unboxed-closures-infer-upvar.rs # needs an allocator
 pass,pass     unboxed-closures/unboxed-closures-manual-impl.rs
 n/a           unboxed-closures/unboxed-closures-monomorphization.rs # needs an allocator

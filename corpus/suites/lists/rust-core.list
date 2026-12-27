@@ -856,6 +856,10 @@ n/a           num/bignum.rs:248:test_fmt # needs an allocator
 n/a           num/cast.rs:1:use_std::sync::LazyLock # needs an allocator
 n/a           num/cast.rs:7:static_ORDERED_VALS: # needs an allocator
 n/a           num/cast.rs:92:make_tests_for_src! # needs an allocator
+n/a           num/dec2flt/float.rs:23:test_f32_integer_decode # uses an item that is n/a
+n/a           num/dec2flt/float.rs:39:test_f64_integer_decode # uses an item that is n/a
+n/a           num/dec2flt/float.rs:4:use_crate::num:: # uses an item that is n/a
+n/a           num/dec2flt/float.rs:6:test_f16_integer_decode # uses an item that is n/a
 n/a           num/dec2flt/mod.rs:157:massive_exponent # needs an allocator
 n/a           num/dec2flt/mod.rs:35:ordinary # needs an allocator
 n/a           num/dec2flt/mod.rs:45:special_code_paths # needs an allocator
@@ -896,15 +900,21 @@ n/a           num/floats.rs:2206:float_test! # needs the mathematical functions 
 n/a           num/floats.rs:903:float_test! # needs the mathematical functions of std
 n/a           num/floats.rs:969:float_test! # needs the mathematical functions of std
 n/a           num/floats.rs:987:float_test! # needs the mathematical functions of std
+n/a           num/flt2dec/estimator.rs:3:use_crate::num::ldexp_f64 # uses an item that is n/a
 n/a           num/flt2dec/estimator.rs:5:test_estimate_scaling_factor # needs the mathematical functions of std
 n/a           num/flt2dec/mod.rs:1068:to_exact_fixed_str_test # needs an allocator
+n/a           num/flt2dec/mod.rs:11:use_crate::num:: # uses an item that is n/a
 n/a           num/flt2dec/mod.rs:170:impl_TestableFloat # uses an item that is n/a
 n/a           num/flt2dec/mod.rs:172:ldexpi # needs the mathematical functions of std
 n/a           num/flt2dec/mod.rs:177:impl_TestableFloat # uses an item that is n/a
 n/a           num/flt2dec/mod.rs:178:ldexpi # needs the mathematical functions of std
 n/a           num/flt2dec/mod.rs:183:impl_TestableFloat # uses an item that is n/a
 n/a           num/flt2dec/mod.rs:184:ldexpi # needs the mathematical functions of std
+n/a           num/flt2dec/mod.rs:228:f16_shortest_sanity_test # uses an item that is n/a
+n/a           num/flt2dec/mod.rs:276:f16_exact_sanity_test # uses an item that is n/a
+n/a           num/flt2dec/mod.rs:297:f32_shortest_sanity_test # uses an item that is n/a
 n/a           num/flt2dec/mod.rs:344:f32_exact_sanity_test # the trait bound `f32: flt2dec::TestableFloat` is not satisfied the trait `flt2dec::TestableFloat` is not imple
+n/a           num/flt2dec/mod.rs:388:f64_shortest_sanity_test # uses an item that is n/a
 n/a           num/flt2dec/mod.rs:454:f64_exact_sanity_test # the trait bound `f64: flt2dec::TestableFloat` is not satisfied the trait `flt2dec::TestableFloat` is not imple
 n/a           num/flt2dec/mod.rs:551:to_string_with_parts # needs an allocator
 n/a           num/flt2dec/mod.rs:563:to_shortest_str_test # needs an allocator
@@ -924,11 +934,13 @@ n/a           num/flt2dec/random.rs:238:exact_f64_random_equivalence_test # uses
 n/a           num/flt2dec/random.rs:83:f16_random_equivalence_test # needs another crate
 n/a           num/flt2dec/random.rs:97:f32_random_equivalence_test # needs another crate
 n/a           num/flt2dec/random.rs:9:use_rand::distr:: # needs another crate
+n/a           num/flt2dec/strategy/dragon.rs:17:shortest_sanity_test # uses an item that is n/a
 n/a           num/flt2dec/strategy/dragon.rs:26:exact_sanity_test # uses an item that is n/a
 n/a           num/flt2dec/strategy/dragon.rs:51:test_to_shortest_str # uses an item that is n/a
 n/a           num/flt2dec/strategy/dragon.rs:56:test_to_shortest_exp_str # uses an item that is n/a
 n/a           num/flt2dec/strategy/dragon.rs:61:test_to_exact_exp_str # uses an item that is n/a
 n/a           num/flt2dec/strategy/dragon.rs:66:test_to_exact_fixed_str # uses an item that is n/a
+n/a           num/flt2dec/strategy/grisu.rs:37:shortest_sanity_test # uses an item that is n/a
 n/a           num/flt2dec/strategy/grisu.rs:46:exact_sanity_test # uses an item that is n/a
 n/a           num/flt2dec/strategy/grisu.rs:59:test_to_shortest_str # uses an item that is n/a
 n/a           num/flt2dec/strategy/grisu.rs:64:test_to_shortest_exp_str # uses an item that is n/a
@@ -939,6 +951,9 @@ n/a           num/int_log.rs:107:checked_ilog10 # needs the mathematical functio
 n/a           num/int_log.rs:11:checked_ilog # needs the mathematical functions of std
 n/a           num/int_log.rs:52:checked_ilog2 # needs the mathematical functions of std
 n/a           num/mod.rs:155:test_can_not_overflow # needs an allocator
+n/a           num/mod.rs:65:ldexp_f16 # uses an item that is n/a
+n/a           num/mod.rs:71:ldexp_f32 # uses an item that is n/a
+n/a           num/mod.rs:76:ldexp_f64 # a type that has no place in the convention of SDCC
 n/a           num/nan.rs:1:test_nan # needs an allocator
 n/a           num/uint_macros.rs:505:test_lots_of_extract_deposit # needs an allocator
 n/a           num/wrapping.rs:76:wrapping_int_api # non-exhaustive patterns: type `()` is non-empty E0004
@@ -989,11 +1004,8 @@ pass,reject   num::dec2flt::decimal_seq::test_parse #  # a pointer into two memo
 pass,reject   num::dec2flt::decimal_seq::test_trim #  # a pointer into two memories
 reject,reject num::dec2flt::exponentiated_dot # no runtime function for an operation # a pointer into two memories
 pass,pass     num::dec2flt::float::test_f16_consts
-reject,reject num::dec2flt::float::test_f16_integer_decode # no runtime function for an operation # no runtime function for an operation
 pass,pass     num::dec2flt::float::test_f32_consts
-reject,reject num::dec2flt::float::test_f32_integer_decode # no runtime function for an operation # no runtime function for an operation
 pass,pass     num::dec2flt::float::test_f64_consts
-reject,reject num::dec2flt::float::test_f64_integer_decode # undefined ldexp # undefined ldexp
 reject,reject num::dec2flt::inf # no runtime function for an operation # a pointer into two memories
 pass,reject   num::dec2flt::lemire::compute_float_f16_rounding #  # a pointer into two memories
 pass,reject   num::dec2flt::lemire::compute_float_f32_rounding #  # a pointer into two memories
@@ -1004,7 +1016,7 @@ reject,reject num::dec2flt::nan # no runtime function for an operation # a point
 reject,reject num::dec2flt::parse::issue31109 # no runtime function for an operation # a pointer into two memories
 reject,reject num::dec2flt::parse::issue31407 # no runtime function for an operation # a pointer into two memories
 reject,reject num::dec2flt::parse::many_digits # no runtime function for an operation # a pointer into two memories
-reject,reject num::dec2flt::parse::missing_pieces # needs more stack than there is # a pointer into two memories
+pass,reject   num::dec2flt::parse::missing_pieces #  # a pointer into two memories
 reject,reject num::dec2flt::parse::regression # no runtime function for an operation # a pointer into two memories
 reject,reject num::dec2flt::whitespace # no runtime function for an operation # a pointer into two memories
 pass,reject   num::float_conversions::cast_widen_narrow #  # no runtime function for an operation
@@ -1322,9 +1334,7 @@ pass,reject   num::floats::zero::test_f128 #  # a pointer into two memories
 pass,reject   num::floats::zero::test_f16 #  # a pointer into two memories
 pass,reject   num::floats::zero::test_f32 #  # a pointer into two memories
 pass,reject   num::floats::zero::test_f64 #  # a pointer into two memories
-reject,reject num::flt2dec::strategy::dragon::shortest_sanity_test # a pointer into two memories # a pointer into two memories
 pass,reject   num::flt2dec::strategy::dragon::test_mul_pow10 #  # a pointer into two memories
-reject,reject num::flt2dec::strategy::grisu::shortest_sanity_test # a pointer into two memories # a pointer into two memories
 pass,reject   num::flt2dec::strategy::grisu::test_cached_power #  # a pointer into two memories
 pass,pass     num::flt2dec::strategy::grisu::test_max_pow10_no_more_than
 pass,reject   num::from_ascii_bytes_radix_panic #  # a pointer into two memories
@@ -1341,7 +1351,7 @@ pass,pass     num::i128::test_count_ones
 pass,pass     num::i128::test_count_zeros
 pass,reject   num::i128::test_div_ceil #  # needs more stack than there is
 pass,pass     num::i128::test_div_exact
-pass,reject   num::i128::test_div_floor #  # needs more stack than there is
+pass,pass     num::i128::test_div_floor
 pass,reject   num::i128::test_from_str #  # a pointer into two memories
 pass,reject   num::i128::test_from_str_radix #  # a pointer into two memories
 pass,pass     num::i128::test_highest_one
@@ -1516,7 +1526,7 @@ pass,pass     num::i8::test_unbounded_shl
 pass,pass     num::i8::test_unbounded_shr
 pass,pass     num::int_log::ilog0_of_1_panic
 pass,pass     num::int_log::ilog10_of_0_panic
-pass,reject   num::int_log::ilog10_u128 #  # needs more stack than there is
+pass,fail     num::int_log::ilog10_u128 #  # stack reaches the end of internal RAM
 pass,pass     num::int_log::ilog10_u16
 pass,pass     num::int_log::ilog10_u32
 pass,pass     num::int_log::ilog10_u64
@@ -1524,7 +1534,7 @@ pass,pass     num::int_log::ilog10_u8
 pass,pass     num::int_log::ilog1_of_1_panic
 pass,pass     num::int_log::ilog2_of_0_panic
 pass,pass     num::int_log::ilog3_of_0_panic
-reject,reject num::int_sqrt::i128::isqrt # needs more stack than there is # a pointer into two memories
+fail,reject   num::int_sqrt::i128::isqrt # stack reaches the end of internal RAM # a pointer into two memories
 reject,reject num::int_sqrt::i128::isqrt_extended # needs more stack than there is # a pointer into two memories
 pass,reject   num::int_sqrt::i16::isqrt #  # a pointer into two memories
 pass,reject   num::int_sqrt::i16::isqrt_extended #  # a pointer into two memories
@@ -2071,7 +2081,7 @@ pass,reject   pattern::test_forward_search_shared_bytes #  # a pointer into two 
 pass,reject   pattern::test_reverse_search_shared_bytes #  # a pointer into two memories
 pass,reject   pattern::test_simple_iteration #  # a pointer into two memories
 pass,reject   pattern::test_simple_search #  # a pointer into two memories
-reject,reject pattern::test_stress_indices # needs more stack than there is # a pointer into two memories
+pass,reject   pattern::test_stress_indices #  # a pointer into two memories
 pass,reject   pattern::two_way_next_reject_never_reports_empty_reject #  # a pointer for code outside the program
 pass,reject   pattern::two_way_next_reject_skips_matches #  # a pointer for code outside the program
 n/a           pin.rs:46:impl_MyTrait # needs an allocator
@@ -2394,7 +2404,7 @@ n/a           time.rs:445:debug_formatting_padding # needs an allocator
 n/a           time.rs:473:debug_formatting_precision_high # needs an allocator
 n/a           time.rs:482:debug_formatting_round_to_even # needs an allocator
 pass,reject   time::abs_diff #  # needs more stack than there is
-pass,pass     time::add
+pass,reject   time::add #  # needs more stack than there is
 pass,pass     time::checked_add
 pass,pass     time::checked_div
 pass,pass     time::checked_mul
@@ -2403,7 +2413,7 @@ pass,pass     time::constructor_days
 pass,pass     time::constructor_hours
 pass,pass     time::constructor_minutes
 pass,pass     time::constructor_weeks
-pass,reject   time::correct_sum #  # needs more stack than there is
+pass,pass     time::correct_sum
 pass,reject   time::creation #  # needs more stack than there is
 pass,pass     time::div
 pass,pass     time::duration_const

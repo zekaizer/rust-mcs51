@@ -14,7 +14,7 @@ pass,pass     comparesf2_test.c
 pass,pass     comparesf2new_test.c
 pass,pass     divdi3_test.c
 pass,pass     divmodsi4_test.c
-reject,reject divmodti4_test.c # a frame too large for the stack # needs more stack than there is
+reject,reject divmodti4_test.c # needs more stack than there is # needs more stack than there is
 pass,pass     divsf3_test.c
 pass,pass     divsi3_test.c
 reject,reject divti3_test.c # needs more stack than there is # needs more stack than there is
