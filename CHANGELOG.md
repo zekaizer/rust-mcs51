@@ -4,20 +4,16 @@
 
 ## Unreleased
 
+- `[stack.outside]` in a profile says how much stack each function in a ROM takes, by address. The linker then computes
+  the stack of a program that calls them, which needed `[stack] size` before and had no check.
+- `mcs51::ffi::Registers` calls a function at an address with arguments in any registers, such as those in the ROM of many
+  chips: `Registers::new().dptr(address).a(byte).call::<0xFFF0>()`. No assembly is needed for them any more.
 - `for x in ARRAY` over the elements of an array in memory is as small as a loop with `at(i)`, and loops over several
   arrays with `zip` or `enumerate` share one index. They get a third smaller. An array of elements without a size gives
   every element now, where it gave none.
 - Loops with a fixed number of rounds are written out only where that makes the code no larger.
 - A function whose last act is a call, or that never returns, jumps there and takes no return address on the stack. The
   deepest interrupt handler of a firmware in Rust needs 51 bytes instead of 57.
-- `[stack.outside]` in a profile says how much stack each function in a ROM takes, by address. The linker then computes
-  the stack of a program that calls them, which needed `[stack] size` before and had no check.
-- `mcs51::ffi::Registers` calls a function at an address with arguments in any registers, such as those in the ROM of many
-  chips: `Registers::new().dptr(address).a(byte).call::<0xFFF0>()`. No assembly is needed for them any more.
-- Fixed: the compiler stopped with an error of its own at an address whose two bytes are the same computed value. No Rust
-  program for 0.1.1 is known that has one: `x * 0x101` is a multiplication.
-- Fixed: `"psw"` and `"c"` in the clobbers of inline assembly in C had no effect, so an interrupt handler with such assembly
-  did not save the flags.
 - Internal RAM at a constant address below `0x80`, such as an `Idata` made from a number, is read and written with a
   direct address, `mov a, 0x4E`. That leaves R0 and R1 free. Variables that the linker places do not change.
 - A change of such a byte by a constant takes one instruction, `inc`, `dec`, `anl`, `orl` or `xrl`, where the result is
@@ -25,6 +21,12 @@
 - `to_be_bytes`, `from_be_bytes` and `swap_bytes` do not exchange the bytes of a word any more, they use each one where the
   other would be. Writing a `u16` to a device with the high byte first takes as many bytes as with the low one first. The
   high byte of a word is stored from where it is.
+- A byte of a `u16` that is known, such as the high one of a widened `u8`, is not computed. `0x1C00 | byte as u16` takes two
+  moves.
+- Fixed: the compiler stopped with an error of its own at an address whose two bytes are the same computed value. No Rust
+  program for 0.1.1 is known that has one: `x * 0x101` is a multiplication.
+- Fixed: `"psw"` and `"c"` in the clobbers of inline assembly in C had no effect, so an interrupt handler with such assembly
+  did not save the flags.
 
 ## 0.1.1 - 2026-12-27
 
