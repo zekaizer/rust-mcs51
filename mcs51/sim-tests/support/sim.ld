@@ -39,12 +39,16 @@ SECTIONS {
   __mcs51_registers = 0x30;
   .idata 0x48 : {
     __mcs51_idata_start = .;
-    *(.mcs51.data1 .mcs51.data1.init .mcs51.data1.init.* .mcs51.data2 .mcs51.data2.init .mcs51.data2.init.*)
+    *(.mcs51.data1 .mcs51.data1.init .mcs51.data1.init.*)
+    __direct_data_end = .;
+    *(.mcs51.data2 .mcs51.data2.init .mcs51.data2.init.*)
     __mcs51_idata_end = .;
   } > IRAM AT> CODE
   __mcs51_idata_load = LOADADDR(.idata);
   .iram (NOLOAD) : {
-    *(.mcs51.data1.bss .mcs51.data1.bss.* .mcs51.data2.bss .mcs51.data2.bss.*)
+    *(.mcs51.data1.bss .mcs51.data1.bss.*)
+    __direct_bss_end = .;
+    *(.mcs51.data2.bss .mcs51.data2.bss.*)
     __stack_start = .;
   } > IRAM
   .comment 0 : { *(.comment) }
@@ -70,6 +74,10 @@ SECTIONS {
   .unsupported : { *(.mcs51.pdata* .mcs51.bit*) }
 }
 ASSERT(SIZEOF(.unsupported) == 0, "the start-up code of the simulator tests has nothing for PDATA and bits")
+/* From 0x80, a direct address is a special function register. */
+ASSERT((__direct_data_end <= 0x80 || __direct_data_end == ADDR(.idata))
+       && (__direct_bss_end <= 0x80 || __direct_bss_end == ADDR(.iram)),
+       "the variables with direct addresses do not fit below 0x80 in internal RAM")
 /* A backend that does not know the section leaves the address of the handler there, and the processor would run it. */
 ASSERT(SIZEOF(.vector0) != 2 && SIZEOF(.vector1) != 2 && SIZEOF(.vector2) != 2
        && SIZEOF(.vector3) != 2 && SIZEOF(.vector4) != 2 && SIZEOF(.vector5) != 2,

@@ -1,0 +1,229 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Luke Lee <zekaizer@gmail.com>
+Date: Sun, 27 Dec 2026 06:43:24 +0900
+Subject: [PATCH] MCS51: Refuse a direct address of a variable above 0x7f
+
+A linker script that puts a variable for direct addresses at 0x80 or above made
+the program read and write a special function register there. LLD now names the
+variable. It looks at the opcode, as an immediate operand has the same
+relocation, and the address in a register leads to internal RAM. Where the bytes
+before the operand can be read in both ways, there is no error.
+
+Numbers, such as the registers themselves, are not checked.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ lld/ELF/Arch/MCS51.cpp              | 80 +++++++++++++++++++++------
+ lld/test/ELF/mcs51-direct-address.s | 83 +++++++++++++++++++++++++++++
+ 2 files changed, 147 insertions(+), 16 deletions(-)
+ create mode 100644 lld/test/ELF/mcs51-direct-address.s
+
+diff --git a/lld/ELF/Arch/MCS51.cpp b/lld/ELF/Arch/MCS51.cpp
+index f03c68b3b..d9697c85d 100644
+--- a/lld/ELF/Arch/MCS51.cpp
++++ b/lld/ELF/Arch/MCS51.cpp
+@@ -19,6 +19,7 @@
+ #include "llvm/ADT/SetVector.h"
+ #include "llvm/ADT/SmallVector.h"
+ #include "llvm/BinaryFormat/ELF.h"
++#include "llvm/Demangle/Demangle.h"
+ #include "llvm/Support/Endian.h"
+ #include "llvm/Support/LEB128.h"
+ #include <cstring>
+@@ -695,6 +696,52 @@ void MCS51::relocate(uint8_t *loc, const Relocation &rel, uint64_t val) const {
+   }
+ }
+ 
++// Whether the byte at `offset` is the direct address in an instruction. False
++// if it can be an immediate operand, as both have the same relocation. An
++// operand is behind the opcode or behind another operand.
++static bool isMCS51DirectAddress(ArrayRef<uint8_t> code, uint64_t offset) {
++  uint8_t opcode = offset ? code[offset - 1] : 0;
++  uint8_t before = offset > 1 ? code[offset - 2] : 0;
++  unsigned column = opcode & 0xf;
++  // orl, anl, xrl and mov direct, #immediate
++  if (before == 0x43 || before == 0x53 || before == 0x63 || before == 0x75)
++    return false;
++  // The second address of mov direct, direct, unless `opcode` is one that has
++  // an immediate operand.
++  if (before == 0x85 && column != 4 && !(opcode >= 0x76 && opcode <= 0x7f) &&
++      !(opcode >= 0xb6 && opcode <= 0xbf))
++    return true;
++  switch (opcode >> 4) {
++  case 0x4:
++  case 0x5:
++  case 0x6:
++    return column == 2 || column == 3 || column == 5;
++  case 0x8:
++    return column >= 5;
++  case 0xa:
++    return column >= 6;
++  case 0xc:
++  case 0xd:
++    return column == 0 || column == 5;
++  default:
++    return column == 5;
++  }
++}
++
++// The name of what a relocation leads to, also if it only has the section.
++static StringRef getMCS51TargetName(const Relocation &rel,
++                                    InputSectionBase *targetSec) {
++  StringRef name = rel.sym->getName();
++  if (name.empty() && targetSec && rel.addend >= 0) {
++    uint64_t offset = rel.addend;
++    if (auto *sectionSymbol = dyn_cast<Defined>(rel.sym))
++      offset += sectionSymbol->value;
++    if (Defined *enclosing = targetSec->getEnclosingSymbol(offset))
++      name = enclosing->getName();
++  }
++  return name.empty() ? "<section symbol>" : name;
++}
++
+ void MCS51::relocateAlloc(InputSection &sec, uint8_t *buf) const {
+   // The processor calls a fixed address for each interrupt. The linker script
+   // knows it; a jump without a slot there, or behind another one, runs never.
+@@ -727,37 +774,38 @@ void MCS51::relocateAlloc(InputSection &sec, uint8_t *buf) const {
+     uint64_t place = secAddr + rel.offset;
+     uint64_t val = sec.getRelocTargetVA(ctx, rel, place);
+     MCS51AddressSpace sourceSpace = getMCS51AccessSpace(rel.type);
++    auto *defined = dyn_cast_or_null<Defined>(rel.sym);
++    // Constants of some sizes are in a MergeInputSection.
++    auto *targetSec =
++        defined ? dyn_cast_or_null<InputSectionBase>(defined->section)
++                : nullptr;
+     // A weak symbol that nobody defines is null in every memory.
+     if (rel.sym && !rel.sym->isUndefWeak() &&
+         sourceSpace != MCS51AddressSpace::Unknown) {
+-      auto *target = dyn_cast<Defined>(rel.sym);
+-      // Constants of some sizes are in a MergeInputSection.
+-      auto *targetSec =
+-          target ? dyn_cast_or_null<InputSectionBase>(target->section)
+-                 : nullptr;
+       MCS51AddressSpace targetSpace =
+           targetSec ? getMCS51AddressSpace(targetSec->name)
+                     : MCS51AddressSpace::Unknown;
+       if (sourceSpace != targetSpace) {
+-        StringRef targetName = rel.sym->getName();
+-        if (targetName.empty() && targetSec && rel.addend >= 0) {
+-          uint64_t targetOffset = rel.addend;
+-          if (auto *sectionSymbol = dyn_cast<Defined>(rel.sym))
+-            targetOffset += sectionSymbol->value;
+-          if (Defined *enclosing = targetSec->getEnclosingSymbol(targetOffset))
+-            targetName = enclosing->getName();
+-        }
+-        if (targetName.empty())
+-          targetName = "<section symbol>";
+         Err(ctx) << sec.getLocation(rel.offset)
+                  << "MCS-51 " << getMCS51AddressSpaceName(sourceSpace)
+                  << " access from section '" << sec.name << "' targets symbol '"
+-                 << targetName << "' in section '"
++                 << getMCS51TargetName(rel, targetSec) << "' in section '"
+                  << (targetSec ? targetSec->name : StringRef("<absolute>"))
+                  << "' (" << getMCS51AddressSpaceName(targetSpace)
+                  << "); CODE and XDATA are separate address spaces";
+       }
+     }
++    if (rel.type == R_8051_8 && val >= 0x80 && targetSec &&
++        (sec.flags & SHF_EXECINSTR) &&
++        getMCS51Memory(*targetSec) == "internal RAM" &&
++        isMCS51DirectAddress(sec.content(), rel.offset)) {
++      StringRef name = getMCS51TargetName(rel, targetSec);
++      Err(ctx) << sec.getLocation(rel.offset) << ": '"
++               << (ctx.arg.demangle ? demangle(name) : name.str())
++               << "' is at 0x" << utohexstr(val, /*LowerCase=*/true)
++               << " in internal RAM, but a direct address from 0x80 is a "
++                  "special function register";
++    }
+     bool isBankThunk = sec.name.starts_with(".text.bankthunks.");
+     bool isAutoBankThunk = sec.name.starts_with(".text.autobankthunks.");
+     if (rel.sym && !isBankThunk && !isAutoBankThunk)
+diff --git a/lld/test/ELF/mcs51-direct-address.s b/lld/test/ELF/mcs51-direct-address.s
+new file mode 100644
+index 000000000..e91265c3c
+--- /dev/null
++++ b/lld/test/ELF/mcs51-direct-address.s
+@@ -0,0 +1,83 @@
++# A direct address from 0x80 is a special function register. A script that puts a
++# variable of internal RAM there makes the instructions with its address access
++# that register instead.
++# RUN: rm -rf %t && split-file %s %t && cd %t
++# RUN: llvm-mc -triple=mcs51 -filetype=obj a.s -o a.o
++# RUN: ld.lld -m elf32-mcs51 -T low.ld a.o -o low
++# RUN: not ld.lld -m elf32-mcs51 -T high.ld a.o -o high 2>&1 | FileCheck %s --implicit-check-not=error:
++
++# CHECK:      error: a.o:(function first: .text.first+0x1): 'second' is at 0x80 in internal RAM, but a direct address from 0x80 is a special function register
++# CHECK-NEXT: error: a.o:(function first: .text.first+0x4): 'second' is at 0x81 in internal RAM, but a direct address from 0x80 is a special function register
++# CHECK-NEXT: error: a.o:(function first: .text.first+0x7): 'second' is at 0x81
++# CHECK-NEXT: error: a.o:(function first: .text.first+0xa): 'second' is at 0x80
++# CHECK-NEXT: error: a.o:(function first: .text.first+0xc): 'a::local' is at 0x82
++# CHECK-NEXT: error: a.o:(function first: .text.first+0x10): 'indirect' is at 0x83
++
++## The address in a register leads to internal RAM anywhere. Registers and other
++## numbers are no variables, and a table holds what the program makes of it.
++# RUN: llvm-mc -triple=mcs51 -filetype=obj right.s -o right.o
++# RUN: ld.lld -m elf32-mcs51 -T high.ld right.o -o right
++
++#--- low.ld
++SECTIONS {
++  .text 0 : { *(.text .text.*) }
++  .iram 0x7b : { *(.mcs51.data1.*) *(.mcs51.data2.*) }
++}
++#--- high.ld
++SECTIONS {
++  .text 0 : { *(.text .text.*) }
++  .iram 0x7f : { *(.mcs51.data1.*) *(.mcs51.data2.*) }
++  timer = 0x8a;
++}
++#--- a.s
++.globl _start, first, second, indirect
++.section .text.first,"ax",@progbits
++.type first,@function
++_start:
++first:
++  mov a, second
++  inc a
++  mov second+1, #5
++  mov first_byte, second+1
++  push second
++  mov _ZN1a5localE, r2
++  mov r0, #second
++  mov r2, indirect
++  ret
++.size first, . - first
++.section .mcs51.data1.bss.a,"aw",@nobits
++first_byte: .space 1
++.type second,@object
++.size second, 2
++second: .space 2
++.type _ZN1a5localE,@object
++.size _ZN1a5localE, 1
++_ZN1a5localE: .space 1
++.section .mcs51.data2.bss.b,"aw",@nobits
++.type indirect,@object
++.size indirect, 1
++indirect: .space 1
++#--- right.s
++.globl _start, port
++port = 0x90
++.section .text.right,"ax",@progbits
++_start:
++  mov a, port
++  mov timer, a
++  mov a, low
++  mov r0, #high
++  mov r1, #lo8(high)
++  mov a, #high
++  add a, #high
++  mov @r0, #high
++  mov low, #high
++  mov 0x75, #high
++  orl 0x05, #high
++  mov dptr, #high
++  cjne r2, #high, .
++  ret
++.section .mcs51.data1.bss.a,"aw",@nobits
++low: .space 1
++high: .space 1
++.section .mcs51.data1.init.b,"aw",@progbits
++.byte high
