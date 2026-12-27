@@ -1,0 +1,386 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Luke Lee <zekaizer@gmail.com>
+Date: Mon, 28 Dec 2026 01:26:26 +0900
+Subject: [PATCH] MCS51: Change a byte of internal RAM in one instruction
+
+Reading a byte into A, changing it by a constant and writing it back is
+INC, DEC, ANL, ORL or XRL on the direct address, if nothing reads A after
+that. So far this was done for INC only. It is one read and one write as
+before, so it holds for volatile bytes too.
+
+A special function register always keeps the three steps now: these
+instructions read the latch of a port and not its pins, and DPL, DPH, B, PSW
+and A are registers of the compiler. INC was used for one that was not
+volatile.
+
+The firmware in Rust: 11470, 8655 and 10357 bytes before, 11436, 8626 and
+10377 after, so the third is 20 bytes larger. The C firmware does not change
+if upstream LLVM optimizes it first. Optimized by this LLVM: 11338, 8959 and
+10972 before, 11281, 8926 and 10932 after. The corpus: 812522 to 812440
+bytes with variables in internal RAM, 838122 to 838086 with variables in
+XDATA.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ llvm/lib/Target/MCS51/MCS51TargetMachine.cpp | 133 ++++++------
+ llvm/test/CodeGen/8051/change-in-memory.ll   | 200 +++++++++++++++++++
+ 2 files changed, 263 insertions(+), 70 deletions(-)
+ create mode 100644 llvm/test/CodeGen/8051/change-in-memory.ll
+
+diff --git a/llvm/lib/Target/MCS51/MCS51TargetMachine.cpp b/llvm/lib/Target/MCS51/MCS51TargetMachine.cpp
+index 623923ec8..5defa0592 100644
+--- a/llvm/lib/Target/MCS51/MCS51TargetMachine.cpp
++++ b/llvm/lib/Target/MCS51/MCS51TargetMachine.cpp
+@@ -1121,6 +1121,44 @@ public:
+     return Changed;
+   }
+ 
++  /// The instruction that does to a byte in memory what these three do by way of
++  /// A, or 0. None does it to a special function register: it would read the
++  /// latch of a port and not its pins, and some of them are registers here.
++  static unsigned getChangeInMemory(const MachineInstr &Load,
++                                    const MachineInstr &Change,
++                                    const MachineInstr &Store) {
++    if (Load.getOpcode() == MCS51::MOV_A_IND_RI &&
++        Store.getOpcode() == MCS51::MOV_IND_RI_A &&
++        Load.getOperand(0).isIdenticalTo(Store.getOperand(0)) &&
++        Change.getOpcode() == MCS51::INC_A)
++      return Load.getOperand(0).getReg() == MCS51::R0 ? MCS51::INC_R0_IND
++                                                      : MCS51::INC_R1_IND;
++    if (Load.getOpcode() != MCS51::MOV_A_DIRECT ||
++        Store.getOpcode() != MCS51::MOV_DIRECT_A ||
++        !Load.getOperand(1).isIdenticalTo(Store.getOperand(0)))
++      return 0;
++    const MachineOperand &Address = Store.getOperand(0);
++    if (Address.isImm() ? (Address.getImm() & 0x80) != 0
++                        : !Address.isGlobal() ||
++                              Address.getGlobal()->getAddressSpace() ==
++                                  MCS51::SFR)
++      return 0;
++    switch (Change.getOpcode()) {
++    case MCS51::INC_A:
++      return MCS51::INC_DIRECT;
++    case MCS51::DEC_A:
++      return MCS51::DEC_DIRECT;
++    case MCS51::ANL_A_IMM:
++      return MCS51::ANL_DIRECT_IMM;
++    case MCS51::ORL_A_IMM:
++      return MCS51::ORL_DIRECT_IMM;
++    case MCS51::XRL_A_IMM:
++      return MCS51::XRL_DIRECT_IMM;
++    default:
++      return 0;
++    }
++  }
++
+   bool runOnMachineFunction(MachineFunction &MF) override {
+     MCS51DebugInstrLift Lift(MF);
+     const TargetInstrInfo *TII = MF.getSubtarget().getInstrInfo();
+@@ -1518,76 +1556,31 @@ public:
+       for (Register Reg : {MCS51::R0, MCS51::R1})
+         Changed |= reuseAddresses(MBB, Reg, *TII, *TRI);
+ 
+-    // A volatile byte increment can use the native read/modify/write
+-    // instruction when the accumulator result is dead. Keep both memory
+-    // operands on the replacement so alias and volatile information survives.
+-    if (!HasObservablePSWAccess)
+-      for (MachineBasicBlock &MBB : MF) {
+-        for (auto I = MBB.begin(); I != MBB.end();) {
+-          MachineInstr *Load = &*I++;
+-          if (I == MBB.end() || I->getOpcode() != MCS51::INC_A)
+-            continue;
+-          MachineInstr *Increment = &*I++;
+-          if (I == MBB.end())
+-            continue;
+-          MachineInstr *Store = &*I++;
+-          unsigned ReplacementOpcode = 0;
+-          unsigned AddressOperand = 0;
+-          switch (Load->getOpcode()) {
+-          case MCS51::MOV_A_DIRECT:
+-            if (Store->getOpcode() == MCS51::MOV_DIRECT_A &&
+-                Load->getNumOperands() >= 2 && Store->getNumOperands() >= 1 &&
+-                Load->getOperand(1).isIdenticalTo(Store->getOperand(0))) {
+-              ReplacementOpcode = MCS51::INC_DIRECT;
+-              AddressOperand = 1;
+-            }
+-            break;
+-          case MCS51::MOV_A_IND_RI:
+-            if (Store->getOpcode() == MCS51::MOV_IND_RI_A &&
+-                Load->getNumOperands() >= 2 && Store->getNumOperands() >= 2 &&
+-                Load->getOperand(0).isIdenticalTo(Store->getOperand(0))) {
+-              Register Ptr = Load->getOperand(0).getReg();
+-              if (Ptr == MCS51::R0)
+-                ReplacementOpcode = MCS51::INC_R0_IND;
+-              else if (Ptr == MCS51::R1)
+-                ReplacementOpcode = MCS51::INC_R1_IND;
+-            }
+-            break;
+-          default:
+-            break;
+-          }
+-          // INC reads the latch of a port, not its pins, so it cannot stand for
+-          // a volatile read of a special function register.
+-          auto IsSpecialFunctionRegister = [](const MachineOperand &Address) {
+-            return Address.isImm() ? (Address.getImm() & 0x80) != 0
+-                                   : Address.isGlobal() &&
+-                                         Address.getGlobal()->getAddressSpace() ==
+-                                             MCS51::SFR;
+-          };
+-          if (!ReplacementOpcode ||
+-              (ReplacementOpcode == MCS51::INC_DIRECT &&
+-               IsSpecialFunctionRegister(Load->getOperand(1)) &&
+-               Load->hasOrderedMemoryRef()))
+-            continue;
+-
+-          if (isLiveAfter(*Store, MCS51::A))
+-            continue;
+-
+-          MachineInstrBuilder DirectIncrement =
+-              BuildMI(MBB, Load, Load->getDebugLoc(),
+-                      TII->get(ReplacementOpcode));
+-          if (ReplacementOpcode == MCS51::INC_DIRECT)
+-            DirectIncrement.add(Load->getOperand(AddressOperand));
+-          for (MachineMemOperand *MMO : Load->memoperands())
+-            DirectIncrement.addMemOperand(MMO);
+-          for (MachineMemOperand *MMO : Store->memoperands())
+-            DirectIncrement.addMemOperand(MMO);
+-          Load->eraseFromParent();
+-          Increment->eraseFromParent();
+-          Store->eraseFromParent();
+-          ++NumMemorySteps;
+-          Changed = true;
+-        }
++    // Nothing reads the changed byte in A: change it in memory. That is one read
++    // and one write as before, so a volatile byte can be changed this way. The
++    // flags stay the same but for the parity of A.
++    for (MachineBasicBlock &MBB : MF)
++      for (auto I = MBB.begin(); I != MBB.end();) {
++        MachineInstr &Load = *I++;
++        if (I == MBB.end() || std::next(I) == MBB.end())
++          break;
++        MachineInstr &Change = *I, &Store = *std::next(I);
++        unsigned Opcode = getChangeInMemory(Load, Change, Store);
++        if (!Opcode || isLiveAfter(Store, MCS51::A))
++          continue;
++        MachineInstrBuilder InMemory =
++            BuildMI(MBB, Load, Load.getDebugLoc(), TII->get(Opcode));
++        if (Load.getOpcode() == MCS51::MOV_A_DIRECT)
++          InMemory.add(Load.getOperand(1));
++        for (const MachineOperand &Constant : Change.explicit_uses())
++          InMemory.add(Constant);
++        InMemory.cloneMergedMemRefs({&Load, &Store});
++        I = std::next(Store.getIterator());
++        Load.eraseFromParent();
++        Change.eraseFromParent();
++        Store.eraseFromParent();
++        ++NumMemorySteps;
++        Changed = true;
+       }
+ 
+     if (Changed) {
+diff --git a/llvm/test/CodeGen/8051/change-in-memory.ll b/llvm/test/CodeGen/8051/change-in-memory.ll
+new file mode 100644
+index 000000000..37663fa6a
+--- /dev/null
++++ b/llvm/test/CodeGen/8051/change-in-memory.ll
+@@ -0,0 +1,200 @@
++; RUN: llc -mtriple=mcs51 -verify-machineinstrs < %s | FileCheck %s
++
++; One instruction changes a byte of internal RAM if nothing needs the result in
++; A. It reads the byte once and writes it once, so a volatile byte can be one.
++
++@byte = external addrspace(1) global i8
++@P1 = external addrspace(7) global i8
++
++; CHECK-LABEL: increment:
++; CHECK:       ; %bb.0:
++; CHECK-NEXT:    inc 127
++; CHECK-NEXT:    ret
++define void @increment() {
++  %v = load volatile i8, ptr addrspace(1) inttoptr (i8 127 to ptr addrspace(1))
++  %n = add i8 %v, 1
++  store volatile i8 %n, ptr addrspace(1) inttoptr (i8 127 to ptr addrspace(1))
++  ret void
++}
++
++; CHECK-LABEL: decrement:
++; CHECK:       ; %bb.0:
++; CHECK-NEXT:    dec byte
++; CHECK-NEXT:    ret
++define void @decrement() {
++  %v = load volatile i8, ptr addrspace(1) @byte
++  %n = add i8 %v, -1
++  store volatile i8 %n, ptr addrspace(1) @byte
++  ret void
++}
++
++; CHECK-LABEL: clear_bits:
++; CHECK:       ; %bb.0:
++; CHECK-NEXT:    anl 127, #126
++; CHECK-NEXT:    ret
++define void @clear_bits() {
++  %v = load volatile i8, ptr addrspace(1) inttoptr (i8 127 to ptr addrspace(1))
++  %n = and i8 %v, 126
++  store volatile i8 %n, ptr addrspace(1) inttoptr (i8 127 to ptr addrspace(1))
++  ret void
++}
++
++; CHECK-LABEL: set_bits:
++; CHECK:       ; %bb.0:
++; CHECK-NEXT:    orl byte, #6
++; CHECK-NEXT:    ret
++define void @set_bits() {
++  %v = load volatile i8, ptr addrspace(1) @byte
++  %n = or i8 %v, 6
++  store volatile i8 %n, ptr addrspace(1) @byte
++  ret void
++}
++
++; CHECK-LABEL: toggle_bits:
++; CHECK:       ; %bb.0:
++; CHECK-NEXT:    xrl 127, #6
++; CHECK-NEXT:    ret
++define void @toggle_bits() {
++  %v = load volatile i8, ptr addrspace(1) inttoptr (i8 127 to ptr addrspace(1))
++  %n = xor i8 %v, 6
++  store volatile i8 %n, ptr addrspace(1) inttoptr (i8 127 to ptr addrspace(1))
++  ret void
++}
++
++; Only the parity of A changes, which no program can count on.
++; CHECK-LABEL: beside_assembly:
++; CHECK:         orl 127, #6
++; CHECK:         mov a, 208
++define void @beside_assembly() {
++  %v = load volatile i8, ptr addrspace(1) inttoptr (i8 127 to ptr addrspace(1))
++  %n = or i8 %v, 6
++  store volatile i8 %n, ptr addrspace(1) inttoptr (i8 127 to ptr addrspace(1))
++  call void asm sideeffect "mov a, 208", "~{a}"()
++  ret void
++}
++
++; The branch reads the result in A.
++; CHECK-LABEL: result_is_used:
++; CHECK:       ; %bb.0:
++; CHECK-NEXT:    mov a, 127
++; CHECK-NEXT:    dec a
++; CHECK-NEXT:    mov 127, a
++; CHECK-NEXT:    j{{n?}}z
++define void @result_is_used() {
++  %v = load volatile i8, ptr addrspace(1) inttoptr (i8 127 to ptr addrspace(1))
++  %n = add i8 %v, -1
++  store volatile i8 %n, ptr addrspace(1) inttoptr (i8 127 to ptr addrspace(1))
++  %is_zero = icmp eq i8 %n, 0
++  br i1 %is_zero, label %last, label %done
++last:
++  store volatile i8 0, ptr addrspace(1) @byte
++  br label %done
++done:
++  ret void
++}
++
++; CHECK-LABEL: from_another_byte:
++; CHECK:       ; %bb.0:
++; CHECK-NEXT:    mov a, 126
++; CHECK-NEXT:    orl a, #6
++; CHECK-NEXT:    mov 127, a
++; CHECK-NEXT:    ret
++define void @from_another_byte() {
++  %v = load volatile i8, ptr addrspace(1) inttoptr (i8 126 to ptr addrspace(1))
++  %n = or i8 %v, 6
++  store volatile i8 %n, ptr addrspace(1) inttoptr (i8 127 to ptr addrspace(1))
++  ret void
++}
++
++; Such an instruction reads the latch of a port and not its pins.
++; CHECK-LABEL: port:
++; CHECK:       ; %bb.0:
++; CHECK-NEXT:    mov a, -112
++; CHECK-NEXT:    orl a, #6
++; CHECK-NEXT:    mov -112, a
++; CHECK-NEXT:    ret
++define void @port() {
++  %v = load volatile i8, ptr addrspace(7) inttoptr (i8 u0x90 to ptr addrspace(7))
++  %n = or i8 %v, 6
++  store volatile i8 %n, ptr addrspace(7) inttoptr (i8 u0x90 to ptr addrspace(7))
++  ret void
++}
++
++; CHECK-LABEL: named_port:
++; CHECK:       ; %bb.0:
++; CHECK-NEXT:    mov a, P1
++; CHECK-NEXT:    anl a, #6
++; CHECK-NEXT:    mov P1, a
++; CHECK-NEXT:    ret
++define void @named_port() {
++  %v = load volatile i8, ptr addrspace(7) @P1
++  %n = and i8 %v, 6
++  store volatile i8 %n, ptr addrspace(7) @P1
++  ret void
++}
++
++; Special function registers that are registers here too, volatile or not.
++; CHECK-LABEL: dpl:
++; CHECK:       ; %bb.0:
++; CHECK-NEXT:    mov a, -126
++; CHECK-NEXT:    dec a
++; CHECK-NEXT:    mov -126, a
++; CHECK-NEXT:    ret
++define void @dpl() {
++  %v = load i8, ptr addrspace(7) inttoptr (i8 u0x82 to ptr addrspace(7))
++  %n = add i8 %v, -1
++  store i8 %n, ptr addrspace(7) inttoptr (i8 u0x82 to ptr addrspace(7))
++  ret void
++}
++
++; CHECK-LABEL: dph:
++; CHECK:       ; %bb.0:
++; CHECK-NEXT:    mov a, -125
++; CHECK-NEXT:    dec a
++; CHECK-NEXT:    mov -125, a
++; CHECK-NEXT:    ret
++define void @dph() {
++  %v = load i8, ptr addrspace(7) inttoptr (i8 u0x83 to ptr addrspace(7))
++  %n = add i8 %v, -1
++  store i8 %n, ptr addrspace(7) inttoptr (i8 u0x83 to ptr addrspace(7))
++  ret void
++}
++
++; CHECK-LABEL: psw:
++; CHECK:       ; %bb.0:
++; CHECK-NEXT:    mov a, -48
++; CHECK-NEXT:    dec a
++; CHECK-NEXT:    mov -48, a
++; CHECK-NEXT:    ret
++define void @psw() {
++  %v = load i8, ptr addrspace(7) inttoptr (i8 u0xD0 to ptr addrspace(7))
++  %n = add i8 %v, -1
++  store i8 %n, ptr addrspace(7) inttoptr (i8 u0xD0 to ptr addrspace(7))
++  ret void
++}
++
++; CHECK-LABEL: acc:
++; CHECK:       ; %bb.0:
++; CHECK-NEXT:    mov a, -32
++; CHECK-NEXT:    dec a
++; CHECK-NEXT:    mov -32, a
++; CHECK-NEXT:    ret
++define void @acc() {
++  %v = load i8, ptr addrspace(7) inttoptr (i8 u0xE0 to ptr addrspace(7))
++  %n = add i8 %v, -1
++  store i8 %n, ptr addrspace(7) inttoptr (i8 u0xE0 to ptr addrspace(7))
++  ret void
++}
++
++; CHECK-LABEL: b:
++; CHECK:       ; %bb.0:
++; CHECK-NEXT:    mov a, -16
++; CHECK-NEXT:    dec a
++; CHECK-NEXT:    mov -16, a
++; CHECK-NEXT:    ret
++define void @b() {
++  %v = load i8, ptr addrspace(7) inttoptr (i8 u0xF0 to ptr addrspace(7))
++  %n = add i8 %v, -1
++  store i8 %n, ptr addrspace(7) inttoptr (i8 u0xF0 to ptr addrspace(7))
++  ret void
++}

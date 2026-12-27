@@ -1,0 +1,77 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Luke Lee <zekaizer@gmail.com>
+Date: Mon, 28 Dec 2026 00:53:26 +0900
+Subject: [PATCH] MCS51: Let inline assembly clobber the flags
+
+LLVM ignores the clobber of a register that is in no class of a legal type, and
+C and PSW were in none. An interrupt handler with such assembly returned with
+other flags than the interrupted code had.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ llvm/lib/Target/MCS51/MCS51ISelLowering.cpp |  4 ++++
+ llvm/lib/Target/MCS51/MCS51RegisterInfo.td  |  4 ++++
+ llvm/test/CodeGen/8051/interrupt-saves.ll   | 23 +++++++++++++++++++++
+ 3 files changed, 31 insertions(+)
+
+diff --git a/llvm/lib/Target/MCS51/MCS51ISelLowering.cpp b/llvm/lib/Target/MCS51/MCS51ISelLowering.cpp
+index 878018c07..a0cc61727 100644
+--- a/llvm/lib/Target/MCS51/MCS51ISelLowering.cpp
++++ b/llvm/lib/Target/MCS51/MCS51ISelLowering.cpp
+@@ -499,6 +499,10 @@ MCS51TargetLowering::getRegForInlineAsmConstraint(
+       break;
+     }
+   }
++  // The flags can be clobbered, but hold no operand. C stands for all of PSW.
++  if (VT == MVT::Other && (Constraint.equals_insensitive("{c}") ||
++                           Constraint.equals_insensitive("{psw}")))
++    return {MCS51::C, &MCS51::MCS51CarryRegClass};
+   auto Found =
+       TargetLowering::getRegForInlineAsmConstraint(TRI, Constraint, VT);
+   // An imaginary register that the program does not have is a variable's byte.
+diff --git a/llvm/lib/Target/MCS51/MCS51RegisterInfo.td b/llvm/lib/Target/MCS51/MCS51RegisterInfo.td
+index c8c121046..efb454288 100644
+--- a/llvm/lib/Target/MCS51/MCS51RegisterInfo.td
++++ b/llvm/lib/Target/MCS51/MCS51RegisterInfo.td
+@@ -119,6 +119,10 @@ def MCS51AReg : RegisterClass<"MCS51", [i8], 8, (add A)>;
+ def MCS51BReg : RegisterClass<"MCS51", [i8], 8, (add B)> {
+   let isAllocatable = 0;
+ }
++// Only for the clobbers of inline assembly.
++def MCS51Carry : RegisterClass<"MCS51", [i1], 8, (add C)> {
++  let isAllocatable = 0;
++}
+ def MCS51PTR : RegisterClass<"MCS51", [i16], 8, (add DPTR)>;
+ def MCS51GPR16 : RegisterClass<"MCS51", [i16], 8,
+                                (sequence "IP%d", 0, 11)>;
+diff --git a/llvm/test/CodeGen/8051/interrupt-saves.ll b/llvm/test/CodeGen/8051/interrupt-saves.ll
+index f4cd9a0a1..b78f75289 100644
+--- a/llvm/test/CodeGen/8051/interrupt-saves.ll
++++ b/llvm/test/CodeGen/8051/interrupt-saves.ll
+@@ -140,3 +140,26 @@ define void @calls_naked() "interrupt"="6" {
+   call void @naked()
+   ret void
+ }
++
++; The flags in the list of what assembly changes, under either name.
++; CHECK-LABEL: changes_carry:
++; CHECK-NEXT: ; %bb.0:
++; CHECK-NEXT: push 208
++; CHECK: setb c
++; CHECK: pop 208
++; CHECK-NEXT: reti
++define void @changes_carry() "interrupt"="7" {
++  call void asm sideeffect "setb c", "~{c}"()
++  ret void
++}
++
++; CHECK-LABEL: changes_flags:
++; CHECK-NEXT: ; %bb.0:
++; CHECK-NEXT: push 208
++; CHECK: setb c
++; CHECK: pop 208
++; CHECK-NEXT: reti
++define void @changes_flags() "interrupt"="8" {
++  call void asm sideeffect "setb c", "~{psw}"()
++  ret void
++}

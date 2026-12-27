@@ -18,7 +18,8 @@ SECTIONS {
   .vector3 0x1b : { KEEP(*(.mcs51.vector.3)) } > CODE
   .vector4 0x23 : { KEEP(*(.mcs51.vector.4)) } > CODE
   .vector5 0x2b : { KEEP(*(.mcs51.vector.5)) } > CODE
-  .startup 0x33 : { *(.startup) } > CODE
+  .vector6 0x33 : { KEEP(*(.mcs51.vector.6)) } > CODE
+  .startup 0x3b : { *(.startup) } > CODE
   .text : {
     *(.mcs51.common .mcs51.common.*) *(.text .text.*)
     *(.rodata .rodata.* .mcs51.code.rodata .mcs51.code.rodata.*)

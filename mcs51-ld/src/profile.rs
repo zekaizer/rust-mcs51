@@ -62,6 +62,25 @@ pub struct Registers {
 pub struct Stack {
     pub range: Option<Span>,
     pub size: Option<u8>,
+    /// The bytes that each function outside of the image needs besides its return address.
+    pub outside: BTreeMap<Address, u8>,
+}
+
+/// An address in CODE. TOML has only texts as keys.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Deserialize)]
+#[serde(try_from = "String")]
+pub struct Address(pub u16);
+
+impl TryFrom<String> for Address {
+    type Error = String;
+
+    fn try_from(text: String) -> Result<Address, String> {
+        let address = match text.strip_prefix("0x") {
+            Some(digits) => u16::from_str_radix(digits, 16),
+            None => text.parse(),
+        };
+        address.map(Address).map_err(|_| format!("{text:?} is not an address in CODE, such as \"0x1234\""))
+    }
 }
 
 /// The stack of a task. A profile has one of the two keys.
@@ -416,6 +435,9 @@ mod tests {
             ("[iram]\nregisters = { first = 0x00, count = 8 }", "not within the ranges"),
             ("[iram]\nregisters = { first = 0x70, count = 24 }", "below 0x80"),
             ("[stack]\nrange = [0x40, 0x7f]", "[stack]"),
+            ("[stack.outside]\nmemcpy = 2", "\"memcpy\" is not an address in CODE"),
+            ("[stack.outside]\n0x10000 = 2", "\"0x10000\" is not an address in CODE"),
+            ("[stack.outside]\n0x1234 = 256", "expected u8"),
             ("[tasks.a]", "[tasks.a] needs either a range or a size"),
             ("[tasks.a]\nrange = [0x80, 0x8f]\nsize = 16", "[tasks.a] needs either a range or a size"),
             ("[tasks.a]\nrange = [0x40, 0x4f]", "[tasks.a] 0x0040 to 0x004f is not within"),
@@ -458,6 +480,12 @@ mod tests {
             assert_eq!(registers(text), [], "{text}");
         }
         assert_eq!(registers("priorities = 4\npriority_registers = [0xa9, 0xb9]"), [0xa9, 0xb9]);
+    }
+
+    #[test]
+    fn functions_outside_of_the_image() {
+        let profile = Profile::parse("[stack.outside]\n0x321e = 7\n\"0x4F\" = 0\n80 = 2").unwrap();
+        assert_eq!(profile.stack.outside, BTreeMap::from([(Address(0x321e), 7), (Address(0x4f), 0), (Address(80), 2)]));
     }
 
     #[test]

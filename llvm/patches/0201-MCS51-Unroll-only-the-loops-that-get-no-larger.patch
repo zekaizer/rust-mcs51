@@ -1,0 +1,58 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Luke Lee <zekaizer@gmail.com>
+Date: Mon, 28 Dec 2026 00:03:30 +0900
+Subject: [PATCH] MCS51: Unroll only the loops that get no larger
+
+The threshold of 30 was chosen when a loop counter often lived in a stack
+slot. Counters are in registers now, and most loops that are unrolled at that
+cost get larger: 53 instead of 22 bytes for the loop in the test.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ llvm/lib/Target/MCS51/MCS51TargetMachine.cpp |  2 +-
+ llvm/test/CodeGen/8051/loop-unroll-size.ll   | 23 ++++++++++++++++++++
+ 2 files changed, 24 insertions(+), 1 deletion(-)
+ create mode 100644 llvm/test/CodeGen/8051/loop-unroll-size.ll
+
+diff --git a/llvm/lib/Target/MCS51/MCS51TargetMachine.cpp b/llvm/lib/Target/MCS51/MCS51TargetMachine.cpp
+index bb70a60b6..7f2c027d6 100644
+--- a/llvm/lib/Target/MCS51/MCS51TargetMachine.cpp
++++ b/llvm/lib/Target/MCS51/MCS51TargetMachine.cpp
+@@ -1969,7 +1969,7 @@ char MCS51BranchIslandSharing::ID = 0;
+ // happened to hold. Record the use on every such read.
+ 
+ static cl::opt<unsigned> UnrollThreshold(
+-    "mcs51-unroll-threshold", cl::Hidden, cl::init(30),
++    "mcs51-unroll-threshold", cl::Hidden, cl::init(10),
+     cl::desc("Cost threshold for fully unrolling constant-trip loops"));
+ static cl::opt<bool> CheckDptrReads("mcs51-check-dptr-reads", cl::Hidden,
+                                     cl::desc("Report direct DPL/DPH reads with no DPTR write in the block"));
+diff --git a/llvm/test/CodeGen/8051/loop-unroll-size.ll b/llvm/test/CodeGen/8051/loop-unroll-size.ll
+new file mode 100644
+index 000000000..1a87a3c35
+--- /dev/null
++++ b/llvm/test/CodeGen/8051/loop-unroll-size.ll
+@@ -0,0 +1,23 @@
++; RUN: llc -mtriple=mcs51 -mcs51-ram=xdata < %s | FileCheck %s
++
++; Unrolled, this loop is 53 bytes long instead of 22.
++
++define void @fill() minsize optsize {
++; CHECK-LABEL: fill:
++; CHECK:         Inner Loop Header
++; CHECK:         cjne
++; CHECK:         ret
++entry:
++  br label %loop
++loop:
++  %i = phi i16 [ 0, %entry ], [ %n, %loop ]
++  %o = shl nuw nsw i16 %i, 1
++  %a = add nuw nsw i16 %o, 176
++  %p = inttoptr i16 %a to ptr addrspace(1)
++  store volatile i16 4660, ptr addrspace(1) %p, align 1
++  %n = add nuw nsw i16 %i, 1
++  %c = icmp eq i16 %n, 10
++  br i1 %c, label %done, label %loop
++done:
++  ret void
++}

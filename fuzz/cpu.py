@@ -181,6 +181,10 @@ class Cpu:
     def call(self, target):
         self.push(self.pc & 0xff)
         self.push(self.pc >> 8)
+        self.go(target)
+
+    def go(self, target):
+        """A function can end with a jump to another one, which returns to its caller."""
         self.pc = target
         if target in self.calls:
             reads, returns, changes, pushed = self.calls[target]
@@ -297,13 +301,13 @@ class Cpu:
             if op & 0x10:
                 self.call(target)
             else:
-                self.pc = target
+                self.go(target)
         elif op == 0x00:
             pass
         elif op in (0x02, 0x12):
             target = byte() << 8 | byte()
             if op == 0x02:
-                self.pc = target
+                self.go(target)
             else:
                 self.call(target)
         elif op in (0x22, 0x32):

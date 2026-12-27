@@ -1,4 +1,9 @@
-//! Pointers of C that name their memory, for functions and structures that SDCC compiles.
+//! Code from other compilers: pointers of C that name their memory, and calls with arguments in any registers.
+//!
+//! An `extern "C"` function has the convention of SDCC. A function with another one, such as those in the ROM of many
+//! chips, is called at its address with [`Registers`].
+//!
+//! # Pointers that name their memory
 //!
 //! In an `extern "C"` function, `T *` of C is an ordinary pointer or reference of Rust. A pointer that names its memory
 //! is another type in C, with another size:
@@ -85,6 +90,10 @@
 //! #![deny(improper_ctypes)] // a warning otherwise
 //! unsafe extern "C" { fn fill(to: mcs51::Xdata<u8>); }
 //! ```
+
+mod registers;
+
+pub use registers::{Registers, Returned};
 
 use crate::mem::{Code, Idata, Plain, Xdata};
 use crate::raw;

@@ -1,0 +1,85 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Luke Lee <zekaizer@gmail.com>
+Date: Mon, 28 Dec 2026 00:39:05 +0900
+Subject: [PATCH] MCS51: Store the high byte of a word from its register
+
+The combiner turned a store of the byte x >> 8 into a truncating store of the
+shifted word. Selection computed that word, and its high byte, a zero that
+nothing reads, took an instruction.
+
+Bytes before and after: nic 11771 to 11761, the objects of the C firmware 12120
+to 12092 and 11607 to 11576 (normal), the corpus with -mcs51-ram=xdata 836560
+to 836035.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ llvm/lib/Target/MCS51/MCS51ISelLowering.cpp |  3 ++
+ llvm/test/CodeGen/8051/store-word-halves.ll | 45 +++++++++++++++++++++
+ 2 files changed, 48 insertions(+)
+ create mode 100644 llvm/test/CodeGen/8051/store-word-halves.ll
+
+diff --git a/llvm/lib/Target/MCS51/MCS51ISelLowering.cpp b/llvm/lib/Target/MCS51/MCS51ISelLowering.cpp
+index a0cc61727..76b84878b 100644
+--- a/llvm/lib/Target/MCS51/MCS51ISelLowering.cpp
++++ b/llvm/lib/Target/MCS51/MCS51ISelLowering.cpp
+@@ -387,6 +387,9 @@ MCS51TargetLowering::MCS51TargetLowering(const TargetMachine &TM,
+                      Custom);
+     setTruncStoreAction(VT, MVT::i1, Custom);
+   }
++  // A store of x >> 8 as a word would compute the shift, where the high byte of
++  // x is already a register.
++  setTruncStoreAction(MVT::i16, MVT::i8, Expand);
+   // Byte loads into a 16-bit value are selected as 8-bit loads whose result
+   // reaches the pair through a zero-extending byte-to-word copy. That covers
+   // EXTLOAD/ZEXTLOAD, but a SEXTLOAD needs an explicit sign extension.
+diff --git a/llvm/test/CodeGen/8051/store-word-halves.ll b/llvm/test/CodeGen/8051/store-word-halves.ll
+new file mode 100644
+index 000000000..89bf0051d
+--- /dev/null
++++ b/llvm/test/CodeGen/8051/store-word-halves.ll
+@@ -0,0 +1,45 @@
++; RUN: llc -mtriple=mcs51 -O2 -verify-machineinstrs < %s | FileCheck %s
++; RUN: llc -mtriple=mcs51 -O0 -verify-machineinstrs -filetype=null %s
++
++; The two bytes of a word are registers of their own: a store of one of them
++; computes no other word.
++
++define void @high_byte(ptr addrspace(4) %p, i16 %w) {
++; CHECK-LABEL: high_byte:
++; CHECK-NEXT:  ; %bb.0:
++; CHECK-NEXT:    mov 130, 48
++; CHECK-NEXT:    mov 131, 49
++; CHECK-NEXT:    mov a, 51
++; CHECK-NEXT:    movx @dptr, a
++; CHECK-NEXT:    ret
++  %s = lshr i16 %w, 8
++  %b = trunc i16 %s to i8
++  store i8 %b, ptr addrspace(4) %p
++  ret void
++}
++
++define void @high_byte_direct(i16 %w) {
++; CHECK-LABEL: high_byte_direct:
++; CHECK-NEXT:  ; %bb.0:
++; CHECK-NEXT:    mov a, 49
++; CHECK-NEXT:    mov 32, a
++; CHECK-NEXT:    ret
++  %s = lshr i16 %w, 8
++  %b = trunc i16 %s to i8
++  store i8 %b, ptr addrspace(1) inttoptr (i8 32 to ptr addrspace(1))
++  ret void
++}
++
++define void @high_byte_of_sum(ptr addrspace(4) %p, i16 %v, i16 %w) {
++; CHECK-LABEL: high_byte_of_sum:
++; CHECK:         addc a, 53
++; CHECK-NEXT:    mov 130, 48
++; CHECK-NEXT:    mov 131, 49
++; CHECK-NEXT:    movx @dptr, a
++; CHECK-NEXT:    ret
++  %t = add i16 %v, %w
++  %s = lshr i16 %t, 8
++  %b = trunc i16 %s to i8
++  store i8 %b, ptr addrspace(4) %p
++  ret void
++}

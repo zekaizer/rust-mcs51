@@ -1,0 +1,336 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Luke Lee <zekaizer@gmail.com>
+Date: Mon, 28 Dec 2026 00:39:05 +0900
+Subject: [PATCH] MCS51: Swap the bytes of a word by using them in each other's
+ place
+
+An exchange took 3 to 6 bytes, also where both bytes were stored or handed on
+by themselves right behind it. BSWAP becomes a pair of the two halves, and the
+pseudo instruction for the exchange goes.
+
+Bytes before and after: nic 11761 to 11588, nic_with_wake 13550 to 13388, wake
+2051 to 2017, the objects of the C firmware 12092 to 12079 and 11576 to 11567
+(normal). A volatile store of a swapped word takes 6 bytes less.
+
+A function that only swaps an argument that it returns grows from 6 to 12
+bytes. Three programs of the corpus grow by 533 together, not because of the
+swap itself: the scheduler puts a library call of 64 bits before two others, or
+loads the words of 128 bits from the last to the first at -O0.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ llvm/lib/Target/MCS51/MCS51AsmPrinter.cpp   | 17 ------
+ llvm/lib/Target/MCS51/MCS51ISelLowering.cpp | 15 ++++-
+ llvm/lib/Target/MCS51/MCS51InstrInfo.td     | 15 -----
+ llvm/test/CodeGen/8051/bswap.ll             | 59 +++++++++----------
+ llvm/test/CodeGen/8051/store-word-halves.ll | 63 ++++++++++++++++++++-
+ llvm/test/CodeGen/8051/word-expansions.mir  | 16 ------
+ 6 files changed, 105 insertions(+), 80 deletions(-)
+
+diff --git a/llvm/lib/Target/MCS51/MCS51AsmPrinter.cpp b/llvm/lib/Target/MCS51/MCS51AsmPrinter.cpp
+index a6f8db1c4..65226f5bb 100644
+--- a/llvm/lib/Target/MCS51/MCS51AsmPrinter.cpp
++++ b/llvm/lib/Target/MCS51/MCS51AsmPrinter.cpp
+@@ -620,23 +620,6 @@ public:
+       break;
+     }
+ 
+-    if (MI->getOpcode() == MCS51::BSWAP16) {
+-      const TargetRegisterInfo *TRI = MF->getSubtarget().getRegisterInfo();
+-      Register Pair = MI->getOperand(0).getReg();
+-      int64_t Lo = MCS51::getDirectAddress(
+-          *TRI, TRI->getSubReg(Pair, MCS51::sub_lo));
+-      int64_t Hi = MCS51::getDirectAddress(
+-          *TRI, TRI->getSubReg(Pair, MCS51::sub_hi));
+-      auto Emit = [&](unsigned Opcode, ArrayRef<MCOperand> Operands) {
+-        emitDirect(Opcode, Operands);
+-      };
+-      Emit(MCS51::MOV_A_DIRECT,
+-           {MCOperand::createReg(MCS51::A), MCOperand::createImm(Lo)});
+-      Emit(MCS51::XCH_A_DIRECT,
+-           {MCOperand::createReg(MCS51::A), MCOperand::createImm(Hi)});
+-      Emit(MCS51::MOV_DIRECT_A, {MCOperand::createImm(Lo)});
+-      return;
+-    }
+     if (MI->getOpcode() == MCS51::INC16 || MI->getOpcode() == MCS51::DEC16) {
+       // Expanded over the direct addresses of the pair's two bytes.
+       auto Emit = [&](unsigned Opcode, ArrayRef<MCOperand> Operands) {
+diff --git a/llvm/lib/Target/MCS51/MCS51ISelLowering.cpp b/llvm/lib/Target/MCS51/MCS51ISelLowering.cpp
+index 76b84878b..ed7a6f647 100644
+--- a/llvm/lib/Target/MCS51/MCS51ISelLowering.cpp
++++ b/llvm/lib/Target/MCS51/MCS51ISelLowering.cpp
+@@ -377,7 +377,7 @@ MCS51TargetLowering::MCS51TargetLowering(const TargetMachine &TM,
+   setOperationAction(ISD::VAEND, MVT::Other, Expand);
+   setOperationAction(ISD::ANY_EXTEND, MVT::i16, Custom);
+   setOperationAction(ISD::SIGN_EXTEND_INREG, {MVT::i1, MVT::i8}, Custom);
+-  setOperationAction(ISD::BSWAP, MVT::i16, Legal);
++  setOperationAction(ISD::BSWAP, MVT::i16, Custom);
+   setOperationAction(ISD::ATOMIC_FENCE, MVT::Other, Custom);
+   setOperationAction({ISD::ATOMIC_LOAD, ISD::ATOMIC_STORE}, MVT::i8, Custom);
+   // An interrupt can come between the two accesses of a word.
+@@ -1034,9 +1034,22 @@ static SDValue getZeroExtendedByte(SDValue V, SelectionDAG &DAG) {
+   return getLowByte(V, DAG, /*Narrow=*/true);
+ }
+ 
++// The high byte of the word V.
++static SDValue getHighByte(SDValue V, SelectionDAG &DAG) {
++  SDLoc DL(V);
++  return DAG.getNode(ISD::TRUNCATE, DL, MVT::i8,
++                     DAG.getNode(MCS51ISD::SRL16_8, DL, MVT::i16, V));
++}
++
+ SDValue MCS51TargetLowering::LowerOperation(SDValue Op,
+                                             SelectionDAG &DAG) const {
+   SDLoc DL(Op);
++  if (Op.getOpcode() == ISD::BSWAP) {
++    // No instruction moves the bytes: each one is used where the other would be.
++    SDValue High = getHighByte(Op.getOperand(0), DAG);
++    SDValue Low = getLowByte(Op.getOperand(0), DAG);
++    return DAG.getNode(ISD::BUILD_PAIR, DL, MVT::i16, High, Low);
++  }
+   if (Op.getOpcode() == ISD::UDIVREM)
+     return lowerDivRem(Op.getNode(), *this, DAG);
+   if (Op.getOpcode() == ISD::ATOMIC_FENCE)
+diff --git a/llvm/lib/Target/MCS51/MCS51InstrInfo.td b/llvm/lib/Target/MCS51/MCS51InstrInfo.td
+index de6062701..1075135df 100644
+--- a/llvm/lib/Target/MCS51/MCS51InstrInfo.td
++++ b/llvm/lib/Target/MCS51/MCS51InstrInfo.td
+@@ -2024,21 +2024,6 @@ def STORE_FRAME8_INDEX : Instruction {
+ // the two bytes of the pair: INC lo; MOV A,lo; JNZ skip; INC hi.
+ let Constraints = "$dst = $src", isPseudo = 1, isCodeGenOnly = 1,
+     hasSideEffects = 0, Defs = [A, C] in {
+-// Exchange the two bytes of a word in place through A. Expanded after
+-// register allocation over the direct addresses of the pair's bytes.
+-let Defs = [A] in
+-def BSWAP16 : Instruction {
+-  let Namespace = "MCS51";
+-  let OutOperandList = (outs MCS51Reg16:$dst);
+-  let InOperandList = (ins MCS51Reg16:$src);
+-  let AsmString = "";
+-  let Size = 6;
+-  let Constraints = "$dst = $src";
+-  let isPseudo = 1;
+-  let isCodeGenOnly = 1;
+-  let hasSideEffects = 0;
+-  let Pattern = [(set MCS51Reg16:$dst, (bswap MCS51Reg16:$src))];
+-}
+ def INC16 : Instruction {
+   let Namespace = "MCS51";
+   let OutOperandList = (outs MCS51Reg16:$dst);
+diff --git a/llvm/test/CodeGen/8051/bswap.ll b/llvm/test/CodeGen/8051/bswap.ll
+index 55eb36881..6671e6563 100644
+--- a/llvm/test/CodeGen/8051/bswap.ll
++++ b/llvm/test/CodeGen/8051/bswap.ll
+@@ -7,38 +7,47 @@ declare i16 @llvm.bswap.i16(i16)
+ declare i32 @llvm.bswap.i32(i32)
+ declare i64 @llvm.bswap.i64(i64)
+ 
+-; The two bytes of a word trade places through A.
++; No instruction exchanges the bytes: each one is used where the other would be.
+ define i16 @swap16(i16 %x) {
+   %r = call i16 @llvm.bswap.i16(i16 %x)
+   ret i16 %r
+ }
+ ; CHECK-LABEL: swap16:
+-; CHECK:      mov a, 48
+-; CHECK-NEXT: xch a, 49
+-; CHECK-NEXT: mov 48, a
++; CHECK:      mov [[LO:[0-9]+]], 49
++; CHECK-NEXT: mov [[HI:[0-9]+]], 48
++; CHECK-NEXT: mov 48, [[LO]]
++; CHECK-NEXT: mov 49, [[HI]]
+ ; CHECK-NEXT: ret
+ ; DIS-LABEL: <swap16>:
+-; DIS: e5 30 mov a, 48
+-; DIS: c5 31 xch a, 49
+-; DIS: f5 30 mov 48, a
++; DIS: 85 31 [[LO:[0-9a-f]+]] mov {{[0-9]+}}, 49
++; DIS: 85 [[LO]] 30 mov 48, {{[0-9]+}}
++
++define i16 @swap_constant() {
++  %r = call i16 @llvm.bswap.i16(i16 4660)
++  ret i16 %r
++}
++; CHECK-LABEL: swap_constant:
++; CHECK:      mov 48, #18
++; CHECK-NEXT: mov 49, #52
++; CHECK-NEXT: ret
+ 
+ define i32 @swap32(i32 %x) {
+   %r = call i32 @llvm.bswap.i32(i32 %x)
+   ret i32 %r
+ }
+ ; CHECK-LABEL: swap32:
+-; CHECK-COUNT-2: xch a,
+-; CHECK: ret
++; CHECK-COUNT-6: mov {{[0-9]+}}, {{[0-9]+}}
++; CHECK-NEXT: ret
+ 
+ define i64 @swap64(i64 %x) {
+   %r = call i64 @llvm.bswap.i64(i64 %x)
+   ret i64 %r
+ }
+ ; CHECK-LABEL: swap64:
+-; CHECK: xch a,
++; CHECK-NOT: xch a,
+ ; CHECK: ret
+ 
+-; A big-endian field read from XDATA: load, then exchange the bytes.
++; A big-endian field read from XDATA: the first byte is the high one.
+ define i16 @load_swap16(ptr addrspace(4) %p) {
+   %v = load i16, ptr addrspace(4) %p, align 1
+   %r = call i16 @llvm.bswap.i16(i16 %v)
+@@ -46,21 +55,11 @@ define i16 @load_swap16(ptr addrspace(4) %p) {
+ }
+ ; CHECK-LABEL: load_swap16:
+ ; CHECK: movx a, @dptr
+-; CHECK: inc dptr
+-; CHECK: movx a, @dptr
+-; CHECK: xch a,
+-; CHECK: ret
+-
+-define void @store_swap16(ptr addrspace(4) %p, i16 %v) {
+-  %r = call i16 @llvm.bswap.i16(i16 %v)
+-  store i16 %r, ptr addrspace(4) %p, align 1
+-  ret void
+-}
+-; CHECK-LABEL: store_swap16:
+-; CHECK: xch a,
+-; CHECK: movx @dptr, a
+-; CHECK: inc dptr
+-; CHECK: movx @dptr, a
++; CHECK-NEXT: mov 49, a
++; CHECK-NEXT: inc dptr
++; CHECK-NEXT: movx a, @dptr
++; CHECK-NEXT: mov 48, a
++; CHECK-NEXT: ret
+ 
+ ; The address is a pointer plus an offset; volatile accesses keep their order.
+ define i16 @volatile_load_swap16(ptr addrspace(4) %p) {
+@@ -72,9 +71,11 @@ define i16 @volatile_load_swap16(ptr addrspace(4) %p) {
+ ; CHECK-LABEL: volatile_load_swap16:
+ ; CHECK: add a, #22
+ ; CHECK: movx a, @dptr
+-; CHECK: inc dptr
+-; CHECK: movx a, @dptr
+-; CHECK: xch a,
++; CHECK-NEXT: mov 49, a
++; CHECK-NEXT: inc dptr
++; CHECK-NEXT: movx a, @dptr
++; CHECK-NEXT: mov 48, a
++; CHECK-NEXT: ret
+ 
+ ; Wide XDATA accesses are split into byte accesses at increasing offsets.
+ define i32 @load32(ptr addrspace(4) %p) {
+diff --git a/llvm/test/CodeGen/8051/store-word-halves.ll b/llvm/test/CodeGen/8051/store-word-halves.ll
+index 89bf0051d..4b0b8219a 100644
+--- a/llvm/test/CodeGen/8051/store-word-halves.ll
++++ b/llvm/test/CodeGen/8051/store-word-halves.ll
+@@ -1,8 +1,11 @@
+ ; RUN: llc -mtriple=mcs51 -O2 -verify-machineinstrs < %s | FileCheck %s
+ ; RUN: llc -mtriple=mcs51 -O0 -verify-machineinstrs -filetype=null %s
+ 
+-; The two bytes of a word are registers of their own: a store of one of them
+-; computes no other word.
++; The two bytes of a word are registers of their own: a store of one of them, or
++; of both in the other order, computes no other word.
++
++@place = external addrspace(4) global [2 x i8]
++declare i16 @llvm.bswap.i16(i16)
+ 
+ define void @high_byte(ptr addrspace(4) %p, i16 %w) {
+ ; CHECK-LABEL: high_byte:
+@@ -43,3 +46,59 @@ define void @high_byte_of_sum(ptr addrspace(4) %p, i16 %v, i16 %w) {
+   store i8 %b, ptr addrspace(4) %p
+   ret void
+ }
++
++; The high byte first, as `to_be_bytes` gives it. The order of the two stores
++; is open here.
++define void @big_endian(i16 %v) {
++; CHECK-LABEL: big_endian:
++; CHECK-NOT:     xch
++; CHECK-DAG:     mov dptr, #xdata16(place){{$}}
++; CHECK-DAG:     mov dptr, #xdata16(place+1)
++; CHECK-NOT:     xch
++; CHECK:         ret
++  %r = call i16 @llvm.bswap.i16(i16 %v)
++  store i16 %r, ptr addrspace(4) @place, align 1
++  ret void
++}
++
++define void @big_endian_pointer(ptr addrspace(4) %p, i16 %v) {
++; CHECK-LABEL: big_endian_pointer:
++; CHECK-NOT:     xch
++; CHECK-COUNT-2: movx @dptr, a
++; CHECK-NEXT:    ret
++  %r = call i16 @llvm.bswap.i16(i16 %v)
++  store i16 %r, ptr addrspace(4) %p, align 1
++  ret void
++}
++
++; Volatile stores go to the lower address first.
++define void @big_endian_volatile(i16 %v) {
++; CHECK-LABEL: big_endian_volatile:
++; CHECK-NEXT:  ; %bb.0:
++; CHECK-NEXT:    mov dptr, #xdata16(place)
++; CHECK-NEXT:    mov a, 49
++; CHECK-NEXT:    movx @dptr, a
++; CHECK-NEXT:    inc dptr
++; CHECK-NEXT:    mov a, 48
++; CHECK-NEXT:    movx @dptr, a
++; CHECK-NEXT:    ret
++  %r = call i16 @llvm.bswap.i16(i16 %v)
++  store volatile i16 %r, ptr addrspace(4) @place, align 1
++  ret void
++}
++
++define void @big_endian_pointer_volatile(ptr addrspace(4) %p, i16 %v) {
++; CHECK-LABEL: big_endian_pointer_volatile:
++; CHECK-NEXT:  ; %bb.0:
++; CHECK-NEXT:    mov 130, 48
++; CHECK-NEXT:    mov 131, 49
++; CHECK-NEXT:    mov a, 51
++; CHECK-NEXT:    movx @dptr, a
++; CHECK-NEXT:    inc dptr
++; CHECK-NEXT:    mov a, 50
++; CHECK-NEXT:    movx @dptr, a
++; CHECK-NEXT:    ret
++  %r = call i16 @llvm.bswap.i16(i16 %v)
++  store volatile i16 %r, ptr addrspace(4) %p, align 1
++  ret void
++}
+diff --git a/llvm/test/CodeGen/8051/word-expansions.mir b/llvm/test/CodeGen/8051/word-expansions.mir
+index a11503614..b82065eab 100644
+--- a/llvm/test/CodeGen/8051/word-expansions.mir
++++ b/llvm/test/CodeGen/8051/word-expansions.mir
+@@ -9,7 +9,6 @@
+   define void @bytes() { ret void }
+   define void @moves() { ret void }
+   define void @steps() { ret void }
+-  define void @swap() { ret void }
+   define void @shifts() { ret void }
+ ...
+ 
+@@ -109,21 +108,6 @@ body:             |
+     RET_NOA implicit $r2r3, implicit $r4r5
+ ...
+ 
+-# CHECK-LABEL: swap:
+-# CHECK:       mov a, r6
+-# CHECK-NEXT:  xch a, r7
+-# CHECK-NEXT:  mov r6, a
+-# CHECK-NEXT:  ret
+----
+-name:            swap
+-tracksRegLiveness: true
+-body:             |
+-  bb.0:
+-    liveins: $r6r7
+-    $r6r7 = BSWAP16 $r6r7, implicit-def dead $a
+-    RET_NOA implicit $r6r7
+-...
+-
+ # CHECK-LABEL: shifts:
+ # CHECK:       mov a, r2
+ # CHECK-NEXT:  rlc a

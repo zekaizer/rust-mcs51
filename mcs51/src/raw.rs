@@ -4,7 +4,25 @@
 //!
 //! An argument named `const_*` is part of an instruction: it must be a constant when the program is linked.
 
+use core::mem::MaybeUninit;
+
 pub use imp::*;
+
+/// The registers of a function that `call` calls: `%registers` in `intrinsics.ll`.
+#[derive(Clone, Copy)]
+#[repr(C)]
+pub struct Registers {
+    pub dptr: MaybeUninit<u16>,
+    pub a: MaybeUninit<u8>,
+    pub b: MaybeUninit<u8>,
+    pub r0: MaybeUninit<u8>,
+    pub r2: MaybeUninit<u8>,
+    pub r3: MaybeUninit<u8>,
+    pub r4: MaybeUninit<u8>,
+    pub r5: MaybeUninit<u8>,
+    pub r6: MaybeUninit<u8>,
+    pub r7: MaybeUninit<u8>,
+}
 
 #[inline(always)]
 pub unsafe fn idata_read2(p: *mut u8) -> [u8; 2] {
@@ -26,6 +44,7 @@ pub unsafe fn code_read2(p: *mut u8) -> [u8; 2] {
 
 #[cfg(target_arch = "mcs51")]
 mod imp {
+    use super::Registers;
     use crate::task::First;
     use core::ptr::without_provenance_mut;
 
@@ -79,6 +98,10 @@ mod imp {
         pub fn task_start(const_sp: *mut u8, const_stack: unsafe fn(), const_first: First);
         #[link_name = "__mcs51_task_switch"]
         pub fn task_switch(sp: u8) -> u8;
+
+        /// Sets all of `returned`. R1 gets `r1` if `has_r1`.
+        #[link_name = "__mcs51_call"]
+        pub fn call(returned: *mut Registers, const_address: u16, values: *const Registers, has_r1: bool, r1: u8);
 
         #[link_name = "__mcs51_direct_read"]
         pub fn direct_read(const_p: *mut u8) -> u8;
@@ -169,6 +192,7 @@ mod imp {
 #[cfg(not(target_arch = "mcs51"))]
 #[allow(clippy::missing_safety_doc, reason = "the contracts are those of the types that call these functions")]
 mod imp {
+    use super::Registers;
     use crate::task::First;
     use core::sync::atomic::{AtomicU8, Ordering::SeqCst};
 
@@ -237,6 +261,9 @@ mod imp {
     pub unsafe fn task_start(_: *mut u8, _: unsafe fn(), _: First) {}
     pub unsafe fn task_switch(_: u8) -> u8 {
         panic!("tasks run on the 8051 only")
+    }
+    pub unsafe fn call(_: *mut Registers, _: u16, _: *const Registers, _: bool, _: u8) {
+        panic!("a function at an address is on the 8051 only")
     }
     pub unsafe fn direct_read(p: *mut u8) -> u8 {
         unsafe { p.read_volatile() }

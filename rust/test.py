@@ -5,8 +5,10 @@ usage: rust/test.py [-t FOLDER] [unittest arguments, such as -k PATTERN]
   -t FOLDER  test this toolchain. Without it, rust/build.sh makes two new ones first (what it needs, it says itself).
 Needs s51, the simulator of ucsim, and llvm-mc and llc of llvm/build. `cargo` is started from the folder itself, so rustup stays as it is.
 """
+import itertools
 import os
 import pathlib
+import random
 import re
 import shutil
 import struct
@@ -435,6 +437,36 @@ class Crate(unittest.TestCase):
         last = [f'T{n}.at(ONE.read() as usize * {n - 1}).read()' for n in (3, 4, 8, 16, 32)]
         self.assertEqual(self.place('static ONE: Idata<u8> = 1;' + tables, last), bytes([5, 7, 15, 31, 63]))
 
+    def test_an_iterator_is_as_small_as_an_index(self):
+        source = '''use mcs51::*;
+            const A: MEMORY<[u8; 45]> = unsafe { MEMORY::new(0x90) };
+            #[allow(dead_code)] const B: Xdata<[u8; 45]> = unsafe { Xdata::new(0x700) };
+            #[mcs51::entry]
+            fn main() -> ! { LOOP loop {} }'''
+        for memory in 'Xdata', 'Idata':
+            for by_iterator, by_index in (
+                ('for a in A { a.write(0); }', 'for i in 0..45 { A.at(i).write(0); }'),
+                ('for (a, b) in A.iter().zip(B) { a.write(b.read()); }', 'for i in 0..45 { A.at(i).write(B.at(i).read()); }'),
+            ):
+                size = [len((self.project(source.replace('MEMORY', memory).replace('LOOP', loop)).build() / 'app.bin').read_bytes())
+                        for loop in (by_iterator, by_index)]
+                with self.subTest(memory=memory, loop=by_iterator):
+                    self.assertLessEqual(size[0], size[1] + 2)
+
+    def test_small_values_stay_out_of_xdata(self):
+        """Values of up to four bytes are in registers on their way. Three bytes are a pointer of SDCC."""
+        for size in (1, 2, 3, 4):
+            with self.subTest(size=size):
+                folder = self.project(f'''use mcs51::*;
+                    mcs51::place! {{ static FROM: Idata<[u8; {size}]> = {list(range(5, 5 + size))}; }}
+                    const TO: Xdata<[u8; {size}]> = unsafe {{ Xdata::new(0x700) }};
+                    const BACK: Xdata<[u8; {size}]> = unsafe {{ Xdata::new(0x710) }};
+                    #[mcs51::entry]
+                    fn main() -> ! {{ TO.write(FROM.read()); BACK.write(TO.read()); loop {{}} }}''',
+                                      '[xdata]\nranges = [[0, 0xff]]\n').build()
+                self.assertEqual(simulate(folder / 'app.hex', 0x710, size), bytes(range(5, 5 + size)))
+                self.assertIn('locals 0', (folder / 'app.size').read_text())
+
     def test_an_interrupt_handler(self):
         folder = self.project('''use mcs51::reg51::*;
             #[mcs51::interrupt(TIMER0)]
@@ -449,6 +481,85 @@ class Crate(unittest.TestCase):
             fn main() -> ! { P1.write(0x55); loop {} }''').build()
         # mov sp, #0x47; sjmp main; mov P1, #0x55; sjmp .
         self.assertEqual((folder / 'app.bin').read_bytes().hex(' '), '75 81 47 80 00 75 90 55 80 fe')
+
+
+class Registers(unittest.TestCase):
+    """`mcs51::ffi::Registers`: calls of functions that take their arguments in registers of their own choice."""
+
+    BYTES = ['a', 'b', *(f'r{n}' for n in range(8))]
+    SEEN = dict(zip([*(f'r{n}' for n in range(8)), 'b', 'high', 'low', 'a'], range(12)))    # see call.s
+    PROFILE = '[stack]\nsize = 80\n[interrupts]\ncount = 7\n[xdata]\nranges = [[0x0000, 0x7aff]]\n'
+
+    def project(self, source):
+        """With the function at 0x0033 that `mcs51/sim-tests/support/call.s` describes."""
+        p = Crate.project(self, source, self.PROFILE)
+        subprocess.run([BIN / 'llvm-mc', '-triple=mcs51', '-filetype=obj', '-o', p.path / 'call.o',
+                        REPO / 'mcs51/sim-tests/support/call.s'], check=True)
+        p.write({'build.rs': PROFILE_HERE.replace('}\n', f'    println!("cargo::rustc-link-arg={p.path}/call.o");\n}}\n')})
+        return p
+
+    def test_only_the_registers_in_use_take_instructions(self):
+        folder = self.project("""use mcs51::{ffi::Registers, reg51::P1};
+            #[mcs51::entry]
+            fn main() -> ! {
+                let returned = unsafe { Registers::new().r7(2).r6(1).call::<0xf000>() };
+                P1.write(unsafe { Registers::new().r1(3).r7(returned.u8()).call::<0xf000>() }.u8());
+                loop {}
+            }""").build()
+        # mov r6, #1; mov r7, #2; lcall 0xf000; mov r1, #3; lcall 0xf000; mov a, r7; mov P1, a; sjmp .
+        self.assertIn('7e 01 7f 02 12 f0 00 79 03 12 f0 00 ef f5 90 80 fe', (folder / 'app.bin').read_bytes().hex(' '))
+
+    def function(self, name, rng):
+        """Calls with random registers between computations that keep up to 11 bytes. True if every register was right."""
+        values = [f'v{i}' for i in range(rng.randint(2, 11))]
+        value = lambda: rng.choice([*values, f'{rng.randrange(256)}u8'])
+        body = [f'let mut {v} = p[{rng.randrange(12)}]{rng.choice([" ^ s", ".wrapping_add(s)", ""])};' for v in values]
+        for _ in range(rng.randint(1, 3)):
+            changing = rng.choice(['', '', ' ^ i', '.wrapping_add(i)'])
+            density = rng.choice([0.4, 0.8])
+            wanted = {r: f'({value()}{changing})' for r in self.BYTES if rng.random() < density}
+            body += [f'for i in 0..{rng.randint(2, 4)}u8 {{' if changing else '{', 'let r = Registers::new()'
+                     + ''.join(f'.{r}({v})' for r, v in wanted.items() if r != 'r1') + ';']
+            if 'r1' in wanted:
+                # Sometimes only the running program knows whether R1 is set.
+                condition = rng.choice(['', '', f'if {value()} & 1 != 0 '])
+                body.append(f'let (r, r1) = {condition}{{ (r.r1({wanted["r1"]}), true) }}'
+                            + (' else { (r, false) };' if condition else ';'))
+            if rng.random() < density:
+                wanted |= {'high': f'({value()}{changing})', 'low': f'({value()}{changing})'}
+                body.append(f'let r = r.dptr(u16::from_be_bytes([{wanted["high"]}, {wanted["low"]}]));')
+            body.append('let r = unsafe { r.call::<0x0033>() };')
+            body += [f'good &= {"!r1 || " if r == "r1" else ""}SEEN.at({self.SEEN[r]}).read() == {v};' for r, v in wanted.items()]
+            body += [f'good &= r.{r}() == !{v};' for r, v in wanted.items()
+                     if r in self.BYTES and r != 'r1' and rng.random() < 0.5]
+            body += ['good &= r.dptr() == 0x55aa;'] * rng.randint(0, 1) + [f'{rng.choice(values)} = mix({value()}, {value()});', '}']
+        return f'#[inline(never)] fn {name}(p: &[u8; 12], s: u8) -> bool {{ let mut good = true;\n' + '\n'.join(body) \
+            + f'\nblack_box({" ^ ".join(values)}); good }}\n'
+
+    def test_random_registers(self):
+        p = self.project('')
+        variants = itertools.product(('xdata', 'idata'), (24, 8), ('"z"', '3'))
+        for seed, (ram, count, level) in enumerate(variants):
+            rng = random.Random(seed)
+            source = """#![no_std]
+                #![no_main]
+                #![allow(unused, clippy::all)]
+                use core::hint::black_box;
+                use mcs51::{Xdata, ffi::Registers};
+                const SEEN: Xdata<[u8; 12]> = unsafe { Xdata::new(0x7b00) };
+                const RIGHT: Xdata<[u8; 24]> = unsafe { Xdata::new(0x7c00) };
+                #[inline(never)] fn mix(a: u8, b: u8) -> u8 { a.wrapping_mul(3) ^ b }
+                """ + ''.join(self.function(f'f{i}', rng) for i in range(24)) + f"""
+                #[mcs51::entry] fn main() -> ! {{
+                    let p = black_box({[rng.randrange(256) for _ in range(12)]});
+                    {''.join(f'RIGHT.at({i}).write(f{i}(&p, black_box({rng.randrange(256)})) as u8);' for i in range(24))}
+                    loop {{}}
+                }}"""
+            p.write({'src/main.rs': source, 'mcs51.toml': f'ram = "{ram}"\n[iram]\nregisters = {{ first = 0x30, count = {count} }}\n'
+                     + self.PROFILE})
+            folder = p.build('--release', '--config', f'profile.release.opt-level={level}')
+            with self.subTest(ram=ram, count=count, level=level):
+                self.assertEqual(simulate(folder / 'app.hex', 0x7c00, 24), b'\1' * 24)
 
 
 class Tasks(unittest.TestCase):
@@ -883,6 +994,32 @@ class Linking(unittest.TestCase):
         self.assertIn('it is not known how much the program needs: a function calls itself: app::walk',
                       (folder / 'app.size').read_text())
         self.assertEqual(results(folder / 'app.hex'), b'\3\2\1\1\2\3')
+
+    def test_the_stack_of_a_function_outside_of_the_image(self):
+        # push acc; push acc; push acc; mov dptr, #0x9000; mov a, sp; movx @dptr, a; pop acc; pop acc; pop acc; ret
+        rom = bytes.fromhex('c0e0 c0e0 c0e0 909000 e581 f0 d0e0 d0e0 d0e0 22')
+        items = '''
+            fn rom() { unsafe { core::mem::transmute::<usize, extern "C" fn()>(0x8000)() } }
+            #[inline(never)] fn outer() { rom(); out(1); }
+            #[inline(never)] fn last() { out(2); rom(); }'''
+        body = 'last(); outer(); out(3);'
+        memories = '[code]\nranges = [[0, 0x7fff]]\n[xdata]\nranges = [[0, 0x7fff]]\n'
+        message = self.project(memories, body, items).rejected()
+        self.assertIn('the program goes to 0x8000, where the image has nothing', message)
+        self.assertIn('[stack.outside] in mcs51.toml', message)
+        message = self.project(memories + '[stack.outside]\n0x8000 = 3\n0x0003 = 3', body, items).rejected()
+        self.assertIn('[stack.outside] 0x0003 is within the program, in .mcs51.start', message)
+
+        folder = self.project(memories + '[stack.outside]\n0x8000 = 3', body, items).build()
+        needs, chains = self.report(folder)
+        self.assertEqual(chains['program']['0x8000 outside of the image'], 2 + 3)
+        image = folder / 'app.hex'
+        record = bytes([len(rom), 0x80, 0x00, 0x00]) + rom
+        checksum = bytes([-sum(record) & 0xff])
+        image.write_text(f':{(record + checksum).hex()}\n' + image.read_text())
+        self.assertEqual(results(image), b'\2\1\3')
+        first = int(re.search(r'(?m)^stack: \d+ bytes, (0x..) to', (folder / 'app.size').read_text())[1], 16)
+        self.assertEqual(simulate(image, 0x9000, 1)[0] - first + 1, needs)
 
     def test_the_stack_of_calls_through_pointers(self):
         items = '''

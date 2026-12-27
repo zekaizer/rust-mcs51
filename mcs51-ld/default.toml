@@ -40,6 +40,13 @@ registers = { first = 0x30, count = 24 }
 # here how much that is, if you know it. Then so much must be left for the stack, and nothing checks whether it is enough.
 # size = 100
 
+# Functions outside of the image, such as in a ROM, by address: the bytes of stack that each takes besides its return
+# address, with all that it calls. The linker cannot check them. It goes on behind the call as if the function returns
+# with the stack as it was. A call of an address that is neither here nor in the image is an error, and so is an address
+# here that is in the image. With this table one handler counts for each priority, as such a function can set them.
+[stack.outside]
+# 0x1234 = 6
+
 # The stack of the task NAME (docs/contexts.md). Only a task that needs one of these keys belongs here: the link computes
 # how much each task needs, interrupt handlers included, and puts the stacks behind the variables, in the order of the
 # names. A name that the program does not have is an error.
