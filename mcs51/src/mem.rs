@@ -77,6 +77,10 @@ macro_rules! load {
             match size_of::<$t>() {
                 1 => to.write($one(from)),
                 2 => to.cast::<[u8; 2]>().write($two(from)),
+                3 => {
+                    to.cast::<[u8; 2]>().write($two(from));
+                    to.add(2).write($one(from.wrapping_add(2)));
+                }
                 4 => {
                     to.cast::<[u8; 2]>().write($two(from));
                     to.add(2).cast::<[u8; 2]>().write($two(from.wrapping_add(2)));
@@ -101,6 +105,10 @@ macro_rules! store {
             match size_of::<$t>() {
                 1 => $one(to, from.read()),
                 2 => $two(to, from.cast::<[u8; 2]>().read()),
+                3 => {
+                    $two(to, from.cast::<[u8; 2]>().read());
+                    $one(to.wrapping_add(2), from.add(2).read());
+                }
                 4 => {
                     $two(to, from.cast::<[u8; 2]>().read());
                     $two(to.wrapping_add(2), from.add(2).cast::<[u8; 2]>().read());

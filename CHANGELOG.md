@@ -23,6 +23,8 @@
   high byte of a word is stored from where it is.
 - A byte of a `u16` that is known, such as the high one of a widened `u8`, is not computed. `0x1C00 | byte as u16` takes two
   moves.
+- Fixed: `read` and `write` of a value of three bytes, such as a pointer of SDCC, went through variables in XDATA. A chip
+  without XDATA for the compiler could not link such a program.
 - Fixed: the compiler stopped with an error of its own at an address whose two bytes are the same computed value. No Rust
   program for 0.1.1 is known that has one: `x * 0x101` is a multiplication.
 - Fixed: `"psw"` and `"c"` in the clobbers of inline assembly in C had no effect, so an interrupt handler with such assembly

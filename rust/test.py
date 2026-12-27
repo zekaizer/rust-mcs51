@@ -453,6 +453,20 @@ class Crate(unittest.TestCase):
                 with self.subTest(memory=memory, loop=by_iterator):
                     self.assertLessEqual(size[0], size[1] + 2)
 
+    def test_small_values_stay_out_of_xdata(self):
+        """Values of up to four bytes are in registers on their way. Three bytes are a pointer of SDCC."""
+        for size in (1, 2, 3, 4):
+            with self.subTest(size=size):
+                folder = self.project(f'''use mcs51::*;
+                    mcs51::place! {{ static FROM: Idata<[u8; {size}]> = {list(range(5, 5 + size))}; }}
+                    const TO: Xdata<[u8; {size}]> = unsafe {{ Xdata::new(0x700) }};
+                    const BACK: Xdata<[u8; {size}]> = unsafe {{ Xdata::new(0x710) }};
+                    #[mcs51::entry]
+                    fn main() -> ! {{ TO.write(FROM.read()); BACK.write(TO.read()); loop {{}} }}''',
+                                      '[xdata]\nranges = [[0, 0xff]]\n').build()
+                self.assertEqual(simulate(folder / 'app.hex', 0x710, size), bytes(range(5, 5 + size)))
+                self.assertIn('locals 0', (folder / 'app.size').read_text())
+
     def test_an_interrupt_handler(self):
         folder = self.project('''use mcs51::reg51::*;
             #[mcs51::interrupt(TIMER0)]
