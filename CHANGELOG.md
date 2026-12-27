@@ -2,9 +2,10 @@
 
 `docs/versions.md` says what the numbers mean.
 
-## Unreleased
+## 0.1.1 - 2026-12-27
 
-The reference firmware takes 11831, 9240 and 11272 bytes, a fifth less than with 0.1.0 (14952, 11757 and 14502).
+The code of the reference programs is a fifth smaller. No project has to change. rustc 1.100.1, LLVM
+23.1.6-mcs51-20261120 with 200 patches.
 
 - At `opt-level = "z"` functions share the code that they have in common. The reference firmware gets 8 % smaller and
   takes 8 % more cycles, and a program can need two or three more bytes of stack. `opt-level = "s"` leaves the code
@@ -15,7 +16,7 @@ The reference firmware takes 11831, 9240 and 11272 bytes, a fifth less than with
   assembly write `call` and `jmp` for that: `lcall` and `ljmp` always keep their three bytes, for tables of jumps and
   code that is patched. Calls in SDCC objects do not change either.
 - Bytes and words can be in R0 to R7 or in the virtual registers, whichever makes the code shorter. A function that only
-  its own program calls saves no registers: its callers know what it changes. Most programs need less stack.
+  its own program calls saves no registers: its callers know what it changes. Most programs need less stack, some more.
 - Loops with at most 256 rounds count in one byte, and `djnz`, `cjne`, `jb` and `jnb` replace longer tests.
 - `n / 10` and `n % 10` of a `u32` take one call and about a tenth of the time, as do all divisions of 16 and 32 bits
   by a constant up to 15. `f32` arithmetic takes about 40 % less time, and `memcpy` and its relatives about a quarter.
@@ -24,6 +25,33 @@ The reference firmware takes 11831, 9240 and 11272 bytes, a fifth less than with
 - Fixed: `--emit=asm` wrote moves such as `mov r2, @r1`, which the assembler refuses.
 - Fixed: a 16-bit value that moves between registers and the stack could lose one of its bytes. 0.1.0 has the fault too,
   but no program is known that it compiles wrongly.
+
+The known limits are those of 0.1.0.
+
+### Sizes
+
+The programs of `docs/requirements.md`, on the path that Rust takes:
+
+| Program | Bytes | With 0.1.0 | Against SDCC 4.5.0 |
+|---|---|---|---|
+| normal | 11,831 | 14,952 | 0.78 |
+| reduced | 9,240 | 11,757 | 0.75 |
+| reduced, with waking the host | 11,272 | 14,502 | 0.73 |
+
+### Tests of other projects
+
+Of the 52 tests that fail, 40 run out of time and 11 out of stack; the last one is an assertion in `ptr::is_aligned`.
+
+| Collection | Pass | Fail | Refused | Not for an 8051 |
+|---|---|---|---|---|
+| Rust, `coretests` | 3,163 | 39 | 781 | 473 |
+| Rust, `tests/ui` | 4,695 | 1 | 181 | 1,550 |
+| SDCC, regression tests | 7,931 | 4 | 173 | 68 |
+| GCC, `c-torture/execute` | 2,731 | 6 | 224 | 200 |
+| c-testsuite | 412 | 2 | 7 | 10 |
+| LLVM, unit tests of its test suite | 100 | 0 | 10 | 38 |
+| compiler-rt, tests of the builtins | 79 | 0 | 17 | 2 |
+| the same on `compiler_builtins` | 97 | 0 | 31 | 162 |
 
 ## 0.1.0 - 2026-12-27
 

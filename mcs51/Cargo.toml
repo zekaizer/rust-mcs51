@@ -1,6 +1,6 @@
 [package]
 name = "mcs51"
-version = "0.1.0"
+version = "0.1.1"
 edition = "2024"
 rust-version = "1.100"
 description = "Registers, memories, interrupts and start-up of the 8051 (MCS-51)"
