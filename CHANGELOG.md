@@ -8,6 +8,8 @@
   arrays with `zip` or `enumerate` share one index. They get a third smaller. An array of elements without a size gives
   every element now, where it gave none.
 - Loops with a fixed number of rounds are written out only where that makes the code no larger.
+- A function whose last act is a call, or that never returns, jumps there and takes no return address on the stack. The
+  deepest interrupt handler of a firmware in Rust needs 51 bytes instead of 57.
 
 ## 0.1.1 - 2026-12-27
 

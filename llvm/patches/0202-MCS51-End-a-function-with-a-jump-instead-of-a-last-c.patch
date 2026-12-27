@@ -1,0 +1,1406 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Luke Lee <zekaizer@gmail.com>
+Date: Mon, 28 Dec 2026 00:17:08 +0900
+Subject: [PATCH] MCS51: End a function with a jump instead of a last call
+
+A call in front of RET, or of a function that never returns, pushed an address
+that nobody needed for as long as the callee ran. A pass behind the outliner
+makes it a jump, and the callee returns to the caller of the function.
+
+The callee must not look for arguments below that address. The caller pops
+those of our convention after the call, so a call that the function ends with
+has none. The routines for 64 and 128 bits take theirs off the stack. They
+keep their own opcode up to the assembly printer now, so that the pass and the
+outliner tell them from other calls.
+
+A firmware in Rust: its deepest interrupt handler needs 51 bytes of stack
+instead of 57.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ llvm/lib/Target/MCS51/MCS51AsmPrinter.cpp     |  23 +-
+ llvm/lib/Target/MCS51/MCS51InstrInfo.cpp      |   5 -
+ llvm/lib/Target/MCS51/MCS51TargetMachine.cpp  |  80 +++++++
+ .../8051/address-space-aggregate-copy.c       |   4 +-
+ llvm/test/CodeGen/8051/arithmetic-i32.c       |   9 +-
+ llvm/test/CodeGen/8051/bank-call-matrix.ll    |   7 +-
+ llvm/test/CodeGen/8051/bank-stack-arg-bias.ll |   3 +-
+ llvm/test/CodeGen/8051/call-i8.c              |   9 +-
+ llvm/test/CodeGen/8051/call-into-function.ll  |   3 +-
+ llvm/test/CodeGen/8051/call-registers.ll      |   2 +-
+ .../8051/cc2530-banked-indirect-call.c        |   4 +-
+ .../CodeGen/8051/code-constant-data-pointer.c |   6 +-
+ .../8051/code-constant-data-pointer.ll        |   6 +-
+ llvm/test/CodeGen/8051/compare-branch.ll      |  12 +-
+ llvm/test/CodeGen/8051/divide-remainder.ll    |   4 +-
+ llvm/test/CodeGen/8051/divide-signed-byte.ll  |   6 +-
+ llvm/test/CodeGen/8051/division-runtime.c     |  16 +-
+ .../8051/dynamic-address-space-memcpy.c       |  10 +-
+ .../8051/dynamic-address-space-memmove.c      |  16 +-
+ llvm/test/CodeGen/8051/float-arithmetic.c     |   8 +-
+ llvm/test/CodeGen/8051/float-convert.ll       |   2 +-
+ .../8051/generic-pointer-constant-expr.ll     |   2 +-
+ .../CodeGen/8051/generic-pointer-odd-width.ll |   4 +-
+ .../8051/generic-pointer-space-conversion.ll  |   2 +-
+ llvm/test/CodeGen/8051/last-call.ll           | 211 ++++++++++++++++++
+ .../CodeGen/8051/memory-model-from-generic.ll |   2 +-
+ .../test/CodeGen/8051/memory-model-generic.ll |  10 +-
+ .../8051/memory-model-library-pointers.ll     |  20 +-
+ .../test/CodeGen/8051/memory-model-library.ll |   3 +-
+ llvm/test/CodeGen/8051/memory-model-tasks.ll  |   2 +-
+ llvm/test/CodeGen/8051/memset-libcall-abi.c   |   2 +-
+ .../8051/mixed-memtransfer-provenance.ll      |   4 +-
+ llvm/test/CodeGen/8051/mul-i32-libcall.c      |   2 +-
+ llvm/test/CodeGen/8051/mul-i32-speed.ll       |  28 ++-
+ .../CodeGen/8051/runtime-string-firmware.c    |   2 +-
+ llvm/test/CodeGen/8051/sdcc-aliases.ll        |   2 +-
+ llvm/test/CodeGen/8051/sdcc-copies.ll         |   2 +-
+ llvm/test/CodeGen/8051/sdcc-pointers.ll       |   4 +-
+ .../CodeGen/8051/sign-extending-byte-load.c   |   4 +-
+ llvm/test/CodeGen/8051/trap.ll                |   2 +-
+ .../CodeGen/8051/volatile-compare-order.ll    |   2 +-
+ .../8051/xdata-constant-memtransfer.ll        |   6 +-
+ llvm/test/CodeGen/8051/xdata-memset.c         |   4 +-
+ 43 files changed, 417 insertions(+), 138 deletions(-)
+ create mode 100644 llvm/test/CodeGen/8051/last-call.ll
+
+diff --git a/llvm/lib/Target/MCS51/MCS51AsmPrinter.cpp b/llvm/lib/Target/MCS51/MCS51AsmPrinter.cpp
+index 80d9aff1a..a6f8db1c4 100644
+--- a/llvm/lib/Target/MCS51/MCS51AsmPrinter.cpp
++++ b/llvm/lib/Target/MCS51/MCS51AsmPrinter.cpp
+@@ -44,7 +44,8 @@ using namespace llvm;
+ namespace {
+ static bool isMCS51LongCallOpcode(unsigned Opcode) {
+   return Opcode == MCS51::LCALL || Opcode == MCS51::CALL_SHARED ||
+-         Opcode == MCS51::JUMP_SHARED;
++         Opcode == MCS51::JUMP_SHARED || Opcode == MCS51::WIDE_CALL8 ||
++         Opcode == MCS51::WIDE_CALL16;
+ }
+ 
+ static bool isMCS51IndirectCallOpcode(unsigned Opcode) {
+@@ -674,6 +675,8 @@ public:
+       return;
+     }
+ 
++    unsigned CallOpcode =
++        MI->getOpcode() == MCS51::JUMP_SHARED ? MCS51::LJMP : MCS51::LCALL;
+     if (isMCS51LongCallOpcode(MI->getOpcode()) &&
+         TM.getTargetCPU().equals_insensitive("cc2530")) {
+       for (const MachineOperand &MO : MI->operands())
+@@ -681,7 +684,7 @@ public:
+           StringRef TargetName = MO.getSymbolName();
+           if (TargetName.starts_with("__mcs51_bankcall_")) {
+             MCInst Call;
+-            Call.setOpcode(MCS51::LCALL);
++            Call.setOpcode(CallOpcode);
+             Call.addOperand(MCOperand::createExpr(MCSymbolRefExpr::create(
+                 GetExternalSymbolSymbol(TargetName), OutContext)));
+             EmitToStreamer(*OutStreamer, Call);
+@@ -694,7 +697,7 @@ public:
+                isAutoBankFunction(*Target, TM.getTargetCPU(),
+                                   TM.Options.FunctionSections))) {
+             MCInst Call;
+-            Call.setOpcode(MCS51::LCALL);
++            Call.setOpcode(CallOpcode);
+             Call.addOperand(MCOperand::createExpr(MCSymbolRefExpr::create(
+                 getBankThunkSymbol(*Target), OutContext)));
+             EmitToStreamer(*OutStreamer, Call);
+@@ -706,14 +709,14 @@ public:
+           // not need the fallback bank-call thunk used for unknown user code.
+           if (TargetName.starts_with("__mcs51_")) {
+             MCInst Call;
+-            Call.setOpcode(MCS51::LCALL);
++            Call.setOpcode(CallOpcode);
+             Call.addOperand(MCOperand::createExpr(MCSymbolRefExpr::create(
+                 GetExternalSymbolSymbol(TargetName), OutContext)));
+             EmitToStreamer(*OutStreamer, Call);
+             return;
+           }
+           MCInst Call;
+-          Call.setOpcode(MCS51::LCALL);
++          Call.setOpcode(CallOpcode);
+           Call.addOperand(MCOperand::createExpr(MCSymbolRefExpr::create(
+               getExternalBankCallThunkSymbol(TargetName),
+               OutContext)));
+@@ -723,11 +726,13 @@ public:
+     }
+ 
+     MCInst Inst;
+-    Inst.setOpcode(MI->getOpcode() == MCS51::JUMP_SHARED ? MCS51::LJMP
+-                   : isMCS51LongCallOpcode(MI->getOpcode())
+-                       ? MCS51::LCALL
+-                       : MI->getOpcode());
++    Inst.setOpcode(isMCS51LongCallOpcode(MI->getOpcode()) ? CallOpcode
++                                                          : MI->getOpcode());
+     for (const MachineOperand &MO : MI->operands()) {
++      // The bytes that the routine takes off the stack.
++      if (MO.isImm() && (MI->getOpcode() == MCS51::WIDE_CALL8 ||
++                         MI->getOpcode() == MCS51::WIDE_CALL16))
++        continue;
+       if (MO.isReg())
+         Inst.addOperand(MCOperand::createReg(MO.getReg()));
+       else if (MO.isImm())
+diff --git a/llvm/lib/Target/MCS51/MCS51InstrInfo.cpp b/llvm/lib/Target/MCS51/MCS51InstrInfo.cpp
+index 5bebbda19..49f23ccc3 100644
+--- a/llvm/lib/Target/MCS51/MCS51InstrInfo.cpp
++++ b/llvm/lib/Target/MCS51/MCS51InstrInfo.cpp
+@@ -307,11 +307,6 @@ bool MCS51InstrInfo::expandPostRAPseudo(MachineInstr &MI) const {
+     MI.eraseFromParent();
+     return true;
+   }
+-  if (Opcode == MCS51::WIDE_CALL8 || Opcode == MCS51::WIDE_CALL16) {
+-    MI.removeOperand(1);
+-    MI.setDesc(get(MCS51::LCALL));
+-    return true;
+-  }
+   if (Opcode == MCS51::LDI16) {
+     MachineBasicBlock &MBB = *MI.getParent();
+     const DebugLoc &DL = MI.getDebugLoc();
+diff --git a/llvm/lib/Target/MCS51/MCS51TargetMachine.cpp b/llvm/lib/Target/MCS51/MCS51TargetMachine.cpp
+index 7f2c027d6..623923ec8 100644
+--- a/llvm/lib/Target/MCS51/MCS51TargetMachine.cpp
++++ b/llvm/lib/Target/MCS51/MCS51TargetMachine.cpp
+@@ -72,6 +72,8 @@ STATISTIC(NumRegisterSteps, "Number of steps of a register without A");
+ STATISTIC(NumConstantsInA, "Number of constants loaded into A directly");
+ STATISTIC(NumCountedLoops, "Number of loops with DJNZ");
+ STATISTIC(NumGroups, "Number of groups of equal constants");
++STATISTIC(NumTailJumps, "Number of calls in front of RET replaced by jumps");
++STATISTIC(NumJumpsForever, "Number of calls that never return, as jumps");
+ STATISTIC(NumIslands, "Number of branch islands shared");
+ 
+ // True when MI writes the SP SFR (0x81) through a direct-address form.
+@@ -1823,6 +1825,79 @@ private:
+ };
+ char MCS51CompareBranches::ID = 0;
+ 
++/// Ends a function with a jump where it calls another one last: in front of its
++/// RET, or a function that never returns. The return address of such a call
++/// would stay on the stack for as long as the callee runs. Runs behind the
++/// outliner, which takes a call and a RET apart.
++class MCS51TailJumps final : public MachineFunctionPass {
++public:
++  static char ID;
++  MCS51TailJumps() : MachineFunctionPass(ID) {}
++
++  bool runOnMachineFunction(MachineFunction &MF) override {
++    if (MF.getFunction().getFnAttribute("disable-tail-calls").getValueAsBool())
++      return false;
++    TII = MF.getSubtarget().getInstrInfo();
++    bool Changed = false;
++    for (MachineBasicBlock &MBB : MF)
++      Changed |= endWithJump(MBB);
++    return Changed;
++  }
++
++private:
++  const TargetInstrInfo *TII;
++
++  static bool isReturn(const MachineBasicBlock &MBB,
++                       MachineBasicBlock::const_iterator I) {
++    I = skipDebugInstructionsForward(I, MBB.end());
++    return I != MBB.end() && (I->getOpcode() == MCS51::RET ||
++                              I->getOpcode() == MCS51::RET_NOA);
++  }
++
++  /// The callee must not look for arguments below its return address. The pops
++  /// of our convention follow the call, and a routine that takes its arguments
++  /// off the stack has an opcode of its own.
++  bool endWithJump(MachineBasicBlock &MBB) {
++    auto Last = MBB.getLastNonDebugInstr();
++    if (Last == MBB.end())
++      return false;
++    auto Call = Last;
++    if (!Last->isCall()) {
++      if (Last == MBB.begin())
++        return false;
++      Call = prev_nodbg(Last, MBB.begin());
++    }
++    if (Call->getOpcode() != MCS51::LCALL &&
++        Call->getOpcode() != MCS51::CALL_SHARED)
++      return false;
++    bool IsLast = Call == Last;
++    if (IsLast && MBB.succ_empty()) {
++      ++NumJumpsForever;
++    } else {
++      if (IsLast) {
++        // The next block can be one that others jump to.
++        MachineBasicBlock *Next = MBB.getFallThrough(/*JumpToFallThrough=*/false);
++        if (!Next || !isReturn(*Next, Next->begin()))
++          return false;
++      } else if (Last->isUnconditionalBranch()) {
++        MachineBasicBlock *To = TII->getBranchDestBlock(*Last);
++        if (!To || !isReturn(*To, To->begin()))
++          return false;
++      } else if (!isReturn(MBB, Last)) {
++        return false;
++      }
++      ++NumTailJumps;
++    }
++    if (!IsLast)
++      Last->eraseFromParent();
++    while (!MBB.succ_empty())
++      MBB.removeSuccessor(MBB.succ_begin());
++    Call->setDesc(TII->get(MCS51::JUMP_SHARED));
++    return true;
++  }
++};
++char MCS51TailJumps::ID = 0;
++
+ class MCS51BranchIslandSharing final : public MachineFunctionPass {
+ public:
+   static char ID;
+@@ -2594,6 +2669,11 @@ public:
+     addPass(new MCS51BranchIslandSharing());
+     addPass(new MCS51CompareBranches());
+   }
++
++  void addPreEmitPass2() override {
++    if (getOptLevel() != CodeGenOptLevel::None)
++      addPass(new MCS51TailJumps());
++  }
+ };
+ } // namespace
+ 
+diff --git a/llvm/test/CodeGen/8051/address-space-aggregate-copy.c b/llvm/test/CodeGen/8051/address-space-aggregate-copy.c
+index 117e004aa..7ca7c75a3 100644
+--- a/llvm/test/CodeGen/8051/address-space-aggregate-copy.c
++++ b/llvm/test/CodeGen/8051/address-space-aggregate-copy.c
+@@ -19,7 +19,7 @@ void copy_pdata_to_pdata(void) { PDataDestination = PDataSource; }
+ // CHECK: mov {{[0-9]+}}, DataSource+1
+ // CHECK: mov DataDestination, {{[0-9]+}}
+ // CHECK: mov DataDestination+1, {{[0-9]+}}
+-// CHECK-NOT: lcall memcpy
++// CHECK-NOT: {{lcall|ljmp}} memcpy
+ 
+ // CHECK-LABEL: copy_pdata_to_pdata:
+ // CHECK: mov r0, #PDataSource
+@@ -34,4 +34,4 @@ void copy_pdata_to_pdata(void) { PDataDestination = PDataSource; }
+ // CHECK: inc r0
+ // CHECK: mov a, [[HI]]
+ // CHECK: movx @r0, a
+-// CHECK-NOT: lcall memcpy
++// CHECK-NOT: {{lcall|ljmp}} memcpy
+diff --git a/llvm/test/CodeGen/8051/arithmetic-i32.c b/llvm/test/CodeGen/8051/arithmetic-i32.c
+index 8aeb76bcc..f4bcbec00 100644
+--- a/llvm/test/CodeGen/8051/arithmetic-i32.c
++++ b/llvm/test/CodeGen/8051/arithmetic-i32.c
+@@ -84,14 +84,11 @@ unsigned char less_than_signed_long(long lhs, long rhs) {
+ // CHECK-NOT: mul ab
+ // CHECK: lcall __mulsi3
+ // CHECK-LABEL: shift_right_long:
+-// CHECK: lcall __lshrsi3
+-// CHECK: ret
++// CHECK: ljmp __lshrsi3
+ // CHECK-LABEL: shift_left_long:
+-// CHECK: lcall __ashlsi3
+-// CHECK: ret
++// CHECK: ljmp __ashlsi3
+ // CHECK-LABEL: shift_right_signed_long:
+-// CHECK: lcall __ashrsi3
+-// CHECK: ret
++// CHECK: ljmp __ashrsi3
+ // CHECK-LABEL: shift_right_word:
+ // CHECK: rrc a
+ // CHECK: rrc a
+diff --git a/llvm/test/CodeGen/8051/bank-call-matrix.ll b/llvm/test/CodeGen/8051/bank-call-matrix.ll
+index a77f6141b..72241d6b6 100644
+--- a/llvm/test/CodeGen/8051/bank-call-matrix.ll
++++ b/llvm/test/CodeGen/8051/bank-call-matrix.ll
+@@ -72,8 +72,7 @@ define i16 @call_root_to_bank_stack(i16 %x) noinline {
+ ; root -> bank, register arguments only: still a trampoline call (different
+ ; bank); the i8 result comes back in A.
+ ; CHECK-LABEL: call_root_to_bank_reg:
+-; CHECK: lcall __mcs51_bankcall_bank1_reg
+-; CHECK-NEXT: ret
++; CHECK: ljmp __mcs51_bankcall_bank1_reg
+ define i8 @call_root_to_bank_reg(i8 %x) noinline {
+   %r = call i8 @bank1_reg(i8 %x)
+   ret i8 %r
+@@ -92,7 +91,7 @@ define i16 @call_bank_to_root_stack(i16 %x) noinline section ".bank1.text" {
+ ; bank -> root, register arguments only: direct.
+ ; CHECK-LABEL: call_bank_to_root_reg:
+ ; CHECK-NOT: __mcs51_bankcall_root_reg
+-; CHECK: lcall root_reg
++; CHECK: ljmp root_reg
+ define i8 @call_bank_to_root_reg(i8 %x) noinline section ".bank1.text" {
+   %r = call i8 @root_reg(i8 %x)
+   ret i8 %r
+@@ -120,7 +119,7 @@ define i16 @call_same_bank_stack(i16 %x) noinline section ".bank1.text" {
+ ; Same bank, register arguments only: a direct LCALL is still valid.
+ ; CHECK-LABEL: call_same_bank_reg:
+ ; CHECK-NOT: __mcs51_bankcall_
+-; CHECK: lcall bank1_reg
++; CHECK: ljmp bank1_reg
+ define i8 @call_same_bank_reg(i8 %x) noinline section ".bank1.text" {
+   %r = call i8 @bank1_reg(i8 %x)
+   ret i8 %r
+diff --git a/llvm/test/CodeGen/8051/bank-stack-arg-bias.ll b/llvm/test/CodeGen/8051/bank-stack-arg-bias.ll
+index 6a35061b1..fc6971dff 100644
+--- a/llvm/test/CodeGen/8051/bank-stack-arg-bias.ll
++++ b/llvm/test/CodeGen/8051/bank-stack-arg-bias.ll
+@@ -54,8 +54,7 @@ define i8 @explicit_reg_only(i8 %x) noinline section ".bank1.text" {
+ ; A same-bank call with register arguments only remains a direct LCALL.
+ ; CHECK-LABEL: explicit_same_bank_reg:
+ ; CHECK-NOT: __mcs51_bankcall_
+-; CHECK: lcall explicit_reg_only
+-; CHECK-NEXT: ret
++; CHECK: ljmp explicit_reg_only
+ define i8 @explicit_same_bank_reg(i8 %x) noinline section ".bank1.text" {
+   %r = call i8 @explicit_reg_only(i8 %x)
+   ret i8 %r
+diff --git a/llvm/test/CodeGen/8051/call-i8.c b/llvm/test/CodeGen/8051/call-i8.c
+index a24bb9faa..21ed679af 100644
+--- a/llvm/test/CodeGen/8051/call-i8.c
++++ b/llvm/test/CodeGen/8051/call-i8.c
+@@ -48,8 +48,7 @@ void caller_mixed_stack(unsigned char a, unsigned char b, unsigned char c,
+ // CHECK: ret
+ 
+ // CHECK-LABEL: caller_word:
+-// CHECK: lcall callee_word
+-// CHECK: ret
++// CHECK: ljmp callee_word
+ 
+ // CHECK-LABEL: caller_promoted:
+ // CHECK: lcall callee
+@@ -57,8 +56,7 @@ void caller_mixed_stack(unsigned char a, unsigned char b, unsigned char c,
+ // CHECK: ret
+ 
+ // CHECK-LABEL: caller_word_arg:
+-// CHECK: lcall callee_word_arg
+-// CHECK: ret
++// CHECK: ljmp callee_word_arg
+ 
+ // CHECK-LABEL: echo_word:
+ // CHECK: ret
+@@ -85,8 +83,7 @@ void caller_mixed_stack(unsigned char a, unsigned char b, unsigned char c,
+ // CHECK: ret
+ 
+ // CHECK-LABEL: caller6_word:
+-// CHECK: lcall callee6_word
+-// CHECK: ret
++// CHECK: ljmp callee6_word
+ 
+ // CHECK-LABEL: caller_mixed_stack:
+ // CHECK: push 224
+diff --git a/llvm/test/CodeGen/8051/call-into-function.ll b/llvm/test/CodeGen/8051/call-into-function.ll
+index 10bfc67be..d694552a6 100644
+--- a/llvm/test/CodeGen/8051/call-into-function.ll
++++ b/llvm/test/CodeGen/8051/call-into-function.ll
+@@ -5,8 +5,7 @@
+ declare void @table()
+ 
+ ; CHECK-LABEL: second_entry:
+-; CHECK: lcall table+3
+-; CHECK: ret
++; CHECK: {{lcall|ljmp}} table+3
+ define void @second_entry() {
+   call void getelementptr (i8, ptr @table, i16 3)()
+   ret void
+diff --git a/llvm/test/CodeGen/8051/call-registers.ll b/llvm/test/CodeGen/8051/call-registers.ll
+index ba2acda56..9e1d93950 100644
+--- a/llvm/test/CodeGen/8051/call-registers.ll
++++ b/llvm/test/CodeGen/8051/call-registers.ll
+@@ -84,7 +84,7 @@ define void @calls_recursion(i8 %n) {
+ ; CHECK: lcall pong
+ ; CHECK-LABEL: pong:
+ ; CHECK-NOT: push
+-; CHECK: lcall ping
++; CHECK: ljmp ping
+ define internal void @ping(i8 %n) noinline {
+   call void asm sideeffect "", "~{r2}"()
+   call void @pong(i8 %n)
+diff --git a/llvm/test/CodeGen/8051/cc2530-banked-indirect-call.c b/llvm/test/CodeGen/8051/cc2530-banked-indirect-call.c
+index f3a93046e..76a3f3b7b 100644
+--- a/llvm/test/CodeGen/8051/cc2530-banked-indirect-call.c
++++ b/llvm/test/CodeGen/8051/cc2530-banked-indirect-call.c
+@@ -43,7 +43,7 @@ int main(void) { return banked_global_pointer_caller(0); }
+ // CHECK-LABEL: banked_pointer_caller:
+ // CHECK: mov 48, #lo8(__mcs51_bankcall_banked_add)
+ // CHECK-NEXT: mov 49, #hi8(__mcs51_bankcall_banked_add)
+-// CHECK: lcall __mcs51_bankcall_invoke_function_pointer
++// CHECK: ljmp __mcs51_bankcall_invoke_function_pointer
+ // CHECK-LABEL: banked_global_pointer_caller:
+ // CHECK: lcall .Lbanked_global_pointer_caller.mcs51.icall
+ // CHECK: jmp @a+dptr
+@@ -58,6 +58,6 @@ int main(void) { return banked_global_pointer_caller(0); }
+ // LINK-LABEL: <banked_pointer_caller>:
+ // LINK: mov 48, #
+ // LINK-NEXT: mov 49, #
+-// LINK: lcall
++// LINK: ljmp
+ 
+ // HEX: :00000001FF
+diff --git a/llvm/test/CodeGen/8051/code-constant-data-pointer.c b/llvm/test/CodeGen/8051/code-constant-data-pointer.c
+index ec1fc4fb5..39fc9cf82 100644
+--- a/llvm/test/CodeGen/8051/code-constant-data-pointer.c
++++ b/llvm/test/CodeGen/8051/code-constant-data-pointer.c
+@@ -32,15 +32,15 @@ void copy_string(void) { memcpy(Output, "0123456789abcdef", 16); }
+ 
+ // CHECK-LABEL: copy_request:
+ // CHECK: #xlo8(Request)
+-// CHECK: lcall __mcs51_bankcall_memcpy
++// CHECK: ljmp __mcs51_bankcall_memcpy
+ 
+ // CHECK-LABEL: copy_code_request:
+ // CHECK: #xlo8(CodeRequest.xdata)
+-// CHECK: lcall __mcs51_bankcall_memcpy
++// CHECK: ljmp __mcs51_bankcall_memcpy
+ 
+ // CHECK-LABEL: copy_string:
+ // CHECK: #xlo8(.str.xdata)
+-// CHECK: lcall __mcs51_bankcall_memcpy
++// CHECK: ljmp __mcs51_bankcall_memcpy
+ 
+ // CHECK: .section .mcs51.xdata.init.Request,"aw",@progbits
+ // CHECK-NEXT: Request:
+diff --git a/llvm/test/CodeGen/8051/code-constant-data-pointer.ll b/llvm/test/CodeGen/8051/code-constant-data-pointer.ll
+index 876539ea5..4a14fc4f2 100644
+--- a/llvm/test/CodeGen/8051/code-constant-data-pointer.ll
++++ b/llvm/test/CodeGen/8051/code-constant-data-pointer.ll
+@@ -25,7 +25,7 @@ define i8 @direct_code_read(i16 %i) {
+ ; CHECK-LABEL: escaped_constant:
+ ; CHECK: mov 48, #xlo8(table.xdata+2)
+ ; CHECK-NEXT: mov 49, #xhi8(table.xdata+2)
+-; CHECK-NEXT: lcall __mcs51_bankcall_sink
++; CHECK-NEXT: ljmp __mcs51_bankcall_sink
+ define void @escaped_constant() {
+   call void @sink(ptr addrspacecast (ptr addrspace(5) getelementptr (i8, ptr addrspace(5) @table, i16 2) to ptr))
+   ret void
+@@ -34,7 +34,7 @@ define void @escaped_constant() {
+ ; CHECK-LABEL: escaped_variable_index:
+ ; CHECK: add a, #xlo8(table.xdata)
+ ; CHECK: addc a, #xhi8(table.xdata)
+-; CHECK: lcall __mcs51_bankcall_sink
++; CHECK: ljmp __mcs51_bankcall_sink
+ define void @escaped_variable_index(i16 %i) {
+   %p = getelementptr i8, ptr addrspace(5) @table, i16 %i
+   %d = addrspacecast ptr addrspace(5) %p to ptr
+@@ -91,7 +91,7 @@ join:
+ ; CHECK: mov 48, #clo8(generic_only)
+ ; CHECK-NEXT: mov 49, #chi8(generic_only)
+ ; CHECK-NEXT: mov 50, #128
+-; CHECK: lcall __mcs51_bankcall_sink_generic
++; CHECK: ljmp __mcs51_bankcall_sink_generic
+ define void @generic_pointer() {
+   call void @sink_generic(ptr addrspace(8) addrspacecast (ptr addrspace(5) @generic_only to ptr addrspace(8)))
+   ret void
+diff --git a/llvm/test/CodeGen/8051/compare-branch.ll b/llvm/test/CodeGen/8051/compare-branch.ll
+index c743d9b83..764c935a2 100644
+--- a/llvm/test/CodeGen/8051/compare-branch.ll
++++ b/llvm/test/CodeGen/8051/compare-branch.ll
+@@ -9,9 +9,9 @@ declare void @no()
+ ; CHECK-LABEL: bit_set:
+ ; CHECK: mov a, r7
+ ; CHECK-NEXT: jb 228, [[YES:.LBB[0-9_]+]]
+-; CHECK: lcall no
++; CHECK: ljmp no
+ ; CHECK: [[YES]]:
+-; CHECK: lcall yes
++; CHECK: ljmp yes
+ define void @bit_set(i8 %x) {
+   %b = and i8 %x, 16
+   %c = icmp ne i8 %b, 0
+@@ -28,9 +28,9 @@ f:
+ ; CHECK-LABEL: loaded_bit_clear:
+ ; CHECK: movx a, @dptr
+ ; CHECK-NEXT: jb 227, [[NO:.LBB[0-9_]+]]
+-; CHECK: lcall yes
++; CHECK: ljmp yes
+ ; CHECK: [[NO]]:
+-; CHECK: lcall no
++; CHECK: ljmp no
+ define void @loaded_bit_clear(ptr addrspace(4) %p) {
+   %x = load i8, ptr addrspace(4) %p
+   %b = and i8 %x, 8
+@@ -78,9 +78,9 @@ f:
+ ; CHECK-LABEL: equal:
+ ; CHECK: mov direct, a
+ ; CHECK-NEXT: cjne r7, #5, [[NO:.LBB[0-9_]+]]
+-; CHECK: lcall yes
++; CHECK: ljmp yes
+ ; CHECK: [[NO]]:
+-; CHECK: lcall no
++; CHECK: ljmp no
+ define void @equal(i8 %x, i8 %y) {
+   %s = add i8 %x, %y
+   store volatile i8 %s, ptr addrspace(1) @direct
+diff --git a/llvm/test/CodeGen/8051/divide-remainder.ll b/llvm/test/CodeGen/8051/divide-remainder.ll
+index 3408b8da2..421a91c69 100644
+--- a/llvm/test/CodeGen/8051/divide-remainder.ll
++++ b/llvm/test/CodeGen/8051/divide-remainder.ll
+@@ -52,7 +52,7 @@ define i16 @remainder(i16 %n) {
+ ; 17 has five bits, and 16 is a shift.
+ define i32 @beyond(i32 %n) {
+ ; CHECK-LABEL: beyond:
+-; CHECK: lcall __udivsi3
++; CHECK: ljmp __udivsi3
+   %q = udiv i32 %n, 17
+   ret i32 %q
+ }
+@@ -90,7 +90,7 @@ define i16 @variable_word(i16 %n, i16 %d) {
+ ; The runtime has no such routine for signed numbers.
+ define i32 @signed(i32 %n) {
+ ; CHECK-LABEL: signed:
+-; CHECK: lcall __divsi3
++; CHECK: ljmp __divsi3
+   %q = sdiv i32 %n, 10
+   ret i32 %q
+ }
+diff --git a/llvm/test/CodeGen/8051/divide-signed-byte.ll b/llvm/test/CodeGen/8051/divide-signed-byte.ll
+index 684a0eb6c..59da6817e 100644
+--- a/llvm/test/CodeGen/8051/divide-signed-byte.ll
++++ b/llvm/test/CodeGen/8051/divide-signed-byte.ll
+@@ -2,14 +2,14 @@
+ ; RUN: llc -mtriple=mcs51 -O0 -verify-machineinstrs -filetype=null %s
+ 
+ ; CHECK-LABEL: sdiv8:
+-; CHECK: lcall __divqi3
++; CHECK: ljmp __divqi3
+ define i8 @sdiv8(i8 %a, i8 %b) {
+   %r = sdiv i8 %a, %b
+   ret i8 %r
+ }
+ 
+ ; CHECK-LABEL: srem8:
+-; CHECK: lcall __modqi3
++; CHECK: ljmp __modqi3
+ define i8 @srem8(i8 %a, i8 %b) {
+   %r = srem i8 %a, %b
+   ret i8 %r
+@@ -18,7 +18,7 @@ define i8 @srem8(i8 %a, i8 %b) {
+ ; Quotient and remainder of the same operands are one call.
+ ; CHECK-LABEL: udivrem16:
+ ; CHECK: lcall __mcs51_udivmodhi4
+-; CHECK-NOT: lcall
++; CHECK-NOT: {{lcall|ljmp}}
+ define i16 @udivrem16(i16 %a, i16 %b) {
+   %q = udiv i16 %a, %b
+   %r = urem i16 %a, %b
+diff --git a/llvm/test/CodeGen/8051/division-runtime.c b/llvm/test/CodeGen/8051/division-runtime.c
+index a3647d7a0..791ce17f6 100644
+--- a/llvm/test/CodeGen/8051/division-runtime.c
++++ b/llvm/test/CodeGen/8051/division-runtime.c
+@@ -95,21 +95,21 @@ int main(void) {
+ }
+ 
+ // CALL-LABEL: divide_unsigned_word:
+-// CALL: lcall __udivhi3
++// CALL: ljmp __udivhi3
+ // CALL-LABEL: divide_signed_word:
+-// CALL: lcall __divhi3
++// CALL: ljmp __divhi3
+ // CALL-LABEL: remainder_unsigned_word:
+-// CALL: lcall __umodhi3
++// CALL: ljmp __umodhi3
+ // CALL-LABEL: remainder_signed_word:
+-// CALL: lcall __modhi3
++// CALL: ljmp __modhi3
+ // CALL-LABEL: divide_unsigned_long:
+-// CALL: lcall __udivsi3
++// CALL: ljmp __udivsi3
+ // CALL-LABEL: divide_signed_long:
+-// CALL: lcall __divsi3
++// CALL: ljmp __divsi3
+ // CALL-LABEL: remainder_unsigned_long:
+-// CALL: lcall __umodsi3
++// CALL: ljmp __umodsi3
+ // CALL-LABEL: remainder_signed_long:
+-// CALL: lcall __modsi3
++// CALL: ljmp __modsi3
+ // CALL-LABEL: shift_left_long_long:
+ // CALL: lcall __mcs51_shl8
+ // CALL-LABEL: shift_right_unsigned_long_long:
+diff --git a/llvm/test/CodeGen/8051/dynamic-address-space-memcpy.c b/llvm/test/CodeGen/8051/dynamic-address-space-memcpy.c
+index 3fa015868..3898bf5ab 100644
+--- a/llvm/test/CodeGen/8051/dynamic-address-space-memcpy.c
++++ b/llvm/test/CodeGen/8051/dynamic-address-space-memcpy.c
+@@ -34,20 +34,20 @@ void copy_generic(GenericBytePointer Destination, GenericBytePointer Source,
+ // CHECK-LABEL: copy_code_to_xdata:
+ // CHECK: movc a, @a+dptr
+ // CHECK: movx @dptr, a
+-// CHECK-NOT: lcall memcpy
++// CHECK-NOT: {{lcall|ljmp}} memcpy
+ // CHECK-LABEL: copy_xdata_to_idata:
+ // CHECK: movx a, @dptr
+ // CHECK: mov @r0, a
+-// CHECK-NOT: lcall memcpy
++// CHECK-NOT: {{lcall|ljmp}} memcpy
+ // CHECK-LABEL: copy_default:
+ // CHECK: movx a, @dptr
+ // CHECK: movx @dptr, a
+-// CHECK-NOT: lcall memcpy
++// CHECK-NOT: {{lcall|ljmp}} memcpy
+ // CHECK-LABEL: copy_stack_to_xdata:
+ // CHECK: mov a, @r0
+ // CHECK: movx @dptr, a
+-// CHECK-NOT: lcall memcpy
++// CHECK-NOT: {{lcall|ljmp}} memcpy
+ // CHECK-LABEL: copy_generic:
+ // CHECK: lcall __mcs51_gptrget8
+ // CHECK: lcall __mcs51_gptrput8
+-// CHECK-NOT: lcall memcpy
++// CHECK-NOT: {{lcall|ljmp}} memcpy
+diff --git a/llvm/test/CodeGen/8051/dynamic-address-space-memmove.c b/llvm/test/CodeGen/8051/dynamic-address-space-memmove.c
+index fc1045069..178640e00 100644
+--- a/llvm/test/CodeGen/8051/dynamic-address-space-memmove.c
++++ b/llvm/test/CodeGen/8051/dynamic-address-space-memmove.c
+@@ -50,31 +50,31 @@ void move_generic_xdata(GenericBytePointer Destination,
+ // CHECK-LABEL: move_xdata:
+ // CHECK: movx a, @dptr
+ // CHECK: movx @dptr, a
+-// CHECK-NOT: lcall memmove
++// CHECK-NOT: {{lcall|ljmp}} memmove
+ // CHECK-LABEL: move_code_to_xdata:
+ // CHECK: movc a, @a+dptr
+ // CHECK: movx @dptr, a
+-// CHECK-NOT: lcall memmove
++// CHECK-NOT: {{lcall|ljmp}} memmove
+ // CHECK-LABEL: move_idata:
+ // CHECK: mov a, @r0
+ // CHECK: mov @r0, a
+-// CHECK-NOT: lcall memmove
++// CHECK-NOT: {{lcall|ljmp}} memmove
+ // CHECK-LABEL: move_data_idata:
+ // CHECK: mov a, @r0
+ // CHECK: mov @r0, a
+-// CHECK-NOT: lcall memmove
++// CHECK-NOT: {{lcall|ljmp}} memmove
+ // CHECK-LABEL: move_stack:
+ // CHECK: mov a, @r0
+ // CHECK: mov @r0, a
+-// CHECK-NOT: lcall memmove
++// CHECK-NOT: {{lcall|ljmp}} memmove
+ // CHECK-LABEL: move_stack_to_idata:
+ // CHECK: mov a, @r0
+-// CHECK-NOT: lcall memmove
++// CHECK-NOT: {{lcall|ljmp}} memmove
+ // CHECK-LABEL: move_generic:
+ // CHECK: lcall __mcs51_gptrget8
+ // CHECK: lcall __mcs51_gptrput8
+-// CHECK-NOT: lcall memmove
++// CHECK-NOT: {{lcall|ljmp}} memmove
+ // CHECK-LABEL: move_generic_xdata:
+ // CHECK: movx a, @dptr
+ // CHECK: lcall __mcs51_gptrput8
+-// CHECK-NOT: lcall memmove
++// CHECK-NOT: {{lcall|ljmp}} memmove
+diff --git a/llvm/test/CodeGen/8051/float-arithmetic.c b/llvm/test/CodeGen/8051/float-arithmetic.c
+index 6f0192fd7..b5958d4d9 100644
+--- a/llvm/test/CodeGen/8051/float-arithmetic.c
++++ b/llvm/test/CodeGen/8051/float-arithmetic.c
+@@ -10,10 +10,10 @@ float multiply_float(float lhs, float rhs) { return lhs * rhs; }
+ float divide_float(float lhs, float rhs) { return lhs / rhs; }
+ 
+ // CHECK-LABEL: add_float:
+-// CHECK: lcall __addsf3
++// CHECK: ljmp __addsf3
+ // CHECK-LABEL: subtract_float:
+-// CHECK: lcall __subsf3
++// CHECK: ljmp __subsf3
+ // CHECK-LABEL: multiply_float:
+-// CHECK: lcall __mulsf3
++// CHECK: ljmp __mulsf3
+ // CHECK-LABEL: divide_float:
+-// CHECK: lcall __divsf3
++// CHECK: ljmp __divsf3
+diff --git a/llvm/test/CodeGen/8051/float-convert.ll b/llvm/test/CodeGen/8051/float-convert.ll
+index aab909e70..c89786e62 100644
+--- a/llvm/test/CodeGen/8051/float-convert.ll
++++ b/llvm/test/CodeGen/8051/float-convert.ll
+@@ -70,7 +70,7 @@ define float @from_i64(i64 %x) {
+ }
+ 
+ ; CHECK-LABEL: from_i8:
+-; CHECK: lcall __floatsisf
++; CHECK: {{lcall|ljmp}} __floatsisf
+ define float @from_i8(i8 %x) {
+   %r = sitofp i8 %x to float
+   ret float %r
+diff --git a/llvm/test/CodeGen/8051/generic-pointer-constant-expr.ll b/llvm/test/CodeGen/8051/generic-pointer-constant-expr.ll
+index 6eb149f80..9d3cc6563 100644
+--- a/llvm/test/CodeGen/8051/generic-pointer-constant-expr.ll
++++ b/llvm/test/CodeGen/8051/generic-pointer-constant-expr.ll
+@@ -32,7 +32,7 @@ define ptr addrspace(8) @pdata_plus_1() {
+ ; CHECK-NEXT: add a, #2
+ ; CHECK-NEXT: mov 48, a
+ ; CHECK:      mov 50, #64
+-; CHECK:      lcall take
++; CHECK:      ljmp take
+ @d = addrspace(1) global [4 x i8] zeroinitializer
+ declare void @take(ptr addrspace(8))
+ define void @pass_object_plus_2() {
+diff --git a/llvm/test/CodeGen/8051/generic-pointer-odd-width.ll b/llvm/test/CodeGen/8051/generic-pointer-odd-width.ll
+index a7f086ec0..22064e74d 100644
+--- a/llvm/test/CodeGen/8051/generic-pointer-odd-width.ll
++++ b/llvm/test/CodeGen/8051/generic-pointer-odd-width.ll
+@@ -38,10 +38,10 @@ define void @store_i16(ptr addrspace(8) %p, i16 %v) {
+ ; CHECK: lcall __mcs51_gptrput8
+ ; CHECK-LABEL: load_i32:
+ ; CHECK: lcall __mcs51_gptrget32
+-; CHECK-NOT: lcall __mcs51_gptrget
++; CHECK-NOT: {{lcall|ljmp}} __mcs51_gptrget
+ ; CHECK-LABEL: store_i16:
+ ; CHECK: lcall __mcs51_gptrput16
+-; CHECK-NOT: lcall __mcs51_gptrput
++; CHECK-NOT: {{lcall|ljmp}} __mcs51_gptrput
+ 
+ ; LOWERED-LABEL: define i24 @load_i24
+ ; LOWERED: call i16 @__mcs51_gptrget16(
+diff --git a/llvm/test/CodeGen/8051/generic-pointer-space-conversion.ll b/llvm/test/CodeGen/8051/generic-pointer-space-conversion.ll
+index 97a09f763..716d57e32 100644
+--- a/llvm/test/CodeGen/8051/generic-pointer-space-conversion.ll
++++ b/llvm/test/CodeGen/8051/generic-pointer-space-conversion.ll
+@@ -155,7 +155,7 @@ define void @pass_generic_objects() {
+ ; CHECK-NEXT: mov 49, #chi8(c)
+ ; CHECK-NEXT: mov 50, #128
+ ; CHECK-NEXT: mov 51, #0
+-; CHECK-NEXT: lcall take_g
++; CHECK-NEXT: ljmp take_g
+ 
+ ; CHECK: .bss
+ ; CHECK: tab:
+diff --git a/llvm/test/CodeGen/8051/last-call.ll b/llvm/test/CodeGen/8051/last-call.ll
+new file mode 100644
+index 000000000..8b5dc77aa
+--- /dev/null
++++ b/llvm/test/CodeGen/8051/last-call.ll
+@@ -0,0 +1,211 @@
++; A call that a function ends with is a jump, so that its return address does
++; not stay on the stack. The callee must not look for arguments there.
++; RUN: llc -mtriple=mcs51 -mcs51-ram=xdata -verify-machineinstrs < %s | FileCheck %s
++; RUN: llc -mtriple=mcs51 -mcs51-ram=idata -verify-machineinstrs < %s | FileCheck %s
++; RUN: llc -mtriple=mcs51 -O0 < %s | FileCheck %s --check-prefix=O0
++; RUN: llc -mtriple=mcs51 -disable-tail-calls < %s | FileCheck %s --check-prefix=O0
++
++; O0-NOT: ljmp {{(f|g|byte|stop)$}}
++
++@port = external addrspace(4) global i8
++
++declare void @f()
++declare void @g()
++declare i8 @byte(i8)
++declare void @stop() noreturn
++declare void @f_with(i64)
++declare void @stop_with(i64) noreturn
++
++; CHECK-LABEL: in_front_of_ret:
++; CHECK: movx @dptr, a
++; CHECK-NEXT: ljmp f
++; CHECK-NOT: {{^[[:space:]]ret}}
++define void @in_front_of_ret() {
++  store volatile i8 1, ptr addrspace(4) @port
++  call void @f()
++  ret void
++}
++
++; CHECK-LABEL: with_result:
++; CHECK: ljmp byte
++; CHECK-NOT: {{^[[:space:]]ret}}
++define i8 @with_result(i8 %x) {
++  %r = call i8 @byte(i8 %x)
++  ret i8 %r
++}
++
++; One call jumps to the RET of the others, one falls through to it.
++; CHECK-LABEL: next_to_ret:
++; CHECK: jnz [[NONE:.LBB[0-9_]+]]
++; CHECK: ljmp f
++; CHECK: ljmp g
++; CHECK: [[NONE]]:
++; CHECK: movx @dptr, a
++; CHECK-NEXT: ret
++define void @next_to_ret(i8 %x) minsize optsize {
++  switch i8 %x, label %none [ i8 1, label %one
++                              i8 2, label %two ]
++one:
++  call void @f()
++  br label %end
++two:
++  call void @g()
++  br label %end
++none:
++  store volatile i8 1, ptr addrspace(4) @port
++  br label %end
++end:
++  ret void
++}
++
++; CHECK-LABEL: loop_or_ret:
++; CHECK: [[LOOP:.LBB[0-9_]+]]:
++; CHECK: movx a, @dptr
++; CHECK: jnz [[LOOP]]
++; CHECK: ljmp f
++; CHECK-NOT: {{^[[:space:]]ret}}
++define void @loop_or_ret() {
++entry:
++  br label %loop
++loop:
++  %x = load volatile i8, ptr addrspace(4) @port
++  %c = icmp eq i8 %x, 0
++  br i1 %c, label %last, label %loop
++last:
++  call void @f()
++  br label %end
++end:
++  ret void
++}
++
++; A frame is not freed for a function that never returns.
++; CHECK-LABEL: never:
++; CHECK: mov @r0, a
++; CHECK-NEXT: ljmp stop
++; CHECK-NOT: 129
++define void @never(i8 %i) {
++  %l = alloca [4 x i8]
++  %e = getelementptr i8, ptr %l, i8 %i
++  store volatile i8 1, ptr %e
++  call void @stop()
++  unreachable
++}
++
++; What must stay a call.
++
++; CHECK-LABEL: with_frame:
++; CHECK: lcall f
++; CHECK: mov 129, a
++; CHECK-NEXT: ret
++define void @with_frame(i8 %i) {
++  %l = alloca [4 x i8]
++  %e = getelementptr i8, ptr %l, i8 %i
++  store volatile i8 1, ptr %e
++  call void @f()
++  ret void
++}
++
++; CHECK-LABEL: with_stack:
++; CHECK: lcall f_with
++; CHECK-COUNT-8: dec 129
++define void @with_stack(i64 %x) {
++  call void @f_with(i64 %x)
++  ret void
++}
++
++; CHECK-LABEL: never_with_stack:
++; CHECK: lcall stop_with
++; CHECK-COUNT-8: dec 129
++define void @never_with_stack(i64 %x) {
++  call void @stop_with(i64 %x)
++  unreachable
++}
++
++; These routines take their arguments off the stack.
++; CHECK-LABEL: divide64:
++; CHECK: lcall __mcs51_udiv8
++; CHECK-NEXT: ret
++define i64 @divide64(i64 %a, i64 %b) {
++  %r = udiv i64 %a, %b
++  ret i64 %r
++}
++
++; Shared code must not end with one: a jump could follow its call.
++; CHECK-LABEL: shared64_a:
++; CHECK: lcall OUTLINED_FUNCTION_
++; CHECK: lcall __mcs51_udiv8
++; CHECK-NEXT: ret
++define i64 @shared64_a(i64 %a, i64 %b) minsize optsize {
++  %r = udiv i64 %a, %b
++  ret i64 %r
++}
++define i64 @shared64_b(i64 %a, i64 %b) minsize optsize {
++  %r = udiv i64 %a, %b
++  ret i64 %r
++}
++
++; CHECK-LABEL: divide128:
++; CHECK: lcall __mcs51_udiv16
++define i128 @divide128(i128 %a, i128 %b) {
++  %r = udiv i128 %a, %b
++  ret i128 %r
++}
++
++; CHECK-LABEL: pointer:
++; CHECK: lcall .Lpointer.mcs51.icall
++; CHECK-NEXT: ret
++define void @pointer(ptr %p) {
++  call void %p()
++  ret void
++}
++
++; The routine that restores the registers takes them off the stack.
++; CHECK-LABEL: saves_registers:
++; CHECK: lcall f
++; CHECK-NEXT: {{ljmp __mcs51_return_r6|pop 7}}
++define void @saves_registers() {
++  %a = call i8 @byte(i8 1)
++  call void asm sideeffect "", "~{r4},~{r5},~{r6},~{r7}"()
++  store volatile i8 %a, ptr addrspace(4) @port
++  call void @f()
++  ret void
++}
++
++@vector = internal constant ptr @handler, section ".mcs51.vector.1"
++@llvm.used = appending global [1 x ptr] [ptr @vector], section "llvm.metadata"
++
++; CHECK-LABEL: handler:
++; CHECK: lcall f
++; CHECK: reti
++define internal void @handler() {
++  call void @f()
++  ret void
++}
++
++; Nobody returns to a handler that does not return itself.
++@vector2 = internal constant ptr @last_handler, section ".mcs51.vector.2"
++@llvm.compiler.used = appending global [1 x ptr] [ptr @vector2], section "llvm.metadata"
++
++; CHECK-LABEL: last_handler:
++; CHECK: ljmp stop
++define internal void @last_handler() {
++  call void @stop()
++  unreachable
++}
++
++; CHECK-LABEL: asked_not_to:
++; CHECK: lcall f
++; CHECK-NEXT: ret
++define void @asked_not_to() "disable-tail-calls"="true" {
++  call void @f()
++  ret void
++}
++
++; Assembly is as it was written.
++; CHECK-LABEL: naked:
++; CHECK: lcall f
++; CHECK-NEXT: ret
++define void @naked() naked {
++  call void asm sideeffect "lcall f\0Aret", ""()
++  unreachable
++}
+diff --git a/llvm/test/CodeGen/8051/memory-model-from-generic.ll b/llvm/test/CodeGen/8051/memory-model-from-generic.ll
+index 7a19b6e20..5732377a4 100644
+--- a/llvm/test/CodeGen/8051/memory-model-from-generic.ll
++++ b/llvm/test/CodeGen/8051/memory-model-from-generic.ll
+@@ -50,7 +50,7 @@ define i8 @loaded(ptr %from) {
+ ; CHECK-LABEL: again:
+ ; XRAM-NOT: #64
+ ; IRAM: #64
+-; CHECK: lcall use
++; CHECK: {{lcall|ljmp}} use
+ define void @again(ptr addrspace(8) %g) {
+   %p = addrspacecast ptr addrspace(8) %g to ptr
+   %h = addrspacecast ptr %p to ptr addrspace(8)
+diff --git a/llvm/test/CodeGen/8051/memory-model-generic.ll b/llvm/test/CodeGen/8051/memory-model-generic.ll
+index 705e44148..53cce67f2 100644
+--- a/llvm/test/CodeGen/8051/memory-model-generic.ll
++++ b/llvm/test/CodeGen/8051/memory-model-generic.ll
+@@ -17,7 +17,7 @@ declare void @use(ptr addrspace(8))
+ ; CHECK-LABEL: argument:
+ ; XRAM-NOT: #64
+ ; IRAM: #64
+-; CHECK: lcall use
++; CHECK: {{lcall|ljmp}} use
+ define void @argument(ptr %p) {
+   %g = addrspacecast ptr %p to ptr addrspace(8)
+   call void @use(ptr addrspace(8) %g)
+@@ -28,7 +28,7 @@ define void @argument(ptr %p) {
+ ; CHECK-LABEL: number:
+ ; XRAM-NOT: #64
+ ; IRAM: #64
+-; CHECK: lcall use
++; CHECK: {{lcall|ljmp}} use
+ define void @number() {
+   call void @use(ptr addrspace(8) addrspacecast (ptr inttoptr (i16 48 to ptr) to ptr addrspace(8)))
+   ret void
+@@ -42,7 +42,7 @@ declare void @use(ptr addrspace(8))
+ ; All callers pass a constant.
+ ; CHECK-LABEL: in_code:
+ ; CHECK: #{{128|-128}}
+-; CHECK: lcall use
++; CHECK: {{lcall|ljmp}} use
+ define internal void @in_code(ptr %p) noinline {
+   %g = addrspacecast ptr %p to ptr addrspace(8)
+   call void @use(ptr addrspace(8) %g)
+@@ -57,7 +57,7 @@ define void @caller() {
+ ; The address of a function.
+ ; CHECK-LABEL: of_function:
+ ; CHECK: #{{128|-128}}
+-; CHECK: lcall use
++; CHECK: {{lcall|ljmp}} use
+ define void @of_function() {
+   call void @use(ptr addrspace(8) addrspacecast (ptr @caller to ptr addrspace(8)))
+   ret void
+@@ -66,7 +66,7 @@ define void @of_function() {
+ ; One of two memories: the tag is made where the choice is.
+ ; CHECK-LABEL: chosen:
+ ; CHECK: #{{128|-128}}
+-; CHECK: lcall use
++; CHECK: {{lcall|ljmp}} use
+ define void @chosen(i1 %which, i16 %at) {
+   %base = select i1 %which, ptr @text, ptr @bytes
+   %p = getelementptr i8, ptr %base, i16 %at
+diff --git a/llvm/test/CodeGen/8051/memory-model-library-pointers.ll b/llvm/test/CodeGen/8051/memory-model-library-pointers.ll
+index 9e5850fc0..29e896930 100644
+--- a/llvm/test/CodeGen/8051/memory-model-library-pointers.ll
++++ b/llvm/test/CodeGen/8051/memory-model-library-pointers.ll
+@@ -40,30 +40,30 @@ define ptr @entry(i16 %n) {
+ 
+ ; A direct call stays one.
+ ; CHECK-LABEL: direct:
+-; XDATA: lcall memset
++; XDATA: {{lcall|ljmp}} memset
+ ; IDATA: lcall __mcs51_set_2_0_8
+-; CHECK: ret
++; IDATA: ret
+ define void @direct(ptr %to, i16 %n) {
+   call ptr @memset(ptr %to, i16 0, i16 %n)
+   ret void
+ }
+ 
+ ; CHECK-LABEL: __mcs51_plain_memcpy:
+-; XDATA: lcall memcpy
++; XDATA: {{lcall|ljmp}} memcpy
+ ; IDATA: lcall __mcs51_copy_2_2_8
+-; CHECK: ret
++; IDATA: ret
+ ; CHECK-LABEL: __mcs51_plain_memmove:
+-; XDATA: lcall memmove
++; XDATA: {{lcall|ljmp}} memmove
+ ; IDATA: lcall __mcs51_move_2_2_8
+-; CHECK: ret
++; IDATA: ret
+ ; CHECK-LABEL: __mcs51_plain_memset:
+-; XDATA: lcall memset
++; XDATA: {{lcall|ljmp}} memset
+ ; IDATA: lcall __mcs51_set_2_0_8
+-; CHECK: ret
++; IDATA: ret
+ ; CHECK-LABEL: __mcs51_plain_memcmp:
+-; XDATA: lcall memcmp
++; XDATA: {{lcall|ljmp}} memcmp
+ ; IDATA: lcall __mcs51_compare_2_2_8
+-; CHECK: ret
++; IDATA: ret
+ 
+ ; CHECK-LABEL: table:
+ ; CHECK-NEXT: .{{short|2byte}} __mcs51_plain_memcpy
+diff --git a/llvm/test/CodeGen/8051/memory-model-library.ll b/llvm/test/CodeGen/8051/memory-model-library.ll
+index e0bce5b50..8c0b61a41 100644
+--- a/llvm/test/CodeGen/8051/memory-model-library.ll
++++ b/llvm/test/CodeGen/8051/memory-model-library.ll
+@@ -44,8 +44,7 @@ define internal i16 @strncmp(ptr %a, ptr %b, i16 %n) noinline {
+ 
+ ; CHECK-LABEL: compare:
+ ; CHECK-NOT: mov{{[xc]}} a
+-; CHECK: lcall strncmp
+-; CHECK: ret
++; CHECK: {{lcall|ljmp}} strncmp
+ define i16 @compare(i16 %i) {
+   %p = getelementptr i8, ptr @text, i16 %i
+   %r = call i16 @strncmp(ptr @to, ptr %p, i16 1)
+diff --git a/llvm/test/CodeGen/8051/memory-model-tasks.ll b/llvm/test/CodeGen/8051/memory-model-tasks.ll
+index 5b757494f..500cee991 100644
+--- a/llvm/test/CodeGen/8051/memory-model-tasks.ll
++++ b/llvm/test/CodeGen/8051/memory-model-tasks.ll
+@@ -65,7 +65,7 @@ define internal void @first(i8 %sp) {
+ ; Only main waits here.
+ ; CHECK-LABEL: waits:
+ ; CHECK: xlo8(__mcs51_locals+9)
+-; CHECK: ret
++; CHECK: ljmp middle
+ define internal void @waits() noinline {
+   %l = alloca [16 x i8]
+   %i = load volatile i8, ptr addrspace(4) @port
+diff --git a/llvm/test/CodeGen/8051/memset-libcall-abi.c b/llvm/test/CodeGen/8051/memset-libcall-abi.c
+index 802528f04..bff547ec5 100644
+--- a/llvm/test/CodeGen/8051/memset-libcall-abi.c
++++ b/llvm/test/CodeGen/8051/memset-libcall-abi.c
+@@ -12,4 +12,4 @@ void fill_default(unsigned char *Destination, int Value, unsigned short Count) {
+ // CHECK-NOT: mov r7,
+ // CHECK-NOT: mov 50, 52
+ // CHECK-NOT: mov 51, 53
+-// CHECK: lcall __mcs51_bankcall_memset
++// CHECK: {{lcall|ljmp}} __mcs51_bankcall_memset
+diff --git a/llvm/test/CodeGen/8051/mixed-memtransfer-provenance.ll b/llvm/test/CodeGen/8051/mixed-memtransfer-provenance.ll
+index 9e0355ded..78fd591e2 100644
+--- a/llvm/test/CodeGen/8051/mixed-memtransfer-provenance.ll
++++ b/llvm/test/CodeGen/8051/mixed-memtransfer-provenance.ll
+@@ -68,14 +68,14 @@ define void @copy_selected_idata(ptr addrspace(4) %dst, ptr addrspace(2) %inner,
+ 
+ define void @copy_default_xdata(ptr addrspace(4) %dst, ptr %src) {
+ ; CHECK-LABEL: copy_default_xdata:
+-; CHECK: lcall memcpy
++; CHECK: ljmp memcpy
+   call void @llvm.memcpy.p4.p0.i16(ptr addrspace(4) %dst, ptr %src, i16 40, i1 false)
+   ret void
+ }
+ 
+ define void @move_default_xdata(ptr addrspace(4) %dst, ptr %src) {
+ ; CHECK-LABEL: move_default_xdata:
+-; CHECK: lcall memmove
++; CHECK: ljmp memmove
+   %d = addrspacecast ptr addrspace(4) %dst to ptr
+   call void @llvm.memmove.p0.p0.i16(ptr %d, ptr %src, i16 40, i1 false)
+   ret void
+diff --git a/llvm/test/CodeGen/8051/mul-i32-libcall.c b/llvm/test/CodeGen/8051/mul-i32-libcall.c
+index 79c4dda5e..c10b6bb4e 100644
+--- a/llvm/test/CodeGen/8051/mul-i32-libcall.c
++++ b/llvm/test/CodeGen/8051/mul-i32-libcall.c
+@@ -11,4 +11,4 @@ unsigned long narrow(unsigned short a, unsigned short b) {
+ // CHECK-LABEL: general:
+ // CHECK: lcall __mulsi3
+ // CHECK-LABEL: narrow:
+-// CHECK: lcall __mulsi3
++// CHECK: ljmp __mulsi3
+diff --git a/llvm/test/CodeGen/8051/mul-i32-speed.ll b/llvm/test/CodeGen/8051/mul-i32-speed.ll
+index 3b37fb2f7..40f9c1d14 100644
+--- a/llvm/test/CodeGen/8051/mul-i32-speed.ll
++++ b/llvm/test/CodeGen/8051/mul-i32-speed.ll
+@@ -2,9 +2,9 @@
+ ; RUN: llc -mtriple=mcs51 -O1 < %s | FileCheck %s --check-prefix=SMALL
+ ; RUN: llc -mtriple=mcs51 -O0 < %s | FileCheck %s --check-prefix=SMALL
+ 
+-; SMALL-NOT: lcall __mcs51_
+-; SMALL-COUNT-10: lcall __mulsi3
+-; SMALL-NOT: lcall
++; SMALL-NOT: {{lcall|ljmp}} __mcs51_
++; SMALL-COUNT-10: {{lcall|ljmp}} __mulsi3
++; SMALL-NOT: {{lcall|ljmp}}
+ 
+ ; Functions compiled for speed call faster multiplications than __mulsi3: one
+ ; without loops, and one for factors that fit into 16 bits, which gets only their
+@@ -13,7 +13,7 @@
+ 
+ define i32 @general(i32 %a, i32 %b) {
+ ; CHECK-LABEL: general:
+-; CHECK: lcall __mcs51_mulsi3_fast
++; CHECK: ljmp __mcs51_mulsi3_fast
+   %r = mul i32 %a, %b
+   ret i32 %r
+ }
+@@ -22,8 +22,7 @@ define i32 @general(i32 %a, i32 %b) {
+ define i32 @signed(i16 %a, i16 %b) {
+ ; CHECK-LABEL: signed:
+ ; CHECK-NOT: mov
+-; CHECK: lcall __mcs51_mulhisi3
+-; CHECK-NEXT: ret
++; CHECK: ljmp __mcs51_mulhisi3
+   %x = sext i16 %a to i32
+   %y = sext i16 %b to i32
+   %r = mul i32 %x, %y
+@@ -33,8 +32,7 @@ define i32 @signed(i16 %a, i16 %b) {
+ define i32 @unsigned(i16 %a, i16 %b) {
+ ; CHECK-LABEL: unsigned:
+ ; CHECK-NOT: mov
+-; CHECK: lcall __mcs51_umulhisi3
+-; CHECK-NEXT: ret
++; CHECK: ljmp __mcs51_umulhisi3
+   %x = zext i16 %a to i32
+   %y = zext i16 %b to i32
+   %r = mul i32 %x, %y
+@@ -44,7 +42,7 @@ define i32 @unsigned(i16 %a, i16 %b) {
+ ; An unsigned byte is a signed word as well.
+ define i32 @signed_unsigned_byte(i16 %a, i8 %b) {
+ ; CHECK-LABEL: signed_unsigned_byte:
+-; CHECK: lcall __mcs51_mulhisi3
++; CHECK: ljmp __mcs51_mulhisi3
+   %x = sext i16 %a to i32
+   %y = zext i8 %b to i32
+   %r = mul i32 %x, %y
+@@ -54,7 +52,7 @@ define i32 @signed_unsigned_byte(i16 %a, i8 %b) {
+ ; Neither routine for words takes a signed and an unsigned one.
+ define i32 @signed_unsigned(i16 %a, i16 %b) {
+ ; CHECK-LABEL: signed_unsigned:
+-; CHECK: lcall __mcs51_mulsi3_fast
++; CHECK: ljmp __mcs51_mulsi3_fast
+   %x = sext i16 %a to i32
+   %y = zext i16 %b to i32
+   %r = mul i32 %x, %y
+@@ -64,7 +62,7 @@ define i32 @signed_unsigned(i16 %a, i16 %b) {
+ ; -32768 is a signed word, 32768 is not, but an unsigned one.
+ define i32 @constant_low(i16 %a) {
+ ; CHECK-LABEL: constant_low:
+-; CHECK: lcall __mcs51_mulhisi3
++; CHECK: ljmp __mcs51_mulhisi3
+   %x = sext i16 %a to i32
+   %r = mul i32 %x, -30000
+   ret i32 %r
+@@ -72,7 +70,7 @@ define i32 @constant_low(i16 %a) {
+ 
+ define i32 @constant_high(i16 %a) {
+ ; CHECK-LABEL: constant_high:
+-; CHECK: lcall __mcs51_mulsi3_fast
++; CHECK: ljmp __mcs51_mulsi3_fast
+   %x = sext i16 %a to i32
+   %r = mul i32 %x, 40000
+   ret i32 %r
+@@ -80,7 +78,7 @@ define i32 @constant_high(i16 %a) {
+ 
+ define i32 @constant_unsigned(i16 %a) {
+ ; CHECK-LABEL: constant_unsigned:
+-; CHECK: lcall __mcs51_umulhisi3
++; CHECK: ljmp __mcs51_umulhisi3
+   %x = zext i16 %a to i32
+   %r = mul i32 %x, 40000
+   ret i32 %r
+@@ -88,7 +86,7 @@ define i32 @constant_unsigned(i16 %a) {
+ 
+ define i32 @for_size(i16 %a, i16 %b) optsize {
+ ; CHECK-LABEL: for_size:
+-; CHECK: lcall __mulsi3
++; CHECK: ljmp __mulsi3
+   %x = sext i16 %a to i32
+   %y = sext i16 %b to i32
+   %r = mul i32 %x, %y
+@@ -97,7 +95,7 @@ define i32 @for_size(i16 %a, i16 %b) optsize {
+ 
+ define i32 @for_least_size(i32 %a, i32 %b) minsize optsize {
+ ; CHECK-LABEL: for_least_size:
+-; CHECK: lcall __mulsi3
++; CHECK: ljmp __mulsi3
+   %r = mul i32 %a, %b
+   ret i32 %r
+ }
+diff --git a/llvm/test/CodeGen/8051/runtime-string-firmware.c b/llvm/test/CodeGen/8051/runtime-string-firmware.c
+index fcab457f8..28c020214 100644
+--- a/llvm/test/CodeGen/8051/runtime-string-firmware.c
++++ b/llvm/test/CodeGen/8051/runtime-string-firmware.c
+@@ -19,4 +19,4 @@ int main(void) {
+ // LINK-DAG: Name: strcmp
+ // DIS-LABEL: <main>:
+ // DIS: lcall
+-// DIS: lcall
++// DIS: ljmp
+diff --git a/llvm/test/CodeGen/8051/sdcc-aliases.ll b/llvm/test/CodeGen/8051/sdcc-aliases.ll
+index 97bacf06a..4b7263285 100644
+--- a/llvm/test/CodeGen/8051/sdcc-aliases.ll
++++ b/llvm/test/CodeGen/8051/sdcc-aliases.ll
+@@ -85,7 +85,7 @@ define x86_stdcallcc i8 @_in_data(i8 %a, i8 %b) unnamed_addr "mcs51-sdcc-paramet
+ ; CHECK: mov 240, #
+ ; CHECK-LABEL: _keep_address:
+ ; CHECK-NOT: 240
+-; CHECK: call _keep_pointer.body
++; CHECK: jmp _keep_pointer.body
+ ; CHECK-LABEL: _in_xdata:
+ ; CHECK: xdata16(_in_xdata_PARM_2)
+ ; CHECK: call _in_data.body
+diff --git a/llvm/test/CodeGen/8051/sdcc-copies.ll b/llvm/test/CodeGen/8051/sdcc-copies.ll
+index 85f009151..204d9758b 100644
+--- a/llvm/test/CodeGen/8051/sdcc-copies.ll
++++ b/llvm/test/CodeGen/8051/sdcc-copies.ll
+@@ -179,7 +179,7 @@ define void @address_between(i8 %x) {
+ ; CHECK-NEXT: mov r[[LOW:[0-7]]], a
+ ; CHECK-NEXT: mov 130, r[[LOW]]
+ ; CHECK-NEXT: mov 131, r[[HIGH]]
+-; CHECK-NEXT: lcall _give16
++; CHECK-NEXT: ljmp _give16
+ @pointer = global ptr @from_stack
+ define internal x86_stdcallcc void @from_stack(i8 %a, i16 %b) {
+   call x86_stdcallcc void @_give16(i16 %b)
+diff --git a/llvm/test/CodeGen/8051/sdcc-pointers.ll b/llvm/test/CodeGen/8051/sdcc-pointers.ll
+index 4e262e48d..4a1d5eaba 100644
+--- a/llvm/test/CodeGen/8051/sdcc-pointers.ll
++++ b/llvm/test/CodeGen/8051/sdcc-pointers.ll
+@@ -55,7 +55,7 @@ define void @send_either(i1 %b) {
+ ; CHECK-LABEL: through:
+ ; XDATA: mov _second_PARM_2+2, #0
+ ; IDATA: mov _second_PARM_2+2, #64
+-; CHECK: lcall _second
++; CHECK: ljmp _second
+ define void @send_through() {
+   call void @through(ptr @ram)
+   call void @through(ptr @text)
+@@ -140,4 +140,4 @@ define i8 @call_for_both() {
+ ; The function that `through` got for the other memory.
+ ; CHECK-LABEL: through.1:
+ ; CHECK: mov _second_PARM_2+2, #{{-128|128}}
+-; CHECK: lcall _second
++; CHECK: ljmp _second
+diff --git a/llvm/test/CodeGen/8051/sign-extending-byte-load.c b/llvm/test/CodeGen/8051/sign-extending-byte-load.c
+index d7b052699..652c20943 100644
+--- a/llvm/test/CodeGen/8051/sign-extending-byte-load.c
++++ b/llvm/test/CodeGen/8051/sign-extending-byte-load.c
+@@ -65,7 +65,7 @@ __attribute__((noinline)) s16 divide_ptr(const __xdata s8 *p) {
+ // CHECK: mov c, 231
+ // CHECK-NEXT: clr a
+ // CHECK-NEXT: subb a, #0
+-// CHECK: lcall {{.*}}__divhi3
++// CHECK: {{lcall|ljmp}} {{.*}}__divhi3
+ // CHECK-LABEL: divide_ptr:
+ // CHECK: movx a, @dptr
+ // CHECK: mov c, 231
+@@ -75,4 +75,4 @@ __attribute__((noinline)) s16 divide_ptr(const __xdata s8 *p) {
+ // CHECK: mov c, 231
+ // CHECK-NEXT: clr a
+ // CHECK-NEXT: subb a, #0
+-// CHECK: lcall {{.*}}__divhi3
++// CHECK: {{lcall|ljmp}} {{.*}}__divhi3
+diff --git a/llvm/test/CodeGen/8051/trap.ll b/llvm/test/CodeGen/8051/trap.ll
+index 45ca9ce6c..7e938b4e6 100644
+--- a/llvm/test/CodeGen/8051/trap.ll
++++ b/llvm/test/CodeGen/8051/trap.ll
+@@ -33,7 +33,7 @@ ok:
+ 
+ ; A program can still name a function to call instead.
+ ; CHECK-LABEL: custom:
+-; CHECK:       lcall fatal
++; CHECK:       {{lcall|ljmp}} fatal
+ define void @custom() {
+   call void @llvm.trap() #0
+   unreachable
+diff --git a/llvm/test/CodeGen/8051/volatile-compare-order.ll b/llvm/test/CodeGen/8051/volatile-compare-order.ll
+index a668f617a..9e2bf7aaa 100644
+--- a/llvm/test/CodeGen/8051/volatile-compare-order.ll
++++ b/llvm/test/CodeGen/8051/volatile-compare-order.ll
+@@ -30,7 +30,7 @@ define i1 @swapped(ptr addrspace(4) %x, ptr addrspace(4) %y) {
+ }
+ 
+ ; CHECK-LABEL: adjacent:
+-; CHECK: lcall __mcs51_xdata_ult32
++; CHECK: ljmp __mcs51_xdata_ult32
+ define i1 @adjacent(ptr addrspace(4) %x, ptr addrspace(4) %y) {
+   %a = load volatile i32, ptr addrspace(4) %x, align 1
+   %b = load volatile i32, ptr addrspace(4) %y, align 1
+diff --git a/llvm/test/CodeGen/8051/xdata-constant-memtransfer.ll b/llvm/test/CodeGen/8051/xdata-constant-memtransfer.ll
+index a168fdb0b..35b69d744 100644
+--- a/llvm/test/CodeGen/8051/xdata-constant-memtransfer.ll
++++ b/llvm/test/CodeGen/8051/xdata-constant-memtransfer.ll
+@@ -7,14 +7,14 @@ declare void @llvm.memmove.p4.p4.i32(ptr addrspace(4), ptr addrspace(4), i32, i1
+ 
+ define void @copy_large(ptr addrspace(4) %d, ptr addrspace(4) %s) {
+ ; CHECK-LABEL: copy_large:
+-; CHECK: lcall memcpy
++; CHECK: ljmp memcpy
+   call void @llvm.memcpy.p4.p4.i16(ptr addrspace(4) %d, ptr addrspace(4) %s, i16 40, i1 false)
+   ret void
+ }
+ 
+ define void @move_large(ptr addrspace(4) %d, ptr addrspace(4) %s) {
+ ; CHECK-LABEL: move_large:
+-; CHECK: lcall memmove
++; CHECK: ljmp memmove
+   call void @llvm.memmove.p4.p4.i16(ptr addrspace(4) %d, ptr addrspace(4) %s, i16 40, i1 false)
+   ret void
+ }
+@@ -51,7 +51,7 @@ define void @move_volatile_i32(ptr addrspace(4) %d, ptr addrspace(4) %s) {
+ 
+ define void @copy_selected(ptr addrspace(4) %d, ptr addrspace(4) %a, ptr addrspace(4) %b, i1 %which) {
+ ; CHECK-LABEL: copy_selected:
+-; CHECK: lcall memcpy
++; CHECK: ljmp memcpy
+   %src = select i1 %which, ptr addrspace(4) %a, ptr addrspace(4) %b
+   call void @llvm.memcpy.p4.p4.i16(ptr addrspace(4) %d, ptr addrspace(4) %src, i16 40, i1 false)
+   ret void
+diff --git a/llvm/test/CodeGen/8051/xdata-memset.c b/llvm/test/CodeGen/8051/xdata-memset.c
+index 2f12bc1da..a1d6fde36 100644
+--- a/llvm/test/CodeGen/8051/xdata-memset.c
++++ b/llvm/test/CodeGen/8051/xdata-memset.c
+@@ -15,7 +15,7 @@ void fill_xdata_fixed(__xdata unsigned char *Destination, unsigned char Value) {
+ // expansion or calling the default-space runtime entry point.
+ // CHECK-LABEL: fill_xdata:
+ // CHECK: movx @dptr, a
+-// CHECK-NOT: lcall memset
++// CHECK-NOT: {{lcall|ljmp}} memset
+ // CHECK-LABEL: fill_xdata_fixed:
+ // CHECK: movx @dptr, a
+-// CHECK-NOT: lcall memset
++// CHECK-NOT: {{lcall|ljmp}} memset

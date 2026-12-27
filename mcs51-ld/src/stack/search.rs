@@ -847,6 +847,18 @@ mod tests {
     }
 
     #[test]
+    fn a_jump_into_the_last_part_of_another_function() {
+        // 00: lcall 04; ret; 04: push acc; pop acc; ljmp 0d; 0b: push acc; 0d: push acc; pop acc; pop acc; ret
+        let shared = "12 00 04 22 c0 e0 d0 e0 02 00 0d c0 e0 c0 e0 d0 e0 d0 e0 22";
+        assert_eq!(unknown(shared), (Why::Return, 0x13));
+        // The same with two bytes on the stack, as the part expects: 04: push acc; ljmp 0d; nop; nop
+        let shared = "12 00 04 22 c0 e0 02 00 0d 00 00 c0 e0 c0 e0 d0 e0 d0 e0 22";
+        assert_eq!(links(&search(shared, |s| s.function(0)).unwrap()), [(0x00, 2), (0x0d, 2 + 2)]);
+        // A function that never returns can end with a jump too: 00: lcall 03; 03: push acc; ljmp 08; 08: push acc; sjmp 0a
+        assert_eq!(depth("12 00 03 c0 e0 02 00 08 c0 e0 80 fe"), 2 + 2);
+    }
+
+    #[test]
     fn the_deepest_place_is_in_the_function_and_not_in_a_jump_to_it() {
         // 00: ljmp 04; 04: reti
         assert_eq!(links(&search("02 00 04 00 32", |s| s.function(0)).unwrap()), [(0x04, 2)]);
