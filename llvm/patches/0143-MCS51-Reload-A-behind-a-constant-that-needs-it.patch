@@ -1,0 +1,80 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Luke Lee <zekaizer@gmail.com>
+Date: Sun, 27 Dec 2026 06:43:28 +0900
+Subject: [PATCH] MCS51: Reload A behind a constant that needs it
+
+MOV_A_IMM defines a virtual register of a class that has only A in it. The
+pass that keeps bytes in A looked at physical definitions, removed the reload
+of A behind such a constant, and left two values that both need A:
+
+  fn differ(x: u8, y: u8) -> (u8, bool) { (x ^ y, false) }
+
+did not compile: "ran out of registers during register allocation". A constant
+that is only copied to R0 to R7 stays out of A and still removes the reload.
+
+No function changes in 2425 modules of the corpus, of the generators, of
+gcc-torture and c-testsuite, and in the reference firmware.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ llvm/lib/Target/MCS51/MCS51AddressFolding.cpp | 24 ++++++++++++++++++-
+ llvm/test/CodeGen/8051/byte-in-accumulator.ll | 12 ++++++++++
+ 2 files changed, 35 insertions(+), 1 deletion(-)
+
+diff --git a/llvm/lib/Target/MCS51/MCS51AddressFolding.cpp b/llvm/lib/Target/MCS51/MCS51AddressFolding.cpp
+index f86492738..55ec813a6 100644
+--- a/llvm/lib/Target/MCS51/MCS51AddressFolding.cpp
++++ b/llvm/lib/Target/MCS51/MCS51AddressFolding.cpp
+@@ -677,9 +677,31 @@ private:
+     });
+   }
+ 
++  /// Whether \p Use copies a byte to a virtual register of R0 to R7.
++  bool isCopyToR(const MachineInstr &Use) const {
++    return Use.isCopy() && Use.getOperand(0).getReg().isVirtual() &&
++           MRI->getRegClass(Use.getOperand(0).getReg()) ==
++               &MCS51::MCS51GPR8RegClass;
++  }
++
++  /// Whether \p MI defines a virtual register that can only become \p Reg. A
++  /// constant that is only copied to registers of R0 to R7 does not:
++  /// MCS51AccCopyHoisting loads it there without the accumulator.
++  bool definesVirtual(const MachineInstr &MI, MCRegister Reg) const {
++    auto IsOnly = [&](const TargetRegisterClass *RC) {
++      return RC->getNumRegs() == 1 && RC->contains(Reg);
++    };
++    return any_of(MI.all_defs(), [&](const MachineOperand &MO) {
++      return MO.getReg().isVirtual() && IsOnly(MRI->getRegClass(MO.getReg())) &&
++             !(MI.getOpcode() == MCS51::MOV_A_IMM &&
++               all_of(MRI->use_nodbg_instructions(MO.getReg()),
++                      [&](const MachineInstr &Use) { return isCopyToR(Use); }));
++    });
++  }
++
+   bool mayWrite(const MachineInstr &MI, MCRegister Reg) const {
+     return MI.isCall() || MI.isInlineAsm() || MI.modifiesRegister(Reg, TRI) ||
+-           hasAddressOf(MI, Reg);
++           definesVirtual(MI, Reg) || hasAddressOf(MI, Reg);
+   }
+ 
+   bool touchesDptr(const MachineInstr &MI) const {
+diff --git a/llvm/test/CodeGen/8051/byte-in-accumulator.ll b/llvm/test/CodeGen/8051/byte-in-accumulator.ll
+index cb23c2cc0..ba37d1cf3 100644
+--- a/llvm/test/CodeGen/8051/byte-in-accumulator.ll
++++ b/llvm/test/CodeGen/8051/byte-in-accumulator.ll
+@@ -41,3 +41,15 @@ define void @address(i8 %v, i8 %w) {
+   store volatile i8 %v, ptr addrspace(4) inttoptr (i16 1281 to ptr addrspace(4))
+   ret void
+ }
++
++; So does the constant of the second result, which can only be loaded there.
++define { i8, i8 } @constant_result(i8 %v, i8 %w) {
++; CHECK-LABEL: constant_result:
++; CHECK: xrl a, r{{[67]}}
++; CHECK-NEXT: mov [[SAVED:r[0-7]]], a
++; CHECK: mov a, [[SAVED]]
++; CHECK-NEXT: ret
++  %x = xor i8 %v, %w
++  %r = insertvalue { i8, i8 } { i8 poison, i8 0 }, i8 %x, 0
++  ret { i8, i8 } %r
++}
