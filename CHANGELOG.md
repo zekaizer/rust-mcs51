@@ -4,6 +4,9 @@
 
 ## Unreleased
 
+- At `opt-level = "z"` functions share the code that they have in common. The reference firmware gets 8 % smaller and
+  takes 8 % more cycles, and a program can need two or three more bytes of stack. `opt-level = "s"` leaves the code
+  where it is, and so does inline assembly, `delay::cycles` included, for the code around it.
 - Shifts and rotations of 32 bits by a constant do without a loop, and shifts of 8 bits take at most four instructions.
 
 ## 0.1.0 - 2026-12-27

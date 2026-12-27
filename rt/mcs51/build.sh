@@ -11,6 +11,8 @@
 #
 # The machine code is for either memory of a plain pointer; the compiler refuses to make it from a function that follows
 # one. The string functions do, so they are bitcode, which ld.lld compiles with the program and its -mcs51-ram.
+# The linker takes single functions from the library, so they do not share code: a program that uses one would get the
+# shared code as well.
 set -euo pipefail
 rt=$(cd "$(dirname "$0")" && pwd); here=$rt/../../llvm; . "$here/pin.sh"
 work=$(mktemp -d); trap 'rm -rf "$work"' EXIT
@@ -18,7 +20,7 @@ clang=("$BUILD/bin/clang" -target mcs51 -Oz -ffreestanding -fno-builtin)
 "${clang[@]}" -emit-llvm -c "$SRC/llvm/lib/Target/MCS51/mcs51-strings.c" -o "$work/strings.bc"
 for count in 24 16 8; do
   name=libmcs51rt; [ $count = 24 ] || name=$name-$count
-  "${clang[@]}" -ffunction-sections -fdata-sections \
+  "${clang[@]}" -ffunction-sections -fdata-sections -mllvm -enable-machine-outliner=never \
     -mllvm -mcs51-registers=$count -mllvm -mcs51-relocatable-registers -DMCS51_RELOCATABLE_REGISTERS \
     -c "$SRC/llvm/lib/Target/MCS51/mcs51-runtime.c" -o "$work/runtime.o"
   "$BUILD/bin/llvm-ar" rcsD "$work/$name.a" "$work/runtime.o" "$work/strings.bc"
