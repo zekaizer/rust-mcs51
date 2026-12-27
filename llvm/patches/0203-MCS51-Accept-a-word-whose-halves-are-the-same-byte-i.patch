@@ -1,0 +1,100 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Luke Lee <zekaizer@gmail.com>
+Date: Mon, 28 Dec 2026 00:42:54 +0900
+Subject: [PATCH] MCS51: Accept a word whose halves are the same byte in DPTR
+
+The search for the instructions that compute the halves counted the one of
+such a word twice and ran out of the block: an assertion with assertions, and
+undefined behaviour without them. An example is an address in XDATA or CODE
+whose high byte repeats the low byte, computed in the accumulator.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ llvm/lib/Target/MCS51/MCS51AddressFolding.cpp |  8 ++-
+ llvm/test/CodeGen/8051/dptr-same-halves.ll    | 58 +++++++++++++++++++
+ 2 files changed, 63 insertions(+), 3 deletions(-)
+ create mode 100644 llvm/test/CodeGen/8051/dptr-same-halves.ll
+
+diff --git a/llvm/lib/Target/MCS51/MCS51AddressFolding.cpp b/llvm/lib/Target/MCS51/MCS51AddressFolding.cpp
+index 1859961ab..2b53d28fb 100644
+--- a/llvm/lib/Target/MCS51/MCS51AddressFolding.cpp
++++ b/llvm/lib/Target/MCS51/MCS51AddressFolding.cpp
+@@ -845,9 +845,11 @@ private:
+       MachineInstr *Byte =
+           Use.getSubReg() ? nullptr : MRI->getVRegDef(Use.getReg());
+       if (Byte && Byte->isCopy() && Byte->getOperand(1).getReg() == MCS51::A &&
+-          Byte->getParent() == &MBB)
+-        InA.push_back(Byte);
+-      else if (Byte && Byte->getOpcode() == MCS51::MOV_IM_IMM)
++          Byte->getParent() == &MBB) {
++        // Both halves can be the same byte.
++        if (!is_contained(InA, Byte))
++          InA.push_back(Byte);
++      } else if (Byte && Byte->getOpcode() == MCS51::MOV_IM_IMM)
+         HasConstant = true;
+       else
+         Byte = nullptr;
+diff --git a/llvm/test/CodeGen/8051/dptr-same-halves.ll b/llvm/test/CodeGen/8051/dptr-same-halves.ll
+new file mode 100644
+index 000000000..66a6dc1af
+--- /dev/null
++++ b/llvm/test/CodeGen/8051/dptr-same-halves.ll
+@@ -0,0 +1,58 @@
++; RUN: llc -mtriple=mcs51 < %s | FileCheck %s
++
++; Both halves of these addresses are the same byte in the accumulator. The
++; search for its computation counted it twice and ran out of the block.
++
++define i8 @xdata(i8 %a, i8 %b) {
++; CHECK-LABEL: xdata:
++; CHECK:         xrl a, r6
++; CHECK-NEXT:    mov 130, a
++; CHECK-NEXT:    mov 131, a
++; CHECK-NEXT:    movx a, @dptr
++; CHECK-NEXT:    ret
++  %x = xor i8 %a, %b
++  %low = zext i8 %x to i16
++  %high = shl nuw i16 %low, 8
++  %address = or disjoint i16 %high, %low
++  %p = inttoptr i16 %address to ptr addrspace(4)
++  %v = load volatile i8, ptr addrspace(4) %p
++  ret i8 %v
++}
++
++define i8 @code(i8 %a, i8 %b) {
++; CHECK-LABEL: code:
++; CHECK:         xrl a, r6
++; CHECK-NEXT:    mov 130, a
++; CHECK-NEXT:    mov 131, a
++; CHECK-NEXT:    clr a
++; CHECK-NEXT:    movc a, @a+dptr
++; CHECK-NEXT:    ret
++  %x = xor i8 %a, %b
++  %low = zext i8 %x to i16
++  %high = shl nuw i16 %low, 8
++  %address = or disjoint i16 %high, %low
++  %p = inttoptr i16 %address to ptr addrspace(5)
++  %v = load volatile i8, ptr addrspace(5) %p
++  ret i8 %v
++}
++
++; DPTR holds another address in between.
++define i8 @after_another(i8 %a, i8 %b) {
++; CHECK-LABEL: after_another:
++; CHECK:         xrl a, r6
++; CHECK-NEXT:    mov 48, a
++; CHECK-NEXT:    mov 49, 48
++; CHECK:         movx @dptr, a
++; CHECK-NEXT:    mov 130, 48
++; CHECK-NEXT:    mov 131, 49
++; CHECK-NEXT:    movx a, @dptr
++; CHECK-NEXT:    ret
++  %x = xor i8 %a, %b
++  %low = zext i8 %x to i16
++  %high = shl nuw i16 %low, 8
++  %address = or disjoint i16 %high, %low
++  store volatile i8 7, ptr addrspace(4) inttoptr (i16 4660 to ptr addrspace(4))
++  %p = inttoptr i16 %address to ptr addrspace(4)
++  %v = load volatile i8, ptr addrspace(4) %p
++  ret i8 %v
++}

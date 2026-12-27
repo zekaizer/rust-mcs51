@@ -12,6 +12,8 @@
   deepest interrupt handler of a firmware in Rust needs 51 bytes instead of 57.
 - `[stack.outside]` in a profile says how much stack each function in a ROM takes, by address. The linker then computes
   the stack of a program that calls them, which needed `[stack] size` before and had no check.
+- Fixed: the compiler stopped with an error of its own at an address whose two bytes are the same computed value. No Rust
+  program for 0.1.1 is known that has one: `x * 0x101` is a multiplication.
 
 ## 0.1.1 - 2026-12-27
 
