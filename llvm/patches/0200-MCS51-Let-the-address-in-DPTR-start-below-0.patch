@@ -1,0 +1,95 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Luke Lee <zekaizer@gmail.com>
+Date: Sun, 27 Dec 2026 19:20:12 +0900
+Subject: [PATCH] MCS51: Let the address in DPTR start below 0
+
+A loop that counts in a byte up to 256 reads a table of 32 bytes at table-224+A.
+In a small image the table lies below address 224, and lld refused the negative
+address in MOV DPTR. The sum of A and DPTR has 16 bits, so it wraps around to the
+right place. The relocations for the two halves of an address already allow it.
+
+An address above 0xffff stays an error, because another bank may be there.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ lld/ELF/Arch/MCS51.cpp         |  7 ++++-
+ lld/test/ELF/mcs51-dptr-wrap.s | 49 ++++++++++++++++++++++++++++++++++
+ 2 files changed, 55 insertions(+), 1 deletion(-)
+ create mode 100644 lld/test/ELF/mcs51-dptr-wrap.s
+
+diff --git a/lld/ELF/Arch/MCS51.cpp b/lld/ELF/Arch/MCS51.cpp
+index 1a0bd99e9..bc32c495d 100644
+--- a/lld/ELF/Arch/MCS51.cpp
++++ b/lld/ELF/Arch/MCS51.cpp
+@@ -812,10 +812,15 @@ void MCS51::relocate(uint8_t *loc, const Relocation &rel, uint64_t val) const {
+     checkUInt(ctx, loc, val, 16, rel);
+     write16le(loc, val);
+     break;
+-  case R_8051_16_BE:
+   case R_8051_DPTR16:
+   case R_8051_DPTR16_XDATA:
+   case R_8051_DPTR16_CODE:
++    // An index that is never 0 can start below address 0. Adding it wraps
++    // around, as the two halves of an address do.
++    checkIntUInt(ctx, loc, val, 16, rel);
++    write16be(loc, val);
++    break;
++  case R_8051_16_BE:
+     checkUInt(ctx, loc, val, 16, rel);
+     loc[0] = static_cast<uint8_t>(val >> 8);
+     loc[1] = static_cast<uint8_t>(val);
+diff --git a/lld/test/ELF/mcs51-dptr-wrap.s b/lld/test/ELF/mcs51-dptr-wrap.s
+new file mode 100644
+index 000000000..4c28cc0a3
+--- /dev/null
++++ b/lld/test/ELF/mcs51-dptr-wrap.s
+@@ -0,0 +1,49 @@
++# A loop that counts 80 bytes in A from 176 to 256 reads them at table-176+A.
++# That sum has 16 bits, so the address in DPTR may lie below 0 and wraps around,
++# as it does in two halves.
++# RUN: split-file %s %t
++# RUN: llvm-mc -triple=mcs51 -filetype=obj %t/a.s -o %t/a.o
++# RUN: ld.lld -m elf32-mcs51 --no-check-sections -T %t/a.ld %t/a.o -o %t/a
++# RUN: llvm-objdump -d %t/a | FileCheck %s
++
++# CHECK:      mov dptr, #65463
++# CHECK-NEXT: mov dptr, #65463
++# CHECK-NEXT: mov dptr, #65463
++# CHECK-NEXT: mov a, #183
++# CHECK-NEXT: mov a, #255
++
++## Behind the last address there may be another bank, and a jump has no index.
++# RUN: llvm-mc -triple=mcs51 -filetype=obj %t/b.s -o %t/b.o
++# RUN: not ld.lld -m elf32-mcs51 -Ttext=0 --defsym=data=0x100b0 --defsym=code=0x67 %t/b.o -o /dev/null 2>&1 | FileCheck %s --check-prefix=ERR
++
++# ERR: relocation R_8051_DPTR16 out of range: 65536 is not in
++# ERR: relocation R_8051_16_BE out of range: {{[0-9]+}} is not in
++
++#--- a.s
++        .text
++        mov     dptr, #table-176
++        mov     dptr, #code16(table-176)
++        mov     dptr, #xdata16(variable-176)
++        mov     a, #lo8(table-176)
++        mov     a, #hi8(table-176)
++
++        .section .mcs51.code.rodata,"a"
++table:
++        .space  80
++
++        .section .mcs51.xdata.bss,"aw",@nobits
++variable:
++        .space  80
++
++#--- a.ld
++SECTIONS {
++  .text 0 : { *(.text) }
++  .rodata 0x67 : { *(.mcs51.code.rodata) }
++  .bss 0x67 (NOLOAD) : { *(.mcs51.xdata.bss) }
++}
++
++#--- b.s
++        .globl _start
++_start:
++        mov     dptr, #data-176
++        ljmp    code-176

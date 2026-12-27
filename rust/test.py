@@ -268,6 +268,15 @@ class Rust(unittest.TestCase):
         profile = {'build.rs': PROFILE_HERE, 'mcs51.toml': '[stack]\nsize = 60\n'}
         self.assertEqual(self.run_program(*ALIGNED, **profile), ALIGNED_RESULT)
 
+    def test_a_table_at_the_start_of_code(self):
+        """The loop counts in a byte up to 256, so DPTR lies as far below the table, here below address 0. A + DPTR wraps
+        around; ucsim reads 0 there."""
+        text = b'the quick brown fox jumps over a'
+        folder = Project(self, {'src/main.rs': program(
+            'for i in 0..TABLE.len() { out(unsafe { (&raw const TABLE[i]).read_volatile() }); }',
+            f'static TABLE: [u8; {len(text)}] = *b"{text.decode()}";')}).build()
+        self.assertEqual(emulate(folder / 'app.hex', '_OUT', len(text), 'xdata'), text)
+
     def test_c_types_are_those_of_sdcc(self):
         self.assertEqual(self.run_program('''
             use core::ffi::*;
@@ -2544,7 +2553,7 @@ class Reproducible(unittest.TestCase):
         for toolchain in [Project.toolchain, self.other]:
             folder = Project(self, {'src/main.rs': source}).build(toolchain=toolchain)
             image = folder / 'app.hex'
-            path = simulate(image, symbols(image)['_OUT'], 128).rstrip(b'\0').decode()
+            path = emulate(image, '_OUT', 128, 'xdata').rstrip(b'\0').decode()
             self.assertRegex(path, '^/rustc/[0-9a-f]{40}/library/core/src/char/convert.rs$')
             images.append([(folder / f'app.{kind}').read_bytes() for kind in ('hex', 'bin', 'size')])
         self.assertEqual(*images)
