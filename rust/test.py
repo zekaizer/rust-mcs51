@@ -1413,6 +1413,34 @@ class Sdcc(unittest.TestCase):
                 self.with_c(f'void part({memory} const unsigned char *p) {{ p; }}', f'part({pointer}.into());', items % name, ram=ram,
                             dependencies=self.CRATE)
 
+    def test_a_variable_of_c(self):
+        part = """
+            %s unsigned char there;
+            __xdata unsigned char seen[3]; __xdata unsigned char end;
+            void see(unsigned char value) { seen[end++] = value; }
+            void part(void) { see(there); there = 6; }"""
+        items = 'unsafe extern "C" { static mut there: u8; fn part(); fn see(value: u8); }'
+        for ram, variable in [('xdata', '__xdata'), ('idata', '__data'), ('idata', '__idata'), ('idata', '__idata __at (0x90)'),
+                              # That fills the RAM below 0x80.
+                              ('idata', '__idata unsigned char fill[110]; __idata')]:
+            with self.subTest(variable, ram=ram):
+                image = self.with_c(part % variable, 'there = 5; part(); see(there); see(7);', items, ram=ram)
+                self.assertEqual(self.variable(image, '_seen', 3), b'\5\6\7')
+
+    def test_a_variable_of_c_in_another_memory_does_not_link(self):
+        items = 'unsafe extern "C" { static there: u8; fn part(value: u8); }'
+        for ram, variable, memories in [
+                ('xdata', '__data unsigned char there;', "is in internal RAM, but its declaration means XDATA"),
+                ('xdata', '__idata unsigned char there;', "is in internal RAM, but its declaration means XDATA"),
+                ('xdata', '__bit there;', "is in BIT, but its declaration means XDATA"),
+                ('xdata', '__code const unsigned char there = 5;', "is in CODE, but its declaration means XDATA"),
+                ('idata', '__xdata unsigned char there;', "is in XDATA, but its declaration means internal RAM"),
+                ('idata', '__xdata unsigned char there = 5;', "is in XDATA, but its declaration means internal RAM"),
+                ('idata', '__bit there;', "is in BIT, but its declaration means internal RAM"),
+                ('idata', 'const unsigned char there = 5;', "is in CODE, but its declaration means internal RAM")]:
+            with self.subTest(variable, ram=ram), self.assertRaisesRegex(AssertionError, "static '_there' " + memories):
+                self.with_c(f'{variable} void part(unsigned char value) {{ value; }}', 'part(there);', items, ram=ram)
+
     def test_functions_of_rust_with_the_same_body(self):
         """The compiler keeps one body. C calls each function with arguments in the variables of its own name."""
         function = """

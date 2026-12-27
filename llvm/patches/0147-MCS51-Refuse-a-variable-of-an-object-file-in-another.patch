@@ -1,0 +1,322 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Luke Lee <zekaizer@gmail.com>
+Date: Sun, 27 Dec 2026 06:41:22 +0900
+Subject: [PATCH] MCS51: Refuse a variable of an object file in another memory
+
+The instructions for a variable that the program only declares are those for the
+memory of -mcs51-ram. With idata, one in XDATA, in CODE or a bit was silently
+taken for a byte of internal RAM. With xdata the link failed, but with a message
+about a relocation. LLD now tells the code generator where the object file has
+the variable, and the error names the variable and both memories.
+
+A number or a symbol of the linker script has no section, so it is not checked.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ lld/ELF/Arch/MCS51.cpp                     |  32 +++--
+ lld/ELF/MCS51Sdcc.cpp                      |  22 ++++
+ lld/ELF/Target.h                           |   4 +
+ lld/test/ELF/lto/mcs51-variable-memory.ll  | 134 +++++++++++++++++++++
+ llvm/lib/Target/MCS51/MCS51MemoryModel.cpp |   8 ++
+ llvm/lib/Target/MCS51/README.md            |  12 ++
+ 6 files changed, 195 insertions(+), 17 deletions(-)
+ create mode 100644 lld/test/ELF/lto/mcs51-variable-memory.ll
+
+diff --git a/lld/ELF/Arch/MCS51.cpp b/lld/ELF/Arch/MCS51.cpp
+index 88f228294..f03c68b3b 100644
+--- a/lld/ELF/Arch/MCS51.cpp
++++ b/lld/ELF/Arch/MCS51.cpp
+@@ -29,6 +29,21 @@ using namespace llvm::support::endian;
+ using namespace lld;
+ using namespace lld::elf;
+ 
++StringRef elf::getMCS51Memory(const InputSectionBase &sec) {
++  StringRef name = sec.name;
++  if (name.starts_with(".mcs51.code.") || name == ".mcs51.code")
++    return "CODE";
++  if (name.starts_with(".mcs51.xdata") || name.starts_with(".mcs51.pdata"))
++    return "XDATA";
++  if (name.starts_with(".mcs51.data1") || name.starts_with(".mcs51.data2"))
++    return "internal RAM";
++  if (name.starts_with(".mcs51.bit"))
++    return "BIT";
++  if ((sec.flags & SHF_EXECINSTR) || !(sec.flags & SHF_WRITE))
++    return "CODE";
++  return "";
++}
++
+ namespace {
+ static unsigned getMCS51CodeBank(const OutputSection *section) {
+   if (!section || !section->name.starts_with(".bank"))
+@@ -85,23 +100,6 @@ static MCS51AddressSpace getMCS51AccessSpace(RelType type) {
+   }
+ }
+ 
+-// The memory that the instructions for an input section access, or "" when
+-// neither its name nor its flags tell.
+-static StringRef getMCS51Memory(const InputSectionBase &sec) {
+-  StringRef name = sec.name;
+-  if (name.starts_with(".mcs51.code.") || name == ".mcs51.code")
+-    return "CODE";
+-  if (name.starts_with(".mcs51.xdata") || name.starts_with(".mcs51.pdata"))
+-    return "XDATA";
+-  if (name.starts_with(".mcs51.data1") || name.starts_with(".mcs51.data2"))
+-    return "internal RAM";
+-  if (name.starts_with(".mcs51.bit"))
+-    return "BIT";
+-  if ((sec.flags & SHF_EXECINSTR) || !(sec.flags & SHF_WRITE))
+-    return "CODE";
+-  return "";
+-}
+-
+ // The first input section of an output section that tells its memory.
+ static const InputSection *getMCS51MemoryWitness(const OutputSection &osec) {
+   for (SectionCommand *cmd : osec.commands)
+diff --git a/lld/ELF/MCS51Sdcc.cpp b/lld/ELF/MCS51Sdcc.cpp
+index 03eb07d08..a3c93d5c2 100644
+--- a/lld/ELF/MCS51Sdcc.cpp
++++ b/lld/ELF/MCS51Sdcc.cpp
+@@ -11,6 +11,9 @@
+ // stack. The caller has to know, and an object file only says it by the
+ // variables that it defines or uses. This pass tells the code generator.
+ //
++// It also tells in which memory an object file has a variable that the program
++// only declares.
++//
+ //===----------------------------------------------------------------------===//
+ 
+ #include "LTO.h"
+@@ -19,6 +22,7 @@
+ #include "InputSection.h"
+ #include "SymbolTable.h"
+ #include "Symbols.h"
++#include "Target.h"
+ #include "llvm/BinaryFormat/ELF.h"
+ #include "llvm/IR/CallingConv.h"
+ #include "llvm/IR/Function.h"
+@@ -60,10 +64,28 @@ public:
+         changed = true;
+       }
+     }
++    for (GlobalVariable &gv : m.globals()) {
++      if (StringRef memory = getMemory(gv); !memory.empty()) {
++        gv.addAttribute("mcs51-memory", memory);
++        changed = true;
++      }
++    }
+     return changed;
+   }
+ 
+ private:
++  // Empty if nothing is certain: a number and a symbol of the linker script
++  // have no section.
++  StringRef getMemory(const GlobalVariable &gv) const {
++    if (!gv.isDeclarationForLinker())
++      return "";
++    StringRef name = GlobalValue::dropLLVMManglingEscape(gv.getName());
++    auto *def = dyn_cast_or_null<Defined>(ctx.symtab->find(name));
++    auto *sec =
++        def ? dyn_cast_or_null<InputSectionBase>(def->section) : nullptr;
++    return sec && (sec->flags & ELF::SHF_ALLOC) ? getMCS51Memory(*sec) : "";
++  }
++
+   // Symbols of the variables for the arguments of `f`, from object files. The
+   // caller defines them when the function is not in one.
+   Symbol *findParameter(const GlobalValue &f, unsigned n) const {
+diff --git a/lld/ELF/Target.h b/lld/ELF/Target.h
+index e3144fad2..68bd198ec 100644
+--- a/lld/ELF/Target.h
++++ b/lld/ELF/Target.h
+@@ -243,6 +243,10 @@ static inline std::string getErrorLoc(Ctx &ctx, const uint8_t *loc) {
+ 
+ void processArmCmseSymbols(Ctx &);
+ 
++// The memory that the instructions for an input section access, or "" when
++// neither its name nor its flags tell.
++StringRef getMCS51Memory(const InputSectionBase &sec);
++
+ template <class ELFT> uint32_t calcMipsEFlags(Ctx &);
+ uint8_t getMipsFpAbiFlag(Ctx &, InputFile *file, uint8_t oldFlag,
+                          uint8_t newFlag);
+diff --git a/lld/test/ELF/lto/mcs51-variable-memory.ll b/lld/test/ELF/lto/mcs51-variable-memory.ll
+new file mode 100644
+index 000000000..2c5b2ac3a
+--- /dev/null
++++ b/lld/test/ELF/lto/mcs51-variable-memory.ll
+@@ -0,0 +1,134 @@
++; A declaration does not say in which memory a variable is. The instructions
++; for it are those for the memory that plain pointers mean, or for CODE if it is
++; a constant. The file that defines the variable tells if this is wrong.
++; RUN: rm -rf %t && split-file %s %t && cd %t
++; RUN: llvm-as use.ll -o use.bc
++; RUN: llvm-mc -triple=mcs51 -filetype=obj c.s -o c.o
++; RUN: not ld.lld -m elf32-mcs51 -T script.ld -mllvm -mcs51-ram=xdata use.bc c.o -o out 2>&1 | FileCheck %s --check-prefixes=ERR,XDATA --implicit-check-not=error:
++; RUN: not ld.lld -m elf32-mcs51 -T script.ld -mllvm -mcs51-ram=idata use.bc c.o -o out 2>&1 | FileCheck %s --check-prefixes=ERR,IDATA --implicit-check-not=error:
++
++; IDATA-DAG: error: static 'in_xdata' is in XDATA, but its declaration means internal RAM
++; XDATA-DAG: error: static 'in_data' is in internal RAM, but its declaration means XDATA
++; XDATA-DAG: error: static 'in_idata' is in internal RAM, but its declaration means XDATA
++; IDATA-DAG: error: static 'in_code' is in CODE, but its declaration means internal RAM
++; XDATA-DAG: error: static 'in_code' is in CODE, but its declaration means XDATA
++; IDATA-DAG: error: static 'in_text' is in CODE, but its declaration means internal RAM
++; XDATA-DAG: error: static 'in_text' is in CODE, but its declaration means XDATA
++; IDATA-DAG: error: static 'in_bit' is in BIT, but its declaration means internal RAM
++; XDATA-DAG: error: static 'in_bit' is in BIT, but its declaration means XDATA
++; IDATA-DAG: error: static 'only_address' is in XDATA, but its declaration means internal RAM
++; ERR-DAG: error: constant 'fixed_in_ram' is in XDATA, but its declaration means CODE
++
++;; The right memory. A declaration can name one itself.
++; RUN: llvm-as right.ll -o right.bc
++; RUN: llvm-as right-xdata.ll -o right-xdata.bc
++; RUN: llvm-as right-idata.ll -o right-idata.bc
++; RUN: ld.lld -m elf32-mcs51 -T script.ld -mllvm -mcs51-ram=xdata right.bc right-xdata.bc c.o -o out
++; RUN: ld.lld -m elf32-mcs51 -T script.ld -mllvm -mcs51-ram=idata right.bc right-idata.bc c.o -o out
++
++;; Nothing says where a number leads, or a symbol of the linker script, or a
++;; variable in a section without the name of a memory.
++; RUN: llvm-as unknown.ll -o unknown.bc
++; RUN: ld.lld -m elf32-mcs51 -T script.ld -mllvm -mcs51-ram=idata unknown.bc c.o -o out
++
++;--- script.ld
++SECTIONS {
++  .text 0 : { *(.text .text.*) *(.mcs51.code.*) }
++  .bits 0x20 (NOLOAD) : { *(.mcs51.bit.*) }
++  .data1 0x40 (NOLOAD) : { *(.mcs51.data1.*) }
++  .data2 0x90 (NOLOAD) : { *(.mcs51.data2.*) stack_start = .; }
++  .xdata 0x10 (NOLOAD) : { *(.mcs51.xdata.*) }
++  .own 0x60 (NOLOAD) : { *(.own) }
++  stack_end = 0xff;
++}
++;--- use.ll
++target datalayout = "e-p:16:8-p1:8:8-p2:8:8-p3:8:8-p4:16:8-p5:16:8-p6:8:8-p7:8:8-p8:32:8-A2-i1:8-i8:8-i16:8-i32:8-i64:8-f32:8-f64:8-n8:16"
++target triple = "mcs51"
++@in_xdata = external global i8
++@in_data = external global i8
++@in_idata = external global i8
++@in_code = external global i8
++@in_text = external global i8
++@in_bit = external global i8
++@only_address = external global [4 x i8]
++@fixed_in_ram = external constant i8
++@unused = external global i8
++@pointer = global ptr getelementptr (i8, ptr @only_address, i16 1)
++define void @_start() {
++  %a = load volatile i8, ptr @in_xdata
++  store volatile i8 %a, ptr @in_data
++  store volatile i8 %a, ptr @in_idata
++  %b = load volatile i8, ptr @in_code
++  %c = load volatile i8, ptr @in_text
++  store volatile i8 %b, ptr @in_bit
++  %d = load volatile i8, ptr @fixed_in_ram
++  %e = load volatile ptr, ptr @pointer
++  ret void
++}
++;--- right.ll
++target datalayout = "e-p:16:8-p1:8:8-p2:8:8-p3:8:8-p4:16:8-p5:16:8-p6:8:8-p7:8:8-p8:32:8-A2-i1:8-i8:8-i16:8-i32:8-i64:8-f32:8-f64:8-n8:16"
++target triple = "mcs51"
++@in_code = external constant i8
++define i8 @_start() {
++  %a = load volatile i8, ptr @in_code
++  call void @more()
++  ret i8 %a
++}
++declare void @more()
++;--- right-xdata.ll
++target datalayout = "e-p:16:8-p1:8:8-p2:8:8-p3:8:8-p4:16:8-p5:16:8-p6:8:8-p7:8:8-p8:32:8-A2-i1:8-i8:8-i16:8-i32:8-i64:8-f32:8-f64:8-n8:16"
++target triple = "mcs51"
++@in_xdata = external global i8
++@in_data = external addrspace(1) global i8
++define void @more() {
++  %a = load volatile i8, ptr @in_xdata
++  store volatile i8 %a, ptr addrspace(1) @in_data
++  ret void
++}
++;--- right-idata.ll
++target datalayout = "e-p:16:8-p1:8:8-p2:8:8-p3:8:8-p4:16:8-p5:16:8-p6:8:8-p7:8:8-p8:32:8-A2-i1:8-i8:8-i16:8-i32:8-i64:8-f32:8-f64:8-n8:16"
++target triple = "mcs51"
++@in_xdata = external addrspace(4) global i8
++@in_data = external global i8
++@in_idata = external global i8
++define void @more() {
++  %a = load volatile i8, ptr addrspace(4) @in_xdata
++  store volatile i8 %a, ptr @in_data
++  store volatile i8 %a, ptr @in_idata
++  ret void
++}
++;--- unknown.ll
++target datalayout = "e-p:16:8-p1:8:8-p2:8:8-p3:8:8-p4:16:8-p5:16:8-p6:8:8-p7:8:8-p8:32:8-A2-i1:8-i8:8-i16:8-i32:8-i64:8-f32:8-f64:8-n8:16"
++target triple = "mcs51"
++@number = external global i8
++@stack_start = external global i8
++@stack_end = external global i8
++@in_own = external global i8
++@nobody = extern_weak global i8
++define ptr @_start() {
++  %a = load volatile i8, ptr @number
++  store volatile i8 %a, ptr @in_own
++  %is_null = icmp eq ptr @nobody, null
++  %end = select i1 %is_null, ptr @stack_end, ptr @stack_start
++  ret ptr %end
++}
++;--- c.s
++.globl in_xdata, in_data, in_idata, in_code, in_text, in_bit, only_address, fixed_in_ram, number, in_own
++number = 0x60
++.section .text.c,"ax",@progbits
++in_text:
++  ret
++.section .mcs51.xdata.bss.c.XSEG,"aw",@nobits
++in_xdata: .space 1
++only_address: .space 4
++fixed_in_ram: .space 1
++.section .mcs51.data1.bss.c.DSEG,"aw",@nobits
++in_data: .space 1
++.section .mcs51.data2.bss.c.ISEG,"aw",@nobits
++in_idata: .space 1
++.section .mcs51.bit.bss.c.BSEG,"aw",@nobits
++in_bit: .space 1
++.section .mcs51.code.rodata.c.CONST,"a",@progbits
++in_code: .byte 1
++.section .own,"aw",@nobits
++in_own: .space 1
+diff --git a/llvm/lib/Target/MCS51/MCS51MemoryModel.cpp b/llvm/lib/Target/MCS51/MCS51MemoryModel.cpp
+index c800da6be..ff1076a03 100644
+--- a/llvm/lib/Target/MCS51/MCS51MemoryModel.cpp
++++ b/llvm/lib/Target/MCS51/MCS51MemoryModel.cpp
+@@ -1168,6 +1168,14 @@ void MemoryModel::check() {
+       Failed = true;
+       C.emitError(describe({Object::Global, &GV}) + TooLarge(Size));
+     }
++    // The linker knows the file that defines the variable.
++    StringRef Memory = GV.getAttribute("mcs51-memory").getValueAsString();
++    if (GV.getAddressSpace() == Default && !GV.use_empty() &&
++        !Memory.empty() && Memory != memoryName(memoryOf(GV))) {
++      Failed = true;
++      C.emitError(describe({Object::Global, &GV}) + " is in " + Memory +
++                  ", but its declaration means " + memoryName(memoryOf(GV)));
++    }
+   }
+   forEachUntagged([&](Access A) { reportConflict(A); });
+   checkAddresses(SdccMarker::XDataAddress, XData);
+diff --git a/llvm/lib/Target/MCS51/README.md b/llvm/lib/Target/MCS51/README.md
+index 23c2653e9..b8e3ff98f 100644
+--- a/llvm/lib/Target/MCS51/README.md
++++ b/llvm/lib/Target/MCS51/README.md
+@@ -92,6 +92,18 @@ have the same numeric address, and reports both sections on a mismatch.
+ Generic hand-written `lo8`, `hi8`, and `mov dptr, #symbol` expressions remain
+ untyped; use the tagged forms when the address space is known.
+ 
++With `-mcs51-ram`, a declaration in the default address space means that memory,
++or CODE if it is `constant`. In LTO, lld sets the attribute `"mcs51-memory"` of
++a global that an object file defines to the memory of its section. If that is
++another memory, the program does not link:
++
++```
++error: static 'counter' is in XDATA, but its declaration means internal RAM
++```
++
++A number, a symbol of the linker script or a section that does not tell its
++memory is not checked.
++
+ A generic pointer is four bytes in memory order: address low, address high,
+ tag, and a zero padding byte. As an `i32` this is
+ `address | tag << 16`. The tag selects the access instruction in the runtime
