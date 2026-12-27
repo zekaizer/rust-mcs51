@@ -1,0 +1,503 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Luke Lee <zekaizer@gmail.com>
+Date: Sun, 27 Dec 2026 17:23:25 +0900
+Subject: [PATCH] MCS51: Leave the saves of local functions to their callers
+
+A function saved R2 to R7 and IM8 to IM23 even if all its callers are in the
+module and could know that they do not need them. A program as one module has
+hardly another kind of function, and its main function saved registers for
+nobody.
+
+Callees are compiled first, so a call can name what the callee changes. Such
+a function then saves nothing. Its caller keeps what it needs in registers
+that the callee does not change, those for arguments included, or saves a
+register once for all calls. Functions with their address taken, recursions,
+functions in a bank and entries of contexts save as before.
+
+R0 and the registers for arguments stay first in the order of allocation in
+functions that save nothing: the callers save the others.
+
+Firmware 13070 to 12871 bytes from Rust, 12470 to 12271 from C, with 7 %
+fewer cycles. Kernels from Rust with opt-level "z" 10773 to 9517 bytes, and
+the sum of their stacks 264 to 96 bytes.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ lld/test/ELF/lto/mcs51-runtime-strings.ll    |   8 +-
+ llvm/lib/Target/MCS51/MCS51Interrupt.cpp     | 119 ++++++++++-
+ llvm/lib/Target/MCS51/MCS51RegisterInfo.td   |  10 +-
+ llvm/lib/Target/MCS51/MCS51TargetMachine.cpp |   5 +-
+ llvm/lib/Target/MCS51/MCS51TargetMachine.h   |   2 +
+ llvm/test/CodeGen/8051/call-registers.ll     | 195 +++++++++++++++++++
+ llvm/test/CodeGen/8051/cc2530-auto-bank.c    |   1 +
+ 7 files changed, 328 insertions(+), 12 deletions(-)
+ create mode 100644 llvm/test/CodeGen/8051/call-registers.ll
+
+diff --git a/lld/test/ELF/lto/mcs51-runtime-strings.ll b/lld/test/ELF/lto/mcs51-runtime-strings.ll
+index ff905f3ff..50be759a3 100644
+--- a/lld/test/ELF/lto/mcs51-runtime-strings.ll
++++ b/lld/test/ELF/lto/mcs51-runtime-strings.ll
+@@ -79,7 +79,9 @@ define ptr @strcpy(ptr %to, ptr %from) noinline "no-builtins" {
+ memcpy:
+   ret
+ .section .text.save,"ax",@progbits
+-.globl __mcs51_save_r3, __mcs51_return_r3
+-__mcs51_save_r3:
+-__mcs51_return_r3:
++.globl __mcs51_save_r4, __mcs51_return_r4, __mcs51_save_r6, __mcs51_return_r6
++__mcs51_save_r4:
++__mcs51_return_r4:
++__mcs51_save_r6:
++__mcs51_return_r6:
+   ret
+diff --git a/llvm/lib/Target/MCS51/MCS51Interrupt.cpp b/llvm/lib/Target/MCS51/MCS51Interrupt.cpp
+index 07c13274c..1aa677caf 100644
+--- a/llvm/lib/Target/MCS51/MCS51Interrupt.cpp
++++ b/llvm/lib/Target/MCS51/MCS51Interrupt.cpp
+@@ -19,7 +19,10 @@
+ //===----------------------------------------------------------------------===//
+ 
+ #include "MCS51.h"
++#include "MCS51Banking.h"
+ #include "MCS51TargetMachine.h"
++#include "llvm/ADT/DenseMap.h"
++#include "llvm/ADT/DenseSet.h"
+ #include "llvm/ADT/Statistic.h"
+ #include "llvm/ADT/StringExtras.h"
+ #include "llvm/ADT/StringMap.h"
+@@ -206,14 +209,107 @@ char MCS51Contexts::ID = 0;
+ /// the special function registers that hold compiler state.
+ using RegisterBytes = std::bitset<256>;
+ 
+-/// Makes interrupt handlers keep what they change. Runs when nothing but
+-/// branches changes any more: the frame code and the last peepholes use
+-/// registers that no earlier pass knows of.
+-class MCS51InterruptSaves final : public MachineFunctionPass {
++/// What the calls of a function change, for its callers.
++class MCS51ChangedRegisters final : public ImmutablePass {
++public:
++  static char ID;
++  MCS51ChangedRegisters() : ImmutablePass(ID) {}
++
+   // What the functions compiled so far change for their caller. Callees come
+   // first, so a call without an entry is a recursion or leaves the module.
+   DenseMap<const Function *, RegisterBytes> Known;
++  // Functions with a call that was compiled before them.
++  DenseSet<const Function *> CalledBefore;
++
++  bool doFinalization(Module &) override {
++    Known.clear();
++    CalledBefore.clear();
++    return false;
++  }
++};
++char MCS51ChangedRegisters::ID = 0;
++
++/// Tells the register allocator what a call of a function changes that is
++/// compiled already. In return, a function that nothing but such calls can
++/// reach saves no register: the callers keep their values elsewhere, or save the
++/// register once for all calls.
++class MCS51CallRegisters final : public MachineFunctionPass {
++public:
++  static char ID;
++  MCS51CallRegisters() : MachineFunctionPass(ID) {}
++  StringRef getPassName() const override {
++    return "MCS-51 registers that calls change";
++  }
++
++  void getAnalysisUsage(AnalysisUsage &AU) const override {
++    AU.addRequired<MCS51ChangedRegisters>();
++    MachineFunctionPass::getAnalysisUsage(AU);
++  }
++
++  bool runOnMachineFunction(MachineFunction &MF) override {
++    auto &Registers = getAnalysis<MCS51ChangedRegisters>();
++    bool Changed = false;
++    for (MachineBasicBlock &MBB : MF)
++      for (MachineInstr &MI : MBB) {
++        const Function *Callee = getCallee(MI);
++        if (!Callee)
++          continue;
++        auto Known = Registers.Known.find(Callee);
++        if (Known == Registers.Known.end()) {
++          Registers.CalledBefore.insert(Callee);
++          continue;
++        }
++        setChanged(MI, Known->second);
++        Changed = true;
++      }
++    const Function &F = MF.getFunction();
++    // The call of a function in a bank names the trampoline.
++    if (F.hasLocalLinkage() && !F.hasAddressTaken() &&
++        !Registers.CalledBefore.contains(&F) && !MCS51::isContextEntry(F) &&
++        !getMCS51CodeBank(F.getSection())) {
++      MF.getRegInfo().setCalleeSavedRegs({});
++      Changed = true;
++    }
++    return Changed;
++  }
++
++private:
++  static const Function *getCallee(const MachineInstr &MI) {
++    if (!MI.isCall())
++      return nullptr;
++    const MachineOperand &Target = MI.getOperand(0);
++    if (Target.isGlobal())
++      return dyn_cast<Function>(Target.getGlobal());
++    // The name of a library function can be that of one of the module.
++    if (Target.isSymbol())
++      return MI.getMF()->getFunction().getParent()->getFunction(
++          Target.getSymbolName());
++    return nullptr;
++  }
++
++  static void setChanged(MachineInstr &Call, const RegisterBytes &Changed) {
++    MachineFunction &MF = *Call.getMF();
++    const TargetRegisterInfo &TRI = *MF.getSubtarget().getRegisterInfo();
++    for (MCPhysReg Reg : MCS51::MCS51Reg8RegClass) {
++      if (!Changed[MCS51::getDirectAddress(TRI, Reg)]) {
++        int Dead = Call.findRegisterDefOperandIdx(Reg, /*TRI=*/nullptr,
++                                                  /*isDead=*/true);
++        if (Dead != -1)
++          Call.removeOperand(Dead);
++      } else if (!Call.modifiesRegister(Reg, &TRI)) {
++        Call.addOperand(MF, MachineOperand::CreateReg(
++                                Reg, /*isDef=*/true, /*isImp=*/true,
++                                /*isKill=*/false, /*isDead=*/true));
++      }
++    }
++  }
++};
++char MCS51CallRegisters::ID = 0;
+ 
++/// Makes interrupt handlers keep what they change. Runs when nothing but
++/// branches changes any more: the frame code and the last peepholes use
++/// registers that no earlier pass knows of.
++class MCS51InterruptSaves final : public MachineFunctionPass {
+   static void add(RegisterBytes &Bytes, MCRegister Reg,
+                   const TargetRegisterInfo &TRI) {
+     for (MCPhysReg Part : TRI.subregs_inclusive(Reg)) {
+@@ -273,6 +369,7 @@ class MCS51InterruptSaves final : public MachineFunctionPass {
+   }
+ 
+   RegisterBytes getChanged(const MachineFunction &MF) const {
++    const auto &Known = getAnalysis<MCS51ChangedRegisters>().Known;
+     const TargetRegisterInfo &TRI = *MF.getSubtarget().getRegisterInfo();
+     RegisterBytes Changed;
+     for (const MachineBasicBlock &MBB : MF)
+@@ -316,6 +413,11 @@ public:
+   MCS51InterruptSaves() : MachineFunctionPass(ID) {}
+   StringRef getPassName() const override { return "MCS-51 interrupt saves"; }
+ 
++  void getAnalysisUsage(AnalysisUsage &AU) const override {
++    AU.addRequired<MCS51ChangedRegisters>();
++    MachineFunctionPass::getAnalysisUsage(AU);
++  }
++
+   bool runOnMachineFunction(MachineFunction &MF) override {
+     const Function &F = MF.getFunction();
+     RegisterBytes Changed = getChanged(MF);
+@@ -323,7 +425,7 @@ public:
+       // The assembly of a naked function need not say what it changes: it can
+       // change what the convention allows, as an unknown function can.
+       if (F.isDefinitionExact() && !F.hasFnAttribute(Attribute::Naked))
+-        Known[&F] = Changed;
++        getAnalysis<MCS51ChangedRegisters>().Known[&F] = Changed;
+       return false;
+     }
+     SmallVector<unsigned, 40> Saves;
+@@ -368,10 +470,17 @@ public:
+ char MCS51InterruptSaves::ID = 0;
+ } // namespace
+ 
++INITIALIZE_PASS(MCS51ChangedRegisters, "mcs51-changed-registers",
++                "MCS-51 registers that functions change", false, true)
++
+ ModulePass *llvm::createMCS51ContextsPass() {
+   return new MCS51Contexts();
+ }
+ 
++FunctionPass *llvm::createMCS51CallRegistersPass() {
++  return new MCS51CallRegisters();
++}
++
+ FunctionPass *llvm::createMCS51InterruptSavesPass() {
+   return new MCS51InterruptSaves();
+ }
+diff --git a/llvm/lib/Target/MCS51/MCS51RegisterInfo.td b/llvm/lib/Target/MCS51/MCS51RegisterInfo.td
+index 99e65d220..c8c121046 100644
+--- a/llvm/lib/Target/MCS51/MCS51RegisterInfo.td
++++ b/llvm/lib/Target/MCS51/MCS51RegisterInfo.td
+@@ -123,7 +123,11 @@ def MCS51PTR : RegisterClass<"MCS51", [i16], 8, (add DPTR)>;
+ def MCS51GPR16 : RegisterClass<"MCS51", [i16], 8,
+                                (sequence "IP%d", 0, 11)>;
+ // Bytes and words wherever they are in internal RAM. MCS51Imag8 and MCS51GPR16
+-// widen to these when no instruction needs a direct address.
+-def MCS51Reg8 : RegisterClass<"MCS51", [i8], 8, (add MCS51GPR8, MCS51Imag8)>;
++// widen to these when no instruction needs a direct address. What a callee can
++// change comes first, also where nothing is saved: the callers save it.
++def MCS51Reg8 : RegisterClass<"MCS51", [i8], 8,
++                              (add R0, R1, (sequence "IM%d", 0, 7), MCS51GPR8,
++                                   MCS51Imag8)>;
+ def MCS51Reg16 : RegisterClass<"MCS51", [i16], 8,
+-                               (add R2R3, R4R5, R6R7, MCS51GPR16)>;
++                               (add (sequence "IP%d", 0, 3), R2R3, R4R5, R6R7,
++                                    MCS51GPR16)>;
+diff --git a/llvm/lib/Target/MCS51/MCS51TargetMachine.cpp b/llvm/lib/Target/MCS51/MCS51TargetMachine.cpp
+index 58538a579..bb70a60b6 100644
+--- a/llvm/lib/Target/MCS51/MCS51TargetMachine.cpp
++++ b/llvm/lib/Target/MCS51/MCS51TargetMachine.cpp
+@@ -2467,7 +2467,8 @@ class MCS51PassConfig final : public TargetPassConfig {
+ public:
+   MCS51PassConfig(MCS51TargetMachine &TM, PassManagerBase &PM)
+       : TargetPassConfig(TM, PM) {
+-    // MCS51InterruptSaves needs the callees of a handler before the handler.
++    // MCS51InterruptSaves needs the callees of a handler before the handler,
++    // MCS51CallRegisters those of every function.
+     setRequiresCodeGenSCCOrder();
+   }
+ 
+@@ -2571,6 +2572,7 @@ public:
+ 
+   void addPreRegAlloc() override {
+     addPass(new MCS51AccCopyHoisting());
++    addPass(createMCS51CallRegistersPass());
+     addPass(createMCS51WidenRegistersPass());
+   }
+ 
+@@ -2662,5 +2664,6 @@ extern "C" LLVM_ABI LLVM_EXTERNAL_VISIBILITY void LLVMInitializeMCS51Target() {
+   RegisterTargetMachine<MCS51TargetMachine> X(getTheMCS51Target());
+   PassRegistry &PR = *PassRegistry::getPassRegistry();
+   initializeMCS51AsmPrinterPass(PR);
++  initializeMCS51ChangedRegistersPass(PR);
+   initializeMCS51DAGToDAGISelLegacyPass(PR);
+ }
+diff --git a/llvm/lib/Target/MCS51/MCS51TargetMachine.h b/llvm/lib/Target/MCS51/MCS51TargetMachine.h
+index b6b39c6de..a5a585df4 100644
+--- a/llvm/lib/Target/MCS51/MCS51TargetMachine.h
++++ b/llvm/lib/Target/MCS51/MCS51TargetMachine.h
+@@ -92,9 +92,11 @@ FunctionPass *createMCS51LibraryCheckPass();
+ ModulePass *createMCS51LibraryFunctionsPass(bool FunctionSections);
+ ModulePass *createMCS51MemoryModelPass();
+ ModulePass *createMCS51SdccCallsPass();
++FunctionPass *createMCS51CallRegistersPass();
+ FunctionPass *createMCS51WidenRegistersPass();
+ FunctionPass *createMCS51ShortFormsPass();
+ void initializeMCS51AsmPrinterPass(PassRegistry &PR);
++void initializeMCS51ChangedRegistersPass(PassRegistry &PR);
+ void initializeMCS51DAGToDAGISelLegacyPass(PassRegistry &PR);
+ 
+ } // namespace llvm
+diff --git a/llvm/test/CodeGen/8051/call-registers.ll b/llvm/test/CodeGen/8051/call-registers.ll
+new file mode 100644
+index 000000000..ba2acda56
+--- /dev/null
++++ b/llvm/test/CodeGen/8051/call-registers.ll
+@@ -0,0 +1,195 @@
++; RUN: llc -mtriple=mcs51 -O2 -verify-machineinstrs -o - %s | FileCheck %s
++; RUN: llc -mtriple=mcs51 -mcpu=cc2530 -function-sections -O2 -verify-machineinstrs -o - %s | FileCheck %s --check-prefix=BANK
++
++; A local function that nothing but direct calls can reach saves no register.
++; Its callers know what it changes.
++
++; CHECK-LABEL: leaf:
++; CHECK-NEXT: ; %bb.0:
++; CHECK-NEXT: ;APP
++; BANK-LABEL: leaf:
++; BANK-NEXT: ; %bb.0:
++; BANK-NEXT: ;APP
++define internal i8 @leaf(ptr %p) noinline {
++  call void asm sideeffect "", "~{r2}"()
++  ret i8 1
++}
++
++; What the function changes is saved once, outside of the loop. The pointer stays
++; in the registers for arguments, which the function does not change.
++; CHECK-LABEL: caller:
++; CHECK: push 2
++; CHECK: lcall leaf
++; CHECK-NEXT: mov 130, 48
++; CHECK-NEXT: mov 131, 49
++; CHECK: jnz
++; CHECK: pop 2
++; CHECK-NEXT: ret
++; BANK-LABEL: caller:
++; BANK: push 2
++; BANK: lcall __mcs51_bankcall_leaf
++; BANK-NEXT: mov 130, 48
++; BANK-NEXT: mov 131, 49
++; BANK: jnz
++; BANK: pop 2
++; BANK-NEXT: ret
++define void @caller(ptr %p, i8 %n) {
++  br label %loop
++loop:
++  %i = phi i8 [ %n, %0 ], [ %j, %loop ]
++  %a = call i8 @leaf(ptr %p)
++  store volatile i8 %a, ptr %p
++  store volatile i8 %i, ptr %p
++  %j = add i8 %i, -1
++  %c = icmp eq i8 %j, 0
++  br i1 %c, label %end, label %loop
++end:
++  ret void
++}
++
++; CHECK-LABEL: handler:
++; CHECK: push 2
++; CHECK: lcall leaf
++; CHECK: pop 2
++define void @handler() "interrupt"="0" {
++  %a = call i8 @leaf(ptr null)
++  ret void
++}
++
++; The call in a recursion is compiled before the function is ready.
++; CHECK-LABEL: recursion:
++; CHECK: push 2
++; CHECK: lcall recursion
++; CHECK: pop 2
++define internal void @recursion(i8 %n) noinline {
++  call void asm sideeffect "", "~{r2}"()
++  %c = icmp eq i8 %n, 0
++  br i1 %c, label %end, label %more
++more:
++  %m = add i8 %n, -1
++  call void @recursion(i8 %m)
++  br label %end
++end:
++  ret void
++}
++define void @calls_recursion(i8 %n) {
++  call void @recursion(i8 %n)
++  ret void
++}
++
++; So is a call of one of two functions that call each other.
++; CHECK-LABEL: ping:
++; CHECK: push 2
++; CHECK-NEXT: push 3
++; CHECK: lcall pong
++; CHECK-LABEL: pong:
++; CHECK-NOT: push
++; CHECK: lcall ping
++define internal void @ping(i8 %n) noinline {
++  call void asm sideeffect "", "~{r2}"()
++  call void @pong(i8 %n)
++  ret void
++}
++define internal void @pong(i8 %n) noinline {
++  call void asm sideeffect "", "~{r3}"()
++  %c = icmp eq i8 %n, 0
++  br i1 %c, label %end, label %more
++more:
++  %m = add i8 %n, -1
++  call void @ping(i8 %m)
++  br label %end
++end:
++  ret void
++}
++define void @calls_ping(i8 %n) {
++  call void @ping(i8 %n)
++  ret void
++}
++
++; CHECK-LABEL: address:
++; CHECK: push 2
++; CHECK: pop 2
++@pointer = global ptr addrspace(5) addrspacecast (ptr @address to ptr addrspace(5))
++define internal void @address() noinline {
++  call void asm sideeffect "", "~{r2}"()
++  ret void
++}
++define void @calls_address() {
++  call void @address()
++  ret void
++}
++
++; Code outside the program enters the first function of a task.
++; CHECK-LABEL: task:
++; CHECK: push 2
++; CHECK: pop 2
++define internal void @task() noinline "mcs51-task"="a" {
++  call void asm sideeffect "", "~{r2}"()
++  ret void
++}
++define void @calls_task() {
++  call void @task()
++  ret void
++}
++
++; The call of a function in a bank names the trampoline.
++; CHECK-LABEL: bank:
++; CHECK: push 2
++; CHECK: pop 2
++define internal void @bank() noinline section ".bank1.text" {
++  call void asm sideeffect "", "~{r2}"()
++  ret void
++}
++define void @calls_bank() {
++  call void @bank()
++  ret void
++}
++
++; Another object can have another function of that name.
++; CHECK-LABEL: calls_weak:
++; CHECK: lcall weak
++; CHECK: mov 130, r{{[2-7]}}
++define weak void @weak(ptr %p) noinline {
++  ret void
++}
++define void @calls_weak(ptr %p) {
++  call void @weak(ptr %p)
++  store volatile i8 1, ptr %p
++  ret void
++}
++
++; The assembly of a naked function does not say what it changes.
++; CHECK-LABEL: calls_naked:
++; CHECK: lcall naked
++; CHECK: mov 130, r{{[2-7]}}
++define internal void @naked(ptr %p) naked noinline {
++  call void asm sideeffect "mov 48, #0\0A\09ret", ""()
++  unreachable
++}
++define void @calls_naked(ptr %p) {
++  call void @naked(ptr %p)
++  store volatile i8 1, ptr %p
++  ret void
++}
++
++; The code generator calls memcpy by its name.
++; CHECK-LABEL: memcpy:
++; CHECK-NOT: push
++; CHECK: ret
++; CHECK-LABEL: copies:
++; CHECK: push 2
++; CHECK: lcall memcpy
++; CHECK: pop 2
++define internal ptr @memcpy(ptr %d, ptr %s, i16 %n) noinline {
++  call void asm sideeffect "", "~{r2}"()
++  ret ptr %d
++}
++define void @calls_memcpy(ptr %d, ptr %s, i16 %n) {
++  %a = call ptr @memcpy(ptr %d, ptr %s, i16 %n) nobuiltin
++  ret void
++}
++declare void @llvm.memcpy.p0.p0.i16(ptr, ptr, i16, i1)
++define void @copies(ptr %d, ptr %s) {
++  call void @llvm.memcpy.p0.p0.i16(ptr %d, ptr %s, i16 90, i1 false)
++  ret void
++}
+diff --git a/llvm/test/CodeGen/8051/cc2530-auto-bank.c b/llvm/test/CodeGen/8051/cc2530-auto-bank.c
+index 3548ae1d3..633de491f 100644
+--- a/llvm/test/CodeGen/8051/cc2530-auto-bank.c
++++ b/llvm/test/CodeGen/8051/cc2530-auto-bank.c
+@@ -10,6 +10,7 @@
+ // RUN: clang -target mcs51 -mcpu=cc2530 -flto -nostdlib \
+ // RUN:   -Wl,-T,%S/../../../lib/Target/MCS51/cc2530.ld \
+ // RUN:   -Wl,--no-check-sections \
++// RUN:   -Wl,--defsym=__mcs51_save_r6=0 -Wl,--defsym=__mcs51_return_r6=0 \
+ // RUN:   %S/../../../lib/Target/MCS51/cc2530_startup.s %t-lto.o -o %t-lto.elf
+ 
+ typedef unsigned char (*callback_t)(unsigned char);

@@ -1,7 +1,5 @@
-// RUN(xdata): => 09 34 ed 13 1f 2f 61 eb e0 46 20 7d f0 09 00 00 c3 2d 00 00 00 00 00 00 00 00 00 00 00 00 00 00 81 14 88 af d0 38 cd ad 09 57 9f f8 fe 09 00 00 7e ac 00 00 00 00 00 00 00 00 00 00 00 00 00 00
-// XFAIL(idata): => 09 34 ed 13 1f 2f 61 eb e0 46 20 7d f0 09 00 00 c3 2d 00 00 00 00 00 00 00 00 00 00 00 00 00 00 81 14 88 af d0 38 cd ad 09 57 9f f8 fe 09 00 00 7e ac 00 00 00 00 00 00 00 00 00 00 00 00 00 00
-//! The frames of this chain of calls take more than internal RAM has. Each one alone would fit, so the compiler does not
-//! refuse it, and the program stops at the end of the stack.
+// RUN: => 09 34 ed 13 1f 2f 61 eb e0 46 20 7d f0 09 00 00 c3 2d 00 00 00 00 00 00 00 00 00 00 00 00 00 00 81 14 88 af d0 38 cd ad 09 57 9f f8 fe 09 00 00 7e ac 00 00 00 00 00 00 00 00 00 00 00 00 00 00
+//! The frames of this chain of calls take most of internal RAM, where the locals are with `ram = "idata"`.
 #![no_std]
 #![no_main]
 use io::*;
