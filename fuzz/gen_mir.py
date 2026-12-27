@@ -352,12 +352,6 @@ class Function:
         self.emit(f'MOV_C_BIT {self.rng.randrange(0xe0, 0xe8)}, {{ID c}}, {{IU a}}', constant('a', 0), alu('SUBB', 0),
                   alu('ANL', self.gpr()), alu('ADD', self.gpr()), mov(self.gpr(), 'a'))
 
-    def shifted_bit(self):
-        self.emit(mov('a', self.gpr()))
-        for _ in range(self.rng.randint(1, 7)):
-            self.emit(CLR_C, on_a('RLC_A'))
-        self.emit('MOV_C_BIT 231, {ID c}, {IU a}', constant('a', 0), alu('SUBB', 0))
-
     def sign_fill(self):
         for _ in range(7):
             self.emit('MOV_C_BIT 231, {ID c}, {IU a}', on_a('RRC_A'))
@@ -815,7 +809,7 @@ class Function:
 CONSTANTS = {'b': Ins('MOV_B_IMM 7, {ID b}'), 'c': Ins('CLR_C {ID c}')}
 EARLY_SHAPES = (['anything'] * 6 + ['call', 'call', 'sign_fill', 'step_register', 'copies', 'constants', 'xdata', 'number', 'internal', 'pointer']
                 + ['spill'] * 10 + ['local', 'local', 'moves', 'moves', 'moves', 'arguments', 'arguments'])
-SHAPES = ['anything'] * 8 + ['call', 'delayed_add', 'delayed_add', 'sign_mask', 'shifted_bit', 'sign_fill', 'masked_add',
+SHAPES = ['anything'] * 8 + ['call', 'delayed_add', 'delayed_add', 'sign_mask', 'sign_fill', 'masked_add',
           'round_trip', 'round_trip', 'round_trip', 'step_register', 'step_register', 'copies', 'constant_through_register',
           'constants', 'constants', 'neutral', 'xdata', 'xdata', 'number', 'dptr_bytes', 'internal', 'internal', 'pointer', 'pointer',
           'stack_address', 'stack_address', 'stack_address', 'push', 'status']

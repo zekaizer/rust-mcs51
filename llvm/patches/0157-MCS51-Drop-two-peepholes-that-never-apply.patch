@@ -1,0 +1,146 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Luke Lee <zekaizer@gmail.com>
+Date: Sun, 27 Dec 2026 10:19:11 +0900
+Subject: [PATCH] MCS51: Drop two peepholes that never apply
+
+One replaced shifts of a bit into A.7 by a read of the bit, the other removed a
+load of A in front of MOV A,DPH. In 2426 modules of the corpus, of the
+generators, of gcc-torture and c-testsuite, and of the reference firmware they
+apply nowhere, and no function changes without them. Only the functions that
+fuzz.py writes as machine code had these sequences.
+
+The test of the live-in lists needs any peephole that applies and uses another.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ llvm/lib/Target/MCS51/MCS51TargetMachine.cpp  | 68 -------------------
+ .../postra-peephole-livein-convergence.mir    |  9 +--
+ 2 files changed, 3 insertions(+), 74 deletions(-)
+
+diff --git a/llvm/lib/Target/MCS51/MCS51TargetMachine.cpp b/llvm/lib/Target/MCS51/MCS51TargetMachine.cpp
+index 698abb595..152f4d555 100644
+--- a/llvm/lib/Target/MCS51/MCS51TargetMachine.cpp
++++ b/llvm/lib/Target/MCS51/MCS51TargetMachine.cpp
+@@ -57,7 +57,6 @@ STATISTIC(NumXorZero, "Number of XRL A,#0 removed");
+ STATISTIC(NumClearA, "Number of MOV A,#0 turned into CLR A");
+ STATISTIC(NumDeadConstants, "Number of dead constants in A removed");
+ STATISTIC(NumDelayedAdds, "Number of adds moved in front of a call");
+-STATISTIC(NumShiftedBits, "Number of shifts of a bit into A.7 removed");
+ STATISTIC(NumLimitTests, "Number of compares with a power of two");
+ STATISTIC(NumBitTests, "Number of tests of a single bit");
+ STATISTIC(NumSignFills, "Number of sign fills by rotation shortened");
+@@ -68,7 +67,6 @@ STATISTIC(NumRoundTripsOverStep, "Number of round trips around INC/DEC Rn");
+ STATISTIC(NumStepsInA, "Number of steps moved from a register to A");
+ STATISTIC(NumPointersReused, "Number of addresses in R0/R1 used again");
+ STATISTIC(NumMemorySteps, "Number of increments of a byte in memory");
+-STATISTIC(NumDeadLoadsOfA, "Number of loads of A in front of MOV A,DPH");
+ STATISTIC(NumRepeatedCopies, "Number of copies back to their source");
+ STATISTIC(NumRegisterSteps, "Number of steps of a register without A");
+ STATISTIC(NumConstantsInA, "Number of constants loaded into A directly");
+@@ -1240,50 +1238,6 @@ public:
+       std::optional<int> R1StackOffset;
+       auto I = MBB.begin();
+       while (I != MBB.end()) {
+-        // Moving a selected bit into A.7 with repeated CLR C / RLC A pairs
+-        // is unnecessary when the shifted accumulator is cleared immediately
+-        // afterward. Read the original bit directly from the bit-addressable
+-        // accumulator instead.
+-        if (I->getOpcode() == MCS51::MOV_A_RN) {
+-          SmallVector<MachineInstr *, 14> ShiftSequence;
+-          auto Cursor = std::next(I);
+-          unsigned ShiftCount = 0;
+-          while (ShiftCount != 7 && Cursor != MBB.end() &&
+-                 Cursor->getOpcode() == MCS51::CLR_C) {
+-            MachineInstr *Rotate = Cursor->getNextNode();
+-            if (!Rotate || Rotate->getOpcode() != MCS51::RLC_A)
+-              break;
+-            ShiftSequence.push_back(&*Cursor);
+-            ShiftSequence.push_back(Rotate);
+-            Cursor = std::next(Rotate->getIterator());
+-            ++ShiftCount;
+-          }
+-          MachineInstr *CarryFromMSB =
+-              Cursor != MBB.end() ? &*Cursor : nullptr;
+-          MachineInstr *ClearA = CarryFromMSB
+-                                     ? CarryFromMSB->getNextNode()
+-                                     : nullptr;
+-          MachineInstr *Subtract = ClearA ? ClearA->getNextNode() : nullptr;
+-          if (ShiftCount && CarryFromMSB && ClearA && Subtract &&
+-              CarryFromMSB->getOpcode() == MCS51::MOV_C_BIT &&
+-              CarryFromMSB->getNumOperands() &&
+-              CarryFromMSB->getOperand(0).isImm() &&
+-              CarryFromMSB->getOperand(0).getImm() == 0xE7 &&
+-              ClearA->getOpcode() == MCS51::CLR_A &&
+-              Subtract->getOpcode() == MCS51::SUBB_A_IMM &&
+-              Subtract->getNumOperands() > 1 &&
+-              Subtract->getOperand(1).isImm() &&
+-              Subtract->getOperand(1).getImm() == 0) {
+-            CarryFromMSB->getOperand(0).setImm(0xE0 + 7 - ShiftCount);
+-            ++NumShiftedBits;
+-            for (MachineInstr *MI : ShiftSequence)
+-              MI->eraseFromParent();
+-            I = CarryFromMSB->getIterator();
+-            Changed = true;
+-            continue;
+-          }
+-        }
+-
+         // A compare against 2^n followed by materializing its carry in A is
+         // just a test of the high n bits. Avoid SUBB/CLR/RLC when only the
+         // branch result is live; explicitly clear carry to preserve RLC's
+@@ -1714,28 +1668,6 @@ public:
+         }
+       }
+ 
+-    // Late byte extraction can leave a GPR-to-A move immediately before
+-    // reading DPH into A. DPH overwrites the accumulator without using it,
+-    // so that first move is redundant. Keep this pattern narrow: other moves
+-    // may feed values carried across basic-block boundaries.
+-    for (MachineBasicBlock &MBB : MF) {
+-      for (auto I = MBB.begin(); I != MBB.end();) {
+-        MachineInstr *Move = &*I++;
+-        if (Move->getOpcode() != MCS51::MOV_A_RN)
+-          continue;
+-        MachineInstr *ReadDPH = Move->getNextNode();
+-        if (!ReadDPH || ReadDPH->getOpcode() != MCS51::MOV_A_DIRECT ||
+-            ReadDPH->getNumOperands() < 2 ||
+-            !ReadDPH->getOperand(1).isImm() ||
+-            ReadDPH->getOperand(1).getImm() != 0x83 ||
+-            !Move->memoperands_empty())
+-          continue;
+-        Move->eraseFromParent();
+-        ++NumDeadLoadsOfA;
+-        Changed = true;
+-      }
+-    }
+-
+     if (Changed) {
+       // Live-in dataflow flows against the usual machine-block layout order.
+       // Recomputing in forward order can require one full sweep per block for
+diff --git a/llvm/test/CodeGen/8051/postra-peephole-livein-convergence.mir b/llvm/test/CodeGen/8051/postra-peephole-livein-convergence.mir
+index 208c78589..764b28af0 100644
+--- a/llvm/test/CodeGen/8051/postra-peephole-livein-convergence.mir
++++ b/llvm/test/CodeGen/8051/postra-peephole-livein-convergence.mir
+@@ -20,9 +20,7 @@ tracksRegLiveness: true
+ body:             |
+   bb.0:
+     successors: %bb.1
+-    liveins: $r2
+-    MOV_A_RN $r2, implicit-def $a
+-    dead $a = MOV_A_DIRECT 131
++    dead $a = MOV_A_IMM 0
+     SJMP %bb.1
+ 
+   bb.1:
+@@ -56,9 +54,8 @@ tracksRegLiveness: true
+ body:             |
+   bb.0:
+     successors: %bb.1
+-    liveins: $ip5, $r2
+-    MOV_A_RN $r2, implicit-def $a
+-    dead $a = MOV_A_DIRECT 131
++    liveins: $ip5
++    dead $a = MOV_A_IMM 0
+     SJMP %bb.1
+ 
+   bb.1:
