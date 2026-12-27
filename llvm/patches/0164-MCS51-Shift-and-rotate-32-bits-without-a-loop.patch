@@ -1,0 +1,811 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Luke Lee <zekaizer@gmail.com>
+Date: Sun, 27 Dec 2026 14:51:44 +0900
+Subject: [PATCH] MCS51: Shift and rotate 32 bits without a loop
+
+A 32-bit shift by a constant moved whole bytes by renaming and the other bits
+one at a time, in a loop over all four bytes with 15 cycles for each bit. A
+rotation was two such shifts and an OR.
+
+Now one bit takes no loop. Seven bits are one bit back from the next byte. Four
+bits exchange nibbles through a pointer with XCHD: 18 bytes and 18 cycles to
+the right, 22 and 22 to the left, where the loop took 25 and 61. The bytes that
+are zero or the sign take no part. A rotation goes the way that is nearer, so by
+four bits at most, in one pass. Five and six bits of a shift use the four when
+the function is not optimized for size; else the loop is shorter and stays.
+
+A rotation of A for only the bit that leaves it reads an undefined carry. The
+code that addresses a spill slot no longer saves the carry for such a use.
+
+Reference firmware, columns A to D, the same as before: normal 14952 14358 14081
+14952, reduced with wake 14502 14406 13913 14502; it has no such shifts. In
+Rust at opt-level "z", bytes and cycles:
+  SHA-256  3834 to 3229, 159647 to 94089
+  CRC-32    431 to  419,  69991 to 47463
+  XTEA     1070 to 1052,  77037 to 65133
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ llvm/lib/Target/MCS51/MCS51.h                |   4 +
+ llvm/lib/Target/MCS51/MCS51AsmPrinter.cpp    |  89 ++++++++-
+ llvm/lib/Target/MCS51/MCS51ISelLowering.cpp  | 164 +++++++++++++++--
+ llvm/lib/Target/MCS51/MCS51InstrInfo.td      |  39 +++-
+ llvm/lib/Target/MCS51/MCS51RegisterInfo.cpp  |   6 +-
+ llvm/test/CodeGen/8051/rotate-i32.ll         |  99 ++++++++++
+ llvm/test/CodeGen/8051/shift-i32-constant.ll | 179 +++++++++++++++++++
+ 7 files changed, 556 insertions(+), 24 deletions(-)
+ create mode 100644 llvm/test/CodeGen/8051/rotate-i32.ll
+ create mode 100644 llvm/test/CodeGen/8051/shift-i32-constant.ll
+
+diff --git a/llvm/lib/Target/MCS51/MCS51.h b/llvm/lib/Target/MCS51/MCS51.h
+index f7c4b1370..5bb9bb141 100644
+--- a/llvm/lib/Target/MCS51/MCS51.h
++++ b/llvm/lib/Target/MCS51/MCS51.h
+@@ -19,6 +19,10 @@ void initializeMCS51DAGToDAGISelLegacyPass(PassRegistry &);
+ 
+ namespace MCS51 {
+ 
++/// What a shift to the right by four bits moves into the top of a value: zeros,
++/// the sign, or the low nibble of the value.
++enum NibbleFill { NibbleOfZeros, NibbleOfSign, NibbleOfOtherEnd };
++
+ /// LLVM IR address spaces used by the MCS-51 target. Address space zero is
+ /// the default near pointer; the others model the distinct 8051 memory buses.
+ enum AddressSpace {
+diff --git a/llvm/lib/Target/MCS51/MCS51AsmPrinter.cpp b/llvm/lib/Target/MCS51/MCS51AsmPrinter.cpp
+index bbce96b5a..885fceab9 100644
+--- a/llvm/lib/Target/MCS51/MCS51AsmPrinter.cpp
++++ b/llvm/lib/Target/MCS51/MCS51AsmPrinter.cpp
+@@ -274,6 +274,69 @@ public:
+     OutStreamer->switchSection(SavedSection);
+   }
+ 
++  void emitNibbleShift(const MachineInstr &MI) {
++    const TargetRegisterInfo &TRI = *MF->getSubtarget().getRegisterInfo();
++    auto Emit = [&](unsigned Op, ArrayRef<MCOperand> Operands) {
++      MCInst Inst;
++      Inst.setOpcode(Op);
++      for (const MCOperand &Operand : Operands)
++        Inst.addOperand(Operand);
++      EmitToStreamer(*OutStreamer, Inst);
++    };
++    bool IsLeft = MI.getOpcode() == MCS51::SHL4_32;
++    MCOperand A = MCOperand::createReg(MCS51::A);
++    // The bytes of the value from least to most significant, those to skip
++    // left out.
++    SmallVector<int64_t, 4> Bytes;
++    for (unsigned Word : {0, 1})
++      for (unsigned Half : {MCS51::sub_lo, MCS51::sub_hi})
++        Bytes.push_back(MCS51::getDirectAddress(
++            TRI, TRI.getSubReg(MI.getOperand(Word).getReg(), Half)));
++    unsigned Skip = MI.getOperand(6).getImm();
++    Bytes.erase(IsLeft ? Bytes.begin() : Bytes.end() - Skip,
++                IsLeft ? Bytes.begin() + Skip : Bytes.end());
++
++    // The nibble that comes in: in the low half of A to the left, in the high
++    // half to the right. The other half does not matter.
++    switch (MI.getOperand(5).getImm()) {
++    case MCS51::NibbleOfZeros:
++      Emit(MCS51::CLR_A, {});
++      break;
++    case MCS51::NibbleOfSign:
++      Emit(MCS51::MOV_A_DIRECT, {A, MCOperand::createImm(Bytes.back())});
++      Emit(MCS51::RLC_A, {});
++      Emit(MCS51::SUBB_A_DIRECT, {A, MCOperand::createImm(0xE0)});
++      break;
++    case MCS51::NibbleOfOtherEnd:
++      assert(!IsLeft && "a rotation by four bits goes to the right");
++      Emit(MCS51::MOV_A_DIRECT, {A, MCOperand::createImm(Bytes.front())});
++      Emit(MCS51::SWAP_A, {});
++      break;
++    }
++    if (!IsLeft)
++      std::reverse(Bytes.begin(), Bytes.end());
++
++    Register Pointer = MI.getOperand(2).getReg();
++    MCOperand P = MCOperand::createReg(Pointer);
++    bool IsR0 = Pointer == MCS51::R0;
++    unsigned Exchange = IsR0 ? MCS51::XCH_A_R0_IND : MCS51::XCH_A_R1_IND;
++    unsigned ExchangeLow = IsR0 ? MCS51::XCHD_A_R0_IND : MCS51::XCHD_A_R1_IND;
++    for (unsigned I = 0; I != Bytes.size(); ++I) {
++      if (I && Bytes[I] == Bytes[I - 1] + 1)
++        Emit(MCS51::INC_RN, {P, P});
++      else if (I && Bytes[I] == Bytes[I - 1] - 1)
++        Emit(MCS51::DEC_RN, {P, P});
++      else
++        Emit(MCS51::MOV_RN_IMM, {P, MCOperand::createImm(Bytes[I])});
++      Emit(Exchange, {});
++      Emit(MCS51::SWAP_A, {});
++      Emit(ExchangeLow, {});
++      // To the left the nibble that goes on is in memory now, and the byte in A.
++      if (IsLeft)
++        Emit(Exchange, {});
++    }
++  }
++
+   void emitBitCount(const MachineInstr &MI) {
+     const TargetRegisterInfo &TRI = *MF->getSubtarget().getRegisterInfo();
+     unsigned Opcode = MI.getOpcode();
+@@ -392,6 +455,8 @@ public:
+     case MCS51::SHL32_LOOP:
+     case MCS51::SRL32_LOOP:
+     case MCS51::SRA32_LOOP:
++    case MCS51::ROL32_LOOP:
++    case MCS51::ROR32_LOOP:
+     case MCS51::SHL8_LOOP:
+     case MCS51::SRL8_LOOP:
+     case MCS51::SRA8_LOOP: {
+@@ -404,12 +469,14 @@ public:
+       };
+       const TargetRegisterInfo *TRI = MF->getSubtarget().getRegisterInfo();
+       unsigned Opcode = MI->getOpcode();
+-      bool IsLong = Opcode == MCS51::SHL32_LOOP || Opcode == MCS51::SRL32_LOOP ||
+-                    Opcode == MCS51::SRA32_LOOP;
++      bool IsRotate =
++          Opcode == MCS51::ROL32_LOOP || Opcode == MCS51::ROR32_LOOP;
++      bool IsLong = IsRotate || Opcode == MCS51::SHL32_LOOP ||
++                    Opcode == MCS51::SRL32_LOOP || Opcode == MCS51::SRA32_LOOP;
+       bool IsWord = Opcode == MCS51::SHL16_LOOP || Opcode == MCS51::SRL16_LOOP ||
+                     Opcode == MCS51::SRA16_LOOP;
+       bool IsLeft = Opcode == MCS51::SHL16_LOOP || Opcode == MCS51::SHL8_LOOP ||
+-                    Opcode == MCS51::SHL32_LOOP;
++                    Opcode == MCS51::SHL32_LOOP || Opcode == MCS51::ROL32_LOOP;
+       bool IsArithmetic = Opcode == MCS51::SRA16_LOOP ||
+                           Opcode == MCS51::SRA8_LOOP ||
+                           Opcode == MCS51::SRA32_LOOP;
+@@ -426,6 +493,9 @@ public:
+         AddPair(MI->getOperand(0).getReg());
+         AddPair(MI->getOperand(1).getReg());
+         Count = MI->getOperand(2).getReg();
++        unsigned Skip = MI->getOperand(6).getImm();
++        Bytes.erase(IsLeft ? Bytes.begin() : Bytes.end() - Skip,
++                    IsLeft ? Bytes.begin() + Skip : Bytes.end());
+       } else if (IsWord) {
+         AddPair(MI->getOperand(0).getReg());
+         Count = MI->getOperand(1).getReg();
+@@ -443,15 +513,20 @@ public:
+         Emit(MCS51::MOV_DIRECT_A, {MCOperand::createImm(Address)});
+       };
+       OutStreamer->emitLabel(Loop);
++      if (IsRotate) {
++        Mov(IsLeft ? Bytes.back() : Bytes.front());
++        Emit(IsLeft ? MCS51::RLC_A : MCS51::RRC_A, {});
++      }
+       if (IsLeft) {
+-        Emit(MCS51::CLR_C, {});
++        if (!IsRotate)
++          Emit(MCS51::CLR_C, {});
+         for (int64_t Address : Bytes) {
+           Mov(Address);
+           Emit(MCS51::RLC_A, {});
+           Store(Address);
+         }
+       } else {
+-        bool First = true;
++        bool First = !IsRotate;
+         for (int64_t Address : llvm::reverse(Bytes)) {
+           Mov(Address);
+           if (First) {
+@@ -470,6 +545,10 @@ public:
+             MCOperand::createExpr(MCSymbolRefExpr::create(Loop, OutContext))});
+       return;
+     }
++    case MCS51::SHL4_32:
++    case MCS51::SHR4_32:
++      emitNibbleShift(*MI);
++      return;
+     case MCS51::CTLZ8:
+     case MCS51::CTTZ8:
+     case MCS51::CTPOP8:
+diff --git a/llvm/lib/Target/MCS51/MCS51ISelLowering.cpp b/llvm/lib/Target/MCS51/MCS51ISelLowering.cpp
+index bfd5d4f55..595997ddd 100644
+--- a/llvm/lib/Target/MCS51/MCS51ISelLowering.cpp
++++ b/llvm/lib/Target/MCS51/MCS51ISelLowering.cpp
+@@ -379,6 +379,7 @@ MCS51TargetLowering::MCS51TargetLowering(const TargetMachine &TM,
+   setTargetDAGCombine(ISD::SHL);
+   setTargetDAGCombine(ISD::SRL);
+   setTargetDAGCombine(ISD::SRA);
++  setTargetDAGCombine({ISD::ROTL, ISD::ROTR});
+   setTargetDAGCombine(ISD::BRCOND);
+   setTargetDAGCombine(ISD::TRUNCATE);
+   setTargetDAGCombine(ISD::STORE);
+@@ -2403,6 +2404,31 @@ SDValue MCS51TargetLowering::PerformDAGCombine(SDNode *N,
+       return DAG.getNode(MCS51ISD::BR_CMP32, DL, MVT::Other, Ops);
+     }
+   }
++  // A 32-bit rotation by a constant, which the generic expansion makes of two
++  // shifts.
++  if ((N->getOpcode() == ISD::ROTL || N->getOpcode() == ISD::ROTR) &&
++      N->getValueType(0) == MVT::i32 && DCI.isBeforeLegalize()) {
++    auto *Amount = dyn_cast<ConstantSDNode>(N->getOperand(1));
++    if (Amount) {
++      SelectionDAG &DAG = DCI.DAG;
++      SDLoc DL(N);
++      unsigned Left = Amount->getZExtValue() & 31;
++      if (N->getOpcode() == ISD::ROTR)
++        Left = -Left & 31;
++      SDValue Half[2];
++      for (unsigned I = 0; I != 2; ++I)
++        Half[I] = DAG.getNode(ISD::EXTRACT_ELEMENT, DL, MVT::i16,
++                              N->getOperand(0),
++                              DAG.getConstant(I, DL, MVT::i16));
++      if (Left == 16)
++        return DAG.getNode(ISD::BUILD_PAIR, DL, MVT::i32, Half[1], Half[0]);
++      SDValue Parts = DAG.getNode(MCS51ISD::ROTL32_PARTS, DL,
++                                  DAG.getVTList(MVT::i16, MVT::i16), Half[0],
++                                  Half[1], DAG.getConstant(Left, DL, MVT::i16));
++      return DAG.getNode(ISD::BUILD_PAIR, DL, MVT::i32, Parts.getValue(0),
++                         Parts.getValue(1));
++    }
++  }
+   // A 32-bit shift by a constant works on the four bytes of the operand; the
+   // generic expansion would shift both halves and merge them.
+   if ((N->getOpcode() == ISD::SHL || N->getOpcode() == ISD::SRL ||
+@@ -3261,11 +3287,12 @@ MachineBasicBlock *MCS51TargetLowering::emitCustomInserter(
+   }
+   if (MI.getOpcode() == MCS51::SRL32_PARTS ||
+       MI.getOpcode() == MCS51::SHL32_PARTS ||
+-      MI.getOpcode() == MCS51::SRA32_PARTS) {
+-    // A 32-bit shift on the four bytes of two word operands. Whole bytes move
+-    // by renaming; the remaining 0-7 bits go through a counting loop over all
+-    // four bytes. The amount is below 32.
+-    bool IsLeft = MI.getOpcode() == MCS51::SHL32_PARTS;
++      MI.getOpcode() == MCS51::SRA32_PARTS ||
++      MI.getOpcode() == MCS51::ROTL32_PARTS) {
++    // A 32-bit shift on the four bytes of two word operands. The amount is
++    // below 32.
++    bool IsRotate = MI.getOpcode() == MCS51::ROTL32_PARTS;
++    bool IsLeft = IsRotate || MI.getOpcode() == MCS51::SHL32_PARTS;
+     bool IsArithmetic = MI.getOpcode() == MCS51::SRA32_PARTS;
+     MachineFunction &MF = *MBB->getParent();
+     MachineRegisterInfo &MRI = MF.getRegInfo();
+@@ -3293,19 +3320,21 @@ MachineBasicBlock *MCS51TargetLowering::emitCustomInserter(
+                                             : MCS51::SRL32_LOOP;
+     // Emits the loop on four byte registers; returns the four shifted bytes.
+     auto EmitLoop = [&](MachineBasicBlock &Block,
+-                        MachineBasicBlock::iterator I, Register (&B)[4],
+-                        Register Count, Register (&Out)[4]) {
++                        MachineBasicBlock::iterator I, unsigned Opcode,
++                        Register (&B)[4], Register Count, unsigned Skip,
++                        Register (&Out)[4]) {
+       Register Lo = NewWord(), Hi = NewWord();
+       buildWord(Block, I, DL, TII, Lo, B[0], B[1]);
+       buildWord(Block, I, DL, TII, Hi, B[2], B[3]);
+       Register OutLo = NewWord(), OutHi = NewWord();
+       Register CountOut = MRI.createVirtualRegister(&MCS51::MCS51GPR8RegClass);
+-      BuildMI(Block, I, DL, TII.get(LoopOpcode), OutLo)
++      BuildMI(Block, I, DL, TII.get(Opcode), OutLo)
+           .addDef(OutHi)
+           .addDef(CountOut)
+           .addReg(Lo)
+           .addReg(Hi)
+-          .addReg(Count);
++          .addReg(Count)
++          .addImm(Skip);
+       Out[0] = SubByte(Block, I, OutLo, MCS51::sub_lo);
+       Out[1] = SubByte(Block, I, OutLo, MCS51::sub_hi);
+       Out[2] = SubByte(Block, I, OutHi, MCS51::sub_lo);
+@@ -3347,23 +3376,124 @@ MachineBasicBlock *MCS51TargetLowering::emitCustomInserter(
+                      SubByte(*MBB, MII, SrcHi, MCS51::sub_lo),
+                      SubByte(*MBB, MII, SrcHi, MCS51::sub_hi)};
+     if (IsConstant) {
++      // Whole bytes move by renaming. Seven bits are one bit back from the next
++      // byte, and a rotation goes the way that is nearer.
+       unsigned K = AmountDef->getOperand(1).getImm() & 0x1f;
+       unsigned Bytes = K / 8, Bits = K % 8;
+-      Register Sign = IsArithmetic && Bytes ? SignOf(*MBB, MII, B[3])
+-                                            : Register();
++      bool IsBack = Bits == 7 || (IsRotate && Bits >= 4);
++      if (IsBack) {
++        ++Bytes;
++        Bits = 8 - Bits;
++      }
++      bool BitsLeft = IsLeft != IsBack;
++      // The bytes that hold a part of the operand; the others are empty.
++      auto IsLive = [&](unsigned I) {
++        return IsRotate || (IsLeft ? I >= Bytes : I + Bytes < 4);
++      };
++      unsigned Skip = IsRotate ? 0 : Bytes;
++      // The sign comes out of the shift when that goes back.
++      Register Sign = IsArithmetic && Skip && !IsBack
++                          ? SignOf(*MBB, MII, B[3])
++                          : Register();
+       Register R[4];
+       for (unsigned I = 0; I != 4; ++I) {
+-        int From = IsLeft ? int(I) - int(Bytes) : int(I) + int(Bytes);
+-        if (From >= 0 && From < 4)
+-          R[I] = B[From];
++        if (IsLive(I))
++          R[I] = B[(IsLeft ? I - Bytes : I + Bytes) & 3];
+         else
+           R[I] = IsArithmetic ? Sign : ZeroByte(*MBB, MII);
+       }
+-      if (Bits) {
++
++      auto ShiftNibble = [&](unsigned Fill) {
++        Register Lo = NewWord(), Hi = NewWord();
++        buildWord(*MBB, MII, DL, TII, Lo, R[0], R[1]);
++        buildWord(*MBB, MII, DL, TII, Hi, R[2], R[3]);
++        Register OutLo = NewWord(), OutHi = NewWord();
++        BuildMI(*MBB, MII, DL,
++                TII.get(BitsLeft ? MCS51::SHL4_32 : MCS51::SHR4_32), OutLo)
++            .addDef(OutHi)
++            .addDef(MRI.createVirtualRegister(&MCS51::MCS51Indirect8RegClass))
++            .addReg(Lo)
++            .addReg(Hi)
++            .addImm(Fill)
++            .addImm(Skip);
++        for (unsigned I = 0; I != 4; ++I)
++          R[I] = SubByte(*MBB, MII, I < 2 ? OutLo : OutHi,
++                         I % 2 ? MCS51::sub_hi : MCS51::sub_lo);
++      };
++      // One bit, each byte into a new register.
++      auto ShiftBit = [&] {
++        auto LoadA = [&](Register Byte) {
++          BuildMI(*MBB, MII, DL, TII.get(TargetOpcode::COPY), MCS51::A)
++              .addReg(Byte);
++        };
++        auto RotateA = [&] {
++          return BuildMI(*MBB, MII, DL,
++                         TII.get(BitsLeft ? MCS51::RLC_A : MCS51::RRC_A));
++        };
++        // The bit that comes in from another byte.
++        bool HasCarry = IsBack || IsRotate;
++        if (HasCarry) {
++          LoadA(IsRotate   ? R[BitsLeft ? 3 : 0]
++                : BitsLeft ? B[Bytes - 1]
++                           : B[4 - Bytes]);
++          // Only the bit that leaves A counts.
++          RotateA()
++              ->findRegisterUseOperand(MCS51::C, /*TRI=*/nullptr)
++              ->setIsUndef();
++        }
++        for (unsigned N = 0; N != 4; ++N) {
++          unsigned I = BitsLeft ? N : 3 - N;
++          if (!IsLive(I))
++            continue;
++          LoadA(R[I]);
++          if (!HasCarry) {
++            if (IsArithmetic)
++              BuildMI(*MBB, MII, DL, TII.get(MCS51::MOV_C_BIT))
++                  .addImm(0xE7)
++                  .addReg(MCS51::A, RegState::Implicit);
++            else
++              BuildMI(*MBB, MII, DL, TII.get(MCS51::CLR_C));
++            HasCarry = true;
++          }
++          RotateA();
++          R[I] = saveAToImag(*MBB, MII, DL, TII, MRI);
++        }
++        if (!IsBack || IsRotate)
++          return;
++        // The last bit goes into the empty byte beside the others; for a signed
++        // value it is all that the empty bytes hold.
++        BuildMI(*MBB, MII, DL, TII.get(MCS51::CLR_A));
++        if (IsArithmetic)
++          BuildMI(*MBB, MII, DL, TII.get(MCS51::SUBB_A_IMM), MCS51::A)
++              .addImm(0);
++        else
++          RotateA();
++        Register Last = saveAToImag(*MBB, MII, DL, TII, MRI);
++        for (unsigned I = 0; I != 4; ++I)
++          if (IsArithmetic ? !IsLive(I)
++                           : I == (IsLeft ? Bytes - 1 : 4 - Bytes))
++            R[I] = Last;
++      };
++
++      // Five and six bits take up to 22 bytes more in this way than in a loop,
++      // and less than two thirds of its time.
++      if (Bits == 4 || (Bits > 4 && !MF.getFunction().hasOptSize())) {
++        ShiftNibble(IsRotate       ? MCS51::NibbleOfOtherEnd
++                    : IsArithmetic ? MCS51::NibbleOfSign
++                                   : MCS51::NibbleOfZeros);
++        Bits -= 4;
++      }
++      if (Bits == 1) {
++        ShiftBit();
++      } else if (Bits) {
+         Register Count = MRI.createVirtualRegister(&MCS51::MCS51GPR8RegClass);
+         BuildMI(*MBB, MII, DL, TII.get(MCS51::MOV_RN_IMM), Count).addImm(Bits);
+         Register Out[4];
+-        EmitLoop(*MBB, MII, R, Count, Out);
++        EmitLoop(*MBB, MII,
++                 !IsRotate  ? LoopOpcode
++                 : BitsLeft ? MCS51::ROL32_LOOP
++                            : MCS51::ROR32_LOOP,
++                 R, Count, Skip, Out);
+         for (unsigned I = 0; I != 4; ++I)
+           R[I] = Out[I];
+       }
+@@ -3392,7 +3522,7 @@ MachineBasicBlock *MCS51TargetLowering::emitCustomInserter(
+     MBB->addSuccessor(Tail);
+     MBB->addSuccessor(Loop);
+     Register Out[4];
+-    EmitLoop(*Loop, Loop->end(), B, Count, Out);
++    EmitLoop(*Loop, Loop->end(), LoopOpcode, B, Count, 0, Out);
+     Loop->addSuccessor(Tail);
+     Register T[4];
+     for (unsigned I = 0; I != 4; ++I) {
+diff --git a/llvm/lib/Target/MCS51/MCS51InstrInfo.td b/llvm/lib/Target/MCS51/MCS51InstrInfo.td
+index 6b69c9e79..52c88d8ac 100644
+--- a/llvm/lib/Target/MCS51/MCS51InstrInfo.td
++++ b/llvm/lib/Target/MCS51/MCS51InstrInfo.td
+@@ -122,6 +122,8 @@ def MCS51shl32_parts : SDNode<"MCS51ISD::SHL32_PARTS",
+                               SDT_MCS51Shift32Parts>;
+ def MCS51sra32_parts : SDNode<"MCS51ISD::SRA32_PARTS",
+                               SDT_MCS51Shift32Parts>;
++def MCS51rotl32_parts : SDNode<"MCS51ISD::ROTL32_PARTS",
++                               SDT_MCS51Shift32Parts>;
+ def SDT_MCS51Select8 : SDTypeProfile<1, 3, [SDTCisVT<0, i8>,
+                                            SDTCisVT<1, i8>,
+                                            SDTCisVT<2, i8>,
+@@ -2062,12 +2064,14 @@ class MCS51ShiftLoop8<int size> : Instruction {
+   let Size = size;
+   let Constraints = "$dst = $src, $cntout = $cnt";
+ }
++// $skip bytes at the end that zeros or signs come in from are left alone: they
++// hold nothing else.
+ class MCS51ShiftLoop32<int size> : Instruction {
+   let Namespace = "MCS51";
+   let OutOperandList = (outs MCS51GPR16:$dlo, MCS51GPR16:$dhi,
+                              MCS51GPR8:$cntout);
+   let InOperandList = (ins MCS51GPR16:$slo, MCS51GPR16:$shi,
+-                           MCS51GPR8:$cnt);
++                           MCS51GPR8:$cnt, MCS51Imm8:$skip);
+   let AsmString = "";
+   let Size = size;
+   let Constraints = "$dlo = $slo, $dhi = $shi, $cntout = $cnt";
+@@ -2075,6 +2079,22 @@ class MCS51ShiftLoop32<int size> : Instruction {
+ def SHL32_LOOP : MCS51ShiftLoop32<23>;
+ def SRL32_LOOP : MCS51ShiftLoop32<23>;
+ def SRA32_LOOP : MCS51ShiftLoop32<24>;
++def ROL32_LOOP : MCS51ShiftLoop32<25>;
++def ROR32_LOOP : MCS51ShiftLoop32<25>;
++// Shift by four bits: the nibbles go through A, which exchanges them with the
++// bytes at $ptr. $fill is an MCS51::NibbleFill.
++class MCS51NibbleShift32<int size> : Instruction {
++  let Namespace = "MCS51";
++  let OutOperandList = (outs MCS51GPR16:$dlo, MCS51GPR16:$dhi,
++                             MCS51Indirect8:$ptr);
++  let InOperandList = (ins MCS51GPR16:$slo, MCS51GPR16:$shi,
++                           MCS51Imm8:$fill, MCS51Imm8:$skip);
++  let AsmString = "";
++  let Size = size;
++  let Constraints = "$dlo = $slo, $dhi = $shi";
++}
++def SHL4_32 : MCS51NibbleShift32<23>;
++def SHR4_32 : MCS51NibbleShift32<23>;
+ def SHL16_LOOP : MCS51ShiftLoop16<13>;
+ def SRL16_LOOP : MCS51ShiftLoop16<13>;
+ def SRA16_LOOP : MCS51ShiftLoop16<14>;
+@@ -2255,6 +2275,23 @@ def SRA32_PARTS : Instruction {
+                                         MCS51GPR16:$srchi,
+                                         MCS51GPR16:$amount))];
+ }
++// The amount is always a constant.
++def ROTL32_PARTS : Instruction {
++  let Namespace = "MCS51";
++  let OutOperandList = (outs MCS51GPR16:$dstlo, MCS51GPR16:$dsthi);
++  let InOperandList = (ins MCS51GPR16:$srclo, MCS51GPR16:$srchi,
++                           MCS51GPR16:$amount);
++  let AsmString = "";
++  let Size = 0;
++  let isPseudo = 1;
++  let isCodeGenOnly = 1;
++  let usesCustomInserter = 1;
++  let hasSideEffects = 1;
++  let Pattern = [(set MCS51GPR16:$dstlo, MCS51GPR16:$dsthi,
++                      (MCS51rotl32_parts MCS51GPR16:$srclo,
++                                         MCS51GPR16:$srchi,
++                                         MCS51GPR16:$amount))];
++}
+ 
+ let Pattern = [(set MCS51GPR16:$dstlo, MCS51GPR16:$dsthi,
+                     (MCS51add32 MCS51GPR16:$lhslo, MCS51GPR16:$lhshi,
+diff --git a/llvm/lib/Target/MCS51/MCS51RegisterInfo.cpp b/llvm/lib/Target/MCS51/MCS51RegisterInfo.cpp
+index 8991dbbc1..c5f6419e4 100644
+--- a/llvm/lib/Target/MCS51/MCS51RegisterInfo.cpp
++++ b/llvm/lib/Target/MCS51/MCS51RegisterInfo.cpp
+@@ -177,7 +177,11 @@ bool MCS51RegisterInfo::eliminateFrameIndex(MachineBasicBlock::iterator MI,
+     for (auto It = std::next(MI); It != MBB.end(); ++It) {
+       if (It->isDebugInstr())
+         continue;
+-      if (It->readsRegister(Reg, this))
++      // A use of an undefined register, such as the carry that a rotation of
++      // A moves in when only the bit that moves out matters, needs no value.
++      if (any_of(It->all_uses(), [&](const MachineOperand &MO) {
++            return MO.readsReg() && regsOverlap(MO.getReg(), Reg);
++          }))
+         return true;
+       if (It->modifiesRegister(Reg, this))
+         return false;
+diff --git a/llvm/test/CodeGen/8051/rotate-i32.ll b/llvm/test/CodeGen/8051/rotate-i32.ll
+new file mode 100644
+index 000000000..5053f68cf
+--- /dev/null
++++ b/llvm/test/CodeGen/8051/rotate-i32.ll
+@@ -0,0 +1,99 @@
++; RUN: llc -mtriple=mcs51 -O2 -verify-machineinstrs -o - %s | FileCheck %s
++
++; A 32-bit rotation by a constant renames the bytes and rotates them by at most
++; four bits, in the direction that is nearer.
++
++declare i32 @llvm.fshl.i32(i32, i32, i32)
++declare i32 @llvm.fshr.i32(i32, i32, i32)
++
++; CHECK-LABEL: rotl16:
++; CHECK-NOT: {{djnz|rlc|rrc|orl}}
++; CHECK: ret
++define i32 @rotl16(i32 %x) {
++  %r = call i32 @llvm.fshl.i32(i32 %x, i32 %x, i32 16)
++  ret i32 %r
++}
++
++; CHECK-LABEL: rotl8:
++; CHECK-NOT: {{djnz|rlc|rrc|orl}}
++; CHECK: ret
++define i32 @rotl8(i32 %x) {
++  %r = call i32 @llvm.fshl.i32(i32 %x, i32 %x, i32 8)
++  ret i32 %r
++}
++
++; CHECK-LABEL: rotl1:
++; CHECK-NOT: {{djnz|orl|rrc}}
++; CHECK-COUNT-5: rlc a
++; CHECK-NOT: {{djnz|orl|rlc}}
++; CHECK: ret
++define i32 @rotl1(i32 %x) {
++  %r = call i32 @llvm.fshl.i32(i32 %x, i32 %x, i32 1)
++  ret i32 %r
++}
++
++; CHECK-LABEL: rotr23:
++; CHECK-NOT: {{djnz|orl|rrc}}
++; CHECK-COUNT-5: rlc a
++; CHECK-NOT: {{djnz|orl|rlc}}
++; CHECK: ret
++define i32 @rotr23(i32 %x) {
++  %r = call i32 @llvm.fshr.i32(i32 %x, i32 %x, i32 23)
++  ret i32 %r
++}
++
++; CHECK-LABEL: rotr17:
++; CHECK-NOT: {{djnz|orl|rlc}}
++; CHECK-COUNT-5: rrc a
++; CHECK-NOT: {{djnz|orl|rrc}}
++; CHECK: ret
++define i32 @rotr17(i32 %x) {
++  %r = call i32 @llvm.fshr.i32(i32 %x, i32 %x, i32 17)
++  ret i32 %r
++}
++
++; CHECK-LABEL: rotr11:
++; CHECK: mov [[N:r[0-7]]], #3
++; CHECK-COUNT-5: rrc a
++; CHECK-NOT: {{orl|rrc}}
++; CHECK: djnz [[N]]
++; CHECK-NOT: {{djnz|orl}}
++; CHECK: ret
++define i32 @rotr11(i32 %x) {
++  %r = call i32 @llvm.fshr.i32(i32 %x, i32 %x, i32 11)
++  ret i32 %r
++}
++
++; CHECK-LABEL: rotl10:
++; CHECK: mov [[N:r[0-7]]], #2
++; CHECK-COUNT-5: rlc a
++; CHECK-NOT: {{orl|rlc}}
++; CHECK: djnz [[N]]
++; CHECK-NOT: {{djnz|orl}}
++; CHECK: ret
++define i32 @rotl10(i32 %x) {
++  %r = call i32 @llvm.fshl.i32(i32 %x, i32 %x, i32 10)
++  ret i32 %r
++}
++
++; CHECK-LABEL: rotr4:
++; CHECK: mov a, 48
++; CHECK-NEXT: swap a
++; CHECK-NEXT: mov [[P:r[01]]], #51
++; CHECK-COUNT-4: xchd a, @[[P]]
++; CHECK-NOT: {{djnz|orl|xchd}}
++; CHECK: ret
++define i32 @rotr4(i32 %x) {
++  %r = call i32 @llvm.fshr.i32(i32 %x, i32 %x, i32 4)
++  ret i32 %r
++}
++
++; CHECK-LABEL: rotl12:
++; CHECK: swap a
++; CHECK-COUNT-4: xchd a, @
++; CHECK-NOT: {{djnz|orl|xchd}}
++; CHECK: ret
++define i32 @rotl12(i32 %x) {
++  %r = call i32 @llvm.fshl.i32(i32 %x, i32 %x, i32 12)
++  ret i32 %r
++}
+diff --git a/llvm/test/CodeGen/8051/shift-i32-constant.ll b/llvm/test/CodeGen/8051/shift-i32-constant.ll
+new file mode 100644
+index 000000000..f1e056731
+--- /dev/null
++++ b/llvm/test/CodeGen/8051/shift-i32-constant.ll
+@@ -0,0 +1,179 @@
++; RUN: llc -mtriple=mcs51 -O2 -verify-machineinstrs -o - %s | FileCheck %s
++
++; A 32-bit shift by a constant moves whole bytes by renaming them. One bit takes
++; no loop, seven bits are one bit the other way from the next byte, and four
++; bits exchange nibbles through a pointer. The other counts loop when the
++; function is optimized for size.
++
++; CHECK-LABEL: shl1:
++; CHECK-NOT: djnz
++; CHECK-COUNT-4: rlc a
++; CHECK-NOT: {{rlc|djnz}}
++; CHECK: ret
++define i32 @shl1(i32 %x) {
++  %r = shl i32 %x, 1
++  ret i32 %r
++}
++
++; CHECK-LABEL: srl1:
++; CHECK-NOT: djnz
++; CHECK-COUNT-4: rrc a
++; CHECK-NOT: {{rrc|djnz}}
++; CHECK: ret
++define i32 @srl1(i32 %x) {
++  %r = lshr i32 %x, 1
++  ret i32 %r
++}
++
++; CHECK-LABEL: sra1:
++; CHECK-NOT: djnz
++; CHECK: mov c, 231
++; CHECK-COUNT-4: rrc a
++; CHECK-NOT: {{rrc|djnz}}
++; CHECK: ret
++define i32 @sra1(i32 %x) {
++  %r = ashr i32 %x, 1
++  ret i32 %r
++}
++
++; CHECK-LABEL: shl7:
++; CHECK-NOT: {{djnz|rlc}}
++; CHECK-COUNT-5: rrc a
++; CHECK-NOT: {{djnz|rrc}}
++; CHECK: ret
++define i32 @shl7(i32 %x) {
++  %r = shl i32 %x, 7
++  ret i32 %r
++}
++
++; CHECK-LABEL: srl7:
++; CHECK-NOT: {{djnz|rrc}}
++; CHECK-COUNT-5: rlc a
++; CHECK-NOT: {{djnz|rlc}}
++; CHECK: ret
++define i32 @srl7(i32 %x) {
++  %r = lshr i32 %x, 7
++  ret i32 %r
++}
++
++; The top byte is the sign, which is the last carry.
++; CHECK-LABEL: sra7:
++; CHECK-NOT: {{djnz|rrc}}
++; CHECK-COUNT-4: rlc a
++; CHECK: clr a
++; CHECK-NEXT: subb a, #0
++; CHECK-NOT: {{djnz|rlc}}
++; CHECK: ret
++define i32 @sra7(i32 %x) {
++  %r = ashr i32 %x, 7
++  ret i32 %r
++}
++
++; CHECK-LABEL: shl4:
++; CHECK: clr a
++; CHECK-NEXT: mov [[P:r[01]]], #48
++; CHECK-NEXT: xch a, @[[P]]
++; CHECK-NEXT: swap a
++; CHECK-NEXT: xchd a, @[[P]]
++; CHECK-NEXT: xch a, @[[P]]
++; CHECK-NEXT: inc [[P]]
++; CHECK-COUNT-3: xchd a, @[[P]]
++; CHECK-NOT: {{djnz|xchd}}
++; CHECK: ret
++define i32 @shl4(i32 %x) {
++  %r = shl i32 %x, 4
++  ret i32 %r
++}
++
++; CHECK-LABEL: srl4:
++; CHECK: clr a
++; CHECK-NEXT: mov [[P:r[01]]], #51
++; CHECK-NEXT: xch a, @[[P]]
++; CHECK-NEXT: swap a
++; CHECK-NEXT: xchd a, @[[P]]
++; CHECK-NEXT: dec [[P]]
++; CHECK-COUNT-3: xchd a, @[[P]]
++; CHECK-NOT: {{djnz|xchd}}
++; CHECK: ret
++define i32 @srl4(i32 %x) {
++  %r = lshr i32 %x, 4
++  ret i32 %r
++}
++
++; CHECK-LABEL: sra4:
++; CHECK: mov a, 51
++; CHECK-NEXT: rlc a
++; CHECK-NEXT: subb a, 224
++; CHECK-NEXT: mov [[P:r[01]]], #51
++; CHECK-COUNT-4: xchd a, @[[P]]
++; CHECK-NOT: {{djnz|xchd}}
++; CHECK: ret
++define i32 @sra4(i32 %x) {
++  %r = ashr i32 %x, 4
++  ret i32 %r
++}
++
++; The byte that becomes zero takes no part.
++; CHECK-LABEL: srl12:
++; CHECK-COUNT-3: xchd a, @
++; CHECK-NOT: {{djnz|xchd}}
++; CHECK: ret
++define i32 @srl12(i32 %x) {
++  %r = lshr i32 %x, 12
++  ret i32 %r
++}
++
++; CHECK-LABEL: shl11:
++; CHECK: mov [[N:r[0-7]]], #3
++; CHECK: clr c
++; CHECK-COUNT-3: rlc a
++; CHECK-NOT: rlc
++; CHECK: djnz [[N]]
++; CHECK: ret
++define i32 @shl11(i32 %x) {
++  %r = shl i32 %x, 11
++  ret i32 %r
++}
++
++; Two bytes are left: a shift of one word.
++; CHECK-LABEL: srl17:
++; CHECK-NOT: djnz
++; CHECK-COUNT-2: rrc a
++; CHECK-NOT: {{djnz|rrc}}
++; CHECK: ret
++define i32 @srl17(i32 %x) {
++  %r = lshr i32 %x, 17
++  ret i32 %r
++}
++
++; CHECK-LABEL: sra17:
++; CHECK-NOT: djnz
++; CHECK-COUNT-2: rrc a
++; CHECK-NOT: {{djnz|rrc}}
++; CHECK: ret
++define i32 @sra17(i32 %x) {
++  %r = ashr i32 %x, 17
++  ret i32 %r
++}
++
++; CHECK-LABEL: srl5:
++; CHECK-COUNT-4: xchd a, @
++; CHECK-COUNT-4: rrc a
++; CHECK-NOT: {{djnz|rrc}}
++; CHECK: ret
++define i32 @srl5(i32 %x) {
++  %r = lshr i32 %x, 5
++  ret i32 %r
++}
++
++; CHECK-LABEL: srl5_size:
++; CHECK-NOT: xchd
++; CHECK: mov [[N:r[0-7]]], #5
++; CHECK-COUNT-4: rrc a
++; CHECK-NOT: rrc
++; CHECK: djnz [[N]]
++; CHECK: ret
++define i32 @srl5_size(i32 %x) optsize {
++  %r = lshr i32 %x, 5
++  ret i32 %r
++}
